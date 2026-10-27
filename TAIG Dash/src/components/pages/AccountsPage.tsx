@@ -1,5 +1,12 @@
-import { useState } from "react";
-import type { AccountRow, Language } from "../../types";
+import { useEffect, useState } from "react";
+import type {
+  AccountRow,
+  Language,
+  OnboardingApproval,
+  OnboardingCandidate,
+  OnboardingDiscovery,
+  OnboardingScanView,
+} from "../../types";
 import {
   Btn,
   Card,
@@ -57,6 +64,90 @@ const STATUS_COLOR: Record<string, string> = {
   error: "#ef4444",
 };
 
+type Source = "mt5" | "cex";
+type AccountKind = "real" | "demo" | "challenge";
+
+const SOURCE_LABEL: Record<Source, { en: string; ar: string }> = {
+  mt5: { en: "MT5 — broker account", ar: "MT5 — حساب وسيط" },
+  cex: { en: "CEX — crypto exchange", ar: "CEX — منصة عملات رقمية" },
+};
+
+const KIND_LABEL: Record<AccountKind, { en: string; ar: string }> = {
+  real: { en: "Real account", ar: "حساب حقيقي" },
+  demo: { en: "Demo account", ar: "حساب تجريبي" },
+  challenge: { en: "Challenge / funded", ar: "حساب تحدٍّ / تمويل" },
+};
+
+const KIND_COLOR: Record<string, string> = {
+  real: "#22c55e",
+  demo: "#38bdf8",
+  challenge: "#a78bfa",
+  unknown: "#f59e0b",
+};
+
+const REFUSAL_LABEL: Record<string, { en: string; ar: string }> = {
+  challenge_requires_binding: {
+    en: "A challenge account needs a recorded binding. A server name is not evidence.",
+    ar: "حساب التحدّي يحتاج ربطاً مسجّلاً. اسم الخادم ليس دليلاً.",
+  },
+  challenge_requires_policy: {
+    en: "The binding names a program with no policy in force, so its terms are unknown.",
+    ar: "الربط يشير إلى برنامج بلا سياسة سارية، لذا شروطه غير معروفة.",
+  },
+};
+
+const UNCERTAINTY_LABEL: Record<string, { en: string; ar: string }> = {
+  probe_unavailable: { en: "No read-only probe ran", ar: "لم يُشغَّل فحص للقراءة فقط" },
+  credentials_not_verified: { en: "Credentials were not verified", ar: "لم تُتحقَّق بيانات الاعتماد" },
+  account_kind_unconfirmed: { en: "Account kind is declared, not confirmed", ar: "نوع الحساب مُعلَن وليس مؤكداً" },
+  trade_permission_unknown: { en: "Trade permission is unknown", ar: "صلاحية التداول غير معروفة" },
+  login_corrected_by_probe: { en: "The venue corrected the login", ar: "صحّحت المنصة رقم الحساب" },
+  server_corrected_by_probe: { en: "The venue corrected the server", ar: "صحّحت المنصة اسم الخادم" },
+  risk_rules_unknown: { en: "Risk rules are unknown", ar: "قواعد المخاطر غير معروفة" },
+};
+
+const TERM_LABEL: Record<string, { en: string; ar: string }> = {
+  profit_target: { en: "profit target", ar: "هدف الربح" },
+  daily_loss_limit: { en: "daily loss limit", ar: "حد الخسارة اليومي" },
+  max_drawdown: { en: "max drawdown", ar: "أقصى تراجع" },
+  minimum_trading_days: { en: "min trading days", ar: "أقل عدد أيام تداول" },
+  max_leverage: { en: "max leverage", ar: "أقصى رافعة" },
+  account_size: { en: "account size", ar: "حجم الحساب" },
+  drawdown_type: { en: "drawdown type", ar: "نوع التراجع" },
+  policy_version: { en: "policy version", ar: "إصدار السياسة" },
+  server: { en: "policy server", ar: "خادم السياسة" },
+};
+
+// Machine vocabulary the backend returns as codes. The chip still shows the
+// code's meaning in the reader's language, so an operator never has to know
+// what "unverified" or "policy" means in English.
+const VERIFICATION_LABEL: Record<string, { en: string; ar: string }> = {
+  verified: { en: "VERIFIED", ar: "مُتحقَّق" },
+  failed: { en: "VERIFICATION FAILED", ar: "فشل التحقق" },
+  unverified: { en: "UNVERIFIED", ar: "غير مُتحقَّق" },
+};
+
+const CONFIDENCE_LABEL: Record<string, { en: string; ar: string }> = {
+  verified: { en: "verified before", ar: "موثّق سابقاً" },
+  policy: { en: "policy catalog", ar: "دليل السياسات" },
+  registered: { en: "provider registry", ar: "سجل المزوّدين" },
+};
+
+const PERMISSION_LABEL: Record<string, { en: string; ar: string }> = {
+  read: { en: "read", ar: "القراءة" },
+  trade: { en: "trade", ar: "التداول" },
+  withdraw: { en: "withdraw", ar: "السحب" },
+};
+
+const PERMISSION_VALUE_LABEL: Record<string, { en: string; ar: string }> = {
+  verified: { en: "verified", ar: "مُتحقَّقة" },
+  allowed_by_broker: { en: "allowed by broker", ar: "مسموحة من الوسيط" },
+  allowed: { en: "allowed", ar: "مسموحة" },
+  denied: { en: "denied", ar: "مرفوضة" },
+  unknown: { en: "unknown", ar: "غير معروفة" },
+  unverified: { en: "unverified", ar: "غير مُتحقَّقة" },
+};
+
 export default function AccountsPage({ lang }: { lang: Language }) {
   const en = lang === "en";
 
@@ -80,12 +171,37 @@ export default function AccountsPage({ lang }: { lang: Language }) {
     return { ...res, data: withStatus };
   }, version);
 
-  // The add-account form.
-  const [venue, setVenue] = useState<Venue>("mt5");
-  const [identity, setIdentity] = useState<Record<string, string>>({});
+  // -- Smart Account Onboarding wizard ------------------------------------
+  // Step 1 source/kind, step 2 details + discovery, step 3 evidence report,
+  // step 4 approval result. Secrets live only in this component's state: the
+  // scan consumes them, and enrolling them in the vault is a separate,
+  // explicitly gated call the operator makes after approving.
+  const [step, setStep] = useState<0 | 1 | 2 | 3 | 4>(1);
+  const [source, setSource] = useState<Source>("mt5");
+  const [accountKind, setAccountKind] = useState<AccountKind>("real");
+  const [cexVenue, setCexVenue] = useState<Venue>("binance");
+  const [hint, setHint] = useState("");
+  const [server, setServer] = useState("");
+  const [login, setLogin] = useState("");
   const [displayName, setDisplayName] = useState("");
-  const [creating, setCreating] = useState(false);
-  const [createError, setCreateError] = useState<string | null>(null);
+  const [secrets, setSecrets] = useState<Record<string, string>>({});
+  const [discovery, setDiscovery] = useState<OnboardingDiscovery | null>(null);
+  const [scan, setScan] = useState<OnboardingScanView | null>(null);
+  const [approved, setApproved] = useState<OnboardingApproval | null>(null);
+  const [acknowledge, setAcknowledge] = useState(false);
+  const [wizardBusy, setWizardBusy] = useState(false);
+  const [wizardError, setWizardError] = useState<string | null>(null);
+  const [mt5ProbeEnabled, setMt5ProbeEnabled] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    let mounted = true;
+    api.onboardingPolicy().then((res) => {
+      if (mounted && res.ok) setMt5ProbeEnabled(res.data.probe_environment.mt5_enabled);
+    });
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
   // Per-account credential editor: which account is open, and its draft.
   const [openId, setOpenId] = useState<string | null>(null);
@@ -94,46 +210,172 @@ export default function AccountsPage({ lang }: { lang: Language }) {
   const [rowError, setRowError] = useState<string | null>(null);
   const [rowNote, setRowNote] = useState<string | null>(null);
 
-  const source = accounts.source;
+  const sourceLabel = accounts.source;
   const rows = accounts.data ?? [];
+  const effectiveVenue: Venue = source === "mt5" ? "mt5" : cexVenue;
 
-  const identityFields = VENUE_FIELDS[venue];
-  const identityKeys = identityFields
-    .filter((f) => !f.secret)
-    .map((f) => f.key);
-
-  const resetIdentity = (v: Venue) => {
-    setVenue(v);
-    setIdentity({});
-    setCreateError(null);
+  const resetWizard = () => {
+    setStep(1);
+    setSource("mt5");
+    setAccountKind("real");
+    setCexVenue("binance");
+    setHint("");
+    setServer("");
+    setLogin("");
+    setDisplayName("");
+    setSecrets({});
+    setDiscovery(null);
+    setScan(null);
+    setApproved(null);
+    setAcknowledge(false);
+    setWizardError(null);
   };
 
-  const submitAccount = async () => {
-    setCreateError(null);
-    for (const key of identityKeys) {
-      if (!identity[key]?.trim()) {
-        setCreateError(en ? `${key} is required for ${VENUE_LABEL[venue]}` : `${key} مطلوب لـ${VENUE_LABEL[venue]}`);
-        return;
-      }
+  const applyCandidate = (candidate: OnboardingCandidate) => {
+    if (candidate.provider) setHint(candidate.provider);
+    if (candidate.server) setServer(candidate.server);
+    if (source === "cex" && (VENUES as readonly string[]).includes(candidate.venue)) {
+      setCexVenue(candidate.venue as Venue);
     }
-    setCreating(true);
-    const payload = {
-      venue,
-      venue_login: identity.login?.trim() ?? "",
-      venue_server: identity.server?.trim() ?? "",
-      display_name: displayName.trim() || `${VENUE_LABEL[venue]} ${identity.login ?? ""}`.trim(),
-    };
-    const res = await api.registerAccount(payload);
-    setCreating(false);
+  };
+
+  const runDiscover = async () => {
+    setWizardBusy(true);
+    setWizardError(null);
+    const res = await api.onboardingDiscover({
+      source,
+      account_kind: accountKind,
+      hint: hint.trim(),
+      venue: source === "cex" ? cexVenue : "",
+    });
+    setWizardBusy(false);
     if (!res.ok) {
-      setCreateError(res.error ?? (en ? "Registration refused" : "رُفض التسجيل"));
+      setWizardError(res.error ?? (en ? "Discovery refused" : "رُفض الاكتشاف"));
       return;
     }
-    setIdentity({});
-    setDisplayName("");
+    setDiscovery(res.data);
+    const prefill = res.data.questions.find((q) => q.field === "server")?.prefill;
+    if (prefill && !server) setServer(prefill);
+    setStep(2);
+  };
+
+  const scanCredentials = (): Record<string, string> => {
+    if (source === "mt5") {
+      return {
+        login: login.trim(),
+        password: secrets.password ?? "",
+        server: server.trim(),
+      };
+    }
+    const out: Record<string, string> = {
+      api_key: secrets.api_key ?? "",
+      api_secret: secrets.api_secret ?? "",
+    };
+    if (cexVenue === "okx") out.passphrase = secrets.passphrase ?? "";
+    return out;
+  };
+
+  const missingScanFields = (): string[] => {
+    const missing: string[] = [];
+    if (!login.trim()) missing.push("login");
+    if (source === "mt5") {
+      if (!server.trim()) missing.push("server");
+      if (!secrets.password?.trim()) missing.push("password");
+    } else {
+      if (!secrets.api_key?.trim()) missing.push("api_key");
+      if (!secrets.api_secret?.trim()) missing.push("api_secret");
+      if (cexVenue === "okx" && !secrets.passphrase?.trim()) missing.push("passphrase");
+    }
+    return missing;
+  };
+
+  const runScan = async () => {
+    const missing = missingScanFields();
+    if (missing.length > 0) {
+      setWizardError(
+        en
+          ? `Missing: ${missing.join(", ")}`
+          : `الناقص: ${missing.join(", ")}`,
+      );
+      return;
+    }
+    setWizardBusy(true);
+    setWizardError(null);
+    const res = await api.onboardingScan({
+      source,
+      account_kind: accountKind,
+      venue: effectiveVenue,
+      provider: hint.trim(),
+      login: login.trim(),
+      server: source === "mt5" ? server.trim() : "",
+      display_name: displayName.trim(),
+      credentials: scanCredentials(),
+    });
+    setWizardBusy(false);
+    if (!res.ok) {
+      setWizardError(res.error ?? (en ? "Scan refused" : "رُفض الفحص"));
+      return;
+    }
+    setScan(res.data);
+    setAcknowledge(false);
+    setStep(3);
+  };
+
+  const runApprove = async () => {
+    if (!scan) return;
+    setWizardBusy(true);
+    setWizardError(null);
+    const res = await api.onboardingApprove({
+      scan_id: scan.scan_id,
+      acknowledge_unverified: acknowledge,
+      display_name: displayName.trim(),
+    });
+    setWizardBusy(false);
+    if (!res.ok) {
+      setWizardError(res.error ?? (en ? "Approval refused" : "رُفض الاعتماد"));
+      return;
+    }
+    setApproved(res.data);
+    setStep(4);
     setVersion((v) => v + 1);
   };
 
+  const vaultPayload = (): Record<string, string> => {
+    if (source === "mt5") {
+      return { login: login.trim(), password: secrets.password ?? "", server: server.trim() };
+    }
+    const out: Record<string, string> = {
+      api_key: secrets.api_key ?? "",
+      api_secret: secrets.api_secret ?? "",
+    };
+    if (cexVenue === "okx") out.passphrase = secrets.passphrase ?? "";
+    return out;
+  };
+
+  const finishWizard = async (storeCredentials: boolean) => {
+    setWizardError(null);
+    if (storeCredentials && approved?.account?.account_id) {
+      setWizardBusy(true);
+      const res = await api.setAccountCredentials(
+        approved.account.account_id,
+        vaultPayload(),
+      );
+      setWizardBusy(false);
+      if (!res.ok) {
+        setWizardError(
+          res.error ??
+            (en
+              ? "The account was added, but the credentials were refused. Use Manage to retry."
+              : "أُضيف الحساب لكن رُفضت البيانات. استخدم إدارة للمحاولة."),
+        );
+        return;
+      }
+    }
+    resetWizard();
+    setVersion((v) => v + 1);
+  };
+
+  // -- existing account management ---------------------------------------
   const openEditor = (row: AccountRow) => {
     if (openId === row.account_id) {
       setOpenId(null);
@@ -196,65 +438,333 @@ export default function AccountsPage({ lang }: { lang: Language }) {
         title={en ? "Accounts" : "الحسابات"}
         subtitle={
           en
-            ? "Connect your own MT5 and exchange accounts. Credentials are stored in the encrypted vault, never in the account row."
-            : "اربط حساباتك في MT5 والمنصات. تُحفظ بيانات الاعتماد في الخزنة المشفّرة، لا في صف الحساب."
+            ? "Add any trading account in one flow. The system discovers the provider, verifies with a read-only probe, and shows one evidence card before you approve. Approval never arms live trading."
+            : "أضف أي حساب تداول بتدفّق واحد. يكتشف النظام المزوّد، ويتحقق بفحص للقراءة فقط، ويعرض بطاقة أدلة واحدة قبل الاعتماد. الاعتماد لا يشغّل التداول الحي."
         }
         lang={lang}
         actions={
           <StateChip
-            label={source === "live" ? "● LIVE" : source === "loading" ? (en ? "● LOADING" : "● تحميل") : en ? "● DOWN" : "● متوقف"}
-            color={source === "live" ? "#22c55e" : "#f59e0b"}
+            label={sourceLabel === "live" ? "● LIVE" : sourceLabel === "loading" ? (en ? "● LOADING" : "● تحميل") : en ? "● DOWN" : "● متوقف"}
+            color={sourceLabel === "live" ? "#22c55e" : "#f59e0b"}
           />
         }
       />
 
-      {/* Add-account form */}
+      {/* Smart Account Onboarding wizard */}
       <Card style={{ marginBottom: "1.25rem" }}>
-        <SectionLabel lang={lang}>{en ? "ADD AN ACCOUNT" : "إضافة حساب"}</SectionLabel>
-        <div style={{ display: "flex", gap: 8, marginBottom: 12, flexWrap: "wrap" }}>
-          {VENUES.map((v) => (
-            <Btn
-              key={v}
-              variant={v === venue ? "primary" : "ghost"}
-              onClick={() => resetIdentity(v)}
-            >
-              {VENUE_LABEL[v]}
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+          <SectionLabel lang={lang}>{en ? "SMART ACCOUNT ONBOARDING" : "إضافة حساب ذكية"}</SectionLabel>
+          {step !== 1 && (
+            <Btn variant="ghost" onClick={resetWizard} disabled={wizardBusy}>
+              {en ? "Start over" : "البدء من جديد"}
             </Btn>
-          ))}
+          )}
         </div>
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-          {identityFields
-            .filter((f) => !f.secret)
-            .map((f) => (
+
+        <StepBar step={step} lang={lang} />
+
+        {step === 1 && (
+          <div style={{ marginTop: 12 }}>
+            <div style={labelStyle}>{en ? "1 · SOURCE" : "١ · المصدر"}</div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+              {(["mt5", "cex"] as Source[]).map((s) => (
+                <Btn
+                  key={s}
+                  variant={s === source ? "primary" : "ghost"}
+                  onClick={() => {
+                    setSource(s);
+                    setDiscovery(null);
+                    setScan(null);
+                  }}
+                >
+                  {en ? SOURCE_LABEL[s].en : SOURCE_LABEL[s].ar}
+                </Btn>
+              ))}
+            </div>
+
+            <div style={labelStyle}>{en ? "2 · ACCOUNT TYPE" : "٢ · نوع الحساب"}</div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+              {(["challenge", "real", "demo"] as AccountKind[]).map((k) => (
+                <Btn
+                  key={k}
+                  variant={k === accountKind ? "primary" : "ghost"}
+                  onClick={() => {
+                    setAccountKind(k);
+                    setDiscovery(null);
+                    setScan(null);
+                  }}
+                >
+                  {en ? KIND_LABEL[k].en : KIND_LABEL[k].ar}
+                </Btn>
+              ))}
+            </div>
+
+            {source === "cex" && (
+              <>
+                <div style={labelStyle}>{en ? "3 · EXCHANGE" : "٣ · المنصة"}</div>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+                  {(["binance", "okx", "bybit"] as Venue[]).map((v) => (
+                    <Btn
+                      key={v}
+                      variant={v === cexVenue ? "primary" : "ghost"}
+                      onClick={() => setCexVenue(v)}
+                    >
+                      {VENUE_LABEL[v]}
+                    </Btn>
+                  ))}
+                </div>
+              </>
+            )}
+
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "end", marginBottom: 10 }}>
               <Field
-                key={f.key}
                 lang={lang}
-                label={f.key}
-                value={identity[f.key] ?? ""}
-                onChange={(val) => setIdentity((s) => ({ ...s, [f.key]: val }))}
+                label={
+                  en
+                    ? "provider / firm / exchange name (optional)"
+                    : "اسم الوسيط أو شركة التمويل أو المنصة (اختياري)"
+                }
+                value={hint}
+                onChange={setHint}
               />
-            ))}
-          <Field
-            lang={lang}
-            label={en ? "display name (optional)" : "الاسم المعروض (اختياري)"}
-            value={displayName}
-            onChange={setDisplayName}
-          />
-          <Btn variant="primary" onClick={submitAccount} disabled={creating}>
-            {creating ? (en ? "Registering…" : "جارٍ التسجيل…") : en ? "Register account" : "تسجيل الحساب"}
-          </Btn>
-        </div>
-        {createError && (
-          <div style={{ marginTop: 8, fontSize: "0.74rem", color: "#f87171", fontFamily: ff(lang) }}>
-            {createError}
+              <Btn variant="primary" onClick={runDiscover} disabled={wizardBusy}>
+                {wizardBusy
+                  ? en ? "Searching…" : "جارٍ البحث…"
+                  : en ? "Discover provider & server" : "اكتشاف المزوّد والخادم"}
+              </Btn>
+            </div>
+
+            <div style={hintStyle(en, lang)}>
+              {en
+                ? "Discovery is read-only and asks for no credential. It searches verified provider/server memory first; you only add what it cannot find."
+                : "الاكتشاف للقراءة فقط ولا يطلب أي بيانات اعتماد. يبحث أولاً في ذاكرة المزوّدين والخوادم الموثّقة؛ ولا تضيف إلا ما لا يجده."}
+            </div>
+          </div>
+        )}
+
+        {step === 2 && (
+          <div style={{ marginTop: 12 }}>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
+              <StateChip
+                label={source === "mt5" ? "MT5" : VENUE_LABEL[cexVenue]}
+                color="#38bdf8"
+              />
+              <StateChip
+                label={(en ? KIND_LABEL[accountKind].en : KIND_LABEL[accountKind].ar).toUpperCase()}
+                color={KIND_COLOR[accountKind] ?? "#f59e0b"}
+              />
+              {discovery?.connector && (
+                <StateChip
+                  label={`${discovery.connector.id} · ${en ? "READ-ONLY" : "للقراءة فقط"}`}
+                  color="#a78bfa"
+                />
+              )}
+            </div>
+
+            {discovery && discovery.candidates.length > 0 && (
+              <div style={{ marginBottom: 12 }}>
+                <div style={labelStyle}>{en ? "CANDIDATES" : "المرشّحون"}</div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  {discovery.candidates.slice(0, 6).map((c, idx) => (
+                    <Btn
+                      key={`${c.provider}-${c.server}-${idx}`}
+                      variant="ghost"
+                      onClick={() => applyCandidate(c)}
+                    >
+                      {(c.provider || c.venue || "?")}
+                      {c.server ? ` · ${c.server}` : ""}
+                      {` · ${(en ? CONFIDENCE_LABEL[c.confidence]?.en : CONFIDENCE_LABEL[c.confidence]?.ar) ?? c.confidence}`}
+                    </Btn>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "end" }}>
+              {source === "mt5" && (
+                <Field
+                  lang={lang}
+                  label={en ? "MT5 server" : "خادم MT5"}
+                  value={server}
+                  onChange={setServer}
+                  placeholder={discovery?.questions.find((q) => q.field === "server")?.prefill ?? ""}
+                />
+              )}
+              <Field
+                lang={lang}
+                label={source === "mt5" ? (en ? "login" : "رقم الحساب") : en ? "account UID" : "معرّف الحساب"}
+                value={login}
+                onChange={setLogin}
+              />
+              {source === "mt5" ? (
+                <Field
+                  lang={lang}
+                  label="password"
+                  secret
+                  value={secrets.password ?? ""}
+                  onChange={(v) => setSecrets((s) => ({ ...s, password: v }))}
+                />
+              ) : (
+                <>
+                  <Field
+                    lang={lang}
+                    label="api_key"
+                    value={secrets.api_key ?? ""}
+                    onChange={(v) => setSecrets((s) => ({ ...s, api_key: v }))}
+                  />
+                  <Field
+                    lang={lang}
+                    label="api_secret"
+                    secret
+                    value={secrets.api_secret ?? ""}
+                    onChange={(v) => setSecrets((s) => ({ ...s, api_secret: v }))}
+                  />
+                  {cexVenue === "okx" && (
+                    <Field
+                      lang={lang}
+                      label="passphrase"
+                      secret
+                      value={secrets.passphrase ?? ""}
+                      onChange={(v) => setSecrets((s) => ({ ...s, passphrase: v }))}
+                    />
+                  )}
+                </>
+              )}
+              <Field
+                lang={lang}
+                label={en ? "display name (optional)" : "الاسم المعروض (اختياري)"}
+                value={displayName}
+                onChange={setDisplayName}
+              />
+            </div>
+
+            {source === "mt5" && mt5ProbeEnabled === false && (
+              <div style={{ ...hintStyle(en, lang), color: "#f59e0b" }}>
+                {en
+                  ? "The MT5 read-only probe is disabled on this deployment. The account can still be added, but only as an explicitly unverified account."
+                  : "فحص MT5 للقراءة فقط معطّل على هذا النشر. يمكن إضافة الحساب، لكن كحساب غير مُتحقَّق صراحةً فقط."}
+              </div>
+            )}
+
+            <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
+              <Btn variant="primary" onClick={runScan} disabled={wizardBusy}>
+                {wizardBusy
+                  ? en ? "Verifying…" : "جارٍ التحقق…"
+                  : en ? "Scan this account" : "فحص هذا الحساب"}
+              </Btn>
+              <Btn variant="ghost" onClick={() => setStep(1)} disabled={wizardBusy}>
+                {en ? "Back" : "رجوع"}
+              </Btn>
+            </div>
+            <div style={hintStyle(en, lang)}>
+              {en
+                ? "Credentials are used for this read-only probe only. They are not written to the scan report, and they are not stored until you approve the account and choose to enroll them."
+                : "تُستخدم بيانات الاعتماد لهذا الفحص للقراءة فقط. لا تُكتب في تقرير الفحص، ولا تُحفظ حتى تعتمد الحساب وتختار تسجيلها."}
+            </div>
+          </div>
+        )}
+
+        {step === 3 && scan && (
+          <div style={{ marginTop: 12 }}>
+            <ScanReport scan={scan} lang={lang} />
+
+            {scan.report.approval.requires_acknowledgement && (
+              <label style={{ display: "flex", gap: 8, alignItems: "flex-start", marginTop: 12, fontSize: "0.75rem", fontFamily: ff(lang), color: "#f59e0b" }}>
+                <input
+                  type="checkbox"
+                  checked={acknowledge}
+                  onChange={(e) => setAcknowledge(e.target.checked)}
+                  style={{ marginTop: 2 }}
+                />
+                <span>
+                  {en
+                    ? "I understand this account was not fully verified and I approve it anyway. Approval still does not arm live trading."
+                    : "أفهم أن هذا الحساب لم يُتحقَّق منه بالكامل وأعتمده رغم ذلك. الاعتماد لا يشغّل التداول الحي."}
+                </span>
+              </label>
+            )}
+
+            <div style={{ display: "flex", gap: 8, marginTop: 14, flexWrap: "wrap" }}>
+              <Btn
+                variant="primary"
+                onClick={runApprove}
+                disabled={
+                  wizardBusy ||
+                  !scan.report.approval.allowed ||
+                  (scan.report.approval.requires_acknowledgement && !acknowledge)
+                }
+              >
+                {wizardBusy
+                  ? en ? "Approving…" : "جارٍ الاعتماد…"
+                  : en ? "Approve account" : "اعتماد الحساب"}
+              </Btn>
+              <Btn
+                variant="ghost"
+                onClick={() => {
+                  setScan(null);
+                  setStep(2);
+                }}
+                disabled={wizardBusy}
+              >
+                {en ? "Scan again" : "إعادة الفحص"}
+              </Btn>
+            </div>
+          </div>
+        )}
+
+        {step === 4 && approved && (
+          <div style={{ marginTop: 12 }}>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
+              <StateChip label={en ? "APPROVED" : "مُعتمد"} color="#22c55e" />
+              <StateChip
+                label={[
+                  (en ? KIND_LABEL[approved.account_kind as AccountKind]?.en : KIND_LABEL[approved.account_kind as AccountKind]?.ar) ??
+                    approved.account_kind.toUpperCase(),
+                  (en ? VERIFICATION_LABEL[approved.verification]?.en : VERIFICATION_LABEL[approved.verification]?.ar) ??
+                    approved.verification.toUpperCase(),
+                ].join(" · ")}
+                color={KIND_COLOR[approved.account_kind] ?? "#f59e0b"}
+              />
+              <StateChip label={en ? "TRADING NOT ARMED" : "التداول غير مُفعّل"} color="#38bdf8" />
+            </div>
+            <div style={{ fontFamily: fd(lang), fontSize: "0.9rem", marginBottom: 4 }}>
+              {approved.account.display_name ||
+                `${VENUE_LABEL[approved.account.venue] ?? approved.account.venue} ${approved.account.venue_login}`}
+            </div>
+            <div style={{ fontFamily: "var(--font-mono)", fontSize: "0.68rem", color: "var(--muted-foreground)", marginBottom: 8 }}>
+              {approved.account.venue}
+              {approved.account.venue_server ? ` · ${approved.account.venue_server}` : ""}
+              {approved.account.program ? ` · ${approved.account.program}` : ""}
+            </div>
+            <div style={hintStyle(en, lang)}>
+              {en
+                ? "The account is added. Live trading stays off until it is armed separately through the Risk Governor. Store the credentials now to make the connection usable, or use Manage later."
+                : "أُضيف الحساب. يبقى التداول الحي متوقفاً حتى يُفعّل بشكل منفصل عبر حاكم المخاطر. احفظ بيانات الاعتماد الآن لتصبح الوصلة قابلة للاستخدام، أو استخدم إدارة لاحقاً."}
+            </div>
+            <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
+              <Btn variant="primary" onClick={() => finishWizard(true)} disabled={wizardBusy}>
+                {wizardBusy
+                  ? en ? "Storing…" : "جارٍ الحفظ…"
+                  : en ? "Store credentials & finish" : "حفظ البيانات والانتهاء"}
+              </Btn>
+              <Btn variant="ghost" onClick={() => finishWizard(false)} disabled={wizardBusy}>
+                {en ? "Finish without storing" : "الانتهاء دون حفظ"}
+              </Btn>
+            </div>
+          </div>
+        )}
+
+        {wizardError && (
+          <div style={{ marginTop: 10, fontSize: "0.74rem", color: "#f87171", fontFamily: ff(lang) }}>
+            {wizardError}
           </div>
         )}
       </Card>
 
       {/* List */}
-      {source !== "live" && (
+      {sourceLabel !== "live" && (
         <Card>
-          {source === "loading" ? (
+          {sourceLabel === "loading" ? (
             <LoadingState lang={lang} label={en ? "Loading accounts…" : "جارٍ تحميل الحسابات…"} />
           ) : (
             <UnreachableState
@@ -269,15 +779,15 @@ export default function AccountsPage({ lang }: { lang: Language }) {
         </Card>
       )}
 
-      {source === "live" && rows.length === 0 && (
+      {sourceLabel === "live" && rows.length === 0 && (
         <EmptyState
           lang={lang}
           title={en ? "No accounts yet" : "لا حسابات بعد"}
-          hint={en ? "Register an MT5 or exchange account above to begin." : "سجّل حساب MT5 أو منصة أعلاه للبدء."}
+          hint={en ? "Use the onboarding flow above to add your first account." : "استخدم تدفّق الإضافة أعلاه لإضافة أول حساب."}
         />
       )}
 
-      {source === "live" &&
+      {sourceLabel === "live" &&
         rows.map((row) => {
           const creds = row.credentials;
           const complete = creds?.complete ?? false;
@@ -296,6 +806,12 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                     {row.venue_server ? ` · ${row.venue_server}` : ""}
                     {row.venue_currency ? ` · ${row.venue_currency}` : ""}
                   </div>
+                  {(row.provider || row.program) && (
+                    <div style={{ fontFamily: "var(--font-mono)", fontSize: "0.64rem", color: "var(--muted-foreground)", marginTop: 2 }}>
+                      {row.provider}
+                      {row.program ? ` · ${row.program}` : ""}
+                    </div>
+                  )}
                   <div style={{ fontFamily: "var(--font-mono)", fontSize: "0.62rem", color: "var(--muted-foreground)", marginTop: 2 }}>
                     {row.account_id}
                   </div>
@@ -367,6 +883,184 @@ export default function AccountsPage({ lang }: { lang: Language }) {
         })}
     </div>
   );
+}
+
+function StepBar({ step, lang }: { step: number; lang: Language }) {
+  const en = lang === "en";
+  const steps = en
+    ? ["Source & type", "Verify", "Review", "Done"]
+    : ["المصدر والنوع", "التحقق", "المراجعة", "تم"];
+  return (
+    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+      {steps.map((label, index) => {
+        const active = index + 1 === step;
+        const done = index + 1 < step;
+        return (
+          <StateChip
+            key={label}
+            label={`${index + 1}. ${label}`}
+            color={active ? "#38bdf8" : done ? "#22c55e" : "var(--muted-foreground)"}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
+function ScanReport({ scan, lang }: { scan: OnboardingScanView; lang: Language }) {
+  const en = lang === "en";
+  const report = scan.report;
+  const verificationColor =
+    report.verification.status === "verified"
+      ? "#22c55e"
+      : report.verification.status === "failed"
+        ? "#ef4444"
+        : "#f59e0b";
+  const terms = Object.entries(report.risk_rules.terms ?? {}).filter(
+    ([, value]) => value !== null && value !== undefined && value !== "",
+  );
+  const verificationText =
+    (en ? VERIFICATION_LABEL[report.verification.status]?.en : VERIFICATION_LABEL[report.verification.status]?.ar) ??
+    report.verification.status.toUpperCase();
+  const kindText =
+    report.account_kind === "real" || report.account_kind === "demo" || report.account_kind === "challenge"
+      ? en
+        ? KIND_LABEL[report.account_kind].en
+        : KIND_LABEL[report.account_kind].ar
+      : report.account_kind.toUpperCase();
+
+  return (
+    <div style={{ border: "1px solid var(--border)", borderRadius: 8, padding: 12 }}>
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
+        <StateChip label={verificationText} color={verificationColor} />
+        <StateChip label={kindText} color={KIND_COLOR[report.account_kind] ?? "#f59e0b"} />
+        <StateChip
+          label={report.kind_confirmed ? (en ? "KIND CONFIRMED" : "النوع مؤكد") : en ? "KIND ASSERTED" : "النوع مُعلَن"}
+          color={report.kind_confirmed ? "#22c55e" : "#f59e0b"}
+        />
+        <StateChip
+          label={report.approval.allowed ? (en ? "APPROVABLE" : "قابل للاعتماد") : en ? "REFUSED" : "مرفوض"}
+          color={report.approval.allowed ? "#22c55e" : "#ef4444"}
+        />
+      </div>
+
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 10 }}>
+        <div>
+          <div style={labelStyle}>{en ? "IDENTITY" : "الهوية"}</div>
+          <Row label={en ? "venue" : "المنصة"} value={report.identity.venue} />
+          <Row label={en ? "login" : "الحساب"} value={report.identity.venue_login} />
+          <Row label={en ? "server" : "الخادم"} value={report.identity.venue_server || "—"} />
+          <Row label={en ? "provider" : "المزوّد"} value={report.identity.provider || "—"} />
+          <Row label={en ? "program" : "البرنامج"} value={report.identity.program || "—"} />
+          <Row label={en ? "currency" : "العملة"} value={report.identity.currency || "—"} />
+        </div>
+
+        <div>
+          <div style={labelStyle}>{en ? "PERMISSIONS" : "الصلاحيات"}</div>
+          {Object.entries(report.permissions ?? {}).map(([key, value]) => (
+            <Row
+              key={key}
+              label={(en ? PERMISSION_LABEL[key]?.en : PERMISSION_LABEL[key]?.ar) ?? key}
+              value={
+                (en ? PERMISSION_VALUE_LABEL[String(value)]?.en : PERMISSION_VALUE_LABEL[String(value)]?.ar) ??
+                String(value)
+              }
+            />
+          ))}
+          <div style={{ ...labelStyle, marginTop: 8 }}>{en ? "HOW THE KIND WAS DECIDED" : "كيف حُدّد النوع"}</div>
+          <div dir="auto" style={{ fontSize: "0.7rem", color: "var(--muted-foreground)", fontFamily: "var(--font-mono)" }}>
+            {report.kind_basis}
+          </div>
+          <div dir="auto" style={{ fontSize: "0.7rem", color: "var(--muted-foreground)", fontFamily: ff(lang), marginTop: 3 }}>
+            {report.kind_reason}
+          </div>
+        </div>
+
+        <div>
+          <div style={labelStyle}>{en ? "RISK RULES" : "قواعد المخاطر"}</div>
+          {report.risk_rules.known ? (
+            <>
+              {terms.map(([key, value]) => (
+                <Row key={key} label={(en ? TERM_LABEL[key]?.en : TERM_LABEL[key]?.ar) ?? key} value={String(value)} />
+              ))}
+              {report.risk_rules.missing.length > 0 && (
+                <div style={{ fontSize: "0.68rem", color: "#f59e0b", fontFamily: ff(lang), marginTop: 4 }}>
+                  {en ? "Unknown: " : "غير معروف: "}
+                  {report.risk_rules.missing
+                    .map((key) => (en ? TERM_LABEL[key]?.en : TERM_LABEL[key]?.ar) ?? key)
+                    .join(", ")}
+                </div>
+              )}
+            </>
+          ) : (
+            <div style={{ fontSize: "0.7rem", color: "#f59e0b", fontFamily: ff(lang) }}>
+              {en ? "No in-force policy is attached to this account." : "لا توجد سياسة سارية مرتبطة بهذا الحساب."}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {report.approval.refusals.length > 0 && (
+        <div style={{ marginTop: 10 }}>
+          <div style={labelStyle}>{en ? "WHY IT CANNOT BE APPROVED" : "لماذا لا يمكن اعتماده"}</div>
+          {report.approval.refusals.map((reason) => (
+            <div key={reason} style={{ fontSize: "0.72rem", color: "#f87171", fontFamily: ff(lang), marginTop: 2 }}>
+              {en ? REFUSAL_LABEL[reason]?.en ?? reason : REFUSAL_LABEL[reason]?.ar ?? reason}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {report.uncertainties.length > 0 && (
+        <div style={{ marginTop: 10 }}>
+          <div style={labelStyle}>{en ? "WHAT IS NOT CONFIRMED" : "ما لم يُؤكَّد"}</div>
+          {report.uncertainties.map((item) => (
+            <div key={item.code} style={{ fontSize: "0.7rem", color: "#f59e0b", fontFamily: ff(lang), marginTop: 2 }}>
+              <div>{en ? UNCERTAINTY_LABEL[item.code]?.en ?? item.code : UNCERTAINTY_LABEL[item.code]?.ar ?? item.code}</div>
+              {item.detail && (
+                <div dir="auto" style={{ fontSize: "0.64rem", color: "var(--muted-foreground)", fontFamily: "var(--font-mono)", marginTop: 1 }}>
+                  {item.detail}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div style={{ marginTop: 10, fontSize: "0.66rem", color: "var(--muted-foreground)", fontFamily: "var(--font-mono)" }}>
+        {en
+          ? `report ${scan.scan_id} · expires ${new Date(scan.expires_at * 1000).toLocaleTimeString()} · is_authorisation=false · trade_authority=${scan.trade_authority}`
+          : `تقرير ${scan.scan_id} · ينتهي ${new Date(scan.expires_at * 1000).toLocaleTimeString()} · is_authorisation=false · trade_authority=${scan.trade_authority}`}
+      </div>
+    </div>
+  );
+}
+
+function Row({ label, value }: { label: string; value: string }) {
+  return (
+    <div style={{ display: "flex", justifyContent: "space-between", gap: 8, fontSize: "0.7rem", fontFamily: "var(--font-mono)", marginTop: 2 }}>
+      <span style={{ color: "var(--muted-foreground)" }}>{label}</span>
+      <span style={{ textAlign: "end", wordBreak: "break-word" }}>{value}</span>
+    </div>
+  );
+}
+
+const labelStyle: React.CSSProperties = {
+  fontSize: "0.62rem",
+  fontFamily: "var(--font-mono)",
+  color: "var(--muted-foreground)",
+  letterSpacing: "0.06em",
+  marginBottom: 4,
+};
+
+function hintStyle(en: boolean, lang: Language): React.CSSProperties {
+  return {
+    marginTop: 8,
+    fontSize: "0.7rem",
+    color: "var(--muted-foreground)",
+    fontFamily: ff(lang),
+    lineHeight: 1.5,
+  };
 }
 
 function Field({

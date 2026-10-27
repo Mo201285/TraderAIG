@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { Language, OfferRow } from "../../types";
 import {
   Btn,
@@ -31,6 +31,7 @@ const STATUS_COLOR: Record<string, string> = {
   paused: "#f59e0b",
   retired: "var(--muted-foreground)",
   granted: "#22c55e",
+  converted: "#38bdf8",
   pending: "#f59e0b",
   declined: "#f87171",
   failed: "#ef4444",
@@ -66,6 +67,72 @@ export default function OffersPage({ lang }: { lang: Language }) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [rowError, setRowError] = useState<string | null>(null);
   const [rowNote, setRowNote] = useState<string | null>(null);
+
+  const [myAttrs, setMyAttrs] = useState<Record<string, unknown>[]>([]);
+  const [showReferralModal, setShowReferralModal] = useState<{
+    url: string;
+    offerId: string;
+  } | null>(null);
+
+  useEffect(() => {
+    api.getMyOfferAttributions().then((r) => {
+      if (r.ok && r.data?.attributions) setMyAttrs(r.data.attributions);
+    });
+  }, [version]);
+
+  const getReferralLink = async (offerId: string) => {
+    setRowError(null);
+    setRowNote(null);
+    setBusyId(offerId);
+    const res = await api.getOfferReferralLink(offerId);
+    setBusyId(null);
+    if (!res.ok || !res.data?.attribution) {
+      setRowError(res.error ?? (en ? "Failed to generate link" : "فشل إنشاء الرابط"));
+      return;
+    }
+    const attr = res.data.attribution as Record<string, unknown>;
+    const url = String(attr.tracking_url || "");
+    setShowReferralModal({ url, offerId });
+    setVersion((v) => v + 1);
+    try {
+      await navigator.clipboard.writeText(url);
+      setRowNote(en ? "Link copied to clipboard" : "تم نسخ الرابط");
+    } catch {
+      setRowNote(en ? "Copy the link below" : "انسخ الرابط أدناه");
+    }
+  };
+
+  // Copying is separate from generating: the link is already on screen, and a
+  // clipboard refusal must not look like a failed generation.
+  const copyReferral = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setRowNote(en ? "Link copied to clipboard" : "تم نسخ الرابط");
+    } catch {
+      setRowNote(en ? "Select the link and copy it" : "حدّد الرابط وانسخه");
+    }
+  };
+
+  const redeem = async (offerId: string) => {
+    setRowError(null);
+    setRowNote(null);
+    setBusyId(offerId);
+    const res = await api.redeemOffer(offerId);
+    setBusyId(null);
+    if (!res.ok) {
+      setRowError(res.error ?? (en ? "Redemption refused" : "تم رفض الاسترداد"));
+      return;
+    }
+    const status = res.data?.status ?? "unknown";
+    setRowNote(
+      status === "granted"
+        ? en ? "Granted" : "مُفعّل"
+        : status === "pending"
+          ? en ? `Pending — ${res.data?.reason ?? "verification required"}` : `قيد التحقق — ${res.data?.reason ?? "يتطلب التحقق"}`
+          : en ? `Not granted — ${res.data?.reason ?? status}` : `لم يتم التفعيل — ${res.data?.reason ?? status}`,
+    );
+    setVersion((v) => v + 1);
+  };
 
   const offers = catalog.data ?? [];
 
@@ -111,30 +178,6 @@ export default function OffersPage({ lang }: { lang: Language }) {
       setRowError(res.error ?? (en ? "Status change refused" : "رُفض تغيير الحالة"));
       return;
     }
-    setVersion((v) => v + 1);
-  };
-
-  const redeem = async (offerId: string) => {
-    setRowError(null);
-    setRowNote(null);
-    setBusyId(offerId);
-    const res = await api.redeemOffer(offerId);
-    setBusyId(null);
-    if (!res.ok) {
-      setRowError(res.error ?? (en ? "Redemption refused" : "رُفض الاسترداد"));
-      return;
-    }
-    // The backend's `status` is the honest outcome: `granted` is done, `pending`
-    // waits on verification, `declined` names a rule. Never render any of them
-    // as a plain success.
-    const status = res.data?.status ?? "unknown";
-    setRowNote(
-      status === "granted"
-        ? en ? "Granted" : "مُنح"
-        : status === "pending"
-          ? en ? `Pending — ${res.data?.reason ?? "verification required"}` : `قيد الانتظار — ${res.data?.reason ?? "التحقق مطلوب"}`
-          : en ? `Not granted — ${res.data?.reason ?? status}` : `لم يُمنح — ${res.data?.reason ?? status}`,
-    );
     setVersion((v) => v + 1);
   };
 
@@ -258,9 +301,14 @@ export default function OffersPage({ lang }: { lang: Language }) {
                     {grantLabel(o.grant_kind, o.grant_ref)} · {o.provider_id}
                   </div>
                 </div>
-                <Btn variant="primary" onClick={() => redeem(o.offer_id)} disabled={busyId === o.offer_id}>
-                  {busyId === o.offer_id ? (en ? "Redeeming…" : "جارٍ الاسترداد…") : en ? "Redeem" : "استرداد"}
-                </Btn>
+                <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                  <Btn onClick={() => getReferralLink(o.offer_id)} disabled={busyId === o.offer_id}>
+                    {en ? "Referral link" : "رابط الإحالة"}
+                  </Btn>
+                  <Btn variant="primary" onClick={() => redeem(o.offer_id)} disabled={busyId === o.offer_id}>
+                    {busyId === o.offer_id ? (en ? "Working…" : "جارٍ التنفيذ…") : en ? "Redeem" : "استرداد"}
+                  </Btn>
+                </div>
               </div>
             ))}
             {avail.ineligible.length > 0 && (
@@ -278,6 +326,84 @@ export default function OffersPage({ lang }: { lang: Language }) {
             )}
           </>
         )}
+      </Card>
+
+      {/* ---- Client face: the referral link (a click is not a grant) ---- */}
+      {showReferralModal && (
+        <Card style={{ marginBottom: "1.25rem", borderColor: "rgba(56,189,248,0.4)" }}>
+          <SectionLabel lang={lang}>{en ? "YOUR REFERRAL LINK" : "رابط الإحالة الخاص بك"}</SectionLabel>
+          <div style={{ fontSize: "0.72rem", color: "var(--muted-foreground)", fontFamily: ff(lang), marginBottom: 8 }}>
+            {en
+              ? "Share this link. Opening it grants nothing: the offer is granted only after the provider confirms a verified event for your account."
+              : "شارك هذا الرابط. فتحه لا يمنح شيئاً: لا يُمنح العرض إلا بعد أن يؤكد المزوّد حدثاً موثّقاً لحسابك."}
+          </div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <input
+              readOnly
+              value={showReferralModal.url}
+              onFocus={(e) => e.currentTarget.select()}
+              style={{
+                ...selectStyle,
+                flex: "1 1 320px",
+                minWidth: 240,
+                fontFamily: "var(--font-mono)",
+                fontSize: "0.7rem",
+              }}
+            />
+            <Btn variant="primary" onClick={() => copyReferral(showReferralModal.url)}>
+              {en ? "Copy" : "نسخ"}
+            </Btn>
+            <Btn onClick={() => setShowReferralModal(null)}>{en ? "Close" : "إغلاق"}</Btn>
+          </div>
+          <div style={{ marginTop: 6, fontFamily: "var(--font-mono)", fontSize: "0.62rem", color: "var(--muted-foreground)" }}>
+            {showReferralModal.offerId}
+          </div>
+        </Card>
+      )}
+
+      {/* ---- Client face: attribution status (pending → verified/granted) ---- */}
+      <Card style={{ marginBottom: "1.25rem" }}>
+        <SectionLabel lang={lang}>{en ? "YOUR REFERRAL ATTRIBUTIONS" : "إحالاتك"}</SectionLabel>
+        {myAttrs.length === 0 && (
+          <div style={{ fontSize: "0.74rem", color: "var(--muted-foreground)", fontFamily: ff(lang) }}>
+            {en
+              ? "No referral links yet. Generate one from an offer above; it stays pending until a verified provider event."
+              : "لا روابط إحالة بعد. أنشئ واحداً من عرض متاح أعلاه؛ يبقى معلّقاً حتى يصل حدث موثّق من المزوّد."}
+          </div>
+        )}
+        {myAttrs.map((row, idx) => {
+          const status = String(row.status ?? "pending");
+          const trackingUrl = String(row.tracking_url ?? "");
+          return (
+            <div
+              key={String(row.attribution_id ?? `${idx}`)}
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                gap: 12,
+                flexWrap: "wrap",
+                alignItems: "center",
+                padding: "8px 0",
+                borderTop: "1px solid var(--border)",
+              }}
+            >
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontFamily: "var(--font-mono)", fontSize: "0.68rem" }}>
+                  {String(row.offer_id ?? "")}
+                </div>
+                <div style={{ fontFamily: "var(--font-mono)", fontSize: "0.62rem", color: "var(--muted-foreground)", wordBreak: "break-all" }}>
+                  {trackingUrl || "—"}
+                </div>
+              </div>
+              <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                <StateChip label={status.toUpperCase()} color={STATUS_COLOR[status] ?? "var(--muted-foreground)"} />
+                {trackingUrl && (
+                  <Btn onClick={() => copyReferral(trackingUrl)}>{en ? "Copy" : "نسخ"}</Btn>
+                )}
+              </div>
+            </div>
+          );
+        })}
       </Card>
 
       {/* ---- Client face: your redemptions ---- */}

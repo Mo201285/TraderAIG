@@ -2721,3 +2721,186 @@ routes, all passing. Commit `27ff982`.
 
 
 
+
+## Appendix S - Smart Account Onboarding (one flow, honest classification, 2026-10-27)
+
+This appendix documents the unified account-add surface: a user chooses a
+*source* (an MT5 terminal account or a crypto exchange account), the platform
+discovers the provider/server, verifies the credentials with a read-only probe,
+classifies the account (real / demo / challenge) from evidence, and shows one
+card to approve. Adding an account and enabling live trading stay two separate
+acts, and the approval never writes a secret.
+
+### S1. The engine (`accounts/onboarding.py`)
+
+`SmartAccountOnboarding` is the single engine behind every source. It declares
+two sources and one shared classification vocabulary:
+
+* `mt5` -> connector `mt5_terminal`, venue `mt5`, `requires_server: True`;
+* `cex` -> connector `cex_read_only`, venues `binance`, `okx`, `bybit`;
+* `ACCOUNT_KINDS = ("real", "demo", "challenge")`;
+* `DEFAULT_SCAN_TTL_SECONDS = 1800` -- a report describes a probe that
+  succeeded minutes ago, not a licence that outlives the key it read;
+* `TRADE_AUTHORITY = "risk/governor.py"`, `IS_AUTHORISATION = False` on every
+  payload, including every refusal.
+
+The repository, provider registry, challenge bindings/policies and the probes
+are injectable, so the engine is tested without a terminal, an exchange or a
+network.
+
+### S2. Discovery asks only for what it cannot discover
+
+`discover(source, requested_kind, hint, venue)` merges three non-secret
+catalogues and tags each candidate with where it came from:
+
+1. **Verified memory** (`provider_server_memory`, confidence `verified`) --
+   pairs this installation has actually verified before, with `hits` and
+   `last_verified_at`;
+2. the **external provider registry** (confidence `registered`) -- what a
+   provider *is* and which venues it supports, never which server a given login
+   lives on;
+3. the **challenge policy catalog** (confidence `policy`, MT5 only) -- proof
+   that a provider/server pair exists, never proof that *this* account belongs
+   to it.
+
+The response carries `candidates` (ordered verified -> policy -> registered),
+`needs` (the fields discovery still cannot answer) and `questions` (the ones
+worth asking a human). A discovery never asserts an account kind; it only
+narrows what the operator must type.
+
+### S3. Verification is read-only, and evidence outranks declaration
+
+`scan(...)` runs the source's probe and never sends a credential anywhere but
+the venue:
+
+* **MT5** verifies through `scripts/mt5_account_probe.py`, a separate process
+  behind `TRADERAIG_MT5_PROBE=1`. `MetaTrader5.initialize()` binds a *process*
+  to one terminal and one login; running it in the API worker could disconnect
+  the operator's live terminal, so the gate keeps it out of process. Gate off
+  means *unverified*, never "real because the user said so".
+* **CEX** verifies through the existing `execution/cex/venues.py` adapters with
+  explicit read-only keys; a key that cannot trade is not a failure, it is a
+  stated permission.
+
+`_classify` then decides the kind from evidence, in this order:
+
+* a declared `challenge` requires **both** a matching
+  `challenge_program_bindings` row **and** an in-force persisted policy. No
+  binding -> `account_kind: unknown`, refusal `challenge_requires_binding`; a
+  binding without policy -> refusal `challenge_requires_policy`. A server name
+  is never evidence of a challenge programme.
+* an MT5 `trade_mode` (0 demo / 1 contest / 2 real) wins over the declaration:
+  a match is `confirmed`, a mismatch returns the probed kind with
+  `basis: probe:trade_mode=N` and records the correction, and contest mode
+  without a binding stays `unknown` + `challenge_requires_binding`.
+* with no probe evidence the kind is the user's declaration, labelled
+  `basis: asserted` -- approvable, but only with an acknowledgement.
+
+`_uncertainties` is the visible price of honesty: `probe_unavailable`,
+`credentials_not_verified`, `account_kind_unconfirmed`,
+`trade_permission_unknown`, `login_corrected_by_probe`,
+`server_corrected_by_probe`, `risk_rules_unknown`, plus the refusal code when
+one applies. Nothing is hidden inside a green tick.
+
+### S4. Approval creates an account; it does not arm anything
+
+`approve(scan_id, acknowledge_unverified)` is fail-closed and idempotent:
+
+| situation | answer |
+|---|---|
+| unknown scan / another user's scan | `404 unknown_scan` / `403 not_owner` |
+| scan past its TTL | `410 scan_expired` (scan again, the report is stale) |
+| classification refused | `409 classification_refused` + the refusal list |
+| unverified and no acknowledgement | `409 acknowledgement_required` + uncertainties |
+| login/server owned by another user | `409 account_conflict` (re-adding your own pair corrects the one row, never a second account) |
+| already approved | `200` with `idempotent: true`, no second account |
+
+On success it registers the account through `AccountRegistry` with a
+`binding_source` that states its own strength (`onboarding:challenge_binding`,
+`onboarding:verified_scan`, `onboarding:unverified_acknowledged`), writes
+provider/server memory **only when the probe verified the pair**, and returns
+`credentials_stored: false`, `arms_trading: false`, and
+`next_actions: ["set_credentials", "arm_live_trading_separately"]`.
+
+Credentials are enrolled afterwards through the existing, entitlement-gated
+`PUT /accounts/{account_id}/credentials`. Approving an account must not become
+a second, ungated way to store an exchange key -- so onboarding deliberately
+never touches the vault. Live trading stays off until it is armed through the
+Risk Governor.
+
+### S5. Persistence (`persistence/models_onboarding.py`)
+
+Two tables, neither holding a secret:
+
+* `onboarding_scans` -- the durable scan report (source, venue, provider,
+  server, login, requested/classified kind, verification status, uncertainties,
+  evidence, owner, `created_at`, `expires_at`, `status`). Reports expire; a
+  stale one cannot be approved.
+* `provider_server_memory` -- durable, non-secret discovery memory keyed by
+  source/venue/provider/server: `account_kind`, `connector`, `hits`,
+  `first_seen_at`, `last_verified_at`. It remembers *servers*, not *users*.
+
+`OnboardingRepository` is the only writer, and both tables are registered in
+`persistence/db.py::_register_models` so they exist on the runtime default
+(SQLite) as well as Postgres.
+
+### S6. Routes (`operations/api.py`)
+
+| route | kind | meaning |
+|---|---|---|
+| `POST /accounts/onboarding/discover` | read-only | candidates + needs + questions |
+| `POST /accounts/onboarding/scan` | read-only probe | verify, classify, persist a report |
+| `POST /accounts/onboarding/approve` | governed write | create the account, never arm it |
+| `GET /accounts/onboarding/policy` | read-only | sources, kinds, TTL, guarantees |
+| `GET /accounts/onboarding/servers` | read-only | non-secret memory |
+| `GET /accounts/onboarding/scans` | read-only | this owner's recent reports |
+
+Discovery works without a principal (it reads catalogues), while `scan` and
+`approve` refuse with `no_owner` (409) when no acting principal can be
+resolved: an account must belong to someone. `/system` gains an
+`account_onboarding` summary entry so the capability is discoverable.
+
+### S7. The face (`AccountsPage.tsx`)
+
+The page is now a four-step wizard -- Source & type -> Verify -> Review ->
+Done -- in EN/AR with the direction mirrored for Arabic. Step 3 renders the one
+approval card: detected kind with its basis, verification status, permissions,
+risk-rule terms, warnings and named uncertainties, and a checkbox that only
+appears when the evidence is incomplete. Step 4 offers credential enrollment or
+an explicit skip, and says plainly that the account is added but live trading is
+not armed. The existing list / manage / delete surface is preserved below the
+wizard.
+
+### S8. Referral links grant nothing on a click
+
+`OffersPage.tsx` grew the client half of the attribution loop: a "Referral link"
+button on each redeemable offer, a copyable tracking URL, and the user's own
+attribution list with a pending/verified status chip. The copy states the rule:
+opening the link grants nothing; the offer is granted only after the provider
+confirms a verified event.
+
+The webhook behind that promise was fail-closed the same day. Previously, with
+no `SKRO_WEBHOOK_SECRET` configured, `process_skro_webhook` accepted an
+*unsigned* payload as trusted -- which would have let an anonymous POST mint an
+entitlement, exactly what the click-does-not-grant rule forbids. It now refuses
+with `webhook_secret_not_configured` before any grant path runs, and an invalid
+signature still answers `invalid_signature`. Six attribution tests sign their
+payloads with HMAC-SHA256 over the exact request bytes and one asserts the
+unsigned refusal.
+
+### S9. Verification
+
+* `tests/test_onboarding.py` (16) -- discovery ordering and hints, verified
+  memory only on a verified pair, challenge needs binding *and* policy, probe
+  evidence outranking declaration, login/server corrections surfaced,
+  unverified approval requiring acknowledgement, TTL expiry, idempotent
+  approval, no vault write, memory not written for an unverified scan,
+  a same-owner re-add correcting one row instead of minting a second account,
+  and another owner's pair refused as `account_conflict` without re-homing it.
+* `tests/test_operations/test_onboarding_routes.py` (8) -- policy, discover,
+  scan, approve, refusal envelopes, owner scoping, scan listing.
+* `tests/test_governance/test_offer_attribution.py` (6) -- link creation grants
+  nothing, a signed webhook grants once, unsigned refused when no secret,
+  mismatched user/offer refused, bad signature refused.
+* Frontend: `tsc --noEmit` clean; `vite build` produced `dist/` (only the
+  pre-existing Vite config/chunk-size warnings).

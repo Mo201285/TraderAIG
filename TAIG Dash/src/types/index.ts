@@ -1932,6 +1932,129 @@ export interface AccountRow extends TradingAccount {
   credentials?: CredentialStatus;
 }
 
+// Smart Account Onboarding: one discover -> scan -> approve flow for every
+// account. The report is evidence, not permission: `is_authorisation` is always
+// false and `trade_authority` always names the Risk Governor.
+export interface OnboardingCandidate {
+  provider: string;
+  venue: string;
+  server: string;
+  account_kind: string;
+  connector: string;
+  confidence: string;
+  sources: string[];
+  last_verified_at?: number | null;
+  hits?: number;
+}
+
+export interface OnboardingQuestion {
+  field: string;
+  reason: string;
+  prefill?: string;
+  options?: string[];
+  secret?: boolean;
+}
+
+export interface OnboardingDiscovery {
+  ok: boolean;
+  source: string;
+  requested_kind: string;
+  connector: { id: string; read_only: boolean; venues: string[] };
+  candidates: OnboardingCandidate[];
+  needs: string[];
+  questions: OnboardingQuestion[];
+  is_authorisation: boolean;
+  trade_authority: string;
+}
+
+export interface OnboardingUncertainty {
+  code: string;
+  detail: string;
+}
+
+export interface OnboardingReport {
+  source: string;
+  requested_kind: string;
+  account_kind: string;
+  kind_basis: string;
+  kind_confirmed: boolean;
+  kind_reason: string;
+  identity: {
+    venue: string;
+    venue_login: string;
+    venue_server: string;
+    provider: string;
+    program: string;
+    display_name: string;
+    currency: string;
+  };
+  connector: string;
+  verification: {
+    status: "verified" | "unverified" | "failed";
+    credentials_verified: boolean;
+    probe_available: boolean;
+    reason: string;
+    detail: string;
+    checked_at: string;
+  };
+  permissions: Record<string, string>;
+  risk_rules: {
+    known: boolean;
+    terms: Record<string, unknown>;
+    missing: string[];
+    source: string;
+  };
+  evidence: Record<string, unknown>[];
+  uncertainties: OnboardingUncertainty[];
+  approval: {
+    allowed: boolean;
+    refusals: string[];
+    requires_acknowledgement: boolean;
+    arms_trading: false;
+    is_authorisation: false;
+    trade_authority: string;
+  };
+  is_authorisation: false;
+  trade_authority: string;
+}
+
+export interface OnboardingScanView {
+  ok: boolean;
+  scan_id: string;
+  report: OnboardingReport;
+  expires_at: number;
+  is_authorisation: boolean;
+  trade_authority: string;
+}
+
+export interface OnboardingApproval {
+  ok: boolean;
+  approved: boolean;
+  idempotent: boolean;
+  scan_id: string;
+  account: AccountRow;
+  account_kind: string;
+  verification: string;
+  credentials_stored: boolean;
+  next_actions: string[];
+  arms_trading: false;
+  message: string;
+  is_authorisation: false;
+  trade_authority: string;
+}
+
+export interface OnboardingServerMemory {
+  memory_id: string;
+  source: string;
+  venue: string;
+  provider: string;
+  server: string;
+  account_kind: string;
+  connector: string;
+  last_verified_at: number;
+  hits: number;
+}
+
 // Phase G (commercial offers). An offer is an operator-authored campaign a
 // client redeems; it grants a catalogue product or a plan upgrade, never a trade
 // permission (`is_authorisation` is False and the Risk Governor stays the only
@@ -2145,4 +2268,3 @@ export interface ReaJobEvidenceView {
   is_authorisation: boolean;
   trade_authority: string;
 }
-

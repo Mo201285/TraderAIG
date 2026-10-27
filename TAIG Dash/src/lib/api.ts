@@ -7,6 +7,10 @@ import type {
   ChangeRequest,
   ChangeStatus,
   ChallengeStatusView,
+  OnboardingApproval,
+  OnboardingDiscovery,
+  OnboardingScanView,
+  OnboardingServerMemory,
   ChartContextResponse,
   ChartEventsResponse,
   ChartStrategy,
@@ -1648,6 +1652,107 @@ export const api = {
     );
   },
 
+  // -- Smart Account Onboarding --------------------------------------------
+  // The one wizard for every account. `discover` is read-only and asks only for
+  // what memory/catalogs cannot answer; `scan` verifies with a read-only probe
+  // and returns an evidence report; `approve` adds the account row. Approval
+  // never arms trading and never writes the vault -- credentials stay a
+  // separate, gated `setAccountCredentials` call.
+  async onboardingPolicy(): Promise<
+    Envelope<{
+      ok: boolean;
+      probe_environment: { mt5_enabled: boolean; cex_enabled: boolean };
+      scan_ttl_seconds: number;
+      guarantees: Record<string, boolean>;
+      is_authorisation: boolean;
+      trade_authority: string;
+    }>
+  > {
+    if (!health.live) {
+      return {
+        ok: true,
+        data: {
+          ok: true,
+          probe_environment: { mt5_enabled: false, cex_enabled: true },
+          scan_ttl_seconds: 1800,
+          guarantees: {},
+          is_authorisation: false,
+          trade_authority: "risk/governor.py",
+        },
+        source: "mock",
+      };
+    }
+    try {
+      const res = await authorizedFetch("/accounts/onboarding/policy");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: await res.json(), source: "live" };
+    } catch (e) {
+      return {
+        ok: false,
+        data: {
+          ok: false,
+          probe_environment: { mt5_enabled: false, cex_enabled: false },
+          scan_ttl_seconds: 0,
+          guarantees: {},
+          is_authorisation: false,
+          trade_authority: "risk/governor.py",
+        },
+        source: "mock",
+        error: String(e),
+      };
+    }
+  },
+  async onboardingDiscover(input: {
+    source: string;
+    account_kind: string;
+    hint?: string;
+    venue?: string;
+  }): Promise<Envelope<OnboardingDiscovery>> {
+    return postJson<OnboardingDiscovery>("/accounts/onboarding/discover", input);
+  },
+  async onboardingScan(input: {
+    source: string;
+    account_kind: string;
+    venue: string;
+    provider?: string;
+    login: string;
+    server?: string;
+    display_name?: string;
+    credentials: Record<string, string>;
+  }): Promise<Envelope<OnboardingScanView>> {
+    return postJson<OnboardingScanView>("/accounts/onboarding/scan", input);
+  },
+  async onboardingApprove(input: {
+    scan_id: string;
+    acknowledge_unverified?: boolean;
+    display_name?: string;
+  }): Promise<Envelope<OnboardingApproval>> {
+    return postJson<OnboardingApproval>("/accounts/onboarding/approve", input);
+  },
+  async onboardingServers(
+    source = "",
+    hint = "",
+  ): Promise<Envelope<{ ok: boolean; servers: OnboardingServerMemory[]; count: number }>> {
+    if (!health.live) {
+      return { ok: true, data: { ok: true, servers: [], count: 0 }, source: "mock" };
+    }
+    try {
+      const qs = new URLSearchParams();
+      if (source) qs.set("source", source);
+      if (hint) qs.set("hint", hint);
+      const res = await authorizedFetch(`/accounts/onboarding/servers?${qs.toString()}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: await res.json(), source: "live" };
+    } catch (e) {
+      return {
+        ok: false,
+        data: { ok: false, servers: [], count: 0 },
+        source: "mock",
+        error: String(e),
+      };
+    }
+  },
+
   // -- Commercial offers (Phase G) -----------------------------------------
   // The operator routes (create/update/status) are gated by the acting
   // principal's entitlement; the client routes (available/redeem/redemptions)
@@ -1734,6 +1839,37 @@ export const api = {
       return { ok: true, data: (await res.json()) as RedemptionsView, source: "live" };
     } catch (e) {
       return { ok: false, data: null as unknown as RedemptionsView, source: "mock", error: String(e) };
+    }
+  },
+  async getOfferReferralLink(
+    offerId: string,
+  ): Promise<Envelope<{ ok: boolean; attribution: Record<string, unknown> }>> {
+    return postJson<{ ok: boolean; attribution: Record<string, unknown> }>(
+      `/offers/${encodeURIComponent(offerId)}/referral-link`,
+      undefined,
+    );
+  },
+  async getMyOfferAttributions(): Promise<
+    Envelope<{ ok: boolean; attributions: Record<string, unknown>[] }>
+  > {
+    if (!health.live) {
+      return { ok: true, data: { ok: true, attributions: [] }, source: "mock" };
+    }
+    try {
+      const res = await authorizedFetch("/offers/attributions/me");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return {
+        ok: true,
+        data: (await res.json()) as { ok: boolean; attributions: Record<string, unknown>[] },
+        source: "live",
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        data: { ok: true, attributions: [] },
+        source: "mock",
+        error: String(e),
+      };
     }
   },
 

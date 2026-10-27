@@ -907,6 +907,22 @@ def _tenancy_report() -> Dict:
             "POST /payments/webhook — provider-signed; a public endpoint by "
             "design, and the only one that must stay reachable without a session",
         ],
+        "account_onboarding": (
+            "POST /accounts/onboarding/discover (provider/server discovery from "
+            "verified memory + the policy catalog + the provider registry; asks "
+            "only for fields it cannot answer) + POST /accounts/onboarding/scan "
+            "(read-only verification and evidence-based classification; a "
+            "challenge account requires a recorded binding AND an in-force "
+            "policy, never a server-name guess; the persisted report carries no "
+            "credential and expires) + POST /accounts/onboarding/approve "
+            "(creates the account row; an unverified scan requires "
+            "acknowledge_unverified) + GET /accounts/onboarding/policy + "
+            "GET /accounts/onboarding/servers (non-secret provider/server "
+            "memory) + GET /accounts/onboarding/scans. Adding an account is not "
+            "arming it: approval writes no vault secret, starts no engine, and "
+            "every payload carries is_authorisation: False with the Risk "
+            "Governor named as the only trade authority"
+        ),
         "external_provider_registry": (
             "GET /providers + GET /providers/{provider_id} — read-only catalog "
             "of external providers (ForTraders et al.); NOT ownership-scoped: a "
@@ -1404,6 +1420,172 @@ def _credential_required_fields(venue: str) -> list:
     from accounts.registry import CredentialService
 
     return CredentialService().required_fields(venue)
+
+
+# -- Smart Account Onboarding (Phase F, unified discovery/scan/approve) ------
+#
+# One wizard for every account. Discovery asks only for what memory and the
+# provider/policy catalogs cannot answer; scan verifies with a read-only probe;
+# approve creates the registry row. None of these routes write a credential to
+# the database, and none of them arm trading: credential enrollment remains
+# `PUT /accounts/{id}/credentials` and trade authority remains the Risk
+# Governor. Every payload carries `is_authorisation: False`.
+
+
+def _onboarding_service():
+    from accounts.onboarding import SmartAccountOnboarding
+
+    return SmartAccountOnboarding()
+
+
+def _onboarding_credentials(payload: Dict) -> Dict:
+    """Collect credentials from a nested object or the top level.
+
+    Kept together so no route body ever logs the dict it forwards. A caller may
+    send ``{"credentials": {...}}`` (preferred) or the fields at the top level.
+    """
+    credentials = dict((payload or {}).get("credentials") or {})
+    for field in ("login", "password", "server", "api_key", "api_secret",
+                  "passphrase"):
+        value = (payload or {}).get(field)
+        if value not in (None, "") and field not in credentials:
+            credentials[field] = value
+    return credentials
+
+
+def _onboarding_refusal(exc) -> JSONResponse:
+    return JSONResponse(status_code=exc.status, content=exc.as_dict())
+
+
+@app.post("/accounts/onboarding/discover")
+def onboarding_discover(payload: Dict) -> Any:
+    """Discover provider/server candidates without asking a redundant question.
+
+    Discovery is read-only and needs no credential. It answers with the
+    candidates the platform can justify (verified memory first, then policy
+    catalog, then registered providers) and the exact fields still needed.
+    """
+    from accounts.onboarding import OnboardingError
+
+    payload = payload or {}
+    principal = owner_scope() or identity.principal_user_id() or ""
+    try:
+        result = _onboarding_service().discover(
+            owner_user_id=principal,
+            source=payload.get("source") or "",
+            requested_kind=(payload.get("account_kind")
+                            or payload.get("kind") or "real"),
+            hint=(payload.get("hint") or payload.get("provider") or ""),
+            venue=payload.get("venue") or "",
+        )
+    except OnboardingError as exc:
+        return _onboarding_refusal(exc)
+    identity.record_audit(
+        "api", "account.onboarding.discover", "OnboardingDiscovery", "",
+        {"source": result.get("source"),
+         "requested_kind": result.get("requested_kind"),
+         "candidates": len(result.get("candidates") or [])})
+    return result
+
+
+@app.post("/accounts/onboarding/scan")
+def onboarding_scan(payload: Dict) -> Any:
+    """Verify and classify one candidate account with a read-only probe.
+
+    The request carries credentials because the probe needs them. They are
+    consumed by the connector and are never written to the scan row; the
+    persisted report contains booleans, masked facts and uncertainty codes.
+    """
+    from accounts.onboarding import OnboardingError
+
+    payload = payload or {}
+    principal = owner_scope() or identity.principal_user_id() or ""
+    credentials = _onboarding_credentials(payload)
+    try:
+        result = _onboarding_service().scan(
+            owner_user_id=principal,
+            source=payload.get("source") or "",
+            requested_kind=(payload.get("account_kind")
+                            or payload.get("kind") or "real"),
+            venue=payload.get("venue") or "",
+            credentials=credentials,
+            provider=payload.get("provider") or "",
+            server=payload.get("server") or payload.get("venue_server") or "",
+            login=payload.get("login") or payload.get("venue_login") or "",
+            display_name=payload.get("display_name") or "",
+        )
+    except OnboardingError as exc:
+        return _onboarding_refusal(exc)
+    report = result.get("report") or {}
+    identity.record_audit(
+        "api", "account.onboarding.scan", "OnboardingScan",
+        result.get("scan_id") or "",
+        {"source": report.get("source"),
+         "venue": (report.get("identity") or {}).get("venue"),
+         "account_kind": report.get("account_kind"),
+         "verification": (report.get("verification") or {}).get("status")})
+    return result
+
+
+@app.post("/accounts/onboarding/approve")
+def onboarding_approve(payload: Dict) -> Any:
+    """Approve a scan: create the account row, and only that.
+
+    `acknowledge_unverified` is required when the probe did not verify the
+    credentials or the kind. The account is added with its provenance recorded;
+    live trading is untouched.
+    """
+    from accounts.onboarding import OnboardingError
+
+    payload = payload or {}
+    principal = owner_scope() or identity.principal_user_id() or ""
+    try:
+        result = _onboarding_service().approve(
+            owner_user_id=principal,
+            scan_id=payload.get("scan_id") or "",
+            acknowledge_unverified=bool(payload.get("acknowledge_unverified")),
+            display_name=payload.get("display_name") or "",
+        )
+    except OnboardingError as exc:
+        return _onboarding_refusal(exc)
+    account = result.get("account") or {}
+    identity.record_audit(
+        "api", "account.onboarding.approve", "Account",
+        account.get("account_id") or "",
+        {"scan_id": result.get("scan_id"),
+         "account_kind": result.get("account_kind"),
+         "verification": result.get("verification"),
+         "idempotent": result.get("idempotent")})
+    return result
+
+
+@app.get("/accounts/onboarding/policy")
+def onboarding_policy() -> Dict:
+    """What onboarding guarantees, which connectors exist, and what it never does."""
+    return _onboarding_service().policy()
+
+
+@app.get("/accounts/onboarding/servers")
+def onboarding_servers(source: str = "", hint: str = "",
+                       limit: int = 100) -> Dict:
+    """Durable provider/server memory: non-secret discovery, never credentials."""
+    return _onboarding_service().servers(
+        source=source, hint=hint, limit=max(1, min(int(limit or 100), 500)))
+
+
+@app.get("/accounts/onboarding/scans")
+def onboarding_scans(limit: int = 25) -> Dict:
+    """The acting principal's recent scans, so a wizard can resume."""
+    principal = owner_scope() or identity.principal_user_id() or ""
+    if not principal:
+        return {"ok": True, "scans": [], "count": 0}
+    from persistence.repositories_onboarding import OnboardingRepository
+
+    rows = OnboardingRepository().list_scans_for_owner(
+        principal, limit=max(1, min(int(limit or 25), 100)))
+    return {"ok": True, "scans": rows, "count": len(rows),
+            "is_authorisation": False,
+            "trade_authority": "risk/governor.py"}
 
 
 @app.put("/accounts/{account_id}/credentials")
@@ -8848,6 +9030,47 @@ def _offer_service():
     return OfferService()
 
 
+@app.post("/offers/{offer_id}/referral-link")
+def create_offer_referral_link(offer_id: str) -> Dict:
+    """Generate a Skro referral link for the acting principal (account created first).
+
+    Clicks alone never grant; grants only happen on a verified webhook conversion.
+    """
+    try:
+        from governance.attribution import attribution_service
+        from operations.api import owner_scope
+
+        actor = owner_scope()
+        if not actor:
+            raise HTTPException(status_code=401, detail="authentication required")
+        res = attribution_service.create_referral_link(actor, offer_id)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=res.get("error", "link_failed"))
+        return {"ok": True, **res}
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001
+        log.exception("offer referral link generation failed")
+        raise HTTPException(status_code=500, detail="link_failed")
+
+
+@app.get("/offers/attributions/me")
+def my_offer_attributions() -> Dict:
+    try:
+        from governance.attribution import attribution_service
+        from operations.api import owner_scope
+
+        actor = owner_scope()
+        if not actor:
+            raise HTTPException(status_code=401, detail="authentication required")
+        return attribution_service.my_attributions(actor)
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001
+        log.exception("offer attributions list failed")
+        raise HTTPException(status_code=500, detail="attributions_failed")
+
+
 @app.get("/offers")
 def list_offers(status: str = "", provider_id: str = "") -> Dict:
     """The operator's offer catalogue (admin read).
@@ -9030,3 +9253,10 @@ def redeem_offer(offer_id: str) -> Dict:
                           {"status": result.get("status"),
                            "reason": result.get("reason")})
     return {"ok": True, **result}
+
+
+@app.post("/webhooks/referrals/skro")
+async def webhook_skro_referrals(request: Request) -> Dict:
+    from governance.attribution.webhooks import handle_skro_webhook
+
+    return await handle_skro_webhook(request)

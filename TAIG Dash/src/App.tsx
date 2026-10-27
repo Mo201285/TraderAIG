@@ -3,16 +3,33 @@ import LoginPage from "./components/LoginPage";
 import AppShell from "./components/AppShell";
 import LandingPage from "./components/pages/LandingPage";
 import OnboardingPage from "./components/pages/OnboardingPage";
-import { getSession, probeBackend, setSession } from "./lib/api";
+import { getSession, probeBackend, restoreSession, setSession } from "./lib/api";
+import { signOutFirebase } from "./lib/firebase";
 import type { Language, User, UserMode } from "./types";
 
 type Screen = "landing" | "login" | "onboarding" | "shell";
+
+/** The dashboard's view of a server-issued session. */
+function userFromSession(email: string, plan: string, userId: string): User {
+  return {
+    id: userId,
+    name: email,
+    nameAr: email,
+    email,
+    plan:
+      plan === "institutional" || plan === "pro" || plan === "free"
+        ? plan
+        : "free",
+    mode: "paper",
+  };
+}
 
 export default function App() {
   const [screen, setScreen] = useState<Screen>("landing");
   const [lang, setLang] = useState<Language>("ar");
   const [user, setUser] = useState<User | null>(null);
   const [probed, setProbed] = useState(false);
+  const [restoring, setRestoring] = useState(true);
 
   useEffect(() => {
     let mounted = true;
@@ -26,7 +43,53 @@ export default function App() {
     };
   }, []);
 
+  /**
+   * A reload must not throw away a session the server still honours, and must
+   * not believe one it does not. `restoreSession` asks `/auth/session` with the
+   * stored token: a verified answer restores straight to the shell (onboarding
+   * already happened), a refusal drops the token, and an unreachable API shows
+   * the front door without pretending anyone is signed in.
+   */
+  useEffect(() => {
+    let mounted = true;
+    restoreSession()
+      .then((session) => {
+        if (!mounted) return;
+        if (session) {
+          setUser(
+            userFromSession(session.email, session.plan, session.user_id),
+          );
+          setScreen("shell");
+        }
+      })
+      .finally(() => {
+        if (mounted) setRestoring(false);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
   const toggleLang = () => setLang((l) => (l === "en" ? "ar" : "en"));
+
+  if (restoring) {
+    return (
+      <div
+        style={{
+          minHeight: "100vh",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          background: "var(--background)",
+          fontFamily: "var(--font-mono)",
+          fontSize: "0.8rem",
+          color: "var(--muted-foreground)",
+        }}
+      >
+        {lang === "ar" ? "جارٍ استعادة الجلسة…" : "Restoring session…"}
+      </div>
+    );
+  }
 
   const handleLogin = (u: User) => {
     setUser(u);
@@ -105,6 +168,9 @@ export default function App() {
           }
           setSession(null);
           setUser(null);
+          // Firebase keeps its own persistent auth. Sign out of it as well so the
+          // next sign-in cannot silently reuse the account that just left.
+          void signOutFirebase();
           setScreen("landing");
         }}
         />

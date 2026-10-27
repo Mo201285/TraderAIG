@@ -2904,3 +2904,130 @@ unsigned refusal.
   mismatched user/offer refused, bad signature refused.
 * Frontend: `tsc --noEmit` clean; `vite build` produced `dist/` (only the
   pre-existing Vite config/chunk-size warnings).
+
+## Appendix T - Firebase sign-in (server-verified identity, 2026-10-27)
+
+The dashboard could already sign a person in with a deployment password, but the
+product needs registration from the public site. Firebase supplies that, and the
+only honest way to use it here is to treat the browser as a *claim* and the API
+as the *court*: the SDK signs someone in, and nothing about the resulting user is
+believed until this process has verified Google's signature over the token.
+
+### T1. The verifier (`governance/firebase_auth.py`)
+
+Stdlib plus PyJWT, no Firebase Admin SDK. `verify_id_token` checks the RS256
+signature against Google's published `securetoken` certificates for the token's
+`kid`, `aud` equal to the configured project, `iss` equal to
+`https://securetoken.google.com/<project>`, `exp`/`iat` presence and validity
+(60 s leeway), a non-empty `sub`, a non-empty `email`, and `email_verified`.
+
+Fail-closed in the ways that matter:
+
+* no `FIREBASE_PROJECT_ID` => `503 firebase_not_configured`, never a guessed
+  project. The web App ID is **not** an acceptable substitute: it identifies an
+  app, not the security-token audience, and deriving an audience from it would
+  look like a check while accepting tokens minted for a different project.
+* PyJWT missing => `503 firebase_verifier_unavailable`.
+* certificates unreachable and no cache => `503 firebase_certificates_unavailable`.
+  A *stale* cache is preferred to a hard failure, which is still fail-closed: a
+  token signed by a key we do not hold is refused as an unknown `kid`.
+* unverified email => `403 email_not_verified` unless the operator deliberately
+  sets `FIREBASE_ALLOW_UNVERIFIED_EMAIL=1`. The default matters because
+  linking an unverified address to a pre-existing local account would let
+  anyone who can type that address claim the account.
+
+One message covers expiry, audience, issuer and signature (`id_token_not_accepted`)
+because the caller already holds the token and naming the failed check only helps
+someone probing the deployment. The token itself is never logged, echoed or
+audited -- not even truncated.
+
+`GET /auth/firebase/policy` states the whole posture (`configured`, `project_id`,
+`email_must_be_verified`, `link_by_email`, certificate cache age) and is open
+because a caller cannot hold a session before signing in. It names configuration
+and never a key, so `configured: false` is the truthful answer on a deployment
+that has not set a project yet -- and the dashboard shows that instead of a
+sign-in form that cannot work.
+
+### T2. Linking (`governance/firebase_login.py`, `firebase_identities`)
+
+A Firebase UID is not a local `users.user_id`. Local identities own accounts,
+audit rows and entitlements, and were created before Firebase existed, so they
+must not be re-keyed. `firebase_identities` (one row per UID, `user_id` unique)
+is the only place that says "this Firebase subject is this local user". It holds
+no credential: no password, no refresh token, no ID token.
+
+The decisions, each chosen to make a silent surprise impossible:
+
+* **new subject** => a normal `free` / `pending` local user. Registered, not
+  entitled, not armed. Same posture `POST /users` has; the entitlement gate and
+  the Risk Governor remain the only answers to "may this user trade".
+* **known link** => reused only while the local user still exists and the
+  verified email still matches. A deleted user is not recreated from a token
+  (`409 linked_account_missing`); a changed email is not silently re-pointed
+  (`409 email_changed`). Recreating would undo a deliberate deletion; re-pointing
+  would hand one identity's history to another.
+* **existing local user with the same verified email** => attached when
+  `FIREBASE_LINK_BY_EMAIL` is on (default). This is what lets the operator's
+  pre-Firebase account sign in without a migration step, and it is safe only
+  because the verifier refuses unverified addresses by default.
+* **re-homing** => `409 firebase_uid_already_linked` (UID moved to another user)
+  or `409 user_already_has_firebase_identity` (second UID on one user). Never a
+  merge of two histories.
+
+### T3. The exchange (`POST /auth/firebase`)
+
+The route verifies first, then links, then issues the *same* `v1.<body>.<sig>`
+session `POST /auth/login` issues, and returns the same `{token, token_type,
+user_id, email, plan, session}` shape. Everything behind it therefore keeps
+working unchanged, and the browser never supplies identity: a client-sent email
+or uid is never read. Both Firebase routes joined `OPEN_PATHS` (pinned in
+`tests/test_operations/test_auth.py`), because a caller cannot authenticate
+without them.
+
+### T4. The front door (`LoginPage.tsx`)
+
+Two methods, both honest:
+
+* **Firebase** -- sign in / create account with email+password, plus Google. On
+  sign-up, an unverified address gets a verification mail and *no* session:
+  pressing "I have verified -- continue" re-reads the user and exchanges only
+  then. A resend button sits beside it.
+* **Deployment password** -- the existing `/auth/login`, kept deliberately. An
+  auth migration must not lock the operator out of the account that already
+  exists.
+
+Config gaps are stated rather than hidden: the build names the missing
+`VITE_FIREBASE_*` variables, and the page repeats the API's own
+`firebase_not_configured` answer, so "the form does nothing" never has to be
+guessed at. A reload restores only a session `/auth/session` still honours
+(`restoreSession`), and logout signs out of Firebase as well so the next sign-in
+cannot silently reuse the account that just left.
+
+### T5. Verification
+
+* `tests/test_firebase_auth.py` (25) -- real RS256 tokens minted against a local
+  key: valid token verifies; wrong audience, wrong issuer, expired, non-RS256,
+  unknown `kid`, missing `sub`, missing email, tampered signature, blank and
+  oversized tokens are all refused; unverified email refused by default and
+  accepted only when relaxed; missing project fails closed; certificates cache
+  and a stale cache survives an offline refresh; no cache is a refusal; policy
+  names configuration and no secret; link round-trip, re-homing refused, second
+  UID refused; new Firebase user is `free`/`pending` with no effective
+  entitlement; link-by-email, email change and deleted-user refusals; the route
+  exchanges once, reuses on the second call, and creates nothing on a bad token.
+* `tests/test_operations/test_auth.py` -- `OPEN_PATHS` pin updated for both
+  routes; the full file passes alongside the new one (76 passed).
+* Backend `ruff` clean. Frontend `tsc --noEmit` clean; `vite build` produced
+  `dist/assets/index-DKp0MpRF.js` and is served on `:8443`.
+* Live: `/auth/firebase/policy` answers `200 configured=false` on the running
+  API, and `POST /auth/firebase` with a bad token answers
+  `503 firebase_not_configured` -- the fail-closed path, proven on the host.
+
+### T6. What is still missing
+
+`FIREBASE_PROJECT_ID` (backend) and `VITE_FIREBASE_API_KEY`,
+`VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID` (dashboard) are not set,
+so end-to-end sign-up/sign-in has not been exercised against real Firebase. The
+App ID (`1:875593098770:web:9a077b26cc1765e6e9dacb`) identifies the app but
+carries neither the API key nor the project ID. Until those are added and the
+dashboard rebuilt, the deployment password path is the working door.

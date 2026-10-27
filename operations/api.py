@@ -30,6 +30,7 @@ from execution.mt5_adapter import mt5_adapter
 from governance.auth import (AuthError, Session, auth, current_caller,
                               reset_current_caller, set_current_caller)
 from governance.api_tokens import api_tokens, looks_like_api_token
+from governance import firebase_auth, firebase_login
 from governance.identity import (
     Entitlement,
     RiskPolicy,
@@ -4160,6 +4161,73 @@ def login(payload: Dict) -> Dict:
     return {"token": token, "token_type": "Bearer", "user_id": user_id,
             "email": user.email, "plan": user.plan.value,
             "session": session.as_dict()}
+
+
+@app.get("/auth/firebase/policy")
+def firebase_policy() -> Dict:
+    """What Firebase login this deployment will accept, stated honestly.
+
+    Open by necessity -- a caller cannot hold a session before signing in -- and
+    safe to be: it names configuration, never a key or a token. `configured:
+    false` is the truthful answer on a deployment that has not set
+    `FIREBASE_PROJECT_ID`, and the dashboard shows that instead of a sign-in form
+    that cannot work.
+    """
+    return {"ok": True, **firebase_auth.policy()}
+
+
+@app.post("/auth/firebase")
+def firebase_session(payload: Dict) -> Dict:
+    """Exchange a Firebase ID token for the deployment's own session token.
+
+    Firebase authenticates the person; this API still authorises them. The ID
+    token is verified HERE, server-side, before anything is created or linked --
+    a client-supplied email or uid is never read as identity. On success the
+    response is deliberately the same shape as `POST /auth/login`, because every
+    route behind this one understands that session and nothing else.
+
+    A new Firebase account becomes a `free` / `pending` local user: registered,
+    not entitled, not armed. Contributions of accounts and credentials stay in
+    onboarding, behind their own gates.
+    """
+    token = payload.get("id_token")
+    try:
+        claims = firebase_auth.verify_id_token(token)
+    except firebase_auth.FirebaseAuthError as exc:
+        # The token itself is never recorded -- not even truncated. The reason is
+        # enough to diagnose a misconfigured deployment without turning the audit
+        # trail into a credential store.
+        identity.record_audit(
+            "api", "auth.firebase.failed", "User", "unknown",
+            {"reason": exc.detail})
+        raise HTTPException(status_code=exc.status_code,
+                            detail=exc.detail) from None
+
+    try:
+        result = firebase_login.login(claims)
+    except firebase_login.FirebaseLoginError as exc:
+        identity.record_audit(
+            "api", "auth.firebase.failed", "User",
+            claims.uid, {"reason": exc.detail,
+                         "provider": claims.sign_in_provider})
+        raise HTTPException(status_code=exc.status_code,
+                            detail=exc.detail) from None
+
+    token_out, session = auth.issue(result.user.user_id)
+    identity.record_audit(
+        "api", "auth.firebase.ok", "User", result.user.user_id,
+        {"provider": claims.sign_in_provider,
+         "created": result.created,
+         "linked_by_email": result.linked_by_email})
+    return {
+        "token": token_out,
+        "token_type": "Bearer",
+        "user_id": result.user.user_id,
+        "email": result.user.email,
+        "plan": result.user.plan.value,
+        "session": session.as_dict(),
+        "firebase": result.as_dict(),
+    }
 
 
 @app.post("/auth/logout")

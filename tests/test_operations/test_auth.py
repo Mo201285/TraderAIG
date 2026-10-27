@@ -196,6 +196,8 @@ def test_the_open_path_list_is_pinned_and_no_longer_than_it_needs_to_be(client):
 
     assert set(OPEN_PATHS) == {
         "/auth/login",          # cannot authenticate with a session you lack
+        "/auth/firebase",       # same: an ID token is exchanged for a session
+        "/auth/firebase/policy",  # states whether Firebase is configured; no secret
         "/auth/session",        # must answer "who am I", including when: nobody
         "/auth/password",       # the credential bootstrap; the route decides
         "/system/health",       # a watchdog or human must see WHY it is denied

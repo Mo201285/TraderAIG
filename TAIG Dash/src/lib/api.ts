@@ -228,6 +228,45 @@ export function getSession(): StoredSession | null {
   return session;
 }
 
+/**
+ * Confirm a stored session with the server before treating it as a login.
+ *
+ * `localStorage` is readable by any script on this origin, and a copy of a token
+ * being present is not the same fact as the server still honouring it. Asking
+ * `/auth/session` makes a reload restore only a session that is actually valid;
+ * a revoked, expired or deleted-user token is dropped here rather than turning
+ * every screen into an unexplained empty state.
+ *
+ * A network failure keeps the stored token (it may still be valid) but returns
+ * null, so the caller shows the front door instead of pretending to be signed in.
+ */
+export async function restoreSession(): Promise<StoredSession | null> {
+  const held = getSession();
+  if (!held?.token) return null;
+  try {
+    const res = await authorizedFetch("/auth/session");
+    if (!res.ok) {
+      if (res.status === 401) dropSession();
+      return null;
+    }
+    const body = await res.json();
+    if (!body?.authenticated) {
+      dropSession();
+      return null;
+    }
+    const restored: StoredSession = {
+      ...held,
+      user_id: String(body.user_id ?? held.user_id),
+      email: String(body.email ?? held.email),
+      plan: String(body.plan ?? held.plan),
+    };
+    setSession(restored);
+    return restored;
+  } catch {
+    return null;
+  }
+}
+
 function dropSession() {
   setSession(null);
 }

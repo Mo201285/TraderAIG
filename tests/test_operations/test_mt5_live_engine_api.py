@@ -74,6 +74,13 @@ def stub_live_start(monkeypatch):
     return seen
 
 
+def _pass_launch_evidence(monkeypatch):
+    from operations import launch
+
+    monkeypatch.setattr(launch, "collect_mt5_runtime_checks",
+                        lambda **kwargs: [])
+
+
 # -- what the process is holding -----------------------------------------
 
 def test_the_live_singleton_really_is_live():
@@ -121,7 +128,10 @@ def test_status_is_visible_without_trading_entitlement(client):
 
 
 def test_status_reports_both_gates_separately(client, cleared, monkeypatch):
-    """A single 'ready' boolean would hide which of the two gates is shut."""
+    """Keep operator consent and strategy eligibility independently visible."""
+    from operations import launch
+
+    monkeypatch.setattr(launch, "collect_mt5_runtime_checks", lambda **kwargs: [])
     cleared(["s1"])
     assert client.get("/mt5/engine").json()["refusals"] == [
         "MT5_LIVE_TRADING is not enabled"]
@@ -135,6 +145,27 @@ def test_status_reports_both_gates_separately(client, cleared, monkeypatch):
     body = client.get("/mt5/engine").json()
     assert body["would_start"] is True
     assert body["refusals"] == []
+
+
+def test_status_requires_runtime_evidence_before_claiming_it_would_start(
+        client, cleared, monkeypatch):
+    from operations import launch
+
+    monkeypatch.setenv("MT5_LIVE_TRADING", "1")
+    cleared(["s1"])
+    monkeypatch.setattr(
+        launch, "collect_mt5_runtime_checks",
+        lambda **kwargs: [{
+            "id": "mt5_challenge_baseline",
+            "ok": False,
+            "detail": "a trusted opening baseline is required",
+        }])
+
+    body = client.get("/mt5/engine").json()
+
+    assert body["would_start"] is False
+    assert body["launch_checks"][0]["id"] == "mt5_challenge_baseline"
+    assert "mt5_challenge_baseline" in body["refusals"][0]
 
 
 def test_the_status_names_the_quarantined_strategies_and_their_reason(
@@ -192,6 +223,7 @@ def test_start_proceeds_when_both_gates_are_open(client, cleared, stub_live_star
                                                  monkeypatch):
     monkeypatch.setenv("MT5_LIVE_TRADING", "1")
     cleared(["s1", "s2"])
+    _pass_launch_evidence(monkeypatch)
     resp = client.post("/mt5/engine/start", json={"interval": 45})
     assert resp.status_code == 200
     body = resp.json()
@@ -208,6 +240,7 @@ def test_a_refusal_from_the_engine_is_reported_not_swallowed(
 
     monkeypatch.setenv("MT5_LIVE_TRADING", "1")
     cleared(["s1"])
+    _pass_launch_evidence(monkeypatch)
     monkeypatch.setattr(live_engine, "start", lambda interval=30.0: False)
     monkeypatch.setattr(live_engine, "status",
                         lambda: {"running": False, "errors": ["no promotion-cleared strategy"]})
@@ -241,6 +274,7 @@ def test_starting_live_stops_a_running_paper_desk(client, cleared, stub_live_sta
 
     monkeypatch.setenv("MT5_LIVE_TRADING", "1")
     cleared(["s1"])
+    _pass_launch_evidence(monkeypatch)
     stopped = {"paper": False}
     monkeypatch.setattr(paper_engine, "status", lambda: {"running": True, "paper": True})
     monkeypatch.setattr(paper_engine, "stop", lambda: stopped.update(paper=True))
@@ -248,6 +282,32 @@ def test_starting_live_stops_a_running_paper_desk(client, cleared, stub_live_sta
     resp = client.post("/mt5/engine/start", json={"interval": 30})
     assert resp.status_code == 200
     assert stopped["paper"] is True, "paper desk was left running alongside live"
+
+
+def test_static_launch_refusal_does_not_stop_the_paper_desk(
+        client, cleared, stub_live_start, monkeypatch):
+    from operations import launch
+    from operations.live_engine import paper_engine
+
+    monkeypatch.setenv("MT5_LIVE_TRADING", "1")
+    cleared(["s1"])
+    monkeypatch.setattr(
+        launch, "collect_mt5_runtime_checks",
+        lambda **kwargs: [{
+            "id": "mt5_challenge_baseline",
+            "ok": False,
+            "detail": "opening baseline is missing",
+        }])
+    stopped = []
+    monkeypatch.setattr(paper_engine, "status", lambda: {"running": True})
+    monkeypatch.setattr(paper_engine, "stop", lambda: stopped.append(True))
+
+    resp = client.post("/mt5/engine/start", json={"interval": 30})
+
+    assert resp.status_code == 403
+    assert "mt5_challenge_baseline" in resp.json()["detail"]
+    assert stopped == []
+    assert "called" not in stub_live_start
 
 
 # -- the boot path --------------------------------------------------------

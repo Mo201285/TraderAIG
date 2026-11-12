@@ -25,6 +25,7 @@ Authority notes (single-authority rule):
 from __future__ import annotations
 
 import calendar
+import hashlib
 import json
 import os
 import stat
@@ -209,7 +210,9 @@ class OpportunityBoard:
     #   * debounced persistence (screened setups batch their write; operator
     #     decisions flush immediately because they are governed decisions).
     _MAX_ENTRIES = 250
+    _MAX_EPISODES = 1000
     _SAVE_DEBOUNCE_S = 2.0
+    _episodes: Dict[str, Dict] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self._dirty = False
@@ -224,6 +227,25 @@ class OpportunityBoard:
             for item in raw.get("opportunities", []):
                 opp = self._from_dict(item)
                 self._opportunities[opp.opportunity_id] = opp
+            episodes = raw.get("episodes", {})
+            if isinstance(episodes, dict):
+                self._episodes = {
+                    str(episode_id): dict(value)
+                    for episode_id, value in episodes.items()
+                    if isinstance(value, dict)
+                    and value.get("episode_id") == episode_id
+                }
+            for opp in self._opportunities.values():
+                episode = opp.evidence.get("episode")
+                if not isinstance(episode, dict):
+                    continue
+                episode_id = episode.get("episode_id")
+                if not isinstance(episode_id, str) or not episode_id:
+                    continue
+                current = self._episodes.get(episode_id)
+                if current is None or int(episode.get("attempt_count", 0) or 0) > \
+                        int(current.get("attempt_count", 0) or 0):
+                    self._episodes[episode_id] = dict(episode)
             self._prune()
         except Exception as exc:  # never brick the engine on a bad board
             log.error(f"opportunity board unreadable ({self.path}): {exc}")
@@ -242,6 +264,12 @@ class OpportunityBoard:
         keep = {o.opportunity_id for _, o in newest_first[:self._MAX_ENTRIES]}
         self._opportunities = {
             k: v for k, v in self._opportunities.items() if k in keep}
+        if len(self._episodes) > self._MAX_EPISODES:
+            newest_first = sorted(
+                self._episodes.items(),
+                key=lambda pair: pair[1].get("updated_at", ""),
+                reverse=True)
+            self._episodes = dict(newest_first[:self._MAX_EPISODES])
 
     def _save(self) -> None:
         """Persist the board. A durable-write failure is a warning, never an
@@ -249,9 +277,10 @@ class OpportunityBoard:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
-                "version": 1,
+                "version": 2,
                 "updated_at": _utc(_now()),
                 "opportunities": [o.as_dict() for o in self._opportunities.values()],
+                "episodes": self._episodes,
             }
             fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), suffix=".tmp")
             try:
@@ -279,12 +308,78 @@ class OpportunityBoard:
         pipeline cannot turn the board into a hot path; the newest state is
         flushed on the next record once the window elapses."""
         with self._lock:
+            episode = opp.evidence.get("episode")
+            if isinstance(episode, dict):
+                episode_id = episode.get("episode_id")
+                if isinstance(episode_id, str) and episode_id:
+                    current = self._episodes.get(episode_id)
+                    if current is not None:
+                        episode = {
+                            **current,
+                            "detected_at": episode.get("detected_at",
+                                                       current.get("detected_at")),
+                        }
+                        if episode.get("last_outcome") == "governance_veto":
+                            episode.update({
+                                "last_outcome": "governance_veto",
+                                "last_rejection_class": "governance",
+                                "last_rejection_code": None,
+                                "updated_at": _utc(_now()),
+                            })
+                    self._episodes[episode_id] = dict(episode)
+                    opp.evidence["episode"] = dict(episode)
             self._opportunities[opp.opportunity_id] = opp
             self._prune()
             if time.monotonic() - self._last_saved >= self._SAVE_DEBOUNCE_S:
                 self._save()
             else:
                 self._dirty = True
+
+    def record_episode_attempt(self, opp: Opportunity) -> None:
+        """Persist the attempt count before the pipeline calls the executor."""
+        with self._lock:
+            episode = self._episode_for(opp)
+            if episode is None:
+                return
+            episode["attempt_count"] = int(episode.get("attempt_count", 0) or 0) + 1
+            episode["last_outcome"] = "attempted"
+            episode["updated_at"] = _utc(_now())
+            opp.evidence["episode"] = dict(episode)
+            self._opportunities[opp.opportunity_id] = opp
+            self._save()
+
+    def record_episode_outcome(
+        self,
+        opp: Opportunity,
+        outcome: str,
+        rejection_class: Optional[str] = None,
+        rejection_code: Optional[str] = None,
+    ) -> None:
+        """Attach the latest execution or governance outcome to its episode."""
+        with self._lock:
+            episode = self._episode_for(opp)
+            if episode is None:
+                return
+            episode["last_outcome"] = outcome
+            if rejection_class and rejection_class != RejectionClass.NONE.value:
+                episode["last_rejection_class"] = rejection_class
+                episode["last_rejection_code"] = rejection_code or None
+            episode["updated_at"] = _utc(_now())
+            opp.evidence["episode"] = dict(episode)
+            self._opportunities[opp.opportunity_id] = opp
+
+    def _episode_for(self, opp: Opportunity) -> Optional[Dict]:
+        episode = opp.evidence.get("episode")
+        if not isinstance(episode, dict):
+            return None
+        episode_id = episode.get("episode_id")
+        if not isinstance(episode_id, str) or not episode_id:
+            return None
+        current = self._episodes.get(episode_id)
+        if current is None:
+            current = dict(episode)
+            self._episodes[episode_id] = current
+        return current
 
     def get(self, opportunity_id: str) -> Optional[Opportunity]:
         return self._opportunities.get(opportunity_id)
@@ -374,7 +469,10 @@ class OpportunityEngine:
     def screen(self, candidate: TradeCandidate, decision: RiskDecision,
                *, source: str = "pipeline",
                live_eligible: bool = True,
-               live_eligibility_reason: str = "live allowed by pipeline stage") -> Opportunity:
+               live_eligibility_reason: str = "live allowed by pipeline stage",
+               setup_timeframe: str = "",
+               setup_bar_time: Optional[float] = None,
+               account_scope: str = "") -> Opportunity:
         board = self._board or opportunity_board
         risk_ok = decision.kind == RiskDecisionKind.APPROVED
         allocation_ok, allocation_reason = self._allocation_evidence(decision)
@@ -400,8 +498,43 @@ class OpportunityEngine:
             f"{candidate.symbol}:{candidate.direction.value}:"
             f"{int(candidate.created_at)}"
         )
+        bar_time = float(candidate.created_at if setup_bar_time is None
+                         else setup_bar_time)
+        timeframe = str(setup_timeframe or "unspecified").upper()
+        identity = {
+            "source": source,
+            "strategy_id": candidate.strategy_id or None,
+            "symbol": candidate.symbol.upper(),
+            "direction": candidate.direction.value,
+        }
+        account_fingerprint = (hashlib.sha256(account_scope.encode("utf-8"))
+                               .hexdigest()[:16] if account_scope else "")
+        episode_key = json.dumps(
+            [identity["source"], identity["strategy_id"] or "",
+             identity["symbol"], identity["direction"], timeframe,
+             int(bar_time), account_fingerprint],
+            ensure_ascii=False, separators=(",", ":"))
+        episode_id = "EP-" + hashlib.sha256(
+            episode_key.encode("utf-8")).hexdigest()[:24].upper()
+        episode = {
+            "episode_id": episode_id,
+            "identity": identity,
+            "setup_window": {
+                "mode": "per_bar",
+                "timeframe": timeframe,
+                "bar_time": bar_time,
+            },
+            "attempt_count": 0,
+            "last_outcome": "governance_veto" if not risk_ok else "qualified",
+            "last_rejection_class": (
+                RejectionClass.GOVERNANCE.value if not risk_ok else None),
+            "last_rejection_code": None,
+            "detected_at": _utc(_now()),
+            "updated_at": _utc(_now()),
+        }
         evidence = {
             "source": source,
+            "episode": episode,
             "risk_decision": decision.as_dict(),
             "portfolio_allocation_check": next(
                 (c for c in decision.checks

@@ -45,10 +45,12 @@ from datetime import datetime, timezone
 
 from sqlalchemy import (
     Float,
+    Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -206,6 +208,41 @@ class TradePositionRecord(Base):
         UniqueConstraint(
             "account_id", "venue_position_ref",
             name="uq_position_account_venue_ref",
+        ),
+    )
+
+
+class TradeCloseIntentRecord(Base):
+    """Durable, account-scoped request to close an exchange position."""
+
+    __tablename__ = "trade_close_intents"
+
+    intent_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(String(64), index=True)
+    venue: Mapped[str] = mapped_column(String(32), index=True)
+    position_id: Mapped[str] = mapped_column(String(64), index=True)
+    symbol: Mapped[str] = mapped_column(String(64), index=True)
+    side: Mapped[str] = mapped_column(String(16))
+    requested_qty: Mapped[float] = mapped_column(Float)
+    filled_qty: Mapped[float] = mapped_column(Float, default=0.0)
+    avg_fill_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    venue_order_ref: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    last_error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[float] = mapped_column(Float, default=_now_ts)
+    updated_at: Mapped[float] = mapped_column(Float, default=_now_ts)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "account_id", "venue_order_ref",
+            name="uq_close_intent_account_venue_ref",
+        ),
+        Index(
+            "uq_close_active_position",
+            "account_id", "position_id",
+            unique=True,
+            sqlite_where=text("status IN ('submitted', 'partial')"),
+            postgresql_where=text("status IN ('submitted', 'partial')"),
         ),
     )
 

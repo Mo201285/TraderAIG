@@ -194,8 +194,11 @@ class LiveEngine:
             return -1
 
         self._refresh_macro_context()
-        self._adapter.sync_account()
-        self._adapter.sync_positions()
+        if self._adapter.sync_account() is None:
+            raise RuntimeError("MT5 account sync failed")
+        # Compare before syncing so external venue changes are still visible.
+        # _reconcile synchronizes positions after taking its own baseline.
+        self._reconcile()
         self._adapter.sync_history()
 
         latest: Dict[str, Any] = {}
@@ -239,7 +242,6 @@ class LiveEngine:
                 self._errors.append(str(exc))
 
         self._cycles += 1
-        self._reconcile()
         self._executor.sync_remote_accounts()
         self._pos_manager.tick(latest, attribution=school_board)
         if self._use_school_board and self._cycles % self._learn_every == 0:
@@ -253,8 +255,9 @@ class LiveEngine:
             return -1
 
         self._refresh_macro_context()
+        if self._adapter.sync_account() is None:
+            raise RuntimeError("MT5 account sync failed")
         if not self._paper_seeded:
-            self._adapter.sync_account()
             self._paper_seeded = True
             log.info(f"Paper desk seeded from live account "
                      f"({state.account.balance:.2f})")
@@ -338,12 +341,34 @@ class LiveEngine:
                   for p in state.open_positions()
                   if not acct or not p.account_id or p.account_id == acct}
         remote = [p.as_dict() for p in self._adapter.sync_positions()]
-        if before or remote:
-            recon_engine.verify(remote, baseline=before)
+        recon_engine.verify(remote, baseline=before)
 
     # -- Background loop ------------------------------------------------
     def start(self, interval: float = 30.0) -> bool:
         if self._thread and self._thread.is_alive():
+            if not self._paper:
+                from operations.launch import collect_mt5_runtime_checks
+
+                if not mt5_live_armed():
+                    log.error("LiveEngine live start refused: "
+                              "MT5_LIVE_TRADING is not enabled")
+                    self._errors.append(
+                        "live start refused: MT5_LIVE_TRADING not enabled")
+                    self.stop()
+                    return False
+                current_checks = collect_mt5_runtime_checks(
+                    engine=self, include_operational=True)
+                blockers = [check["id"] for check in current_checks
+                            if not check["ok"]]
+                if blockers:
+                    reason = ", ".join(blockers)
+                    log.error("LiveEngine live start refused: launch evidence "
+                              f"failed ({reason})")
+                    self._errors.append(
+                        "live engine stopped: launch evidence failed "
+                        f"({reason})")
+                    self.stop()
+                    return False
             return True
         if not self._paper:
             # The arming check lives HERE, not only on the route, because this
@@ -380,6 +405,19 @@ class LiveEngine:
                     "live start refused: no promotion-cleared strategy"
                     + (f"; quarantined: {names}" if names else ""))
                 return False
+            from operations.launch import collect_mt5_runtime_checks
+
+            static_checks = collect_mt5_runtime_checks(
+                engine=self, include_operational=False)
+            static_blockers = [
+                check["id"] for check in static_checks if not check["ok"]]
+            if static_blockers:
+                reason = ", ".join(static_blockers)
+                log.error("LiveEngine live start refused: launch evidence "
+                          f"failed ({reason})")
+                self._errors.append(
+                    f"live start refused: launch evidence failed ({reason})")
+                return False
             log.info(f"LiveEngine LIVE start: {len(cleared)} promotion-cleared "
                      f"strategies {cleared}")
             # One process, one execution loop. A paper desk and a live desk over
@@ -394,6 +432,36 @@ class LiveEngine:
         self._stop.clear()
         if not self.connect():
             return False
+        if not self._paper:
+            # A live desk must prove the venue account before it starts: an
+            # unverifiable account is a refusal, not a warning. The paper desk
+            # deliberately skips this -- it fills on paper and never reaches the
+            # venue, so it must not depend on a live terminal being attached.
+            try:
+                if self._adapter.sync_account() is None:
+                    raise RuntimeError("MT5 account could not be verified")
+                self._reconcile()
+            except Exception as exc:  # noqa: BLE001 - unverifiable state refuses launch
+                log.error("LiveEngine live start refused: initial account verification "
+                          f"failed ({type(exc).__name__})")
+                self._errors.append(
+                    "live start refused: initial account verification failed "
+                    f"({type(exc).__name__})")
+                self._adapter.disconnect()
+                return False
+        if not self._paper:
+            operational_checks = collect_mt5_runtime_checks(
+                engine=self, include_operational=True)
+            operational_blockers = [
+                check["id"] for check in operational_checks if not check["ok"]]
+            if operational_blockers:
+                reason = ", ".join(operational_blockers)
+                log.error("LiveEngine live start refused: operational evidence "
+                          f"failed ({reason})")
+                self._errors.append(
+                    f"live start refused: operational evidence failed ({reason})")
+                self._adapter.disconnect()
+                return False
 
         def _run() -> None:
             while not self._stop.is_set():

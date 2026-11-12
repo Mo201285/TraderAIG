@@ -357,8 +357,11 @@ class MT5Adapter:
         mt5 = _mt5()
         acct = self.account_id()
         rows = mt5.positions_get()
+        if rows is None:
+            raise RuntimeError(
+                f"MT5 positions_get failed: {mt5.last_error()}")
         remote: Dict[str, PositionState] = {}
-        for p in rows or []:
+        for p in rows:
             origin_meta = self._origin_meta(p)
             # A broker sync must never wipe partial-close bookkeeping: keep an
             # existing position's realized accumulation and carry swap as a
@@ -685,6 +688,7 @@ class MT5Adapter:
     def sync_history(self, days: int = 7) -> List[Dict[str, Any]]:
         """Pull closed deals and commit them into the Experience Ledger."""
         mt5 = _mt5()
+        self._last_error = ""
 
         # history_*_get interprets timestamps in the *server's local zone*,
         # not UTC. A UTC-clamped window silently drops the most recent
@@ -1097,11 +1101,6 @@ class LiveMT5Executor:
     keeps the canonical order + position state in sync with the broker.
     """
 
-    # The real-MT5 rail mirrors every APPROVED executed signal onto the
-    # terminal bridge channel (file authoritative + WebSocket relay). CEX and
-    # paper loops do not publish to the broker lane (see core/pipeline.py).
-    BRIDGE_PUBLISH = True
-
     def __init__(self, adapter: Optional[MT5Adapter] = None,
                  account_id: Optional[str] = None,
                  endpoint_resolver: Optional[Any] = None) -> None:
@@ -1134,11 +1133,7 @@ class LiveMT5Executor:
         resolver = self._endpoint_resolver
         if resolver is None:
             from execution.worker_client import endpoint_for as resolver
-        try:
-            return resolver(account_id)
-        except Exception:  # noqa: BLE001 - a broken lookup is "no worker"
-            log.warning("worker endpoint lookup failed; using the local terminal")
-            return None
+        return resolver(account_id)
 
     def execute(self, candidate: TradeCandidate,
                 decision: RiskDecision) -> Optional[Any]:
@@ -1170,7 +1165,17 @@ class LiveMT5Executor:
             payload={"order": order.as_dict(), "candidate": candidate.as_dict()},
         ))
 
-        endpoint = self._resolve_worker()
+        try:
+            endpoint = self._resolve_worker()
+        except Exception as exc:  # noqa: BLE001 - fail closed before venue dispatch
+            note = f"worker endpoint lookup failed ({type(exc).__name__})"
+            ticket = OrderTicket(str(uuid.uuid4()), order.order_id,
+                                 ExecutionStatus.ERROR, note=note)
+            self._finish(order, ticket, filled=False,
+                         rejection=RejectionReason.transport(
+                             note, code="worker_lookup_failed"))
+            log.error(f"MT5 order refused: {note}")
+            return ticket
         if endpoint is not None:
             return self._execute_via_worker(endpoint, order, candidate)
 

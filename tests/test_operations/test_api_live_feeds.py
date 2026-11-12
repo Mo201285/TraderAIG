@@ -1,6 +1,7 @@
 """/users/current/plan + /recommendations live-feed endpoints (operations/api.py)."""
 
 import sys
+import threading
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -11,8 +12,25 @@ from starlette.testclient import TestClient
 from core.contracts import TradeDirection
 from decision.candidate import CandidateBoard
 from decision.thesis import TradeCandidate
-from governance.identity import IdentityService
+from governance.identity import IdentityService, SubscriptionPlan
 import operations.api as api
+
+
+def test_app_lifespan_checks_subscription_expirations_periodically(monkeypatch):
+    monkeypatch.setattr(api, "_SUBSCRIPTION_EXPIRY_CHECK_INTERVAL_SECONDS", 0.01)
+    checked_twice = threading.Event()
+    calls = 0
+
+    def check_expirations():
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            checked_twice.set()
+        return []
+
+    monkeypatch.setattr(api.identity, "check_expirations", check_expirations)
+    with TestClient(api.app):
+        assert checked_twice.wait(timeout=1)
 
 
 @pytest.fixture()
@@ -36,11 +54,15 @@ def test_current_plan_404_when_no_identity(client):
 
 
 def test_current_plan_reflects_institutional(client):
-    r = client.post("/users", json={
+    response = client.post("/users", json={
         "email": "exec@inst.com", "display_name": "Exec", "plan": "institutional"})
-    assert r.status_code == 201
+    assert response.status_code == 201
+    user_id = response.json()["user_id"]
+    api.identity.activate_subscription(user_id, SubscriptionPlan.INSTITUTIONAL)
     d = client.get("/users/current/plan").json()
     assert d["name"] == "Institutional" and d["id"] == "PLAN-INSTITUTIONAL"
+    assert d["status"] == "active"
+    assert d["expiresAt"] == api.identity.get_subscription(user_id).expires_at
     assert all(f["unlocked"] for f in d["featureSet"])
 
 
@@ -49,8 +71,23 @@ def test_current_plan_free_locks_premium(client):
         "email": "a@b.com", "display_name": "A", "plan": "free"})
     d = client.get("/users/current/plan").json()
     assert d["name"] == "Free" and d["priceMonthly"] == 0
+    assert d["status"] == "pending"
     locked = [f["label"] for f in d["featureSet"] if not f["unlocked"]]
     assert "Copy / multi-account" in locked
+
+
+def test_current_plan_uses_the_acting_identity(client, monkeypatch):
+    api.identity.create_user("first@example.com", "First", SubscriptionPlan.FREE)
+    acting = api.identity.create_user(
+        "acting@example.com", "Acting", SubscriptionPlan.PRO)
+    api.identity.activate_subscription(acting.user_id, SubscriptionPlan.PRO)
+    monkeypatch.setattr(api, "_acting_actor", lambda: acting.user_id)
+
+    response = api.current_plan()
+
+    assert response["name"] == "Pro"
+    assert response["status"] == "active"
+    assert response["expiresAt"] == api.identity.get_subscription(acting.user_id).expires_at
 
 
 def _seed_candidate(symbol="XAUUSD", direction=TradeDirection.LONG, priority=90):

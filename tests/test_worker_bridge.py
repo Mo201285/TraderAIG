@@ -459,9 +459,77 @@ def test_endpoint_for_reads_the_recorded_runtime(monkeypatch):
         lambda self, account_id: {
             "known_connection": True, "port": 8123, "status": "connected",
             "pid": 4242, "process_alive": False})
-    assert endpoint_for(ACCOUNT_A) is None
+    with pytest.raises(WorkerError, match="is not running"):
+        endpoint_for(ACCOUNT_A)
+
+    monkeypatch.setattr(
+        supervisor_module.AccountSupervisor, "runtime",
+        lambda self, account_id: {
+            "known_connection": True, "port": 8123, "status": "connected",
+            "pid": None, "process_alive": None})
+    with pytest.raises(WorkerError, match="no recorded process id"):
+        endpoint_for(ACCOUNT_A)
 
     monkeypatch.setattr(
         supervisor_module.AccountSupervisor, "runtime",
         lambda self, account_id: {"known_connection": False})
     assert endpoint_for(ACCOUNT_A) is None
+
+    def broken_runtime(self, account_id):
+        raise OSError("runtime store unavailable")
+
+    monkeypatch.setattr(
+        supervisor_module.AccountSupervisor, "runtime", broken_runtime)
+    with pytest.raises(WorkerError, match="worker lookup failed"):
+        endpoint_for(ACCOUNT_A)
+
+
+def test_stale_worker_never_falls_back_to_local_terminal(
+        fresh_state, monkeypatch):
+    from accounts import supervisor as supervisor_module
+
+    monkeypatch.setattr(
+        supervisor_module.AccountSupervisor, "runtime",
+        lambda self, account_id: {
+            "known_connection": True, "port": 8123, "status": "connected",
+            "pid": 4242, "process_alive": False})
+
+    class LocalMustNotTrade(FakeAdapter):
+        def place_position(self, candidate, decision_kind):  # pragma: no cover
+            raise AssertionError("a dead worker must not route locally")
+
+        def _lazy_connect_if_possible(self):  # pragma: no cover
+            raise AssertionError("a dead worker must not connect locally")
+
+    executor = LiveMT5Executor(LocalMustNotTrade(), account_id=ACCOUNT_B)
+    ticket = executor.execute(
+        _candidate(), SimpleNamespace(kind=RiskDecisionKind.APPROVED))
+
+    assert ticket.status == ExecutionStatus.ERROR
+    assert "worker endpoint lookup failed" in ticket.note
+    assert fresh_state.open_positions() == []
+    assert fresh_state.get_order(ticket.order_id).status.value == "rejected"
+
+
+def test_worker_lookup_failure_never_falls_back_to_local_terminal(fresh_state):
+    class LocalMustNotTrade(FakeAdapter):
+        def place_position(self, candidate, decision_kind):  # pragma: no cover
+            raise AssertionError("lookup failure must not route to local terminal")
+
+        def _lazy_connect_if_possible(self):
+            raise AssertionError("lookup failure must not connect local terminal")
+
+    def broken_resolver(_account_id):
+        raise OSError("runtime store unavailable")
+
+    executor = LiveMT5Executor(
+        LocalMustNotTrade(), account_id=ACCOUNT_B,
+        endpoint_resolver=broken_resolver)
+
+    ticket = executor.execute(
+        _candidate(), SimpleNamespace(kind=RiskDecisionKind.APPROVED))
+
+    assert ticket.status == ExecutionStatus.ERROR
+    assert "worker endpoint lookup failed" in ticket.note
+    assert fresh_state.open_positions() == []
+    assert fresh_state.get_order(ticket.order_id).status.value == "rejected"

@@ -59,15 +59,40 @@ def endpoint_for(account_id: str) -> Optional[WorkerEndpoint]:
 
     try:
         view = AccountSupervisor().runtime(account_id)
-    except Exception:  # noqa: BLE001 - an unreadable store is "no endpoint"
+    except Exception as exc:  # noqa: BLE001 - do not route to another terminal
+        raise WorkerError(
+            f"worker lookup failed for account {account_id}") from exc
+    if not view.get("known_connection"):
         return None
-    if not view.get("known_connection") or not view.get("port"):
+
+    port = view.get("port")
+    pid = view.get("pid")
+    if port is None and pid is None:
         return None
-    if str(view.get("status") or "").lower() not in ROUTABLE_STATUSES:
-        return None
-    if view.get("pid") is not None and view.get("process_alive") is False:
-        return None
-    return WorkerEndpoint(account_id=account_id, port=int(view["port"]),
+
+    status = str(view.get("status") or "").lower()
+    if status not in ROUTABLE_STATUSES:
+        raise WorkerError(
+            f"worker for account {account_id} is not routable "
+            f"(status={status or 'unknown'})")
+    if pid is None:
+        raise WorkerError(
+            f"worker for account {account_id} has no recorded process id")
+    if not port:
+        raise WorkerError(
+            f"worker for account {account_id} has no recorded port")
+    if view.get("process_alive") is False:
+        raise WorkerError(
+            f"worker for account {account_id} is not running (pid={pid})")
+    try:
+        port = int(port)
+    except (TypeError, ValueError) as exc:
+        raise WorkerError(
+            f"worker for account {account_id} has an invalid port") from exc
+    if not 1 <= port <= 65535:
+        raise WorkerError(
+            f"worker for account {account_id} has an invalid port")
+    return WorkerEndpoint(account_id=account_id, port=port,
                           token=worker_token(account_id))
 
 

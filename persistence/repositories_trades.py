@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Sequence
 import uuid
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from persistence.db import make_live_session
@@ -27,6 +28,7 @@ from persistence.models_trades import (
     AccountStrategyBindingRecord,
     RoundTripRecord,
     TradeCycleRecord,
+    TradeCloseIntentRecord,
     TradeDealRecord,
     TradeOrderRecord,
     TradePositionRecord,
@@ -359,6 +361,210 @@ class TradePositionRepository(_ScopedRepository):
     @staticmethod
     def _row_to_dict(row: TradePositionRecord) -> Dict[str, Any]:
         return {c.name: getattr(row, c.name) for c in row.__table__.columns}
+
+
+class TradeCloseIntentRepository(_ScopedRepository):
+    """Durable close requests and atomic application of cumulative exchange fills."""
+
+    def create_intent(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        intent_id = self._require(payload.get("intent_id"),
+                                  "a close intent needs an intent_id")
+        account_id = self._require(payload.get("account_id"),
+                                   "a close intent needs an account_id")
+        position_id = self._require(payload.get("position_id"),
+                                    "a close intent needs a position_id")
+        venue = self._require(payload.get("venue"),
+                              "a close intent needs a venue")
+        with self._db() as session:
+            active = session.execute(
+                select(TradeCloseIntentRecord).where(
+                    TradeCloseIntentRecord.account_id == account_id,
+                    TradeCloseIntentRecord.position_id == position_id,
+                    TradeCloseIntentRecord.status.in_(("submitted", "partial")),
+                ).order_by(TradeCloseIntentRecord.created_at.desc())
+            ).scalars().first()
+            if active is not None:
+                if (active.venue != venue or
+                        active.symbol != str(payload.get("symbol") or "") or
+                        active.side != str(payload.get("side") or "") or
+                        abs(active.requested_qty -
+                            float(payload.get("requested_qty") or 0.0)) > 1e-12):
+                    raise ValueError(
+                        f"an active close intent already exists for position "
+                        f"{position_id} with a different request")
+                out = self._row_to_dict(active)
+                out["created"] = False
+                return out
+            row = session.get(TradeCloseIntentRecord, intent_id)
+            if row is not None:
+                if row.account_id != account_id or row.position_id != position_id:
+                    raise ValueError(
+                        f"close intent {intent_id} is already bound to another "
+                        "account or position")
+                out = self._row_to_dict(row)
+                out["created"] = False
+                return out
+            row = TradeCloseIntentRecord(
+                intent_id=intent_id,
+                account_id=account_id,
+                venue=venue,
+                position_id=position_id,
+                symbol=self._require(payload.get("symbol"),
+                                     "a close intent needs a symbol"),
+                side=self._require(payload.get("side"),
+                                   "a close intent needs a side"),
+                requested_qty=float(payload.get("requested_qty") or 0.0),
+                status="submitted",
+                created_at=_ts(),
+                updated_at=_ts(),
+            )
+            if row.requested_qty <= 0:
+                raise ValueError("a close intent needs a positive quantity")
+            session.add(row)
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()
+                active = session.execute(
+                    select(TradeCloseIntentRecord).where(
+                        TradeCloseIntentRecord.account_id == account_id,
+                        TradeCloseIntentRecord.position_id == position_id,
+                        TradeCloseIntentRecord.status.in_(
+                            ("submitted", "partial")),
+                    ).order_by(TradeCloseIntentRecord.created_at.desc())
+                ).scalars().first()
+                if active is None:
+                    raise
+                out = self._row_to_dict(active)
+                out["created"] = False
+                return out
+            out = self._row_to_dict(row)
+            out["created"] = True
+            return out
+
+    def active_for_position(self, account_id: str,
+                            position_id: str) -> Optional[Dict[str, Any]]:
+        with self._db() as session:
+            row = session.execute(
+                select(TradeCloseIntentRecord).where(
+                    TradeCloseIntentRecord.account_id == str(account_id or ""),
+                    TradeCloseIntentRecord.position_id == str(position_id or ""),
+                    TradeCloseIntentRecord.status.in_(("submitted", "partial")),
+                ).order_by(TradeCloseIntentRecord.created_at.desc())
+            ).scalars().first()
+        return self._row_to_dict(row) if row is not None else None
+
+    def get(self, account_id: str, intent_id: str) -> Optional[Dict[str, Any]]:
+        with self._db() as session:
+            row = session.execute(
+                select(TradeCloseIntentRecord).where(
+                    TradeCloseIntentRecord.account_id == str(account_id or ""),
+                    TradeCloseIntentRecord.intent_id == str(intent_id or ""),
+                )
+            ).scalars().first()
+        return self._row_to_dict(row) if row is not None else None
+
+    def list_active(self, account_id: str, *, limit: int = 200
+                    ) -> List[Dict[str, Any]]:
+        with self._db() as session:
+            rows = session.execute(
+                select(TradeCloseIntentRecord).where(
+                    TradeCloseIntentRecord.account_id == str(account_id or ""),
+                    TradeCloseIntentRecord.status.in_(("submitted", "partial")),
+                ).order_by(TradeCloseIntentRecord.created_at).limit(limit)
+            ).scalars().all()
+        return [self._row_to_dict(row) for row in rows]
+
+    def apply_reconciliation(self, account_id: str, intent_id: str,
+                             result: Dict[str, Any]
+                             ) -> Dict[str, Any]:
+        """Atomically advance cumulative fill state and its canonical position."""
+        with self._db() as session:
+            intent = session.get(TradeCloseIntentRecord, str(intent_id or ""))
+            if intent is None or intent.account_id != str(account_id or ""):
+                raise ValueError("close intent does not belong to this account")
+            position = session.execute(
+                select(TradePositionRecord).where(
+                    TradePositionRecord.account_id == intent.account_id,
+                    TradePositionRecord.position_id == intent.position_id,
+                )
+            ).scalars().first()
+            if position is None:
+                raise ValueError(
+                    f"durable position {intent.position_id} is missing; "
+                    "refusing to apply exchange fills")
+
+            next_qty = max(0.0, float(result.get("filled") or 0.0))
+            next_price = max(0.0, float(result.get("price") or 0.0))
+            prev_qty = float(intent.filled_qty or 0.0)
+            prev_price = float(intent.avg_fill_price or 0.0)
+            tolerance = max(1e-12, float(intent.requested_qty) * 1e-9)
+            if next_qty > intent.requested_qty + tolerance:
+                raise ValueError(
+                    "exchange close fill exceeds the requested quantity")
+            delta = max(0.0, next_qty - prev_qty)
+
+            if delta > tolerance:
+                if next_price <= 0:
+                    raise ValueError(
+                        "exchange reported additional close quantity without "
+                        "an average fill price")
+                incremental_price = (
+                    (next_qty * next_price - prev_qty * prev_price) / delta
+                    if prev_qty > tolerance and prev_price > 0 else next_price
+                )
+                old_volume = float(position.volume or 0.0)
+                if delta > old_volume + tolerance:
+                    raise ValueError(
+                        "exchange close fill exceeds the remaining position")
+                applied_qty = delta
+                entry_price = float(position.entry_price or 0.0)
+                if str(position.side).lower() == "long":
+                    realized_delta = (incremental_price - entry_price) * applied_qty
+                else:
+                    realized_delta = (entry_price - incremental_price) * applied_qty
+                position.realized_pnl = float(position.realized_pnl or 0.0) + realized_delta
+                position.volume = max(0.0, old_volume - applied_qty)
+                position.current_price = incremental_price
+                position.unrealized_pnl = 0.0 if position.volume <= tolerance else (
+                    (incremental_price - entry_price) * position.volume
+                    if str(position.side).lower() == "long"
+                    else (entry_price - incremental_price) * position.volume
+                )
+                if position.volume <= tolerance:
+                    position.volume = 0.0
+                    position.status = "closed"
+                    position.closed_at = _ts()
+                position.updated_at = _ts()
+                intent.filled_qty = min(intent.requested_qty, prev_qty + applied_qty)
+                intent.avg_fill_price = (
+                    (prev_qty * prev_price + applied_qty * incremental_price)
+                    / (prev_qty + applied_qty)
+                )
+
+            status = str(result.get("status") or "unknown").lower()
+            if status == "filled" and intent.filled_qty < intent.requested_qty - tolerance:
+                status = "partial" if intent.filled_qty > 0 else "submitted"
+            if status in ("submitted", "partial", "filled", "rejected",
+                          "cancelled", "expired"):
+                intent.status = status
+            if result.get("order_id"):
+                intent.venue_order_ref = _venue_ref(result["order_id"])
+            intent.last_error = str(result.get("error") or "")
+            intent.updated_at = _ts()
+            session.commit()
+            return {
+                "intent": self._row_to_dict(intent),
+                "position": {
+                    column.name: getattr(position, column.name)
+                    for column in position.__table__.columns
+                },
+            }
+
+    @staticmethod
+    def _row_to_dict(row: TradeCloseIntentRecord) -> Dict[str, Any]:
+        return {column.name: getattr(row, column.name)
+                for column in row.__table__.columns}
 
 
 class RoundTripRepository(_ScopedRepository):

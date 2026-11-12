@@ -1,8 +1,7 @@
-"""MT5 Bridge: writes approved trade signals to the shared JSON file.
+"""MT5 Bridge: terminal market transport and disabled legacy trade signaling.
 
-The EA (TraderAIG.mq5) polls this file, enforces its own local risk
-ceiling, and executes. The bridge is deliberately thin: no decisions
-happen here, only approved candidate transport.
+Live MT5 orders are owned by the governed Python executor. This bridge retains
+its market/status readers; trade-signal writers fail closed.
 """
 from __future__ import annotations
 
@@ -35,7 +34,7 @@ def terminal_common_files() -> Optional[Path]:
 
 
 class MT5Bridge:
-    """File-based signal bridge to the MT5 terminal."""
+    """File-based market/status bridge to the MT5 terminal."""
 
     def __init__(self, filename: str = "TraderAIG_bridge.json",
                  directory: Optional[str] = None,
@@ -43,9 +42,7 @@ class MT5Bridge:
         self.filename = filename
         self._explicit_directory = directory is not None
         self.directory = directory or self._default_directory()
-        # Market frames live in their own directory and their own files: the
-        # signal file stays the single authority for approved orders, so a
-        # market publisher can never overwrite (or be overwritten by) a signal.
+        # Market frames live separately from the legacy trade-signal file.
         self.market_subdir = market_subdir
 
     def _default_directory(self) -> str:
@@ -78,37 +75,18 @@ class MT5Bridge:
 
     def send_signal(self, candidate: TradeCandidate,
                     fill_hint: Optional[float] = None) -> bool:
-        """Write an APPROVED candidate as a JSON command for the EA."""
+        """Reject legacy EA order signaling; use the governed Python executor."""
         payload = self._payload(candidate, fill_hint)
-        ok = self.send_signal_frame(payload)
-        if ok:
-            from operations.ws_bridge import hub, SIGNAL_TOPIC
-            hub.publish(SIGNAL_TOPIC, {
-                "msg": "signal",
-                "topic": SIGNAL_TOPIC,
-                "payload": payload,
-                "sent_at": time.time(),
-            })
-        return ok
+        return self.send_signal_frame(payload)
 
     def send_signal_frame(self, payload: Dict) -> bool:
-        """Write an already-stamped signal payload to the bridge file.
-
-        Used by the terminal-side proxy, which received the payload over the
-        WebSocket channel and is relaying it through the *same* file the EA
-        polls — so the real-time path and the offline path share one wire.
-        """
-        try:
-            self.bridge_file.parent.mkdir(parents=True, exist_ok=True)
-            self.bridge_file.write_text(
-                json.dumps(payload, indent=2), encoding="utf-8"
-            )
-            log.info(f"Bridge signal written: {payload.get('symbol')} "
-                     f"{payload.get('action')} vol={payload.get('volume')}")
-            return True
-        except OSError as exc:
-            log.error(f"Bridge write failed: {exc}")
-            return False
+        """Reject legacy order frames instead of writing executable commands."""
+        log.error(
+            "MT5 bridge trade frame rejected; live orders must use "
+            "LiveMT5Executor (candidate_id=%s)",
+            payload.get("candidate_id"),
+        )
+        return False
 
     def _payload(self, candidate: TradeCandidate,
                  fill_hint: Optional[float] = None) -> Dict:

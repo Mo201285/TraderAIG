@@ -186,6 +186,70 @@ def test_live_start_proceeds_only_when_both_conditions_hold(registry, monkeypatc
     assert engine.connect_calls == 1
 
 
+def test_real_live_engine_refuses_before_connect_without_launch_evidence(
+        registry, monkeypatch):
+    monkeypatch.setenv("MT5_LIVE_TRADING", "1")
+    _write(registry, [{"strategy_id": "a", "stage": "paper"}])
+    monkeypatch.setattr(
+        "operations.launch.collect_mt5_runtime_checks",
+        lambda **kwargs: [{
+            "id": "mt5_account_registered", "ok": False,
+            "severity": "hard",
+        }])
+    engine = le.LiveEngine(symbols=["EURUSD"], paper=False)
+    connect_calls = []
+    monkeypatch.setattr(engine, "connect",
+                        lambda: connect_calls.append(True) or True)
+
+    assert engine.start() is False
+    assert connect_calls == []
+    assert "mt5_account_registered" in engine._errors[-1]
+
+
+def test_flat_account_still_records_a_real_reconciliation(monkeypatch):
+    class _Adapter:
+        def sync_positions(self):
+            return []
+
+    engine = object.__new__(le.LiveEngine)
+    engine._account_id = "account-id"
+    engine._adapter = _Adapter()
+    monkeypatch.setattr(le.state, "open_positions", lambda: [])
+    recorded = {}
+    monkeypatch.setattr(
+        le.recon_engine, "verify",
+        lambda remote, baseline: recorded.update(
+            remote=remote, baseline=baseline))
+
+    engine._reconcile()
+
+    assert recorded == {"remote": [], "baseline": {}}
+
+
+def test_running_live_engine_does_not_bypass_a_failed_gate(monkeypatch):
+    class _Thread:
+        def is_alive(self):
+            return True
+
+    engine = object.__new__(le.LiveEngine)
+    engine._thread = _Thread()
+    engine._paper = False
+    engine._errors = []
+    stopped = []
+    monkeypatch.setattr(le, "mt5_live_armed", lambda: True)
+    monkeypatch.setattr(
+        "operations.launch.collect_mt5_runtime_checks",
+        lambda **kwargs: [{
+            "id": "mt5_reconciliation_fresh", "ok": False,
+            "severity": "hard",
+        }])
+    monkeypatch.setattr(engine, "stop", lambda: stopped.append(True))
+
+    assert engine.start() is False
+    assert stopped == [True]
+    assert "mt5_reconciliation_fresh" in engine._errors[-1]
+
+
 def test_the_paper_desk_is_never_gated(registry, monkeypatch):
     """Paper is the evidence-gathering path; arming must not touch it."""
     _write(registry, [])

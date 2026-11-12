@@ -29,14 +29,20 @@ from core.config import settings
 from core.logging import get_logger
 
 
-def _secret(slot: str) -> str:
+def _secret(slot: str, *, account_id: str = "", venue: str = "",
+            field: str = "") -> str:
     """Resolve a secret slot from the vault, falling back to env (bootstrap).
 
     The vault (28.18) overrides env once a slot is written; until then a
-    fresh install keeps working from env vars. Values are never logged.
+    fresh install keeps working from env vars. Account-bound runtimes resolve
+    only the selected account's slots, never a global credential. Values are
+    never logged.
     """
     try:
         from core.secrets_vault import vault
+        if account_id:
+            from core.secrets_vault import account_slots
+            return vault.resolve(account_slots("cex", account_id, venue)[field])
         return vault.resolve(slot)
     except Exception:  # noqa: BLE001
         return ""
@@ -173,10 +179,12 @@ class VenueAdapter:
     LIVE = "live"
 
     def __init__(self, mode: Optional[str] = None,
-                 api_key: str = "", api_secret: str = "") -> None:
+                 api_key: str = "", api_secret: str = "",
+                 account_id: str = "") -> None:
         self._mode = mode or settings.cex.mode
         if self._mode not in (self.PAPER, self.TESTNET, self.LIVE):
             self._mode = self.PAPER
+        self.account_id = str(account_id or "").strip()
         self._api_key = api_key or ""
         self._api_secret = api_secret or ""
         self._last_error: str = ""
@@ -307,7 +315,12 @@ class VenueAdapter:
     def place_market_order(self, symbol: str, side: str, qty: float) -> Dict[str, Any]:
         raise NotImplementedError
 
-    def close_market_position(self, symbol: str, side: str, qty: float) -> Dict[str, Any]:
+    def close_market_position(self, symbol: str, side: str, qty: float,
+                              client_order_id: str = "") -> Dict[str, Any]:
+        raise NotImplementedError
+
+    def query_order(self, symbol: str, *, order_id: str = "",
+                    client_order_id: str = "") -> Dict[str, Any]:
         raise NotImplementedError
 
     def fetch_balances(self) -> Dict[str, Any]:
@@ -321,22 +334,28 @@ class BinanceVenue(VenueAdapter):
     BASE_TEST = "https://testnet.binance.vision"
 
     def __init__(self, mode: Optional[str] = None,
-                 api_key: str = "", api_secret: str = "") -> None:
-        key = api_key or _secret("cex.binance.api_key"
-                                 if mode == self.LIVE
-                                 else "cex.binance.testnet_key")
-        secret = api_secret or _secret("cex.binance.api_secret"
-                                       if mode == self.LIVE
-                                       else "cex.binance.testnet_secret")
-        super().__init__(mode=mode, api_key=key, api_secret=secret)
+                 api_key: str = "", api_secret: str = "",
+                 account_id: str = "") -> None:
+        key_slot = ("cex.binance.api_key" if mode == self.LIVE
+                    else "cex.binance.testnet_key")
+        secret_slot = ("cex.binance.api_secret" if mode == self.LIVE
+                       else "cex.binance.testnet_secret")
+        key = api_key or _secret(key_slot, account_id=account_id,
+                                 venue=self.name, field="api_key")
+        secret = api_secret or _secret(secret_slot, account_id=account_id,
+                                       venue=self.name, field="api_secret")
+        super().__init__(mode=mode, api_key=key, api_secret=secret,
+                         account_id=account_id)
 
     @property
     def _base(self) -> str:
         return self.BASE_TEST if self._mode == self.TESTNET else self.BASE_MAIN
 
-    def _signed(self, path: str) -> str:
+    def _signed(self, path: str, params: Optional[Dict[str, Any]] = None) -> str:
         ts = int(time.time() * 1000)
-        query = f"timestamp={ts}"
+        values = dict(params or {})
+        values["timestamp"] = ts
+        query = urllib.parse.urlencode(values)
         sig = hmac.new(self._api_secret.encode(), query.encode(), hashlib.sha256).hexdigest()
         return f"{self._base}{path}?{query}&signature={sig}"
 
@@ -377,7 +396,8 @@ class BinanceVenue(VenueAdapter):
             "ask": float(data.get("askPrice", 0.0)),
         }
 
-    def place_market_order(self, symbol: str, side: str, qty: float) -> Dict[str, Any]:
+    def place_market_order(self, symbol: str, side: str, qty: float,
+                           client_order_id: str = "") -> Dict[str, Any]:
         self._guard_order()
         body = {
             "symbol": symbol,
@@ -385,6 +405,8 @@ class BinanceVenue(VenueAdapter):
             "type": "MARKET",
             "quantity": _truncate(6, qty),
         }
+        if client_order_id:
+            body["newClientOrderId"] = client_order_id
         url = self._signed("/api/v3/order")
         data = self._request("POST", url, body=body, headers=self._headers())
         if "error" in data:
@@ -398,9 +420,43 @@ class BinanceVenue(VenueAdapter):
             "status": str(data.get("status", "")),
         }
 
-    def close_market_position(self, symbol: str, side: str, qty: float) -> Dict[str, Any]:
+    def close_market_position(self, symbol: str, side: str, qty: float,
+                              client_order_id: str = "") -> Dict[str, Any]:
         return self.place_market_order(symbol, "SELL" if side.lower() == "buy" else "BUY",
-                                       qty)
+                                       qty, client_order_id=client_order_id)
+
+    def query_order(self, symbol: str, *, order_id: str = "",
+                    client_order_id: str = "") -> Dict[str, Any]:
+        params: Dict[str, Any] = {"symbol": symbol}
+        if order_id:
+            params["orderId"] = order_id
+        elif client_order_id:
+            params["origClientOrderId"] = client_order_id
+        else:
+            return {"ok": False, "error": "order_id or client_order_id is required"}
+        data = self._request("GET", self._signed("/api/v3/order", params),
+                             headers=self._headers())
+        if "error" in data:
+            return {"ok": False, "error": data["error"]}
+        status = {
+            "NEW": "submitted",
+            "PARTIALLY_FILLED": "partial",
+            "FILLED": "filled",
+            "CANCELED": "cancelled",
+            "REJECTED": "rejected",
+            "EXPIRED": "expired",
+            "EXPIRED_IN_MATCH": "expired",
+        }.get(str(data.get("status", "")).upper(), "unknown")
+        filled = float(data.get("executedQty", 0.0) or 0.0)
+        quote = float(data.get("cummulativeQuoteQty", 0.0) or 0.0)
+        return {
+            "ok": True,
+            "order_id": str(data.get("orderId", order_id)),
+            "client_order_id": str(data.get("clientOrderId", client_order_id)),
+            "status": status,
+            "filled": filled,
+            "price": quote / filled if filled > 0 else 0.0,
+        }
 
     def fetch_balances(self) -> Dict[str, Any]:
         url = self._signed("/api/v3/account")
@@ -422,20 +478,33 @@ class OKXVenue(VenueAdapter):
     BASE_MAIN = "https://www.okx.com"
 
     def __init__(self, mode: Optional[str] = None,
-                 api_key: str = "", api_secret: str = "", passphrase: str = "") -> None:
+                 api_key: str = "", api_secret: str = "", passphrase: str = "",
+                 account_id: str = "") -> None:
         _demo = str(mode or "").lower() == self.TESTNET
         if _demo:
             # TESTNET uses ONLY the dedicated demo slot; never fall back to live
             # credentials (that would send x-simulated-trading:1 with live keys).
-            key = api_key or _secret("cex.okx.demo_api_key")
-            secret = api_secret or _secret("cex.okx.demo_api_secret")
-            super().__init__(mode=mode, api_key=key, api_secret=secret)
-            self._passphrase = passphrase or _secret("cex.okx.demo_passphrase")
+            key = api_key or _secret("cex.okx.demo_api_key", account_id=account_id,
+                                     venue=self.name, field="api_key")
+            secret = api_secret or _secret(
+                "cex.okx.demo_api_secret", account_id=account_id,
+                venue=self.name, field="api_secret")
+            super().__init__(mode=mode, api_key=key, api_secret=secret,
+                             account_id=account_id)
+            self._passphrase = passphrase or _secret(
+                "cex.okx.demo_passphrase", account_id=account_id,
+                venue=self.name, field="passphrase")
             return
-        key = api_key or _secret("cex.okx.api_key")
-        secret = api_secret or _secret("cex.okx.api_secret")
-        super().__init__(mode=mode, api_key=key, api_secret=secret)
-        self._passphrase = passphrase or _secret("cex.okx.passphrase")
+        key = api_key or _secret("cex.okx.api_key", account_id=account_id,
+                                 venue=self.name, field="api_key")
+        secret = api_secret or _secret(
+            "cex.okx.api_secret", account_id=account_id, venue=self.name,
+            field="api_secret")
+        super().__init__(mode=mode, api_key=key, api_secret=secret,
+                         account_id=account_id)
+        self._passphrase = passphrase or _secret(
+            "cex.okx.passphrase", account_id=account_id, venue=self.name,
+            field="passphrase")
 
     @property
     def _base(self) -> str:
@@ -474,7 +543,8 @@ class OKXVenue(VenueAdapter):
             "ask": float(row.get("askPx", 0.0)),
         }
 
-    def place_market_order(self, symbol: str, side: str, qty: float) -> Dict[str, Any]:
+    def place_market_order(self, symbol: str, side: str, qty: float,
+                           client_order_id: str = "") -> Dict[str, Any]:
         self._guard_order()
         path = "/api/v5/trade/order"
         body = {
@@ -484,6 +554,8 @@ class OKXVenue(VenueAdapter):
             "ordType": "market",
             "sz": _truncate(6, qty),
         }
+        if client_order_id:
+            body["clOrdId"] = client_order_id[:32]
         raw = json.dumps(body)
         data = self._request("POST", f"{self._base}{path}", body=body,
                              headers=self._headers("POST", path, raw))
@@ -494,13 +566,49 @@ class OKXVenue(VenueAdapter):
             return {
                 "ok": True, "order_id": str(data["data"][0].get("ordId", "")),
                 "symbol": symbol, "side": side,
-                "filled": qty, "price": 0.0, "status": "submitted",
+                "filled": 0.0, "price": 0.0, "status": "submitted",
             }
         return {"ok": False, "error": f"okx code {code}", "symbol": symbol}
 
-    def close_market_position(self, symbol: str, side: str, qty: float) -> Dict[str, Any]:
+    def close_market_position(self, symbol: str, side: str, qty: float,
+                              client_order_id: str = "") -> Dict[str, Any]:
         return self.place_market_order(symbol, "sell" if side.lower() == "buy" else "buy",
-                                       qty)
+                                       qty, client_order_id=client_order_id)
+
+    def query_order(self, symbol: str, *, order_id: str = "",
+                    client_order_id: str = "") -> Dict[str, Any]:
+        params = {"instId": symbol}
+        if order_id:
+            params["ordId"] = order_id
+        elif client_order_id:
+            params["clOrdId"] = client_order_id[:32]
+        else:
+            return {"ok": False, "error": "order_id or client_order_id is required"}
+        query = urllib.parse.urlencode(params)
+        path = f"/api/v5/trade/order?{query}"
+        data = self._request("GET", f"{self._base}{path}",
+                             headers=self._headers("GET", path, ""))
+        if "error" in data or data.get("code") != "0":
+            return {"ok": False, "error": data.get("error", f"okx code {data.get('code')}")}
+        rows = data.get("data") or []
+        if not rows:
+            return {"ok": False, "error": "okx order lookup returned no order"}
+        row = rows[0]
+        status = {
+            "live": "submitted",
+            "partially_filled": "partial",
+            "filled": "filled",
+            "canceled": "cancelled",
+            "mmp_canceled": "cancelled",
+        }.get(str(row.get("state", "")).lower(), "unknown")
+        return {
+            "ok": True,
+            "order_id": str(row.get("ordId", order_id)),
+            "client_order_id": str(row.get("clOrdId", client_order_id)),
+            "status": status,
+            "filled": float(row.get("accFillSz", 0.0) or 0.0),
+            "price": float(row.get("avgPx", 0.0) or 0.0),
+        }
 
     def fetch_balances(self) -> Dict[str, Any]:
         path = "/api/v5/account/balance"
@@ -543,23 +651,28 @@ class BybitVenue(VenueAdapter):
     BASE_TEST = "https://api-testnet.bybit.com"
 
     def __init__(self, mode: Optional[str] = None,
-                 api_key: str = "", api_secret: str = "") -> None:
-        key = api_key or _secret("cex.bybit.api_key"
-                                 if mode == self.LIVE
-                                 else "cex.bybit.testnet_key")
-        secret = api_secret or _secret("cex.bybit.api_secret"
-                                       if mode == self.LIVE
-                                       else "cex.bybit.testnet_secret")
-        super().__init__(mode=mode, api_key=key, api_secret=secret)
+                 api_key: str = "", api_secret: str = "",
+                 account_id: str = "") -> None:
+        key_slot = ("cex.bybit.api_key" if mode == self.LIVE
+                    else "cex.bybit.testnet_key")
+        secret_slot = ("cex.bybit.api_secret" if mode == self.LIVE
+                       else "cex.bybit.testnet_secret")
+        key = api_key or _secret(key_slot, account_id=account_id,
+                                 venue=self.name, field="api_key")
+        secret = api_secret or _secret(secret_slot, account_id=account_id,
+                                       venue=self.name, field="api_secret")
+        super().__init__(mode=mode, api_key=key, api_secret=secret,
+                         account_id=account_id)
 
     @property
     def _base(self) -> str:
         return self.BASE_TEST if self._mode == self.TESTNET else self.BASE_MAIN
 
-    def _headers(self, path: str, body: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    def _headers(self, path: str, body: Optional[Dict[str, Any]],
+                 query: str = "") -> Dict[str, str]:
         ts = str(int(time.time() * 1000))
         body_str = json.dumps(body) if body is not None else ""
-        payload = f"{ts}{self._api_key}1000{body_str}"
+        payload = f"{ts}{self._api_key}1000{query or body_str}"
         sign = hmac.new(self._api_secret.encode(), payload.encode(),
                         hashlib.sha256).hexdigest()
         return {
@@ -583,7 +696,8 @@ class BybitVenue(VenueAdapter):
             "ask": float(row[0].get("ask1Price", 0.0)),
         }
 
-    def place_market_order(self, symbol: str, side: str, qty: float) -> Dict[str, Any]:
+    def place_market_order(self, symbol: str, side: str, qty: float,
+                           client_order_id: str = "") -> Dict[str, Any]:
         self._guard_order()
         body = {
             "category": "spot",
@@ -593,6 +707,8 @@ class BybitVenue(VenueAdapter):
             "qty": _truncate(6, qty),
             "timeInForce": "IOC",
         }
+        if client_order_id:
+            body["orderLinkId"] = client_order_id[:36]
         path = "/v5/order/create"
         data = self._request("POST", f"{self._base}{path}", body=body,
                              headers=self._headers(path, body))
@@ -608,9 +724,57 @@ class BybitVenue(VenueAdapter):
         return {"ok": False, "error": f"bybit retCode {data.get('retCode')}",
                 "symbol": symbol}
 
-    def close_market_position(self, symbol: str, side: str, qty: float) -> Dict[str, Any]:
+    def close_market_position(self, symbol: str, side: str, qty: float,
+                              client_order_id: str = "") -> Dict[str, Any]:
         return self.place_market_order(symbol, "sell" if side.lower() == "buy" else "buy",
-                                       qty)
+                                       qty, client_order_id=client_order_id)
+
+    def query_order(self, symbol: str, *, order_id: str = "",
+                    client_order_id: str = "") -> Dict[str, Any]:
+        params: Dict[str, Any] = {"category": "spot", "symbol": symbol}
+        if order_id:
+            params["orderId"] = order_id
+        elif client_order_id:
+            params["orderLinkId"] = client_order_id[:36]
+        else:
+            return {"ok": False, "error": "order_id or client_order_id is required"}
+        query = urllib.parse.urlencode(params)
+        path = f"/v5/order/realtime?{query}"
+        data = self._request("GET", f"{self._base}{path}",
+                             headers=self._headers(path, None, query))
+        if "error" not in data and data.get("retCode") == 0:
+            rows = (data.get("result") or {}).get("list") or []
+        else:
+            rows = []
+        if not rows:
+            history_path = f"/v5/order/history?{query}"
+            data = self._request(
+                "GET", f"{self._base}{history_path}",
+                headers=self._headers(history_path, None, query))
+            if "error" in data or data.get("retCode") != 0:
+                return {"ok": False, "error": data.get(
+                    "error", f"bybit retCode {data.get('retCode')}")}
+            rows = (data.get("result") or {}).get("list") or []
+        if not rows:
+            return {"ok": False, "error": "bybit order lookup returned no order"}
+        row = rows[0]
+        status = {
+            "new": "submitted",
+            "partiallyfilled": "partial",
+            "filled": "filled",
+            "cancelled": "cancelled",
+            "partiallyfilledcanceled": "cancelled",
+            "rejected": "rejected",
+        }.get(str(row.get("orderStatus", "")).replace("_", "").lower(),
+              "unknown")
+        return {
+            "ok": True,
+            "order_id": str(row.get("orderId", order_id)),
+            "client_order_id": str(row.get("orderLinkId", client_order_id)),
+            "status": status,
+            "filled": float(row.get("cumExecQty", 0.0) or 0.0),
+            "price": float(row.get("avgPrice", 0.0) or 0.0),
+        }
 
     def fetch_balances(self) -> Dict[str, Any]:
         path = "/v5/account/wallet-balance?accountType=UNIFIED"
@@ -648,9 +812,10 @@ _VENUES = {
 }
 
 
-def build_venue(name: str, mode: Optional[str] = None) -> VenueAdapter:
+def build_venue(name: str, mode: Optional[str] = None,
+                account_id: str = "") -> VenueAdapter:
     """Build a venue adapter or fail loudly on unknown venues."""
     cls = _VENUES.get((name or "").lower())
     if cls is None:
         raise ValueError(f"unknown CEX venue: {name}")
-    return cls(mode=mode or settings.cex.mode)
+    return cls(mode=mode or settings.cex.mode, account_id=account_id)

@@ -99,6 +99,7 @@ class CexConfig:
     mode: str                 # paper | testnet | live
     live_allowed: bool        # hard gate; real money stays off unless true
     venue: str                # binance | okx | bybit
+    account_id: str = ""
     binance_api_key: str = ""
     binance_api_secret: str = ""
     binance_testnet_key: str = ""
@@ -199,6 +200,7 @@ def load_settings() -> Settings:
             mode=os.getenv("CEX_MODE", "paper").lower(),
             live_allowed=_env_bool("CEX_LIVE_ALLOWED", False),
             venue=os.getenv("CEX_VENUE", "binance").lower(),
+            account_id=os.getenv("CEX_ACCOUNT_ID", "").strip(),
             binance_api_key=os.getenv("CEX_BINANCE_API_KEY", ""),
             binance_api_secret=os.getenv("CEX_BINANCE_API_SECRET", ""),
             binance_testnet_key=os.getenv("CEX_BINANCE_TESTNET_KEY", ""),

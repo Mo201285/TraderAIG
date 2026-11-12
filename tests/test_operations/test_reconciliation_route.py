@@ -103,3 +103,19 @@ def test_a_clean_pass_flips_last_ok_true_with_no_mismatches(client, clean_engine
     assert body["last_ok"] is True
     assert body["mismatch_count"] == 0
     assert body["mismatches"] == []
+
+
+def test_clean_pass_updates_latest_verdict_but_keeps_historical_mismatches(
+        client, clean_engine):
+    baseline = {"p1": {"position_id": "p1", "symbol": "EURUSD",
+                       "volume": 0.10, "entry_price": 1.1000}}
+    changed = [{"position_id": "p1", "volume": 0.20, "entry_price": 1.1000}]
+    assert clean_engine.verify(changed, baseline=baseline) is False
+
+    assert clean_engine.verify([], baseline={}) is True
+
+    body = client.get("/execution/reconciliation").json()
+    assert body["attempted"] == 2
+    assert body["last_ok"] is True
+    assert body["mismatch_count"] == 1
+    assert body["mismatches"][0]["type"] == "price_volume_mismatch"

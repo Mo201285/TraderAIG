@@ -124,8 +124,8 @@ def test_scalp_timeframe_hardens_spread_gate():
     assert loop1._spread_ratio_limit == 0.0008
 
 
-def test_mt5_bridge_publish_respects_executor_marker(monkeypatch, tmp_path):
-    """Only the real-MT5 rail mirrors approved signals to the terminal bridge."""
+def test_pipeline_does_not_republish_python_fills_to_mt5_ea(monkeypatch, tmp_path):
+    """A Python-side fill must not be sent back to the EA as a second order."""
 
     from execution.engine import ExecutionStatus, OrderTicket
 
@@ -138,13 +138,12 @@ def test_mt5_bridge_publish_respects_executor_marker(monkeypatch, tmp_path):
     class MT5Exec:
         BRIDGE_PUBLISH = True
 
-        def execute(self, candidate, decision):
-            return OrderTicket(ticket="T1", order_id="O1",
-                               status=ExecutionStatus.FILLED)
+        def __init__(self):
+            self.executed = []
 
-    class PlainExec:
         def execute(self, candidate, decision):
-            return OrderTicket(ticket="T2", order_id="O2",
+            self.executed.append(candidate)
+            return OrderTicket(ticket="T1", order_id="O1",
                                status=ExecutionStatus.FILLED)
 
     def run_loop(executor):
@@ -159,13 +158,7 @@ def test_mt5_bridge_publish_respects_executor_marker(monkeypatch, tmp_path):
 
     mt5_dir = tmp_path / "mt5lane"
     monkeypatch.setenv("MT5_COMMON_DATA", str(mt5_dir))
-    run_loop(MT5Exec())
-    assert (mt5_dir / "TraderAIG_bridge.json").exists()
-
-    state.__dict__.clear()
-    state.__dict__.update(s.__dict__)
-    state.set_account(AccountState(login=1, balance=10000.0, equity=10000.0))
-    cex_dir = tmp_path / "cexlane"
-    monkeypatch.setenv("MT5_COMMON_DATA", str(cex_dir))
-    run_loop(PlainExec())
-    assert not (cex_dir / "TraderAIG_bridge.json").exists()
+    executor = MT5Exec()
+    run_loop(executor)
+    assert executor.executed
+    assert not (mt5_dir / "TraderAIG_bridge.json").exists()

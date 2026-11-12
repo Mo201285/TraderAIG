@@ -12,7 +12,9 @@ class _FakeAdapter:
         return True
 
     def sync_account(self):
-        return None
+        # A live cycle refuses to run without a verified account, so a stub that
+        # models a healthy terminal returns a snapshot rather than None.
+        return SimpleNamespace(login=1, equity=10_000.0, balance=10_000.0)
 
     def sync_positions(self):
         return []

@@ -141,6 +141,27 @@ def test_cex_live_engine_paper_watch_cycle(monkeypatch):
     assert "paper_stats" in engine.status()
 
 
+def test_cex_paper_seed_does_not_publish_zero_after_balance_read_failure(
+        monkeypatch):
+    _paper_settings(monkeypatch)
+    from operations import cex_engine as cex_engine_mod
+    from operations.cex_engine import CexLiveEngine
+
+    engine = CexLiveEngine(symbols=["BTCUSDT"], paper=True)
+    feed = _FakeFeed()
+    feed.fetch_balances = lambda: {"ok": False, "error": "private api unavailable"}
+    engine._venue = feed
+    account_writes = []
+    monkeypatch.setattr(cex_engine_mod.state, "get_account",
+                        lambda: SimpleNamespace(login=0))
+    monkeypatch.setattr(cex_engine_mod.state, "set_account",
+                        lambda account: account_writes.append(account))
+
+    assert engine._seed_account() is False
+    assert account_writes == []
+    assert "balance_seed:private api unavailable" in engine.status()["errors"]
+
+
 def test_cex_live_engine_refuses_locked_live_loop(monkeypatch):
     _paper_settings(monkeypatch, mode="live")
     from execution.cex.venues import BinanceVenue as LockedBinance

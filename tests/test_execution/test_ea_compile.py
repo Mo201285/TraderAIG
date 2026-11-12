@@ -55,8 +55,8 @@ def _resolve_metaeditor() -> Path | None:
 
 
 def _terminal_has_includes() -> bool:
-    r"""`#include <Trade\Trade.mqh>` resolves only against an installed terminal."""
-    return (PORTABLE / "MQL5" / "Include" / "Trade" / "Trade.mqh").is_file()
+    """The EA's JSON parser include must be present in the terminal."""
+    return (PORTABLE / "MQL5" / "Include" / "Json.mqh").is_file()
 
 
 def _read_log(path: Path) -> str:
@@ -99,7 +99,7 @@ def test_ea_compiles_with_zero_errors(tmp_path: Path) -> None:
 
     try:
         proc = subprocess.run(
-            [str(editor), f"/compile:{target}", f"/log:{log}"],
+            [str(editor), "/portable", f"/compile:{target}", f"/log:{log}"],
             capture_output=True,
             timeout=300,
             check=False,
@@ -147,14 +147,10 @@ def test_ea_does_not_gate_publishing_on_a_reported_last_trade() -> None:
     assert "(bid + ask) / 2.0" in src
 
 
-def test_ea_publishes_the_chart_symbol_not_the_trading_filter() -> None:
-    """Second live-attach defect: the publisher followed InpSymbolFilter.
+def test_ea_publishes_the_chart_symbol() -> None:
+    """The market publisher follows the symbol the terminal streams.
 
-    On the operator's BTCUSD chart, `g_symbol = InpSymbolFilter` (XAUUSD) sent
-    the market publisher looking for XAUUSD ticks. It found none, wrote
-    nothing, and logged nothing - a healthy-looking EA publishing no market at
-    all. The data path must be the symbol the chart is actually streaming;
-    InpSymbolFilter stays a trading decision.
+    The EA has no trading-symbol filter because it no longer originates orders.
     """
     src = EA.read_text(encoding="utf-8", errors="replace")
     assert "g_marketSymbol = _Symbol;" in src
@@ -166,8 +162,22 @@ def test_ea_publishes_the_chart_symbol_not_the_trading_filter() -> None:
     assert "g_symbol" not in market_region, (
         "the market publisher must not read the trading filter symbol"
     )
-    # ...and the trading path still gates on the filter
-    assert "trade.PositionOpen(g_symbol" in src
+    assert "g_symbol" not in src
+
+
+def test_ea_rejects_legacy_trade_frames_and_has_no_order_api() -> None:
+    src = EA.read_text(encoding="utf-8", errors="replace")
+    start = src.index("void HandleBridgeFile()")
+    end = src.index("string ReadBridgeFile(string path)")
+    handler = src[start:end]
+
+    assert 'if(signal != "trade")' in handler
+    assert 'WriteBridgeFile(filePath, "rejected")' in handler
+    assert "trade command disabled" in handler
+    assert "CTrade" not in src
+    assert "PositionOpen" not in src
+    assert "SubmitOrder" not in src
+    assert "InpEnableTrading" not in src
 
 
 def test_ea_writes_inside_the_mql5_sandbox_with_the_common_flag() -> None:

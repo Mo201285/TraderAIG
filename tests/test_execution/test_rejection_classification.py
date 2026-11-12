@@ -9,8 +9,8 @@ system the wrong thing. The contract under test:
   decision record;
 * a refused order is never written to the MT5 bridge, because that file is an
   instruction to the EA, not a log;
-* a real fill still publishes to the bridge and still marks the opportunity
-  executed.
+* a Python-side fill marks the opportunity executed without sending a second
+  trade command to the EA.
 """
 from __future__ import annotations
 
@@ -237,12 +237,23 @@ class _Board:
     def __init__(self, opportunities=None) -> None:
         self._items = list(opportunities or [])
         self.updated = []
+        self.attempts = []
+        self.outcomes = []
 
     def ready_to_execute(self, symbol=None):
         return list(self._items)
 
     def update(self, opp):
         self.updated.append(opp)
+        return opp
+
+    def record_episode_attempt(self, opp):
+        self.attempts.append(opp)
+        return opp
+
+    def record_episode_outcome(self, opp, outcome, rejection_class=None,
+                               rejection_code=None):
+        self.outcomes.append((opp, outcome, rejection_class, rejection_code))
         return opp
 
 
@@ -293,11 +304,13 @@ def _rejected_ticket() -> OrderTicket:
 
 def _loop(executor, board, ledger_ref, monkeypatch) -> TradingLoop:
     published = []
+    from execution.bridge import MT5Bridge
+    monkeypatch.setattr(
+        MT5Bridge, "send_signal",
+        lambda bridge, candidate: published.append(candidate) or True)
     loop = TradingLoop("BTCUSD", enable_execution=True, executor=executor,
                        opportunity_board_ref=board, governor_ref=_Governor(),
                        ledger_ref=ledger_ref, account_id=ACCOUNT)
-    monkeypatch.setattr(loop, "_publish_mt5_signal",
-                        lambda candidate: published.append(candidate))
     loop._published = published  # type: ignore[attr-defined]
     return loop
 
@@ -323,7 +336,7 @@ def test_a_refused_order_never_reaches_the_bridge(monkeypatch):
     assert meta["filled"] is False
 
 
-def test_a_real_fill_still_publishes_to_the_bridge(monkeypatch):
+def test_a_python_fill_does_not_publish_a_second_ea_order(monkeypatch):
     monkeypatch.setenv("TRADERAIG_OPPORTUNITY_GATE", "1")
     board = _Board([_opportunity()])
     ledger_ref = _Ledger()
@@ -334,6 +347,6 @@ def test_a_real_fill_still_publishes_to_the_bridge(monkeypatch):
     loop._execute_approved_opportunities(
         [], context=SimpleNamespace(user_policy=None))
 
-    assert len(loop._published) == 1
+    assert loop._published == []
     assert board.updated[0].history[-1]["status"] == "executed"
     assert ledger_ref.records[0].metadata["filled"] is True

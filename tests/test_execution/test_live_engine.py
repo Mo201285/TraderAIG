@@ -89,7 +89,9 @@ class FakeAdapter:
         return self.positions
 
     def sync_account(self):
-        pass
+        account = AccountState(login=123, balance=10000.0, equity=10000.0)
+        state.set_account(account)
+        return account
 
     def sync_market(self, symbol):
         pass
@@ -266,6 +268,104 @@ def test_live_engine_reconcile_uses_presync_baseline(monkeypatch):
     assert captured["baseline"]["mt5-pos-77"]["volume"] == 0.01
 
 
+def test_live_cycle_detects_external_close_before_sync_mutates_state(monkeypatch):
+    """A cycle must reconcile against its pre-sync snapshot, not one already
+    rewritten by the initial venue sync."""
+    from core.pipeline import recon_engine
+    from core.state import PositionState
+    from operations.live_engine import LiveEngine
+
+    adapter = FakeAdapter(None)
+    adapter.fetch_candles.return_value = []
+    engine = LiveEngine(symbols=["XAUUSD"], adapter=adapter)
+    state.add_position(PositionState(
+        position_id="externally-closed", symbol="XAUUSD",
+        direction=contracts.TradeDirection.LONG, volume=0.01,
+        entry_price=4350.21, current_price=4350.21))
+
+    captured = {}
+    verify = recon_engine.verify
+    saved = (list(recon_engine._mismatches), recon_engine._checks,
+             recon_engine._last_ok, recon_engine._last_at)
+
+    def record_verify(remote, baseline=None):
+        try:
+            result = verify(remote, baseline=baseline)
+            captured.update(result=result, remote=remote, baseline=baseline)
+        finally:
+            recon_engine._mismatches = saved[0]
+            recon_engine._checks = saved[1]
+            recon_engine._last_ok = saved[2]
+            recon_engine._last_at = saved[3]
+        return result
+
+    monkeypatch.setattr(recon_engine, "verify", record_verify)
+
+    assert engine.cycle() == 1
+    assert captured["result"] is False
+    assert "externally-closed" in captured["baseline"]
+    assert captured["remote"] == []
+
+
+@pytest.mark.parametrize("paper", [False, True])
+def test_cycle_refuses_to_continue_when_account_sync_fails(paper):
+    from operations.live_engine import LiveEngine
+
+    adapter = FakeAdapter(FakePos())
+    adapter.fetch_candles.return_value = []
+    adapter.sync_account = lambda: None
+    engine = LiveEngine(symbols=["XAUUSD"], adapter=adapter, paper=paper)
+
+    with pytest.raises(RuntimeError, match="MT5 account sync failed"):
+        engine.cycle()
+
+    assert adapter.synced == 0
+    assert engine._paper_seeded is False
+
+
+def test_live_cycle_refreshes_account_after_reconnect():
+    from operations.live_engine import LiveEngine
+
+    adapter = FakeAdapter(FakePos())
+    adapter.fetch_candles.return_value = []
+    engine = LiveEngine(symbols=["XAUUSD"], adapter=adapter)
+    assert engine.cycle() == 1
+
+    adapter.connected = False
+
+    def sync_reconnected_account():
+        account = AccountState(login=123, balance=9000.0, equity=9100.0)
+        state.set_account(account)
+        return account
+
+    adapter.sync_account = sync_reconnected_account
+    assert engine.cycle() == 2
+    assert state.get_account().balance == 9000.0
+    assert state.get_account().equity == 9100.0
+
+
+def test_paper_cycle_refreshes_account_after_reconnect():
+    from operations.live_engine import LiveEngine
+
+    adapter = FakeAdapter(FakePos())
+    adapter.fetch_candles.return_value = []
+    engine = LiveEngine(symbols=["XAUUSD"], adapter=adapter, paper=True)
+    assert engine.cycle() == 1
+    assert engine._paper_seeded is True
+
+    adapter.connected = False
+
+    def sync_reconnected_account():
+        account = AccountState(login=123, balance=8000.0, equity=8200.0)
+        state.set_account(account)
+        return account
+
+    adapter.sync_account = sync_reconnected_account
+    assert engine.cycle() == 2
+    assert state.get_account().balance == 8000.0
+    assert state.get_account().equity == 8200.0
+
+
 def test_trading_loop_uses_injected_executor():
     adapter = FakeAdapter(FakePos())
     ex = LiveMT5Executor(adapter)
@@ -305,7 +405,9 @@ class PaperFeedAdapter:
         self.connected = False
 
     def sync_account(self):
-        state.set_account(AccountState(login=1, balance=10000.0, equity=10000.0))
+        account = AccountState(login=1, balance=10000.0, equity=10000.0)
+        state.set_account(account)
+        return account
 
     def sync_market(self, symbol):
         c = self.candles[min(max(self.i, 0), len(self.candles) - 1)]

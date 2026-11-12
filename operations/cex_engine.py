@@ -58,7 +58,8 @@ class CexLiveEngine:
                  paper: Optional[bool] = None) -> None:
         self._venue = build_venue(
             venue_name or settings.cex.venue,
-            venue_mode or settings.cex.mode)
+            venue_mode or settings.cex.mode,
+            account_id=getattr(settings.cex, "account_id", ""))
         self._paper = paper if paper is not None else self._venue.is_paper_mode
         self._symbols = list(symbols) if symbols else self._default_symbols()
         self._timeframe = timeframe
@@ -69,7 +70,9 @@ class CexLiveEngine:
         self._poll_seconds = float(poll_seconds)
         self._paper_seeded = False
         self._paper_desks: Dict[str, PaperExecutor] = {}
-        self._executor = CexGateway(venue=self._venue)
+        self._executor = CexGateway(
+            venue=self._venue,
+            account_id=getattr(settings.cex, "account_id", ""))
         self._loops = {}
         # `cex:<venue>` ranks below `mt5` and above the file bridge, so a CEX
         # window can never overwrite a terminal window for the same symbol, and
@@ -107,6 +110,19 @@ class CexLiveEngine:
     def connect(self) -> bool:
         # The venue gate is evaluated per order; a free public feed means we
         # only need reachability, which candles prove naturally.
+        if not self._paper:
+            valid, error = self._executor.validate_account_binding()
+            if not valid:
+                self._errors.append(error)
+                log.error("CexLiveEngine account binding failed: %s", error)
+                return False
+            if not self._executor.restore_open_positions():
+                error = self._executor.status().get("last_error") or (
+                    "CEX open positions could not be restored")
+                self._errors.append(error)
+                log.error("CexLiveEngine position restore failed: %s", error)
+                return False
+            self._executor.reconcile_close_intents()
         try:
             probe = self._venue.health()
             log.info(f"CexLiveEngine venue {probe.get('venue')} "
@@ -132,7 +148,13 @@ class CexLiveEngine:
                       "loop against a gate that would reject every order")
             self._errors.append("venue_locked")
             return -1
+        valid, error = self._executor.validate_account_binding()
+        if not valid:
+            log.error("CexLiveEngine: %s", error)
+            self._errors.append(error)
+            return -1
 
+        self._executor.reconcile_close_intents()
         self._cache_macro()
         latest: Dict[str, Any] = {}
         for sym in self._symbols:
@@ -233,8 +255,7 @@ class CexLiveEngine:
         """Watch mode: venue feed in, paper fills out, no venue orders."""
         self._cache_macro()
         if not self._paper_seeded:
-            self._seed_account()
-            self._paper_seeded = True
+            self._paper_seeded = self._seed_account()
 
         latest: Dict[str, Any] = {}
         for sym in self._symbols:
@@ -278,7 +299,7 @@ class CexLiveEngine:
             school_board.learn_from_ledger(ledger.all())
         return self._cycles
 
-    def _seed_account(self) -> None:
+    def _seed_account(self) -> bool:
         """Publish the paper desk's balances, unless a real venue owns the slot.
 
         Canonical state holds ONE account, and the MT5 watcher is its authority
@@ -297,22 +318,24 @@ class CexLiveEngine:
         if int(getattr(existing, "login", 0) or 0):
             log.debug("CEX paper account not seeded: canonical account is "
                       "held by venue login %s", existing.login)
-            return
-        balances = {}
-        try:
-            result = self._venue.fetch_balances()
-            if result.get("ok"):
-                balances = {k: v["free"] for k, v in
-                            result.get("balances", {}).items()}
-        except Exception:  # noqa: BLE001
-            pass
-        equity = sum(balances.values()) or 0.0
+            return True
+        result = self._venue.fetch_balances()
+        if not result.get("ok"):
+            error = str(result.get("error") or "venue balance read failed")
+            self._errors.append(f"balance_seed:{error}")
+            log.error("CEX paper account balance read failed (%s): %s",
+                      self._venue.name, error)
+            return False
+        balances = {k: v["free"] for k, v in
+                    result.get("balances", {}).items()}
+        equity = sum(balances.values())
         state.set_account(AccountState(
             login=0, broker=f"cex:{self._venue.name}",
             balance=equity, equity=equity, leverage=1,
             currency="USD", server=self._venue.mode))
         log.info(f"CEX paper account seeded ({self._venue.name}, "
                  f"mode={self._venue.mode}, balance={equity:.2f})")
+        return True
 
     # -- Background loop ------------------------------------------------
     def start(self, interval: float = 30.0) -> bool:

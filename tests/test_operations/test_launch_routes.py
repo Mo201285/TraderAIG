@@ -13,7 +13,11 @@ from operations.api import app
 
 
 @pytest.fixture()
-def client() -> TestClient:
+def client(monkeypatch) -> TestClient:
+    from persistence.repositories_accounts import AccountRegistryRepository
+
+    monkeypatch.setenv("TRADERAIG_AUTH", "0")
+    monkeypatch.setattr(AccountRegistryRepository, "list_all", lambda self: [])
     return TestClient(app)  # no lifespan: no server-side startup side effects
 
 
@@ -43,6 +47,24 @@ def test_launch_readiness_matches_registered_route_table(client):
 def test_launch_readiness_read_only(client):
     for c in _readiness(client)["checks"]:
         assert c["severity"] in ("hard", "advisory")
+
+
+def test_mt5_live_flag_exposes_fail_closed_runtime_blockers(client, monkeypatch):
+    from operations import launch
+
+    failed = [{
+        "id": "mt5_challenge_policy",
+        "label": "Challenge terms are fully resolved",
+        "ok": False,
+        "severity": "hard",
+        "detail": "no fully resolved policy applies",
+    }]
+    monkeypatch.setenv("MT5_LIVE_TRADING", "1")
+    monkeypatch.setattr(launch, "collect_mt5_runtime_checks",
+                        lambda: failed)
+    body = _readiness(client)
+    assert body["ready"] is False
+    assert "mt5_challenge_policy" in body["blocking"]
 
 
 def test_launch_readiness_secrets_never_travel(client, monkeypatch):

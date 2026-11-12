@@ -10,14 +10,17 @@ Hard preconditions (all must hold or ``ready`` is False):
 1. ``auth_enforced`` -- authentication must be enforced; otherwise any caller
    that reaches the port acts as the acting principal.
 2. ``live_rail_armed`` -- at least one live venue rail is genuinely armed:
-   MT5 (terminal path + login + server) **or** CEX (``live_allowed`` +
-   ``mode=live`` + the configured venue's keys present).
+   MT5 (terminal path + login + server + explicit ``MT5_LIVE_TRADING`` consent)
+   **or** CEX (``live_allowed`` + ``mode=live`` + the configured venue's keys).
 3. ``live_gates_consistent`` -- no *half-armed* live gate: a ``*_LIVE_ALLOWED``
    flag enabled without its key/venue closed is a misconfiguration, not a
    launch.
+4. When MT5 live consent is enabled, runtime evidence must prove account
+   ownership/entitlement, risk policy, strategy eligibility, challenge terms
+   when applicable, a matching connected terminal, and recent reconciliation.
 
-Advisory signals (reported, never blocking): MT5 readiness, CEX readiness,
-payments readiness, the number of registered accounts.
+Advisory signals (reported, never blocking): CEX readiness, payments
+readiness, and the number of registered accounts.
 
 Secrets are never read into the payload: only their *presence* is reported, so
 the surface cannot leak keys by construction.
@@ -25,6 +28,9 @@ the surface cannot leak keys by construction.
 
 from __future__ import annotations
 
+import math
+import os
+import time
 from typing import Any, Dict, List, Optional
 
 # Every payload denies being a trade authority.
@@ -33,6 +39,261 @@ IS_AUTHORISATION = False
 
 HARD = "hard"
 ADVISORY = "advisory"
+MT5_RECONCILIATION_MAX_AGE_SECONDS = 120
+
+
+def mt5_live_enabled() -> bool:
+    """Whether the operator explicitly armed the MT5 order rail."""
+    return str(os.getenv("MT5_LIVE_TRADING", "")).strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def _check(identifier: str, label: str, ok: bool, detail: str) -> Dict[str, Any]:
+    return {"id": identifier, "label": label, "ok": bool(ok),
+            "severity": HARD, "detail": detail}
+
+
+def collect_mt5_runtime_checks(*, settings=None, engine=None, accounts=None,
+                               identity_service=None, challenge=None,
+                               reconciliation=None, canonical_state=None,
+                               enforcement: Optional[bool] = None,
+                               eligible_strategies: Optional[List[str]] = None,
+                               include_operational: bool = True,
+                               now: Optional[float] = None) -> List[Dict[str, Any]]:
+    """Measure MT5 launch evidence from the running deployment.
+
+    Dependencies are imported lazily so the pure ``assess`` function remains
+    usable without a database, terminal, or API process. Failures are named in
+    the returned checks and never treated as missing-but-healthy evidence.
+    """
+    if settings is None:
+        from core.config import settings
+    if engine is None:
+        from operations.live_engine import live_engine as engine
+    if accounts is None:
+        from persistence.repositories_accounts import AccountRegistryRepository
+
+        accounts = AccountRegistryRepository()
+    if identity_service is None:
+        from governance.identity import Entitlement, identity
+
+        identity_service = identity
+    else:
+        from governance.identity import Entitlement
+    if challenge is None:
+        from challenge.service import challenge_service as challenge
+    if reconciliation is None:
+        from core.pipeline import recon_engine as reconciliation
+    if canonical_state is None:
+        from core.state import state as canonical_state
+    if enforcement is None:
+        from governance.auth import auth
+
+        enforcement = auth.enforcement_enabled()
+    if eligible_strategies is None:
+        from operations.live_engine import promotion_cleared_strategies
+
+        eligible_strategies = promotion_cleared_strategies()
+
+    checks: List[Dict[str, Any]] = []
+    live_consent = mt5_live_enabled()
+    checks.append(_check(
+        "mt5_live_consent", "MT5 live rail explicitly armed",
+        live_consent,
+        "MT5_LIVE_TRADING is explicitly enabled"
+        if live_consent else "MT5_LIVE_TRADING is off"))
+    checks.append(_check(
+        "mt5_auth_enforced", "Authentication enforced",
+        bool(enforcement),
+        "authentication is enforced" if enforcement else
+        "authentication is off; live start is refused"))
+
+    login = str(getattr(settings.mt5, "login", 0) or "").strip()
+    server = str(getattr(settings.mt5, "server", "") or "").strip()
+    account = None
+    account_error = ""
+    try:
+        account = accounts.get_by_identity("mt5", login, server)
+    except Exception as exc:  # noqa: BLE001 - a registry outage must refuse launch
+        account_error = type(exc).__name__
+    account_ready = bool(
+        account and str(account.get("status") or "").lower() == "active"
+        and str(account.get("owner_user_id") or "").strip())
+    checks.append(_check(
+        "mt5_account_registered", "Active MT5 account registered",
+        account_ready,
+        "an active account with an owner matches the configured login and server"
+        if account_ready else (
+            f"account registry lookup failed ({account_error})"
+            if account_error else
+            "no active, owned account matches the configured login and server")))
+
+    owner = None
+    owner_id = str((account or {}).get("owner_user_id") or "")
+    if owner_id:
+        try:
+            owner = identity_service.get_user(owner_id)
+        except Exception as exc:  # noqa: BLE001
+            account_error = type(exc).__name__
+    owner_can_trade = False
+    if owner is not None:
+        try:
+            owner_can_trade = bool(
+                identity_service.can(owner_id, Entitlement.CAN_TRADE))
+        except Exception:
+            owner_can_trade = False
+    checks.append(_check(
+        "mt5_owner_can_trade", "Account owner may trade",
+        bool(account_ready and owner is not None and owner_can_trade),
+        "the registered owner has the trade entitlement"
+        if account_ready and owner is not None and owner_can_trade else
+        "the registered owner is missing or lacks the trade entitlement"))
+
+    policy = getattr(owner, "risk_policy", None)
+    risk_ready = False
+    try:
+        risk_values = (
+            float(policy.max_risk_per_trade),
+            float(policy.max_daily_loss),
+            float(policy.max_drawdown),
+            float(policy.max_open_positions),
+            float(policy.max_leverage),
+        )
+        risk_ready = (
+            all(math.isfinite(value) and value > 0 for value in risk_values)
+            and policy.require_stop_loss is True)
+    except (AttributeError, TypeError, ValueError):
+        risk_ready = False
+    checks.append(_check(
+        "mt5_risk_policy_valid", "Owner risk policy is enforceable",
+        risk_ready,
+        "positive finite limits and mandatory stop loss are configured"
+        if risk_ready else
+        "risk policy is absent, invalid, or does not require a stop loss"))
+
+    provider = str((account or {}).get("provider") or "").strip()
+    program = str((account or {}).get("program") or "").strip()
+    binding_source = str((account or {}).get("binding_source") or "").strip()
+    binding = None
+    baseline = None
+    if account:
+        try:
+            binding = next(
+                (record for record in challenge.program_bindings()
+                 if str(record.get("account_login") or "").strip() == login
+                 and str(record.get("server") or "").strip() == server),
+                None)
+        except Exception:
+            binding = None
+    challenge_account = bool(
+        provider or program
+        or binding_source == "onboarding:challenge_binding"
+        or binding is not None)
+    if challenge_account and account:
+        try:
+            baseline = challenge.baseline_status(login)
+        except Exception:
+            baseline = None
+    binding_ready = (not challenge_account or bool(
+        binding and binding.get("source")
+        and binding.get("provider") == provider
+        and binding.get("program") == program))
+    checks.append(_check(
+        "mt5_challenge_binding", "Challenge account binding matches",
+        binding_ready,
+        "account provider/program match a sourced login-and-server binding"
+        if challenge_account and binding_ready else
+        "not a challenge-classified account" if not challenge_account else
+        "a matching sourced challenge binding is missing"))
+
+    challenge_policy = None
+    if challenge_account and binding_ready and binding:
+        try:
+            account_size = (baseline or {}).get("start_equity")
+            challenge_policy = challenge.policy_for(
+                provider, program,
+                account_size=(float(account_size)
+                              if account_size is not None else None),
+                server=server)
+        except Exception:
+            challenge_policy = None
+    policy_ready = (not challenge_account or bool(
+        challenge_policy and challenge_policy.is_fully_resolved))
+    checks.append(_check(
+        "mt5_challenge_policy", "Challenge terms are fully resolved",
+        policy_ready,
+        "the currently applicable policy has no unresolved rules"
+        if challenge_account and policy_ready else
+        "not a challenge-classified account" if not challenge_account else
+        "no fully resolved policy applies to the bound provider, program, and server"))
+
+    baseline_ready = True
+    if challenge_account:
+        baseline_ready = bool((baseline or {}).get("gradeable") is True)
+    checks.append(_check(
+        "mt5_challenge_baseline", "Challenge baseline is trusted",
+        baseline_ready,
+        "a gradeable challenge baseline exists"
+        if challenge_account and baseline_ready else
+        "not a challenge-classified account" if not challenge_account else
+        "a declared, trusted opening-equity baseline is required"))
+
+    strategy_ready = bool(eligible_strategies)
+    checks.append(_check(
+        "mt5_strategy_eligible", "A governed strategy is order-eligible",
+        strategy_ready,
+        "at least one strategy is in paper or production"
+        if strategy_ready else
+        "no strategy has reached the paper or production stage"))
+
+    if include_operational:
+        connected = False
+        account_matches = False
+        trade_allowed = False
+        try:
+            adapter = engine._adapter
+            status = adapter.status()
+            connected = status.get("connected") is True
+            trade_allowed = status.get("trade_allowed") is True
+            account_state = canonical_state.get_account()
+            account_matches = (
+                str(getattr(account_state, "login", "")).strip() == login
+                and str(getattr(account_state, "server", "")).strip() == server)
+        except Exception as exc:  # noqa: BLE001 - unverifiable state refuses launch
+            operational_error = type(exc).__name__
+        else:
+            operational_error = ""
+        checks.append(_check(
+            "mt5_account_connected", "Connected terminal matches account",
+            bool(connected and account_matches and trade_allowed),
+            "terminal is connected to the registered account and permits trading"
+            if connected and account_matches and trade_allowed else (
+                f"terminal/account state unavailable ({operational_error})"
+                if operational_error else
+                "terminal is disconnected, account identity differs, or trading is disabled")))
+
+        recon_ready = False
+        recon_error = ""
+        try:
+            recon = reconciliation.summary(recent=1)
+            last_at = recon.get("last_at")
+            age = (float(now if now is not None else time.time())
+                   - float(last_at)) if last_at is not None else float("inf")
+            recon_ready = bool(
+                recon.get("attempted", 0) > 0
+                and recon.get("last_ok") is True
+                and 0 <= age <= MT5_RECONCILIATION_MAX_AGE_SECONDS)
+        except Exception as exc:  # noqa: BLE001
+            recon_error = type(exc).__name__
+        checks.append(_check(
+            "mt5_reconciliation_fresh", "Recent MT5 reconciliation succeeded",
+            recon_ready,
+            "latest reconciliation passed within 120 seconds"
+            if recon_ready else (
+                f"reconciliation evidence unavailable ({recon_error})"
+                if recon_error else
+                "a successful reconciliation within 120 seconds is required")))
+    return checks
 
 
 # -- per-rail readiness helpers -------------------------------------------
@@ -64,8 +325,11 @@ def _payment_provider_key_ready(cfg) -> bool:
 def mt5_armed(cfg) -> bool:
     """The MT5 rail is fully declared: terminal + login + server."""
     terminal = str(getattr(cfg, "terminal_path", "") or "").strip()
-    login = int(getattr(cfg, "login", 0) or 0)
     server = str(getattr(cfg, "server", "") or "").strip()
+    try:
+        login = int(getattr(cfg, "login", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        return False
     return bool(terminal and server and login > 0)
 
 
@@ -87,7 +351,10 @@ def payments_armed(cfg) -> bool:
 
 
 def assess(settings, *, enforcement: bool,
-           registered_accounts: Optional[int] = None) -> Dict[str, Any]:
+           registered_accounts: Optional[int] = None,
+           mt5_live_allowed: Optional[bool] = None,
+           mt5_runtime_checks: Optional[List[Dict[str, Any]]] = None
+           ) -> Dict[str, Any]:
     """Build the readiness report from the real configuration.
 
     ``settings`` is the live ``core.config.Settings``; ``enforcement`` is the
@@ -102,39 +369,45 @@ def assess(settings, *, enforcement: bool,
         checks.append({"id": identifier, "label": label, "ok": bool(ok),
                        "severity": severity, "detail": detail})
 
+    if mt5_live_allowed is None:
+        mt5_live_allowed = mt5_live_enabled()
     add("auth_enforced", "Authentication enforced", enforcement, HARD,
         "TRADERAIG_AUTH is on" if enforcement else (
             "TRADERAIG_AUTH is off -- any caller that reaches the port acts "
             "as the acting principal"))
 
-    mt5 = mt5_armed(settings.mt5)
+    mt5_configured = mt5_armed(settings.mt5)
+    mt5 = mt5_configured and bool(mt5_live_allowed)
     cex = cex_armed(settings.cex)
     if mt5:
-        rail_detail = "MT5 rail armed (terminal + login + server)"
+        rail_detail = "MT5 rail armed (terminal + login + server + live consent)"
     elif cex:
         rail_detail = "CEX rail armed (live gate on, mode=live, keys present)"
     else:
         rail_detail = (
-            "no live rail armed: MT5 needs terminal+login+server; CEX needs "
+            "no live rail armed: MT5 needs terminal+login+server and "
+            "MT5_LIVE_TRADING; CEX needs "
             "live_allowed + mode=live + the configured venue's keys present")
     add("live_rail_armed", "A live venue rail is armed", mt5 or cex, HARD,
         rail_detail)
 
+    mt5_consistent = (not mt5_live_allowed) or mt5_configured
     cex_consistent = (not settings.cex.live_allowed) or cex
     pay_key_ready = _payment_provider_key_ready(settings.payments)
     pay_consistent = ((not settings.payments.live_allowed)
                       or (settings.payments.mode == "live" and pay_key_ready))
     add("live_gates_consistent", "No half-armed live gate",
-        cex_consistent and pay_consistent, HARD,
+        mt5_consistent and cex_consistent and pay_consistent, HARD,
         "every *LIVE_ALLOWED flag is either off or fully closed"
-        if (cex_consistent and pay_consistent) else (
-            "a live gate is enabled without its key/venue closed: CEX "
+        if (mt5_consistent and cex_consistent and pay_consistent) else (
+            "a live gate is enabled without its required configuration: MT5 "
+            "live consent, CEX "
             "live_allowed or payments live_allowed is on while the rail is "
             "not armed"))
 
     add("mt5_ready", "MT5 rail ready", mt5, ADVISORY,
-        "terminal + login + server present" if mt5 else
-        "not armed (terminal/login/server missing)")
+        "terminal + login + server + explicit live consent present" if mt5 else
+        "not armed (terminal/login/server missing or MT5_LIVE_TRADING is off)")
     add("cex_ready", "CEX rail ready", cex, ADVISORY,
         "live_allowed + mode=live + venue keys present" if cex else
         "not armed (live gate off, or mode/keys unmet)")
@@ -143,6 +416,13 @@ def assess(settings, *, enforcement: bool,
         "live_allowed + mode=live + provider key present"
         if payments_armed(settings.payments) else
         "locked to sandbox/stub (live gate off or key missing)")
+    if mt5_live_allowed:
+        if mt5_runtime_checks is None:
+            checks.append(_check(
+                "mt5_runtime_evidence", "MT5 runtime evidence collected",
+                False, "runtime checks were not collected; live readiness fails closed"))
+        else:
+            checks.extend(mt5_runtime_checks)
     if registered_accounts is not None:
         add("registered_accounts", "Accounts registered",
             registered_accounts > 0, ADVISORY,
@@ -169,7 +449,9 @@ __all__ = [
     "IS_AUTHORISATION",
     "assess",
     "cex_armed",
+    "collect_mt5_runtime_checks",
     "mt5_armed",
+    "mt5_live_enabled",
     "payments_armed",
     "TRADE_AUTHORITY",
 ]

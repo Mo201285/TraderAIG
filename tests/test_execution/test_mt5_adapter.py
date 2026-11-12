@@ -319,6 +319,26 @@ def test_positions_sync_and_reconcile(monkeypatch, adapter):
     assert closed.unrealized_pnl == 0.0
 
 
+def test_positions_sync_preserves_canonical_rows_when_terminal_read_fails(
+        monkeypatch, adapter):
+    _live_creds(monkeypatch)
+    fake = _make_fake_mt5()
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    fake.positions_get = lambda: [SimpleNamespace(
+        ticket=9002, symbol="XAUUSD", type=0, volume=0.1,
+        price_open=2000.0, price_current=2005.0, sl=1990.0, tp=2020.0,
+        time=1000, profit=50.0, swap=-1.2)]
+    adapter.sync_positions()
+
+    fake.positions_get = lambda: None
+    fake.last_error = lambda: (1, "connection lost")
+    with pytest.raises(RuntimeError, match="positions_get failed.*connection lost"):
+        adapter.sync_positions()
+
+    assert len(state.open_positions()) == 1
+    assert state.get_position("9002") is not None
+
+
 def test_history_feeds_experience_ledger(monkeypatch, adapter):
     _live_creds(monkeypatch)
     fake = _make_fake_mt5()

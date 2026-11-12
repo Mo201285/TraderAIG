@@ -175,6 +175,29 @@ def test_gateway_live_without_arm_rejects(monkeypatch):
     assert ticket.status.value == "rejected"
 
 
+def test_gateway_does_not_treat_filled_quantity_as_fill_price(monkeypatch):
+    _paper_settings(monkeypatch, venue="okx", mode="testnet")
+
+    from core.state import CanonicalState
+    state.__dict__.clear()
+    state.__dict__.update(CanonicalState().__dict__)
+    venue = OKXVenue(mode="testnet", api_key="test-key",
+                     api_secret="test-secret", passphrase="test-passphrase")
+    venue._request = lambda *args, **kwargs: {
+        "code": "0", "data": [{"ordId": "accepted-1"}]}
+    gate = CexGateway(venue=venue)
+    monkeypatch.setattr(gate, "validate_account_binding",
+                        lambda: (True, ""))
+    monkeypatch.setattr(gate, "_save_durable_order", lambda *args, **kwargs: None)
+
+    ticket = gate.execute(_candidate(), _approved())
+
+    assert ticket is not None
+    assert ticket.status.value == "submitted"
+    assert state.open_positions() == []
+    assert state.get_order(ticket.order_id).status.value == "submitted"
+
+
 def test_gateway_status_reports_gate(monkeypatch):
     _paper_settings(monkeypatch)
     gate = CexGateway(venue=BinanceVenue(mode="paper"))

@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from core.contracts import Candle, RegimeSnapshot, TradeDirection
 from core.logging import get_logger
+from core.rejection import RejectionClass
 from core.state import CanonicalState, state
 from decision.candidate import candidate_board
 from decision.opportunity import (
@@ -199,6 +200,26 @@ class TradingLoop:
         else:
             self._run_full_pipeline(candles, context)
 
+    def _screen_opportunity(self, candidate, decision, candles, **kwargs):
+        return self._screener.screen(
+            candidate, decision,
+            setup_timeframe=self.timeframe,
+            setup_bar_time=(candles[-1].time if candles else candidate.created_at),
+            account_scope=self.account_id,
+            **kwargs,
+        )
+
+    def _record_episode_outcome(self, opp, outcome: str, ticket=None,
+                                rejection_class: Optional[str] = None) -> None:
+        metadata = self._execution_metadata(ticket) if ticket is not None else {}
+        self._opportunities.record_episode_outcome(
+            opp,
+            outcome=outcome,
+            rejection_class=(rejection_class or
+                             metadata.get("rejection_class")),
+            rejection_code=metadata.get("rejection_code"),
+        )
+
     # -- Opportunity Engine: operator-approved execution (gate=confirm) ------
     def _execute_approved_opportunities(self, candles: Sequence[Candle],
                                         context) -> None:
@@ -228,16 +249,19 @@ class TradingLoop:
 
             if decision.kind != RiskDecisionKind.APPROVED:
                 opp.reject(decision.reason or "fresh risk veto at execution time")
+                self._record_episode_outcome(
+                    opp, "governance_veto",
+                    rejection_class=RejectionClass.GOVERNANCE.value)
                 self._opportunities.update(opp)
                 log.info(f"{self.symbol}: approved opportunity {opp.opportunity_id} "
                          f"rejected at execution time ({decision.reason})")
                 continue
 
+            self._opportunities.record_episode_attempt(opp)
             ticket = (self._executor or execution_engine).execute(candidate, decision)
             filled = _ticket_filled(ticket)
             if filled:
                 opp.executed(ticket_key=getattr(ticket, "ticket", None))
-                self._publish_mt5_signal(candidate)
             else:
                 # The venue refused the order. The opportunity is rejected
                 # with the real class and reason, and NO bridge command is
@@ -245,6 +269,9 @@ class TradingLoop:
                 # inbox as a live instruction that can fill later.
                 opp.reject(self._rejection_note(ticket))
                 self._mark_opportunity_refusal(opp, ticket)
+            self._record_episode_outcome(
+                opp, "filled" if filled else "rejected" if ticket is not None
+                else "unknown", ticket=ticket)
             self._opportunities.update(opp)
             record = self._decision_record(candidate, decision)
             record.metadata.update(self._execution_metadata(ticket))
@@ -297,8 +324,8 @@ class TradingLoop:
             # A vetoed setup is still an opportunity the operator must be able
             # to see with the real reason (28.11), so it is screened as
             # REJECTED before the pipeline drops it. No execution follows.
-            self._screener.screen(
-                candidate, decision,
+            self._screen_opportunity(
+                candidate, decision, candles,
                 source=f"schools:{delib.selected.school_id}",
                 live_eligible=False,
                 live_eligibility_reason=f"risk veto: {decision.reason}",
@@ -314,8 +341,8 @@ class TradingLoop:
         if decision.kind != RiskDecisionKind.APPROVED:
             # Late veto (post-sizing): surface it as REJECTED with the true
             # reason instead of a silent skip.
-            self._screener.screen(
-                candidate, decision,
+            self._screen_opportunity(
+                candidate, decision, candles,
                 source=f"schools:{delib.selected.school_id}",
                 live_eligible=False,
                 live_eligibility_reason=f"risk veto: {decision.reason}",
@@ -326,8 +353,8 @@ class TradingLoop:
         # -- Opportunity Engine (27.10/28.11): record every screener setup
         # before execution. The screen packages the governor's real decision
         # into an evidenced Opportunity (never fabricated numbers).
-        opp = self._screener.screen(
-            candidate, decision,
+        opp = self._screen_opportunity(
+            candidate, decision, candles,
             source=f"schools:{delib.selected.school_id}",
             live_eligible=True,
             live_eligibility_reason=(
@@ -350,11 +377,10 @@ class TradingLoop:
                      "awaiting operator confirmation (TRADERAIG_OPPORTUNITY_GATE=1)")
             return
 
+        self._opportunities.record_episode_attempt(opp)
         ticket = (self._executor or execution_engine).execute(candidate, decision)
         self._candidates.approve(candidate.candidate_id)
         filled = _ticket_filled(ticket)
-        if filled:
-            self._publish_mt5_signal(candidate)
 
         record = self._decision_record(candidate, decision)
         record.metadata = delib.selected.meta
@@ -383,14 +409,17 @@ class TradingLoop:
             opp.approve(note="governed auto-execution "
                              "(TRADERAIG_OPPORTUNITY_GATE=0)")
             opp.executed(ticket.ticket, note="executed by pipeline (auto gate)")
-            self._opportunities.update(opp)
         elif not filled:
             # The order did not fill. The opportunity is rejected with the
             # real class and reason instead of staying `qualified`, and no
             # bridge command is written for an order the broker refused.
             opp.reject(self._rejection_note(ticket))
             self._mark_opportunity_refusal(opp, ticket)
-            self._opportunities.update(opp)
+        self._record_episode_outcome(
+            opp, "filled" if filled else "rejected" if ticket is not None
+            else "unknown", ticket=ticket)
+        self._opportunities.update(opp)
+        if not filled:
             log.warning(f"{self.symbol}: order not filled "
                         f"({self._rejection_note(ticket)})")
         self._ledger.record(record)
@@ -535,29 +564,6 @@ class TradingLoop:
             },
         )
 
-    def _publish_mt5_signal(self, candidate) -> None:
-        """Mirror an APPROVED executed signal onto the MT5 terminal bridge.
-
-        Only the real-MT5 rail publishes (LiveMT5Executor.BRIDGE_PUBLISH); the
-        file bridge stays authoritative and the WebSocket relay carries it to
-        the attached terminal-side proxy. Best-effort: the trading path never
-        breaks or blocks on this lane.
-
-        The caller only reaches this on a *real venue fill*. The bridge file
-        is an instruction to the EA, so an order the broker refused must
-        never be written there: it would sit in the terminal's inbox as a
-        live command and could open a position the risk layer never saw
-        fill.
-        """
-        try:
-            if not getattr(self._executor, "BRIDGE_PUBLISH", False):
-                return
-            from execution.bridge import MT5Bridge
-            if not MT5Bridge().send_signal(candidate):
-                log.warning(f"{self.symbol}: bridge signal relay skipped")
-        except Exception:  # noqa: BLE001 - bridge is auxiliary, never fatal
-            log.debug(f"{self.symbol}: bridge publish failed (aux lane)")
-
     def _rejection_note(self, ticket) -> str:
         """A short, honest description of why an order did not fill."""
         if ticket is None:
@@ -631,8 +637,8 @@ class TradingLoop:
         if decision.kind != RiskDecisionKind.APPROVED:
             # Surface the vetoed setup as REJECTED with the real reason (28.11)
             # instead of dropping it silently.
-            self._screener.screen(
-                candidate, decision,
+            self._screen_opportunity(
+                candidate, decision, candles,
                 source="legacy-evidence",
                 live_eligible=False,
                 live_eligibility_reason=f"risk veto: {decision.reason}",
@@ -645,8 +651,8 @@ class TradingLoop:
 
         # -- Opportunity Engine (27.10/28.11): record every screener setup
         # before execution (see school-board path for the same contract).
-        opp = self._screener.screen(
-            candidate, decision,
+        opp = self._screen_opportunity(
+            candidate, decision, candles,
             source="legacy-evidence",
             live_eligible=True,
             live_eligibility_reason=(
@@ -666,28 +672,28 @@ class TradingLoop:
                      "awaiting operator confirmation (TRADERAIG_OPPORTUNITY_GATE=1)")
             return
 
+        self._opportunities.record_episode_attempt(opp)
         ticket = (self._executor or execution_engine).execute(candidate, decision)
         self._candidates.approve(candidate.candidate_id)
         filled = _ticket_filled(ticket)
-        if filled:
-            self._publish_mt5_signal(candidate)
-
         if filled:
             # gate=auto: governed approval + fill happened in this bar, so the
             # opportunity record follows that truth (approved -> executed).
             opp.approve(note="governed auto-execution "
                              "(TRADERAIG_OPPORTUNITY_GATE=0)")
             opp.executed(ticket.ticket, note="executed by pipeline (auto gate)")
-            self._opportunities.update(opp)
             log.info(f"{self.symbol}: trade executed")
         else:
             # Not filled: the opportunity is rejected with the real class and
             # reason, and no bridge command is written for a refused order.
             opp.reject(self._rejection_note(ticket))
             self._mark_opportunity_refusal(opp, ticket)
-            self._opportunities.update(opp)
             log.warning(f"{self.symbol}: order not filled "
                         f"({self._rejection_note(ticket)})")
+        self._record_episode_outcome(
+            opp, "filled" if filled else "rejected" if ticket is not None
+            else "unknown", ticket=ticket)
+        self._opportunities.update(opp)
 
         # 6) Learning ledger entry
         self._ledger.record(self._decision_record(candidate, decision))

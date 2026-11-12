@@ -1,15 +1,11 @@
-"""Terminal-side MT5 bridge proxy — receives real-time signals over the
-WebSocket channel and relays them through the existing file bridge the EA
-polls, streaming acks and terminal status back upstream.
+"""Terminal-side MT5 market/status proxy.
 
 Topology:
-    API decision plane  --WS /bridge/ws-->  this proxy  --file-->  EA/MT5
-    API  <--ack/status--  this proxy  <--file status--
+    EA/MT5 --market files/WS--> this proxy --> API
 
-Nothing here decides or approves: it transports already-APPROVED signal
-frames and mirrors the EA's own file acks. Requires `websockets`
-(declared in requirements.txt). The canonical ``tradraig`` console stays
-stdlib-only and does not depend on this script.
+Trade frames received from the API are explicitly rejected; live orders use
+the governed Python MT5 executor. Requires `websockets` (declared in
+requirements.txt). The canonical ``tradraig`` console stays stdlib-only.
 
 Market direction (28.6, the opposite one): with ``--market`` the proxy also
 polls the terminal's own market frames (``<bridge>/market/<SYMBOL>.json``,
@@ -21,7 +17,7 @@ so they can never displace an MT5-owned window or quote.
 Example:
     python scripts/mt5_bridge_proxy.py --url ws://127.0.0.1:8000/bridge/ws
         --token <TRADERAIG_BRIDGE_TOKEN> --bridge-dir <MT5_COMMON_DATA>
-        --once   # send one signal, ack it, exit
+        --once   # reject one legacy signal, then exit
     python scripts/mt5_bridge_proxy.py --market   # upstream market only
 """
 from __future__ import annotations
@@ -92,8 +88,7 @@ def read_market_frames(bridge: MT5Bridge, seen: Dict[str, tuple]) -> List[Dict[s
 
 
 def handle_signal(payload: Dict[str, Any], bridge: MT5Bridge) -> Dict[str, Any]:
-    """Write an upstream APPROVED signal to the EA's file bridge and produce
-    the ack frame to send back. The payload is the exact file contract."""
+    """Reject legacy order frames and report that no file write was made."""
     accepted = bool(payload) and bridge.send_signal_frame(payload)
     return {
         "msg": "ack",
@@ -101,6 +96,8 @@ def handle_signal(payload: Dict[str, Any], bridge: MT5Bridge) -> Dict[str, Any]:
             "candidate_id": payload.get("candidate_id"),
             "symbol": payload.get("symbol"),
             "accepted": accepted,
+            "reason": (None if accepted else
+                       "trade forwarding disabled; use LiveMT5Executor"),
             "via": "file-bridge",
             "file": bridge.bridge_file.name,
         },
@@ -108,7 +105,7 @@ def handle_signal(payload: Dict[str, Any], bridge: MT5Bridge) -> Dict[str, Any]:
 
 
 def handle_server_frame(frame: Dict[str, Any], bridge: MT5Bridge,
-                        accepted_once: "List[bool]") -> List[Dict[str, Any]]:
+                        handled_signal_once: "List[bool]") -> List[Dict[str, Any]]:
     """Process one server frame → the frames to send back upstream."""
     msg = frame.get("msg", "") if isinstance(frame, dict) else ""
     if msg == "hello":
@@ -118,7 +115,7 @@ def handle_server_frame(frame: Dict[str, Any], bridge: MT5Bridge,
         return [{"msg": "pong"}]
     if msg == "signal":
         out = [handle_signal(frame.get("payload") or {}, bridge)]
-        accepted_once[0] = True
+        handled_signal_once[0] = True
         return out
     if msg == "error":
         return []
@@ -139,7 +136,7 @@ async def run_proxy(url: str, token: str, bridge: MT5Bridge, poll: float,
         return 2
 
     backoff = 1.0
-    accepted_once: List[bool] = [False]
+    handled_signal_once: List[bool] = [False]
     last_poll = 0.0
     market_seen: Dict[str, tuple] = {}
     print(f"mt5-bridge-proxy: connecting {uri}"
@@ -173,12 +170,12 @@ async def run_proxy(url: str, token: str, bridge: MT5Bridge, poll: float,
                     except ValueError:
                         continue
                     for reply in handle_server_frame(frame, bridge,
-                                                     accepted_once):
+                                                     handled_signal_once):
                         await ws.send(json.dumps(reply))
-                    if once and accepted_once[0]:
-                        print("mt5-bridge-proxy: signal accepted "
+                    if once and handled_signal_once[0]:
+                        print("mt5-bridge-proxy: legacy signal rejected "
                               f"({frame.get('payload', {}).get('symbol')}) "
-                              "-> exit 0")
+                              "without file write -> exit 0")
                         return 0
         except (OSError, websockets.exceptions.WebSocketException) as exc:
             if once:
@@ -201,7 +198,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--filename", default=DEFAULT_FILENAME)
     parser.add_argument("--poll", type=float, default=5.0)
     parser.add_argument("--once", action="store_true",
-                        help="stop after one signal is accepted")
+                        help="stop after one legacy signal is rejected")
     parser.add_argument("--market", action="store_true",
                         help="forward the terminal's market frames upstream "
                              "(28.6); they land in the plane as the "

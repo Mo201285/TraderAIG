@@ -1,0 +1,114 @@
+schema_version: 1
+snapshot_status: requires_revalidation
+blockers:
+- id: BL-01
+  title: System-wide MT5 order-origin exclusivity is not certified
+  impact: Blocking live certification until the updated EA is deployed and system-wide order-origin controls are verified
+  related_tasks:
+  - S1-A1
+  - S1-A2
+  - S1-A3
+  - S1-A4
+  - S1-A5
+  - S1-A6
+  status: needs_revalidation
+  source: docs/control-room/evidence/S1-A6_EA_TRADE_FRAME_DISABLEMENT_2026-11-12.md
+  known_gap: S1-A6 disables legacy trade frames in repository source. The local portable install and supplied terminal data directory contain matching updated source and .ex5 hashes, and saved Default charts reference that EA; no stale bridge command was present in the inspected paths. The terminal was stopped, so active attachment, global trading permission, intended account, deployed ingress, and system-wide order-origin exclusivity remain unverified. An uninspected deployment may differ.
+- id: BL-02
+  title: Revalidate reconciliation ownership and recovery claims
+  impact: Execution truth and restart recovery
+  related_tasks:
+  - S1-B1
+  - S1-B2
+  - S1-B3
+  - S1-B4
+  - S1-B5
+  status: needs_revalidation
+  source: docs/control-room/audits/RECONCILIATION_RUNTIME_AUDIT.md
+- id: BL-03
+  title: Revalidate root-owner and account-isolation conclusions
+  impact: Account access and commercial governance
+  related_tasks:
+  - S1-C1
+  - S1-C2
+  - S1-C3
+  - S1-C4
+  - S1-C5
+  status: needs_revalidation
+  source: docs/control-room/audits/ACCOUNTS_TENANCY_AND_OWNERSHIP_AUDIT.md
+- id: BL-04
+  title: Revalidate the Tournament Hub product-model gap
+  impact: P3A product formalization
+  related_tasks:
+  - S1-D1
+  - S1-D2
+  - S1-D3
+  - S1-D4
+  - S1-D5
+  status: needs_revalidation
+  source: docs/control-room/specs/TOURNAMENT_HUB_PRODUCT_MODEL_SPEC.md
+- id: BL-05
+  title: MT5 Python order send is followed by a trade command to the EA
+  impact: Potential duplicate live order; blocks MT5 authority proof and safe live-path certification
+  related_tasks:
+  - S1-A3
+  - S1-A5
+  status: resolved
+  source: docs/control-room/evidence/S1-A1_MT5_COMPONENT_CLASSIFICATION.md
+  resolution_evidence:
+  - docs/control-room/evidence/MT5_PYTHON_SINGLE_ORDER_PATH_DECISION_2026-11-11.md
+  - docs/control-room/evidence/S1-A1_MT5_COMPONENT_CLASSIFICATION.md
+  - tests/test_core/test_pipeline.py
+  - tests/test_execution/test_rejection_classification.py
+- id: BL-06
+  title: CEX paper endpoint could use an armed live gateway
+  impact: The paper-labeled API route could issue a real venue order outside the governed pipeline
+  related_tasks:
+  - S1-A2
+  - S1-A4
+  - S1-A5
+  status: resolved
+  source: docs/control-room/evidence/S1-A2_CEX_COMPONENT_CLASSIFICATION.md
+  resolution_evidence:
+  - docs/control-room/evidence/S1-A2_CEX_COMPONENT_CLASSIFICATION.md
+  - tests/test_operations/test_cex_api.py
+- id: BL-07
+  title: CEX gateway used filled quantity as fill price
+  impact: An accepted but unpriced order could create fabricated canonical fill state
+  related_tasks:
+  - S1-A2
+  - S1-A4
+  - S1-A5
+  status: resolved
+  source: docs/control-room/evidence/S1-A2_CEX_COMPONENT_CLASSIFICATION.md
+  resolution_evidence:
+  - docs/control-room/evidence/S1-A2_CEX_COMPONENT_CLASSIFICATION.md
+  - tests/test_execution/test_cex_gateway.py
+- id: BL-08
+  title: CEX close marks positions closed on venue acceptance
+  impact: Canonical position closure may precede confirmed venue execution
+  related_tasks:
+  - S1-A4
+  - S1-A5
+  status: resolved
+  source: docs/control-room/evidence/S1-A2_CEX_COMPONENT_CLASSIFICATION.md
+  resolution_evidence:
+  - docs/control-room/evidence/S1-A4_CEX_CANDIDATE_TO_ORDER_TRACE.md
+  - execution/cex/gateway.py
+  - execution/cex/venues.py
+  - persistence/models_trades.py
+  - persistence/repositories_trades.py
+  - tests/test_execution/test_cex_reconciliation.py
+- id: BL-09
+  title: Unavailable MT5 worker could fall through to the local terminal
+  impact: An order for a worker-routed account could reach a different terminal
+  related_tasks:
+  - S1-A3
+  - S1-A5
+  status: resolved
+  source: docs/control-room/evidence/S1-A3_MT5_CANDIDATE_TO_ORDER_TRACE.md
+  resolution_evidence:
+  - docs/control-room/evidence/S1-A3_MT5_CANDIDATE_TO_ORDER_TRACE.md
+  - execution/worker_client.py
+  - execution/mt5_adapter.py
+  - tests/test_worker_bridge.py

@@ -1,0 +1,16 @@
+schema_version: 1
+package: DocoTradeAIG
+imported_at: "2026-11-11"
+audit_observed_at: "2026-11-10"
+audit_source_commit: unknown
+imported_against:
+  repository: Mo201285/TraderAIG
+  commit: 85aea07f16e4ce6a35431b98d6f829d93c4e5e6e
+  worktree_was_dirty: true
+snapshot_file_count: 38
+freshness: historical_unverified
+notes:
+  - Source files were copied without edits from the operator-provided DocoTradeAIG folder.
+  - The source audit does not record the exact repository commit it inspected.
+  - Revalidate every implementation claim against current code, tests, and runtime before relying on it.
+  - On 2026-11-12, local patch tooling re-serialized NEXT_ACTION_PRIORITY_BOARD.md, SPRINT_01_TASK_BOARD.md, and SPRINT_01_WORKLOG.md while an attempted status update was reversed. Their original byte hashes could not be recovered from this workspace; snapshot.sha256 now records the current bytes. Treat these three files as provenance-limited copies, not byte-identical source snapshots.

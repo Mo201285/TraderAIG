@@ -1,0 +1,480 @@
+schema_version: 1
+snapshot_status: requires_revalidation
+tasks:
+- id: S1-A1
+  title: Classify MT5 execution components
+  status: done
+  pm_ref: PROJECT_MAP.md::Control Room documentation integration
+  source: docs/control-room/audits/MT5_EXECUTION_PATH_ANALYSIS.md
+  depends_on: []
+  files:
+  - execution/mt5_adapter.py
+  - execution/engine.py
+  - execution/bridge.py
+  - operations/live_engine.py
+  - core/pipeline.py
+  - mt5/TraderAIG.mq5
+  - tests/test_execution/test_mt5_adapter.py
+  - tests/test_execution/test_rejection_classification.py
+  - tests/test_core/test_pipeline.py
+  - tests/test_operations/test_mt5_live_arming.py
+  acceptance:
+  - Each component has one evidence-backed role classification.
+  - Current tests/runtime are checked; provisional source claims are not treated as proof.
+  evidence:
+  - docs/control-room/evidence/S1-A1_MT5_COMPONENT_CLASSIFICATION.md
+  blocked_by: []
+- id: S1-A2
+  title: Classify CEX execution components
+  status: done
+  pm_ref: PROJECT_MAP.md::Control Room documentation integration
+  source: docs/control-room/audits/CEX_EXECUTION_PATH_ANALYSIS.md
+  depends_on: []
+  files:
+  - execution/cex
+  - operations/cex_engine.py
+  - operations/api.py
+  - core/config.py
+  - main.py
+  - tests/test_execution/test_cex_gateway.py
+  - tests/test_execution/test_cex_live_engine.py
+  - tests/test_operations/test_cex_api.py
+  acceptance:
+  - Each execution-capable CEX component has one evidence-backed role classification.
+  - Current tests/runtime are checked; provisional source claims are not treated as proof.
+  evidence:
+  - docs/control-room/evidence/S1-A2_CEX_COMPONENT_CLASSIFICATION.md
+  blocked_by:
+  - BL-06
+  - BL-07
+- id: S1-A3
+  title: Trace the candidate-to-order MT5 path
+  status: done
+  pm_ref: PROJECT_MAP.md::Control Room documentation integration
+  source: docs/control-room/sprints/SPRINT_01_TASK_BOARD.md
+  depends_on:
+  - S1-A1
+  files:
+  - core/pipeline.py
+  - operations/live_engine.py
+  - execution/mt5_adapter.py
+  - execution/worker_client.py
+  - execution/bridge.py
+  - scripts/account_worker.py
+  - tests/test_worker_bridge.py
+  - tests/test_execution/test_mt5_adapter.py
+  acceptance:
+  - Trace the current live path to the exact order-emission boundary.
+  - Cite tests or runtime evidence for each authority hand-off.
+  evidence:
+  - docs/control-room/evidence/S1-A3_MT5_CANDIDATE_TO_ORDER_TRACE.md
+  blocked_by:
+  - BL-05
+  - BL-09
+- id: S1-A4
+  title: Trace the candidate-to-order CEX path
+  status: done
+  pm_ref: PROJECT_MAP.md::Control Room documentation integration
+  source: docs/control-room/sprints/SPRINT_01_TASK_BOARD.md
+  depends_on:
+  - S1-A2
+  files:
+  - core/pipeline.py
+  - core/config.py
+  - accounts/registry.py
+  - operations/cex_engine.py
+  - execution/cex
+  - persistence/models_trades.py
+  - persistence/repositories_trades.py
+  - tests/test_execution/test_cex_reconciliation.py
+  acceptance:
+  - Trace the current CEX path to the exact order-emission boundary.
+  - Cite tests or runtime evidence for each authority hand-off.
+  - Keep venue acceptance distinct from fill and reconcile account-scoped close fills across restart.
+  evidence:
+  - docs/control-room/evidence/S1-A4_CEX_CANDIDATE_TO_ORDER_TRACE.md
+  blocked_by: []
+- id: S1-A5
+  title: Close the single execution authority decision
+  status: done
+  pm_ref: PROJECT_MAP.md::Control Room documentation integration
+  source: docs/control-room/evidence/S1-A5_SINGLE_EXECUTION_AUTHORITY_DECISION_2026-11-12.md
+  depends_on:
+  - S1-A3
+  - S1-A4
+  files:
+  - docs/control-room/decisions/SINGLE_EXECUTION_AUTHORITY_DECISION_RECORD.md
+  - docs/control-room/evidence/S1-A5_SINGLE_EXECUTION_AUTHORITY_DECISION_2026-11-12.md
+  - PROJECT_MAP.md
+  acceptance:
+  - Name one governed authority per live venue path or explicitly retain a blocking gap.
+  - Update the decision record and PROJECT_MAP decision log with verified evidence.
+  evidence:
+  - docs/control-room/evidence/S1-A5_SINGLE_EXECUTION_AUTHORITY_DECISION_2026-11-12.md
+  - docs/control-room/evidence/S1-A3_MT5_CANDIDATE_TO_ORDER_TRACE.md
+  - docs/control-room/evidence/S1-A4_CEX_CANDIDATE_TO_ORDER_TRACE.md
+  - tests/test_execution/test_mt5_adapter.py
+  - tests/test_execution/test_rejection_classification.py
+  - tests/test_core/test_pipeline.py
+  - tests/test_worker_bridge.py
+  - tests/test_operations/test_mt5_live_arming.py
+  - tests/test_execution/test_cex_reconciliation.py
+  - tests/test_execution/test_cex_gateway.py
+  blocked_by:
+  - BL-05
+  - BL-06
+  - BL-07
+  - BL-08
+- id: S1-A6
+  title: Disable legacy EA trade-frame execution
+  status: done
+  pm_ref: PROJECT_MAP.md::2026-11-12 (row 856)
+  source: docs/control-room/evidence/S1-A6_EA_TRADE_FRAME_DISABLEMENT_2026-11-12.md
+  depends_on:
+  - S1-A5
+  files:
+  - mt5/TraderAIG.mq5
+  - execution/bridge.py
+  - scripts/mt5_bridge_proxy.py
+  - scripts/mt5_bridge_live_proof.py
+  - tests/test_execution/test_ea_compile.py
+  - tests/test_operations/test_ws_bridge.py
+  acceptance:
+  - The EA source rejects legacy trade frames and contains no order-submission API.
+  - The Python bridge fails closed, and the proxy reports rejection without writing an order frame.
+  - Focused tests and local rejection proof pass; compiled deployment claims remain explicitly out of scope.
+  evidence:
+  - docs/control-room/evidence/S1-A6_EA_TRADE_FRAME_DISABLEMENT_2026-11-12.md
+  - tests/test_execution/test_ea_compile.py
+  - tests/test_operations/test_ws_bridge.py
+  - tests/test_core/test_pipeline.py
+  - tests/test_execution/test_rejection_classification.py
+  - scripts/mt5_bridge_live_proof.py
+  blocked_by: []
+- id: S1-B1
+  title: Identify current reconciliation owners
+  status: done
+  pm_ref: PROJECT_MAP.md::Control Room documentation integration
+  source: docs/control-room/audits/RECONCILIATION_OWNERSHIP_MAP.md
+  depends_on: []
+  files:
+  - operations/api.py
+  - core/pipeline.py
+  - core/state.py
+  - operations/live_engine.py
+  - execution/mt5_adapter.py
+  - execution/worker_client.py
+  - persistence/models_trades.py
+  - persistence/repositories_trades.py
+  - tests/test_operations/test_reconciliation_route.py
+  - tests/test_core/test_pipeline.py
+  - tests/test_execution/test_live_engine.py
+  acceptance:
+  - Identify the current reconciliation implementation and its persisted inputs/outputs.
+  - Distinguish venue truth, canonical state, and reporting responsibilities.
+  evidence:
+  - docs/control-room/evidence/S1-B1_RECONCILIATION_OWNERSHIP.md
+  blocked_by: []
+- id: S1-B2
+  title: Trace venue synchronization responsibilities
+  status: done
+  pm_ref: PROJECT_MAP.md::Control Room documentation integration
+  source: docs/control-room/sprints/SPRINT_01_TASK_BOARD.md
+  depends_on:
+  - S1-B1
+  files:
+  - operations/api.py
+  - operations/live_engine.py
+  - operations/cex_engine.py
+  - accounts/onboarding.py
+  - execution/mt5_adapter.py
+  - execution/worker_client.py
+  - execution/cex/gateway.py
+  - execution/cex/venues.py
+  - tests/test_execution/test_mt5_adapter.py
+  - tests/test_execution/test_live_engine.py
+  - tests/test_worker_bridge.py
+  - tests/test_execution/test_cex_live_engine.py
+  - tests/test_execution/test_cex_gateway.py
+  - tests/test_operations/test_cex_api.py
+  acceptance:
+  - Map current venue synchronization paths and their authoritative sources.
+  - Cite focused tests or a reproducible runtime observation.
+  evidence:
+  - docs/control-room/evidence/S1-B2_VENUE_SYNC_RESPONSIBILITIES.md
+  blocked_by: []
+- id: S1-B3
+  title: Trace reconciliation mismatch handling
+  status: done
+  pm_ref: PROJECT_MAP.md::Control Room documentation integration
+  source: docs/control-room/audits/EXECUTION_AND_RECONCILIATION_AUDIT.md
+  depends_on:
+  - S1-B1
+  files:
+  - core/pipeline.py
+  - operations/live_engine.py
+  - operations/api.py
+  - tests/test_core/test_pipeline.py
+  - tests/test_execution/test_live_engine.py
+  - tests/test_operations/test_reconciliation_route.py
+  acceptance:
+  - Record mismatch states, transitions, and error behavior from implementation/tests.
+  - Separate established behavior from missing evidence.
+  evidence:
+  - docs/control-room/evidence/S1-B3_RECONCILIATION_MISMATCH_HANDLING.md
+  blocked_by: []
+- id: S1-B4
+  title: Trace restart and disconnect recovery
+  status: done
+  pm_ref: PROJECT_MAP.md::Control Room documentation integration
+  source: docs/control-room/sprints/SPRINT_01_TASK_BOARD.md
+  depends_on:
+  - S1-B2
+  - S1-B3
+  files:
+  - operations/api.py
+  - operations/live_engine.py
+  - operations/launch.py
+  - execution/mt5_adapter.py
+  - learning/experience.py
+  - persistence/db.py
+  - persistence/repositories.py
+  - operations/mt5_history_sync.py
+  - tests/test_execution/test_live_engine.py
+  - tests/test_execution/test_mt5_adapter.py
+  - tests/test_operations/test_mt5_history_sync.py
+  - tests/test_persistence_roundtrip.py
+  acceptance:
+  - Verify recovery behavior across restart/disconnect using current tests or a bounded experiment.
+  - Identify any state that is reset, reconstructed, or left unresolved.
+  evidence:
+  - docs/control-room/evidence/S1-B4_RESTART_AND_DISCONNECT_RECOVERY.md
+  blocked_by: []
+- id: S1-B5
+  title: Record reconciliation closure status
+  status: done
+  pm_ref: PROJECT_MAP.md::Control Room documentation integration
+  source: docs/control-room/audits/RECONCILIATION_RUNTIME_AUDIT.md
+  depends_on:
+  - S1-B4
+  files:
+  - docs/control-room/audits/RECONCILIATION_RUNTIME_AUDIT.md
+  - docs/control-room/evidence/S1-B1_RECONCILIATION_OWNERSHIP.md
+  - docs/control-room/evidence/S1-B2_VENUE_SYNC_RESPONSIBILITIES.md
+  - docs/control-room/evidence/S1-B3_RECONCILIATION_MISMATCH_HANDLING.md
+  - docs/control-room/evidence/S1-B4_RESTART_AND_DISCONNECT_RECOVERY.md
+  - docs/control-room/evidence/S1-B5_RECONCILIATION_CLOSURE_STATUS.md
+  - core/pipeline.py
+  - operations/live_engine.py
+  - execution/mt5_adapter.py
+  - tests/test_core/test_pipeline.py
+  - tests/test_execution/test_live_engine.py
+  - tests/test_execution/test_mt5_adapter.py
+  - tests/test_operations/test_reconciliation_route.py
+  - tests/test_persistence_roundtrip.py
+  - PROJECT_MAP.md
+  acceptance:
+  - State what is proven and what remains open, with direct evidence references.
+  - Update the matching strategic item only if its status is genuinely changed.
+  evidence:
+  - docs/control-room/evidence/S1-B5_RECONCILIATION_CLOSURE_STATUS.md
+  blocked_by: []
+- id: S1-C1
+  title: Map account registry ownership
+  status: done
+  pm_ref: PROJECT_MAP.md::Control Room documentation integration
+  source: docs/control-room/audits/ACCOUNT_OWNERSHIP_AND_ISOLATION_FLOW.md
+  depends_on: []
+  files:
+  - accounts/registry.py
+  - accounts/isolation.py
+  - governance/auth.py
+  - governance/identity.py
+  - persistence/repositories_accounts.py
+  - persistence/models_accounts.py
+  - operations/api.py
+  - tests/test_account_registry.py
+  - tests/test_account_ownership.py
+  - tests/test_operations/test_owner_scope.py
+  - tests/test_operations/test_account_registry_routes.py
+  - tests/test_operations/test_account_binding_routes.py
+  - tests/test_operations/test_account_onboarding_routes.py
+  acceptance:
+  - Trace owner identity from authenticated caller to account reads/writes.
+  - Record the current ownership data source and enforcement points.
+  evidence:
+  - docs/control-room/evidence/S1-C1_ACCOUNT_REGISTRY_OWNERSHIP.md
+  blocked_by: []
+- id: S1-C2
+  title: Map isolation guard behavior
+  status: done
+  pm_ref: PROJECT_MAP.md::Control Room documentation integration
+  source: docs/control-room/audits/ACCOUNTS_TENANCY_AND_OWNERSHIP_AUDIT.md
+  depends_on:
+  - S1-C1
+  files:
+  - accounts/isolation.py
+  - governance/auth.py
+  - tests/test_account_ownership.py
+  - tests/test_account_registry.py
+  - tests/conftest.py
+  - tests/test_operations/test_auth.py
+  - tests/test_operations/test_owner_scope.py
+  - tests/test_operations/test_per_tenant_enforcement.py
+  - tests/test_operations/test_account_registry_routes.py
+  acceptance:
+  - Verify isolation rules and fail-closed behavior against current code/tests.
+  - Explicitly identify any process-wide state or unsupported guarantee.
+  evidence:
+  - docs/control-room/evidence/S1-C2_ISOLATION_GUARD_BEHAVIOR.md
+  blocked_by: []
+- id: S1-C3
+  title: Verify route-level ownership guards
+  status: done
+  pm_ref: PROJECT_MAP.md::Control Room documentation integration
+  source: docs/control-room/audits/ACCOUNTS_TENANCY_AND_OWNERSHIP_AUDIT.md
+  depends_on:
+  - S1-C1
+  - S1-C2
+  files:
+  - operations/api.py
+  - accounts/isolation.py
+  - tests/test_account_ownership.py
+  - tests/test_account_registry.py
+  - tests/test_operations/test_account_registry_routes.py
+  - tests/test_operations/test_account_binding_routes.py
+  - tests/test_operations/test_account_onboarding_routes.py
+  - tests/test_operations/test_challenge_routes.py
+  - tests/test_operations/test_owner_scope.py
+  - tests/test_operations/test_per_tenant_enforcement.py
+  acceptance:
+  - Inventory account-scoped API routes and verify owner/session checks from source/tests.
+  - Report untested or inconsistent route classes separately.
+  evidence:
+  - docs/control-room/evidence/S1-C3_ACCOUNT_ROUTE_OWNERSHIP_AUDIT.md
+  blocked_by: []
+- id: S1-C4
+  title: Verify root-owner dependencies
+  status: done
+  pm_ref: PROJECT_MAP.md::Control Room documentation integration
+  source: docs/control-room/audits/ROOT_OWNER_AND_ENTITLEMENT_MODEL_AUDIT.md
+  depends_on:
+  - S1-C1
+  files:
+  - governance/identity.py
+  - governance/products.py
+  - persistence/models.py
+  - tests/test_governance_identity.py
+  - tests/test_operations/test_challenge_routes.py
+  - tests/test_risk/test_challenge_execution_gate.py
+  acceptance:
+  - Determine whether root-owner behavior exists in current implementation.
+  - Do not promote historical expectations into requirements without confirmation.
+  evidence:
+  - docs/control-room/evidence/S1-C4_ROOT_OWNER_RUNTIME_STATUS.md
+  blocked_by: []
+- id: S1-C5
+  title: Record account isolation proof and gaps
+  status: done
+  pm_ref: PROJECT_MAP.md::Control Room documentation integration
+  source: docs/control-room/sprints/SPRINT_01_TASK_BOARD.md
+  depends_on:
+  - S1-C3
+  - S1-C4
+  files:
+  - docs/control-room/audits/ACCOUNTS_TENANCY_AND_OWNERSHIP_AUDIT.md
+  - docs/control-room/evidence/S1-C1_ACCOUNT_REGISTRY_OWNERSHIP.md
+  - docs/control-room/evidence/S1-C2_ISOLATION_GUARD_BEHAVIOR.md
+  - docs/control-room/evidence/S1-C3_ACCOUNT_ROUTE_OWNERSHIP_AUDIT.md
+  - docs/control-room/evidence/S1-C4_ROOT_OWNER_RUNTIME_STATUS.md
+  - docs/control-room/evidence/S1-C5_ACCOUNT_ISOLATION_CLOSURE_STATUS.md
+  - PROJECT_MAP.md
+  acceptance:
+  - Summarize verified isolation properties and remaining limitations.
+  - Update strategic status only with current evidence and a decision-log entry.
+  evidence:
+  - docs/control-room/evidence/S1-C5_ACCOUNT_ISOLATION_CLOSURE_STATUS.md
+  blocked_by: []
+- id: S1-D1
+  title: Align challenge implementation and product vocabulary
+  status: done
+  pm_ref: PROJECT_MAP.md::Control Room documentation integration
+  source: docs/control-room/specs/TOURNAMENT_HUB_PRODUCT_MODEL_SPEC.md
+  depends_on: []
+  files:
+  - challenge/programs.py
+  - challenge/policy.py
+  - providers/fortraders.py
+  acceptance:
+  - Map existing runtime concepts to the proposed product vocabulary.
+  - Identify concepts absent from code without treating their absence as a defect by default.
+  evidence:
+  - docs/control-room/evidence/S1-D1_TOURNAMENT_VOCABULARY_MAP.md
+  blocked_by: []
+- id: S1-D2
+  title: Identify provider-family integration seams
+  status: done
+  pm_ref: PROJECT_MAP.md::Control Room documentation integration
+  source: docs/control-room/specs/P3A_FORTRADERS_INTEGRATION_SPEC.md
+  depends_on:
+  - S1-D1
+  files:
+  - providers/fortraders.py
+  - challenge/registry.py
+  acceptance:
+  - Locate current provider-family contracts and extension points.
+  - Preserve existing provider behavior and fail-closed rules.
+  evidence:
+  - docs/control-room/evidence/S1-D2_PROVIDER_FAMILY_INTEGRATION_SEAMS.md
+  blocked_by: []
+- id: S1-D3
+  title: Identify tournament template and instance seams
+  status: done
+  pm_ref: PROJECT_MAP.md::Control Room documentation integration
+  source: docs/control-room/specs/TOURNAMENT_HUB_PRODUCT_MODEL_SPEC.md
+  depends_on:
+  - S1-D1
+  files:
+  - challenge/programs.py
+  - challenge/state_machine.py
+  - challenge/registry.py
+  acceptance:
+  - Map any existing template/instance/lifecycle concepts before proposing new storage.
+  - Identify source-of-truth and migration implications for any proposed model.
+  evidence:
+  - docs/control-room/evidence/S1-D3_TOURNAMENT_TEMPLATE_INSTANCE_SEAMS.md
+  blocked_by: []
+- id: S1-D4
+  title: Identify tournament-to-account binding seam
+  status: done
+  pm_ref: PROJECT_MAP.md::Control Room documentation integration
+  source: docs/control-room/specs/TOURNAMENT_HUB_IMPLEMENTATION_SLICE_MAP.md
+  depends_on:
+  - S1-D2
+  - S1-D3
+  files:
+  - challenge/mt5_sessions.py
+  - accounts/registry.py
+  - persistence/repositories_accounts.py
+  acceptance:
+  - Trace existing account-per-cycle and timing behavior from implementation/tests.
+  - Ensure tournament concepts do not introduce a parallel execution authority.
+  evidence:
+  - docs/control-room/evidence/S1-D4_TOURNAMENT_ACCOUNT_BINDING_SEAMS.md
+  blocked_by: []
+- id: S1-D5
+  title: Define evidence-backed Tournament Hub implementation slices
+  status: done
+  pm_ref: PROJECT_MAP.md::Control Room documentation integration
+  source: docs/control-room/specs/TOURNAMENT_HUB_IMPLEMENTATION_SLICE_MAP.md
+  depends_on:
+  - S1-D4
+  files:
+  - docs/control-room/specs/TOURNAMENT_HUB_IMPLEMENTATION_SLICE_MAP.md
+  - PROJECT_MAP.md
+  acceptance:
+  - Produce slices with exact code scope, sequencing, and testable acceptance criteria.
+  - Require explicit product/architecture approval before expanding runtime scope.
+  evidence:
+  - docs/control-room/specs/TOURNAMENT_HUB_IMPLEMENTATION_SLICE_MAP.md
+  blocked_by: []

@@ -61,8 +61,11 @@ if ($selected -contains "lint") {
 
 if ($selected -contains "compile") {
     Step "compile" "py_compile" {
+        # A local venv/ or _runtime/ tree is a toolchain install, not repository
+        # source: compiling it measures the interpreter, not this codebase (and a
+        # stale venv built by another Python can fail on syntax alone).
         $pyFiles = Get-ChildItem $ROOT -Recurse -Filter *.py |
-            Where-Object { $_.FullName -notmatch '\\mt5-dev\\|\\mt5-portable\\|\\TAIG Dash\\|node_modules|\.pytest_cache|__pycache__|\\logs\\|\\\.data\\' } |
+            Where-Object { $_.FullName -notmatch '\\mt5-dev\\|\\mt5-portable\\|\\TAIG Dash\\|node_modules|\.pytest_cache|__pycache__|\\logs\\|\\\.data\\|\\\.venv\\|\\venv\\|\\_runtime\\|\\_llm\\|\\\.git\\' } |
             Select-Object -ExpandProperty FullName
         # Windows caps the command line at ~32k chars, so compile in batches
         # instead of passing every path in one argv.

@@ -133,7 +133,7 @@ def _operator(client, monkeypatch) -> None:
 
     email = f"chal{time.time_ns()}@x.co"
     uid = client.post("/users", json={"email": email}).json()["user_id"]
-    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", email)
+    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", "unmatched-owner@example.com")
     client.post(f"/users/{uid}/subscription/activate", json={"plan": "institutional"})
     products.grant(uid, "challenge_basic", charge_id="ch_test", actor="test")
 
@@ -155,7 +155,7 @@ def _unentitled(client, monkeypatch) -> dict:
 
     email = f"plain{time.time_ns()}@x.co"
     uid = client.post("/users", json={"email": email}).json()["user_id"]
-    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", email)
+    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", "unmatched-owner@example.com")
     client.post("/users", json={"email": f"other{time.time_ns()}@x.co"})
     assert SubscriptionPlan.FREE.value == "free"
     return _session(uid)
@@ -181,7 +181,7 @@ def _purchased_but_no_risk(client, monkeypatch) -> None:
 
     email = f"unpaid{time.time_ns()}@x.co"
     uid = client.post("/users", json={"email": email}).json()["user_id"]
-    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", email)
+    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", "unmatched-owner@example.com")
     client.post(f"/users/{uid}/subscription/activate",
                 json={"plan": "institutional"})
 
@@ -910,7 +910,7 @@ def test_buying_the_product_activates_it_and_costs_nothing_but_the_price(
 
     email = f"buyer{time.time_ns()}@x.co"
     uid = client.post("/users", json={"email": email}).json()["user_id"]
-    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", email)
+    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", "unmatched-owner@example.com")
     client.post(f"/users/{uid}/subscription/activate", json={"plan": "institutional"})
     assert products.has(uid, Entitlement.CHALLENGE_MANAGEMENT) is False
 
@@ -936,7 +936,7 @@ def test_a_purchase_cannot_change_the_price_or_the_entitlement(client, monkeypat
     """The caller names a product. Everything else is the server's answer."""
     email = f"cheater{time.time_ns()}@x.co"
     uid = client.post("/users", json={"email": email}).json()["user_id"]
-    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", email)
+    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", "unmatched-owner@example.com")
 
     from governance.identity import Entitlement, identity
 
@@ -960,7 +960,7 @@ def test_an_unknown_product_is_refused_before_any_money_moves(client, monkeypatc
 
     email = f"nosuch{time.time_ns()}@x.co"
     uid = client.post("/users", json={"email": email}).json()["user_id"]
-    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", email)
+    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", "unmatched-owner@example.com")
     before = len(payments_service.wallet(uid)["entries"])
 
     response = client.post("/payments/product",
@@ -1039,15 +1039,9 @@ def test_a_failed_activation_leaves_no_entitlement_behind(client, monkeypatch):
 
 # --- the fields the registration endpoint could not express ------------------------
 #
-# `ChallengePolicy` could hold 29 terms. The endpoint could set 21, and the eight
-# it could not were not obscure: the broker's UTC offset (which decides when the
-# daily allowance resets), the source on the stop-out (which decides whether it
-# can be source-confirmed at all), and all three weekend fields. So the per-symbol
-# weekend behaviour was correct in the engine and unreachable from the only
-# supported way to configure it, and the policy could never become fully
-# specified -- an API that silently omits a field reads exactly like an operator
-# who has not supplied it, and the second is visible in the completeness report
-# while the first never is.
+# `ChallengePolicy` has clock and weekend terms whose provenance must survive the
+# only supported registration path. A dropped offset source makes an observed
+# value indistinguishable from an undocumented number.
 
 
 def test_the_offset_and_the_weekend_terms_survive_registration(client, monkeypatch):
@@ -1057,6 +1051,7 @@ def test_the_offset_and_the_weekend_terms_survive_registration(client, monkeypat
     _operator(client, monkeypatch)
     payload = _full_policy_payload(
         server_utc_offset_hours={"value": 3.0, "source": "FTTrading-Server clock"},
+        window_utc_offset_hours={"value": 0.0, "source": "For Traders event times"},
         weekend_close_lead_minutes={"value": 120.0, "source": SOURCE},
         weekend_risk_multiplier={"value": 0.5, "source": SOURCE},
         margin_level_stop_out={"value": 95.0, "source": SOURCE},
@@ -1069,6 +1064,9 @@ def test_the_offset_and_the_weekend_terms_survive_registration(client, monkeypat
 
     stored = svc._registry.all_policies()[-1]
     assert stored.server_utc_offset_hours == 3.0
+    assert stored.server_utc_offset_source == "FTTrading-Server clock"
+    assert stored.window_utc_offset_hours == 0.0
+    assert stored.window_utc_offset_source == "For Traders event times"
     assert stored.weekend_close_lead_minutes == 120.0
     assert stored.weekend_risk_multiplier == 0.5
     assert stored.margin_level_stop_out == 95.0
@@ -1077,6 +1075,12 @@ def test_the_offset_and_the_weekend_terms_survive_registration(client, monkeypat
     # next_open is what bounds the reduced-risk window; losing it here would
     # leave a Friday reading that halves risk forever.
     assert stored.symbol_schedules["BTCUSD"]["next_open"] == 1790934000.0
+    from challenge.policy import policy_from_dict
+
+    restored = policy_from_dict(stored.as_dict())
+    assert restored.server_utc_offset_source == "FTTrading-Server clock"
+    assert restored.window_utc_offset_hours == 0.0
+    assert restored.window_utc_offset_source == "For Traders event times"
 
 
 def test_a_bare_offset_is_refused(client, monkeypatch):
@@ -1092,6 +1096,40 @@ def test_a_bare_offset_is_refused(client, monkeypatch):
                        json=_full_policy_payload(server_utc_offset_hours=3.0))
     assert resp.status_code == 400
     assert "source" in resp.json()["detail"]
+
+
+def test_a_timed_policy_window_requires_its_own_clock_offset(client, monkeypatch):
+    """New timed windows cannot silently inherit the broker's clock."""
+    _operator(client, monkeypatch)
+    resp = client.post(
+        "/challenge/policies",
+        json=_full_policy_payload(
+            effective_from="2026-11-02T10:00",
+            effective_until="2026-11-30T21:00",
+        ),
+    )
+    assert resp.status_code == 400
+    assert "window_utc_offset_hours" in resp.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    ("offset", "detail"),
+    [("NaN", "finite"), (14.25, "between -14 and 14")],
+)
+def test_a_timed_window_rejects_invalid_event_clock_offsets(
+    client, monkeypatch, offset, detail,
+):
+    _operator(client, monkeypatch)
+    resp = client.post(
+        "/challenge/policies",
+        json=_full_policy_payload(
+            effective_from="2026-11-02T10:00",
+            effective_until="2026-11-30T21:00",
+            window_utc_offset_hours={"value": offset, "source": SOURCE},
+        ),
+    )
+    assert resp.status_code == 400
+    assert detail in resp.json()["detail"]
 
 
 def test_a_weekend_multiplier_above_one_is_refused(client, monkeypatch):

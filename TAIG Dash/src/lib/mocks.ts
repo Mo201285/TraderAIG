@@ -486,6 +486,7 @@ export const mockAvailableOffers: AvailableOffersView = {
       provider_id: "fortraders",
       grant_kind: "product",
       grant_ref: "challenge_basic",
+      requires_verification: true,
       reason: "open",
     },
     {
@@ -494,6 +495,7 @@ export const mockAvailableOffers: AvailableOffersView = {
       provider_id: "fortraders",
       grant_kind: "plan",
       grant_ref: "pro",
+      requires_verification: false,
       reason: "open",
     },
   ],
@@ -504,6 +506,7 @@ export const mockAvailableOffers: AvailableOffersView = {
       provider_id: "fortraders",
       grant_kind: "product",
       grant_ref: "challenge_basic",
+      requires_verification: false,
       reason: "not_active",
     },
   ],

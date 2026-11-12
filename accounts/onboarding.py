@@ -579,7 +579,11 @@ class SmartAccountOnboarding:
                 f"{source} accounts use one of {', '.join(venues)}; got {venue!r}",
                 status=400)
 
+        probe = self._probes.get(source)
         required = CredentialService().required_fields(venue)
+        if (source == "mt5" and probe is not None
+                and getattr(probe, "enabled", None) is False):
+            required = [name for name in required if name != "password"]
         missing = [name for name in required
                    if not str(credentials.get(name, "")).strip()]
         if "login" not in required and not str(
@@ -593,7 +597,6 @@ class SmartAccountOnboarding:
                 status=400, payload={"missing_fields": missing,
                                      "required_fields": required})
 
-        probe = self._probes.get(source)
         if probe is None:
             raise OnboardingError(
                 "no_connector", "no_connector",
@@ -709,6 +712,110 @@ class SmartAccountOnboarding:
             "scan_id": stored["scan_id"],
             "report": report,
             "expires_at": expires_at,
+            "is_authorisation": IS_AUTHORISATION,
+            "trade_authority": TRADE_AUTHORITY,
+        }
+
+    def register_unverified(self, *, owner_user_id: str, source: str,
+                            venue: str, venue_login: str,
+                            venue_server: str = "", account_kind: str = "",
+                            provider: str = "", display_name: str = "",
+                            venue_currency: str = "USD") -> Dict[str, Any]:
+        """Register an asserted account identity without probing credentials.
+
+        A challenge declaration still needs its matching login/server binding and
+        an in-force policy; skipping credential verification must not skip the
+        risk-policy boundary.
+        """
+        owner_user_id = self._owner(owner_user_id)
+        source = self._source(source)
+        venue = str(venue or "").strip().lower()
+        if venue not in SOURCES[source]["venues"]:
+            raise OnboardingError(
+                "invalid_venue", "invalid_venue",
+                f"{source} accounts use one of "
+                f"{', '.join(SOURCES[source]['venues'])}; got {venue!r}",
+                status=400)
+
+        login = str(venue_login or "").strip()
+        server = str(venue_server or "").strip()
+        if not login:
+            raise OnboardingError(
+                "invalid_account", "invalid_account",
+                "an account needs the venue login it identifies by", status=400)
+        if source == "mt5" and not server:
+            raise OnboardingError(
+                "invalid_account", "invalid_account",
+                "venue_server is required for an MT5 account", status=400)
+
+        requested_kind = str(account_kind or "").strip().lower()
+        if requested_kind and requested_kind not in ACCOUNT_KINDS:
+            raise OnboardingError(
+                "invalid_account_kind", "invalid_account_kind",
+                f"account kind must be one of {', '.join(ACCOUNT_KINDS)}; "
+                f"got {requested_kind!r}")
+
+        effective_provider = str(provider or "").strip()
+        program = ""
+        kind_basis = "asserted" if requested_kind else "unclassified"
+        if requested_kind == "challenge":
+            if source != "mt5":
+                raise OnboardingError(
+                    "invalid_account_kind", "invalid_account_kind",
+                    "challenge accounts require an MT5 account")
+            binding = self._binding(login, server)
+            if binding is None:
+                raise OnboardingError(
+                    "challenge_requires_binding", "challenge_requires_binding",
+                    "a challenge account needs a binding for this login and "
+                    "server; a server name is not evidence", status=409)
+            effective_provider = str(binding.get("provider") or "").strip()
+            program = str(binding.get("program") or "").strip()
+            policy = _policy_in_force(
+                self._safe_policies(), provider=effective_provider,
+                program=program, server=server)
+            if policy is None:
+                raise OnboardingError(
+                    "challenge_requires_policy", "challenge_requires_policy",
+                    "the account binding has no matching policy in force; "
+                    "unknown challenge rules remain restrictive", status=409)
+            kind_basis = "binding+policy"
+
+        try:
+            from accounts.registry import AccountRegistry
+
+            registry = AccountRegistry(self._registry)
+            account_values = {
+                "owner_user_id": owner_user_id,
+                "display_name": str(display_name or "").strip(),
+                "venue_currency": str(venue_currency or "USD").strip() or "USD",
+                "provider": effective_provider,
+                "program": program,
+                "binding_source": "direct:unverified_assertion",
+            }
+            if venue == "mt5":
+                account = registry.register(
+                    venue=venue, venue_login=login, venue_server=server,
+                    **account_values)
+            else:
+                account = registry.register_cex(
+                    venue=venue, venue_login=login, **account_values)
+        except PermissionError as exc:
+            raise OnboardingError("account_conflict", "account_conflict",
+                                  str(exc), status=409) from exc
+        except ValueError as exc:
+            raise OnboardingError("invalid_account", "invalid_account",
+                                  str(exc), status=400) from exc
+
+        return {
+            "ok": True,
+            "account": account,
+            "account_kind": requested_kind or "unknown",
+            "kind_basis": kind_basis,
+            "verification": "unverified",
+            "credentials_stored": False,
+            "baseline_created": False,
+            "arms_trading": False,
             "is_authorisation": IS_AUTHORISATION,
             "trade_authority": TRADE_AUTHORITY,
         }

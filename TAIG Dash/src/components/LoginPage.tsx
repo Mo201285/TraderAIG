@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react";
 import type { User as FirebaseUser } from "firebase/auth";
 import { translations, type T } from "../i18n/translations";
-import { setSession, getSession } from "../lib/api";
+import { getApiBaseUrl, setSession, getSession } from "../lib/api";
 import {
   currentIdToken,
   firebaseConfigured,
@@ -9,9 +9,12 @@ import {
   missingFirebaseConfig,
   registerWithEmail,
   reloadUser,
+  requestPasswordReset,
   sendVerification,
   signInWithEmail,
-  signInWithGoogle,
+  popUpSignInWithGoogle,
+  redirectSignInWithGoogle,
+  consumeGoogleRedirect,
 } from "../lib/firebase";
 import type { Language, User } from "../types";
 
@@ -21,8 +24,7 @@ interface Props {
   onLangToggle: () => void;
 }
 
-const API_BASE =
-  (import.meta.env.VITE_API_URL as string) || "http://127.0.0.1:8000";
+const API_BASE = getApiBaseUrl();
 
 /** What the backend says about itself. Absent fields are never guessed. */
 interface DeploymentIdentity {
@@ -59,12 +61,42 @@ interface FirebasePolicy {
 }
 
 interface AuthResponse {
-  token?: string;
-  user_id?: string;
-  email?: string;
-  plan?: string;
-  session?: { expires_at?: number };
+  token: string;
+  user_id: string;
+  email: string;
+  plan: string;
+  session: { user_id: string; expires_at: number };
   firebase?: { created?: boolean; linked_by_email?: boolean };
+}
+
+function isAuthResponse(value: unknown): value is AuthResponse {
+  if (typeof value !== "object" || value === null) return false;
+  const response = value as Record<string, unknown>;
+  if (typeof response.session !== "object" || response.session === null) {
+    return false;
+  }
+  const session = response.session as Record<string, unknown>;
+  return (
+    typeof response.token === "string" &&
+    Boolean(response.token.trim()) &&
+    typeof response.user_id === "string" &&
+    Boolean(response.user_id.trim()) &&
+    typeof response.email === "string" &&
+    Boolean(response.email.trim()) &&
+    typeof response.plan === "string" &&
+    session.user_id === response.user_id &&
+    typeof session.expires_at === "number" &&
+    Number.isFinite(session.expires_at) &&
+    session.expires_at > Date.now() / 1000
+  );
+}
+
+async function readAuthResponse(response: Response): Promise<unknown> {
+  try {
+    return await response.json();
+  } catch {
+    throw new Error("invalid-auth-response");
+  }
 }
 
 type AuthMode = "signin" | "signup";
@@ -87,6 +119,7 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
 
   const [ident, setIdent] = useState<DeploymentIdentity | null>(null);
   const [loading, setLoading] = useState(true);
+  const [apiConnectionIssue, setApiConnectionIssue] = useState<string | null>(null);
   const [method, setMethod] = useState<Method>(
     firebaseConfigured ? "firebase" : "local",
   );
@@ -103,9 +136,109 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
   const [fbBusy, setFbBusy] = useState(false);
   const [fbError, setFbError] = useState<string | null>(null);
   const [fbNotice, setFbNotice] = useState<string | null>(null);
+  const [recoverDeploymentPassword, setRecoverDeploymentPassword] = useState(false);
+  const [newDeploymentPassword, setNewDeploymentPassword] = useState("");
+  const [confirmDeploymentPassword, setConfirmDeploymentPassword] = useState("");
   const [verificationSent, setVerificationSent] = useState(false);
   const [pendingUser, setPendingUser] = useState<FirebaseUser | null>(null);
   const [policy, setPolicy] = useState<FirebasePolicy | null>(null);
+
+  const handlePasswordReset = async () => {
+    const email = fbEmail.trim();
+    if (!email) {
+      setFbError(isRtl ? "أدخل بريدك أولًا." : "Enter your email address first.");
+      return;
+    }
+    setFbBusy(true);
+    setFbError(null);
+    try {
+      await requestPasswordReset(email);
+      setFbNotice(
+        isRtl
+          ? "إذا كان البريد مسجلًا، أُرسل رابط إعادة تعيين كلمة المرور. راجع صندوق الوارد والرسائل المزعجة."
+          : "If the account exists, a password-reset link has been sent. Check your inbox and spam folder.",
+      );
+    } catch (err) {
+      setFbError(firebaseErrorMessage(err, isRtl));
+    } finally {
+      setFbBusy(false);
+    }
+  };
+
+  const recoverDeploymentPasswordWithToken = async (
+    idToken: string,
+  ): Promise<void> => {
+    const res = await fetch(`${API_BASE}/auth/password/recover`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id_token: idToken,
+        password: newDeploymentPassword,
+      }),
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({} as Record<string, unknown>));
+      const detail = String(body?.detail ?? `HTTP ${res.status}`);
+      if (detail === "owner_email_mismatch") {
+        throw new Error("deployment-recovery-not-owner");
+      }
+      if (detail === "fresh_verified_firebase_auth_required") {
+        throw new Error("deployment-recovery-reauthenticate");
+      }
+      if (detail === "email_not_verified") {
+        throw new Error("email-not-verified");
+      }
+      throw new Error(detail);
+    }
+    setNewDeploymentPassword("");
+    setConfirmDeploymentPassword("");
+    setRecoverDeploymentPassword(false);
+    setFbNotice(
+      isRtl
+        ? "تم ضبط كلمة مرور النشر. اختر تبويب كلمة مرور النشر وسجّل الدخول بها."
+        : "Deployment password updated. Select Deployment password and sign in with it.",
+    );
+  };
+
+  const validateDeploymentPasswordRecovery = (): void => {
+    if (newDeploymentPassword.length < 12) {
+      throw new Error("deployment-password-too-short");
+    }
+    if (newDeploymentPassword !== confirmDeploymentPassword) {
+      throw new Error("deployment-password-mismatch");
+    }
+  };
+
+  const firebaseFormError = (error: unknown): string => {
+    const code = error instanceof Error ? error.message : "";
+    if (code === "email-not-verified") {
+      return isRtl
+        ? "تحقّق من بريد Firebase أولًا ثم أعد المحاولة."
+        : "Verify your Firebase email first, then retry.";
+    }
+    if (code === "deployment-password-too-short") {
+      return isRtl
+        ? "اجعل كلمة مرور النشر 12 حرفًا على الأقل."
+        : "Deployment passwords must be at least 12 characters.";
+    }
+    if (code === "deployment-password-mismatch") {
+      return isRtl
+        ? "كلمتا مرور النشر غير متطابقتين."
+        : "The deployment passwords do not match.";
+    }
+    if (code === "deployment-recovery-not-owner") {
+      return isRtl
+        ? "هذا حساب Firebase لا يطابق بريد المالك المهيّأ."
+        : "This Firebase account does not match the configured owner email.";
+    }
+    if (code === "deployment-recovery-reauthenticate") {
+      return isRtl
+        ? "سجّل الدخول إلى Firebase من جديد ثم أعد المحاولة."
+        : "Sign in to Firebase again, then retry the recovery.";
+    }
+    return firebaseErrorMessage(error, isRtl);
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -119,9 +252,11 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
         });
         if (cancelled) return;
         if (!healthRes.ok) {
+          setApiConnectionIssue(`HTTP ${healthRes.status}`);
           setIdent(UNREACHABLE);
           return;
         }
+        setApiConnectionIssue(null);
         const health = await healthRes.json();
         const tenancy = health.tenancy ?? {};
         const authPolicy = health.auth ?? {};
@@ -140,7 +275,10 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
         // `/auth/firebase/policy` may already have proved the API reachable;
         // `/system/health` is slow on this host and a timeout here must not
         // disable a form whose endpoint is answering.
-        if (!cancelled) setIdent((prev) => (prev?.reachable ? prev : UNREACHABLE));
+        if (!cancelled) {
+          setApiConnectionIssue("network or CORS error");
+          setIdent((prev) => (prev?.reachable ? prev : UNREACHABLE));
+        }
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -164,9 +302,34 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
           // The policy route is open and fast; its answer also proves the API is
           // reachable even when the much heavier `/system/health` is still busy.
           setIdent((prev) => ({ ...(prev ?? UNREACHABLE), reachable: true }));
+          setLoading(false);
         }
       } catch {
         // The policy is advisory; the exchange itself remains fail-closed.
+        if (!cancelled) {
+          setIdent((prev) => (prev?.reachable ? prev : UNREACHABLE));
+          setLoading(false);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!firebaseConfigured) return;
+    (async () => {
+      try {
+        const user = await consumeGoogleRedirect();
+        if (!user || cancelled) return;
+        setPendingUser(user);
+        await exchangeIdToken(await currentIdToken(user));
+      } catch (err) {
+        if (!cancelled) setFbError(firebaseErrorMessage(err, isRtl));
+      } finally {
+        if (!cancelled) setFbBusy(false);
       }
     })();
     return () => {
@@ -181,21 +344,23 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
    * an email that was typed here or decoded in the browser.
    */
   const finishLogin = async (
-    data: AuthResponse,
-    fallbackEmail: string,
+    response: unknown,
   ): Promise<void> => {
-    if (!data.token) throw new Error("the server returned no session token");
-    const session = data.session ?? {};
-    const signedInEmail = String(data.email ?? fallbackEmail);
+    if (!isAuthResponse(response)) {
+      throw new Error("invalid-auth-response");
+    }
+
+    const data = response;
+    const signedInEmail = data.email;
     setSession({
       token: data.token,
-      expires_at: Number(session.expires_at ?? 0),
-      user_id: String(data.user_id ?? ""),
+      expires_at: data.session.expires_at,
+      user_id: data.user_id,
       email: signedInEmail,
-      plan: String(data.plan ?? "free"),
+      plan: data.plan,
     });
 
-    let plan: string | null = data.plan ?? null;
+    let plan: string | null = data.plan;
     let entitlements: string[] = [];
     try {
       const entRes = await fetch(`${API_BASE}/entitlements/status`, {
@@ -216,14 +381,14 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
     setIdent((prev) => ({
       ...(prev ?? UNREACHABLE),
       authenticated: true,
-      principalId: String(data.user_id ?? ""),
+      principalId: data.user_id,
       principalEmail: signedInEmail,
       plan,
       entitlements,
     }));
 
     onLogin({
-      id: String(data.user_id ?? ""),
+      id: data.user_id,
       name: signedInEmail,
       nameAr: signedInEmail,
       email: signedInEmail,
@@ -238,7 +403,6 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
   /** Exchange a Firebase ID token at the API. Verification happens there. */
   const exchangeIdToken = async (
     idToken: string,
-    fallbackEmail: string,
   ): Promise<void> => {
     const res = await fetch(`${API_BASE}/auth/firebase`, {
       method: "POST",
@@ -261,7 +425,7 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
       }
       throw new Error(detail);
     }
-    await finishLogin(await res.json(), fallbackEmail);
+    await finishLogin(await readAuthResponse(res));
   };
 
   const handleFirebaseSubmit = async (e: React.FormEvent) => {
@@ -300,16 +464,22 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
           }
           return;
         }
-        await exchangeIdToken(
-          await currentIdToken(credential.user),
-          fbEmail,
-        );
+        await exchangeIdToken(await currentIdToken(credential.user));
         return;
       }
 
+      if (recoverDeploymentPassword) {
+        validateDeploymentPasswordRecovery();
+      }
       const credential = await signInWithEmail(fbEmail, fbPassword);
       setPendingUser(credential.user);
-      await exchangeIdToken(await currentIdToken(credential.user), fbEmail);
+      if (recoverDeploymentPassword) {
+        await recoverDeploymentPasswordWithToken(
+          await currentIdToken(credential.user),
+        );
+        return;
+      }
+      await exchangeIdToken(await currentIdToken(credential.user));
     } catch (err) {
       if (err instanceof Error && err.message === "email-not-verified") {
         setVerificationSent(true);
@@ -319,7 +489,7 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
             : "Your email is not verified yet. Open the Firebase link, then press “I have verified”.",
         );
       } else {
-        setFbError(firebaseErrorMessage(err, isRtl));
+        setFbError(firebaseFormError(err));
       }
     } finally {
       setFbBusy(false);
@@ -333,14 +503,15 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
     setFbNotice(null);
     try {
       if (!firebaseConfigured) throw new Error("firebase-not-configured");
-      const credential = await signInWithGoogle();
-      setPendingUser(credential.user);
-      await exchangeIdToken(
-        await currentIdToken(credential.user),
-        credential.user.email ?? "",
-      );
+      if (recoverDeploymentPassword) {
+        validateDeploymentPasswordRecovery();
+        const user = await popUpSignInWithGoogle();
+        await recoverDeploymentPasswordWithToken(await currentIdToken(user));
+      } else {
+        await redirectSignInWithGoogle();
+      }
     } catch (err) {
-      setFbError(firebaseErrorMessage(err, isRtl));
+      setFbError(firebaseFormError(err));
     } finally {
       setFbBusy(false);
     }
@@ -360,10 +531,7 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
         );
         return;
       }
-      await exchangeIdToken(
-        await currentIdToken(refreshed),
-        refreshed.email ?? fbEmail,
-      );
+      await exchangeIdToken(await currentIdToken(refreshed));
     } catch (err) {
       if (err instanceof Error && err.message === "email-not-verified") {
         setFbError(
@@ -429,14 +597,19 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
         );
         return;
       }
-      await finishLogin(await res.json(), email.trim());
+      await finishLogin(await readAuthResponse(res));
     } catch (err) {
+      const invalidResponse =
+        err instanceof Error && err.message === "invalid-auth-response";
       setAuthError(
-        isRtl
-          ? `تعذّر الوصول إلى ${API_BASE} — تحقّق من تشغيل الخادم.`
-          : `Cannot reach ${API_BASE} — is the backend running?`,
+        invalidResponse
+          ? isRtl
+            ? "أعاد الخادم استجابة دخول غير مكتملة أو غير صالحة؛ لم تُنشأ جلسة."
+            : "The server returned an incomplete or invalid sign-in response; no session was created."
+          : isRtl
+            ? `تعذّر الاتصال بـAPI على ${API_BASE}. تحقّق من عنوان VITE_API_URL وCORS واتصال الشبكة وحالة الخدمة.`
+            : `Cannot contact the API at ${API_BASE}. Check VITE_API_URL, CORS, network connectivity, and service status.`,
       );
-      void err;
     } finally {
       setSigningIn(false);
     }
@@ -693,7 +866,11 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
             }}
           >
             {method === "firebase"
-              ? mode === "signup"
+              ? recoverDeploymentPassword
+                ? isRtl
+                  ? "استعادة كلمة مرور النشر"
+                  : "Recover deployment password"
+                : mode === "signup"
                 ? isRtl
                   ? "أنشئ حسابك"
                   : "Create your account"
@@ -714,7 +891,11 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
             }}
           >
             {method === "firebase"
-              ? isRtl
+              ? recoverDeploymentPassword
+                ? isRtl
+                  ? "تحقّق من حساب المالك عبر Firebase واضبط كلمة مرور نشر جديدة. يلزم بريد موثّق وتسجيل دخول حديث."
+                  : "Verify the owner account with Firebase and set a new deployment password. A verified email and recent sign-in are required."
+                : isRtl
                 ? "Firebase يتحقّق من هويتك، والخادم يتحقّق من الرمز ويُصدر جلسة. التسجيل لا يمنح أي صلاحية تداول — الحساب يبدأ مجانًا وغير مُفعّل."
                 : "Firebase authenticates you; the API verifies the token and issues the session. Registration grants no trading authority — the account starts free and pending."
               : isRtl
@@ -748,8 +929,8 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
                 : "Reading the API…"
               : !ident?.reachable
                 ? isRtl
-                  ? `تعذّر الوصول إلى ${API_BASE} — شغّل الخادم أولًا. لن يُختلق أي معرّف.`
-                  : `Cannot reach ${API_BASE} — start the backend first. No identity is invented.`
+                  ? `تعذّر الاتصال بـAPI على ${API_BASE} (${apiConnectionIssue ?? "خطأ شبكة أو CORS"}). تحقّق من VITE_API_URL وCORS وحالة الخدمة. لن يُختلق أي معرّف.`
+                  : `Cannot contact the API at ${API_BASE} (${apiConnectionIssue ?? "network or CORS error"}). Check VITE_API_URL, CORS, and service status. No identity is invented.`
                 : ident.enforcementActive
                   ? ident.authenticated
                     ? isRtl
@@ -809,6 +990,7 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
             <button
               type="button"
               onClick={() => {
+                setRecoverDeploymentPassword(false);
                 setMethod("firebase");
                 setAuthError(null);
               }}
@@ -819,6 +1001,7 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
             <button
               type="button"
               onClick={() => {
+                setRecoverDeploymentPassword(false);
                 setMethod("local");
                 setFbError(null);
               }}
@@ -830,6 +1013,13 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
 
           {method === "firebase" && (
             <>
+              {recoverDeploymentPassword &&
+                noticeBox(
+                  "info",
+                  isRtl
+                    ? "إذا لم تكن تعرف كلمة مرور Firebase، استخدم «نسيت كلمة المرور؟» أولًا، ثم ارجع إلى هنا وسجّل الدخول."
+                    : "If you do not know your Firebase password, use “Forgot password?” first, then return here and sign in.",
+                )}
               {!firebaseConfigured &&
                 noticeBox(
                   "error",
@@ -846,38 +1036,40 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
                     : "The API has no Firebase project configured yet (FIREBASE_PROJECT_ID), so no Firebase token will be accepted. The deployment password still works.",
                 )}
 
-              <div
-                style={{
-                  display: "flex",
-                  gap: 8,
-                  marginBottom: "1.25rem",
-                }}
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode("signin");
-                    setFbError(null);
-                    setFbNotice(null);
-                    setVerificationSent(false);
+              {!recoverDeploymentPassword && (
+                <div
+                  style={{
+                    display: "flex",
+                    gap: 8,
+                    marginBottom: "1.25rem",
                   }}
-                  style={tabStyle(mode === "signin")}
                 >
-                  {isRtl ? "دخول" : "Sign in"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode("signup");
-                    setFbError(null);
-                    setFbNotice(null);
-                    setVerificationSent(false);
-                  }}
-                  style={tabStyle(mode === "signup")}
-                >
-                  {isRtl ? "حساب جديد" : "Create account"}
-                </button>
-              </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode("signin");
+                      setFbError(null);
+                      setFbNotice(null);
+                      setVerificationSent(false);
+                    }}
+                    style={tabStyle(mode === "signin")}
+                  >
+                    {isRtl ? "دخول" : "Sign in"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode("signup");
+                      setFbError(null);
+                      setFbNotice(null);
+                      setVerificationSent(false);
+                    }}
+                    style={tabStyle(mode === "signup")}
+                  >
+                    {isRtl ? "حساب جديد" : "Create account"}
+                  </button>
+                </div>
+              )}
 
               <form onSubmit={handleFirebaseSubmit} noValidate>
                 {mode === "signup" && (
@@ -926,6 +1118,47 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
                   onChange={(e) => setFbPassword(e.target.value)}
                   style={inputStyle(Boolean(fbError))}
                 />
+
+                {recoverDeploymentPassword && (
+                  <>
+                    <label
+                      htmlFor="traderaig-new-deployment-password"
+                      style={labelStyle}
+                    >
+                      {isRtl
+                        ? "كلمة مرور النشر الجديدة (12 حرفًا على الأقل)"
+                        : "New deployment password (12+ characters)"}
+                    </label>
+                    <input
+                      id="traderaig-new-deployment-password"
+                      type="password"
+                      autoComplete="new-password"
+                      minLength={12}
+                      dir="ltr"
+                      value={newDeploymentPassword}
+                      onChange={(e) => setNewDeploymentPassword(e.target.value)}
+                      style={inputStyle(Boolean(fbError))}
+                    />
+                    <label
+                      htmlFor="traderaig-confirm-deployment-password"
+                      style={labelStyle}
+                    >
+                      {isRtl ? "أعد كتابة كلمة مرور النشر الجديدة" : "Confirm new deployment password"}
+                    </label>
+                    <input
+                      id="traderaig-confirm-deployment-password"
+                      type="password"
+                      autoComplete="new-password"
+                      minLength={12}
+                      dir="ltr"
+                      value={confirmDeploymentPassword}
+                      onChange={(e) =>
+                        setConfirmDeploymentPassword(e.target.value)
+                      }
+                      style={inputStyle(Boolean(fbError))}
+                    />
+                  </>
+                )}
 
                 {fbError && noticeBox("error", fbError)}
                 {fbNotice && noticeBox("info", fbNotice)}
@@ -998,7 +1231,11 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
                     ? isRtl
                       ? "جارٍ التحقّق…"
                       : "Verifying…"
-                    : mode === "signup"
+                    : recoverDeploymentPassword
+                      ? isRtl
+                        ? "استعادة كلمة مرور النشر"
+                        : "Recover deployment password"
+                      : mode === "signup"
                       ? isRtl
                         ? "إنشاء الحساب"
                         : "Create account"
@@ -1006,6 +1243,28 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
                         ? "تسجيل الدخول"
                         : "Sign in"}
                 </button>
+
+                {mode === "signin" && (
+                  <button
+                    type="button"
+                    onClick={handlePasswordReset}
+                    disabled={fbBusy || !firebaseConfigured}
+                    style={{
+                      width: "100%",
+                      marginTop: "0.75rem",
+                      border: "none",
+                      background: "transparent",
+                      color: "var(--muted-foreground)",
+                      cursor: fbBusy ? "wait" : "pointer",
+                      fontSize: "0.78rem",
+                      fontFamily: isRtl
+                        ? "var(--font-arabic)"
+                        : "var(--font-body)",
+                    }}
+                  >
+                    {isRtl ? "نسيت كلمة المرور؟" : "Forgot password?"}
+                  </button>
+                )}
               </form>
 
               <button
@@ -1030,59 +1289,95 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
                     : "var(--font-body)",
                 }}
               >
-                {isRtl ? "المتابعة بحساب Google" : "Continue with Google"}
+                {recoverDeploymentPassword
+                  ? isRtl
+                    ? "تحقّق عبر Google واستعد كلمة مرور النشر"
+                    : "Use Google to recover deployment password"
+                  : isRtl
+                    ? "المتابعة بحساب Google"
+                    : "Continue with Google"}
               </button>
             </>
           )}
 
           {method === "local" && (
-            <form onSubmit={handleSignIn} noValidate>
-              <label htmlFor="traderaig-email" style={labelStyle}>
-                {isRtl ? "البريد" : "Email"}
-              </label>
-              <input
-                id="traderaig-email"
-                type="email"
-                autoComplete="username"
-                dir="ltr"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="you@example.com"
-                style={inputStyle(false)}
-              />
+            <>
+              <form onSubmit={handleSignIn} noValidate>
+                <label htmlFor="traderaig-email" style={labelStyle}>
+                  {isRtl ? "البريد" : "Email"}
+                </label>
+                <input
+                  id="traderaig-email"
+                  type="email"
+                  autoComplete="username"
+                  dir="ltr"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="you@example.com"
+                  style={inputStyle(false)}
+                />
 
-              <label htmlFor="traderaig-password" style={labelStyle}>
-                {isRtl ? "كلمة المرور" : "Password"}
-              </label>
-              <input
-                id="traderaig-password"
-                type="password"
-                autoComplete="current-password"
-                dir="ltr"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                style={inputStyle(Boolean(authError))}
-              />
+                <label htmlFor="traderaig-password" style={labelStyle}>
+                  {isRtl ? "كلمة المرور" : "Password"}
+                </label>
+                <input
+                  id="traderaig-password"
+                  type="password"
+                  autoComplete="current-password"
+                  dir="ltr"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  style={inputStyle(Boolean(authError))}
+                />
 
-              {/* The server's refusal, shown rather than swallowed. Silently
+                {/* The server's refusal, shown rather than swallowed. Silently
                   failing here would leave the operator reading an empty
                   dashboard as "no data" instead of "not signed in". */}
-              {authError && noticeBox("error", authError)}
+                {authError && noticeBox("error", authError)}
 
+                <button
+                  type="submit"
+                  disabled={loading || signingIn || !ident?.reachable}
+                  style={primaryButton(signingIn)}
+                >
+                  {signingIn
+                    ? isRtl
+                      ? "جارٍ التحقّق…"
+                      : "Verifying…"
+                    : isRtl
+                      ? "تسجيل الدخول"
+                      : "Sign in"}
+                </button>
+              </form>
               <button
-                type="submit"
-                disabled={loading || signingIn || !ident?.reachable}
-                style={primaryButton(signingIn)}
+                type="button"
+                onClick={() => {
+                  setMethod("firebase");
+                  setRecoverDeploymentPassword(true);
+                  setMode("signin");
+                  setFbError(null);
+                  setFbNotice(null);
+                  setAuthError(null);
+                }}
+                disabled={loading || signingIn || !firebaseConfigured}
+                style={{
+                  width: "100%",
+                  marginTop: "0.75rem",
+                  border: "none",
+                  background: "transparent",
+                  color: "var(--muted-foreground)",
+                  cursor: "pointer",
+                  fontSize: "0.78rem",
+                  fontFamily: isRtl
+                    ? "var(--font-arabic)"
+                    : "var(--font-body)",
+                }}
               >
-                {signingIn
-                  ? isRtl
-                    ? "جارٍ التحقّق…"
-                    : "Verifying…"
-                  : isRtl
-                    ? "تسجيل الدخول"
-                    : "Sign in"}
+                {isRtl
+                  ? "نسيت كلمة مرور النشر؟ استعدها عبر Firebase"
+                  : "Forgot deployment password? Recover with Firebase"}
               </button>
-            </form>
+            </>
           )}
 
           <p

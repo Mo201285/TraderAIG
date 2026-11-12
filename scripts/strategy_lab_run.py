@@ -149,9 +149,15 @@ def load_candles(source: str, symbol: str, count: int,
                  csv_path: Optional[Path] = None) -> List[Candle]:
     if source == "mt5":
         return load_mt5(symbol, "M1", count)
-    if source == "csv" and csv_path:
+    if source == "csv":
+        if csv_path is None:
+            raise ValueError("csv_path is required when source is 'csv'")
         return load_csv(csv_path, symbol, "M1")
-    return generate_synthetic(symbol, count)
+    if source == "synthetic":
+        return generate_synthetic(symbol, count)
+    raise ValueError(
+        f"unsupported candle source {source!r}; "
+        "choose 'mt5', 'csv', or 'synthetic'")
 
 
 # ---------------------------------------------------------------------------

@@ -11,13 +11,10 @@ import pytest
 os.environ["TRADERAIG_PERSIST"] = "0"
 os.environ["TRADERAIG_STATE_REDIS"] = "0"
 
-# Auth is opt-in per host: the 24/7 deployment may set TRADERAIG_AUTH=1 in .env
-# to gate its mutating routes. The suite is written for the enforcement-off
-# posture (only the auth tests opt in with their own setenv), so a host that has
-# it on would otherwise flip the expected result of every write route -- a test
-# outcome that depends on the operator's .env rather than on the code. Pin it
-# off here, and drop any machine/human credential the host or shell carries so
-# no test can silently authenticate as production.
+# Auth is on by default. The suite pins enforcement off globally so a host's
+# environment cannot change unrelated route tests; auth tests opt in explicitly
+# for their enforced cases. Drop any machine/human credential the host or shell
+# carries so no test can silently authenticate as production.
 os.environ["TRADERAIG_AUTH"] = "0"
 for _credential_var in ("AUTH_SERVICE_TOKEN", "TRADERAIG_SESSION_TOKEN"):
     os.environ.pop(_credential_var, None)

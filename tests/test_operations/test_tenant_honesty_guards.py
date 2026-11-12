@@ -151,6 +151,10 @@ def test_tenant_scoped_routes_do_not_second_source_the_owner():
         "/auth/session",              # reports who the SERVER would fall back to
         "/auth/password",             # sets the acting principal's credential
         "/entitlements/status",       # server-side authority, not a tenant read
+        # Recovers the *configured primary owner's* deployment password: the
+        # principal is the answer being acted on, and Firebase proof plus
+        # IDENTITY_PRIMARY_EMAIL decide it. It never reads a tenant's rows.
+        "/auth/password/recover",
     }
     # The self-lockout comparisons on these routes name the principal to warn
     # about revoking/deleting YOURSELF; ownership is already checked by `_own`.

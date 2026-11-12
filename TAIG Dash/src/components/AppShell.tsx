@@ -21,6 +21,7 @@ import GovernancePage from "./pages/GovernancePage";
 import LiveOpsPage from "./pages/LiveOpsPage";
 import EconomyPage from "./pages/EconomyPage";
 import AccountsPage from "./pages/AccountsPage";
+import ServicesCenterPage from "./pages/ServicesCenterPage";
 import OffersPage from "./pages/OffersPage";
 import ReaPage from "./pages/ReaPage";
 
@@ -31,7 +32,7 @@ interface Props {
   onLogout: () => void;
 }
 
-type Page = "dashboard" | "chart" | "research" | "intelligence" | "strategy-lab" | "builder" | "paper" | "risk" | "execution" | "learning" | "subscriber" | "governance" | "ops" | "system" | "developer" | "economy" | "accounts" | "offers" | "rea";
+type Page = "dashboard" | "chart" | "research" | "intelligence" | "strategy-lab" | "builder" | "paper" | "risk" | "execution" | "learning" | "subscriber" | "governance" | "ops" | "system" | "developer" | "economy" | "accounts" | "services" | "offers" | "rea";
 
 const NAV_EN = [
   { id: "dashboard", label: "Command Center", icon: GridIcon },
@@ -46,6 +47,7 @@ const NAV_EN = [
   { id: "learning", label: "Learning Center", icon: BookIcon },
   { id: "subscriber", label: "Subscriber", icon: StarIcon },
   { id: "accounts", label: "Accounts", icon: PlugIcon },
+  { id: "services", label: "Services Center", icon: GridIcon },
   { id: "offers", label: "Offers", icon: TagIcon },
   { id: "rea", label: "Reverse Engineering", icon: BugIcon },
   { id: "economy", label: "XTAIG Economy", icon: CoinIcon },
@@ -68,6 +70,7 @@ const NAV_AR = [
   { id: "learning", label: "مركز التعلم" },
   { id: "subscriber", label: "المشترك" },
   { id: "accounts", label: "الحسابات" },
+  { id: "services", label: "مركز الخدمات" },
   { id: "offers", label: "العروض" },
   { id: "rea", label: "الهندسة العكسية" },
   { id: "economy", label: "اقتصاد XTAIG" },
@@ -446,6 +449,7 @@ export default function AppShell({ user, lang, onLangToggle, onLogout }: Props) 
           {page === "learning" && <LearningPage lang={lang} />}
           {page === "subscriber" && <SubscriberPage lang={lang} user={user} />}
           {page === "accounts" && <AccountsPage lang={lang} />}
+          {page === "services" && <ServicesCenterPage lang={lang} />}
           {page === "offers" && <OffersPage lang={lang} />}
           {page === "rea" && <ReaPage lang={lang} />}
           {page === "economy" && <EconomyPage lang={lang} user={user} />}

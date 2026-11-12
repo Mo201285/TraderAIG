@@ -33,7 +33,9 @@ _DEFAULT_PROVIDERS: List[Dict[str, Any]] = [
         # user clicks) -- the webhook signing secret is NOT here, it lives in the
         # vault (28.18).
         "affiliate_code": "GL0TZ8VSBI",
-        "tracking_url": "https://app.fortraders.com/trading/new-challenge",
+        "tracking_url": (
+            "https://app.fortraders.com/trading/new-challenge"
+            "?affiliateCode={affiliate_code}"),
         "supported_venues": ["mt5"],
         "supported_accounts": ["challenge", "demo", "funded"],
         "policy_adapter": "providers.fortraders:ForTradersProviderAdapter",

@@ -65,10 +65,16 @@ const ECON: Record<string, Record<string, string>> = {
     tradePerm: "Trade permission",
     tradePermYes: "granted",
     tradePermNo: "NO — service only",
-    holdingsTitle: "Your entitlements",
-    holdingsEmpty: "No product entitlements yet",
+    ownerAccessTitle: "Permanent primary-owner service access",
+    ownerAccessBody:
+      "The configured primary owner has access to every service product regardless of subscription or product-payment state. This does not grant trading permission.",
+    effectiveAccessTitle: "Effective service access",
+    effectiveAccessEmpty: "The API reports no effective service entitlements.",
+    accessAvailable: "available",
+    holdingsTitle: "Recorded product-entitlement ledger",
+    holdingsEmpty: "No recorded product entitlements",
     holdingsEmptyHint:
-      "Entitlements appear once a charge settles; reads /payments/products.",
+      "The API reports no product-entitlement records; effective service access is shown separately.",
     state: "State",
     expires: "Expires",
     verbsTitle: "How XTAIG flows",
@@ -183,10 +189,16 @@ const ECON: Record<string, Record<string, string>> = {
     tradePerm: "إذن التداول",
     tradePermYes: "ممنوح",
     tradePermNo: "لا — خدمة فقط",
-    holdingsTitle: "استحقاقاتك",
-    holdingsEmpty: "لا استحقاقات منتجات بعد",
+    ownerAccessTitle: "وصول المالك الأساسي الدائم للخدمات",
+    ownerAccessBody:
+      "يتمتع المالك الأساسي المهيّأ بإمكانية الوصول إلى جميع منتجات الخدمات بصرف النظر عن حالة الاشتراك أو دفع المنتج. لا يمنح ذلك إذن تداول.",
+    effectiveAccessTitle: "الوصول الفعلي للخدمات",
+    effectiveAccessEmpty: "لا تعرض الواجهة استحقاقات خدمات فعّالة.",
+    accessAvailable: "متاح",
+    holdingsTitle: "سجل استحقاقات المنتجات",
+    holdingsEmpty: "لا توجد استحقاقات منتجات مسجلة",
     holdingsEmptyHint:
-      "تظهر الاستحقاقات بعد تسوية رسم؛ يقرأ /payments/products.",
+      "لا تعرض الواجهة سجلات استحقاق منتجات؛ ويظهر الوصول الفعلي للخدمات منفصلاً.",
     state: "الحالة",
     expires: "تنتهي",
     verbsTitle: "كيف يتدفق XTAIG",
@@ -316,7 +328,17 @@ export default function EconomyPage({
   const w = wallet.data;
   const canPay = s?.provider_configured === true;
   const catalog = products.data?.catalog ?? [];
-  const holdings = products.data?.entitlements?.entitlements ?? [];
+  const productStatus = products.data?.entitlements;
+  const holdings = productStatus?.entitlements ?? [];
+  const ownerOverride =
+    products.source === "live" && productStatus?.owner_override === true;
+  const effectiveEntitlements =
+    products.source === "live"
+      ? productStatus?.effective_entitlements ?? []
+      : [];
+  const effectiveProductNames = new Map(
+    catalog.map((product) => [product.entitlement, product.name]),
+  );
   const providerRows = providers.data?.available ?? [];
 
   const banner = (source: string, error?: string) => (
@@ -817,8 +839,47 @@ export default function EconomyPage({
         )}
       </div>
 
-      {/* 6. The acting identity's entitlements (same payload) */}
+      {/* 6. Effective access and the separate product-entitlement ledger */}
       <div>
+        {ownerOverride && (
+          <div
+            role="status"
+            style={{
+              border: "1px solid var(--border)",
+              borderRadius: 8,
+              padding: 12,
+              marginBottom: 10,
+            }}
+          >
+            <div style={{ fontSize: "0.78rem", fontWeight: 600, fontFamily: ff(lang) }}>
+              {t.ownerAccessTitle}
+            </div>
+            <div style={{ fontSize: "0.7rem", color: "var(--muted-foreground)", marginTop: 4, fontFamily: ff(lang) }}>
+              {t.ownerAccessBody}
+            </div>
+          </div>
+        )}
+        <SectionLabel lang={lang}>{t.effectiveAccessTitle}</SectionLabel>
+        {products.source === "loading" ? (
+          loading(t.loading)
+        ) : products.source !== "live" ? (
+          failed(products.error)
+        ) : effectiveEntitlements.length === 0 ? (
+          empty(t.effectiveAccessEmpty, "/payments/products")
+        ) : (
+          <Card style={{ marginTop: 8 }}>
+            {effectiveEntitlements.map((entitlement) => (
+              <div key={entitlement} style={rowStyle}>
+                <span style={{ fontFamily: "var(--font-mono)", fontSize: "0.72rem" }}>
+                  {effectiveProductNames.get(entitlement) ?? entitlement}
+                </span>
+                <span style={{ ...labelStyle }}>
+                  <b style={monoStyle}>{t.accessAvailable}</b>
+                </span>
+              </div>
+            ))}
+          </Card>
+        )}
         <SectionLabel lang={lang}>{t.holdingsTitle}</SectionLabel>
         {products.source === "loading" ? (
           loading(t.loading)

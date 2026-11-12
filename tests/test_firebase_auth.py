@@ -101,7 +101,8 @@ def mint(signing_key, *, project: str = PROJECT, kid: str = "test-kid",
          sub: str = "uid-1", email: str = "trader@example.com",
          verified: bool = True, audience: str | None = None,
          issuer: str | None = None, iat: int | None = None,
-         exp: int | None = None, name: str | None = "Trader",
+         exp: int | None = None, auth_time: int | None = None,
+         name: str | None = "Trader",
          include_email: bool = True, algorithm: str = "RS256") -> str:
     now = int(time.time())
     payload = {
@@ -110,6 +111,7 @@ def mint(signing_key, *, project: str = PROJECT, kid: str = "test-kid",
         "iss": issuer if issuer is not None else f"{firebase_auth.ISSUER_PREFIX}{project}",
         "iat": now if iat is None else iat,
         "exp": now + 3600 if exp is None else exp,
+        "auth_time": now if auth_time is None else auth_time,
         "email_verified": verified,
         "firebase": {"sign_in_provider": "password"},
     }
@@ -133,6 +135,7 @@ def test_valid_token_returns_the_verified_identity(signing_key, certs):
     assert claims.email_verified is True
     assert claims.display_name == "Trader"
     assert claims.sign_in_provider == "password"
+    assert claims.auth_time is not None
     assert claims.expires_at > claims.issued_at
 
 

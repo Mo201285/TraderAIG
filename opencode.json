@@ -1,0 +1,92 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "skills": ["./egm/skills"],
+  "mcp": {
+    "rea": {
+      "type": "local",
+      "command": ["cmd.exe", "/d", "/c", "npx", "-y", "rea-agents@latest", "mcp"],
+      "enabled": true
+    }
+  },
+  "provider": {
+    "ollama": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Ollama",
+      "options": {
+        "baseURL": "http://127.0.0.1:11434/v1"
+      },
+      "models": {
+        "qwen2.5:1.5b": {
+          "name": "qwen2.5:1.5b"
+        },
+        "llama3.1:latest": {
+          "name": "llama3.1:latest"
+        }
+      }
+    }
+  },
+  "providers": {
+    "omniroute": {
+      "name": "OmniRoute (local)",
+      "env": ["OMNIROUTE_API_KEY"],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:20128/v1",
+        "headerTimeout": 300000,
+        "chunkTimeout": 300000
+      },
+      "models": {
+        "omni-glm": {
+          "name": "GLM 4.7 Flash (Cloudflare)",
+          "modelID": "cf/@cf/zai-org/glm-4.7-flash",
+          "limit": { "context": 131072, "output": 16384 },
+          "capabilities": { "tools": true }
+        },
+        "omni-reason": {
+          "name": "QwQ 32B (Cloudflare)",
+          "modelID": "cf/@cf/qwen/qwq-32b",
+          "limit": { "context": 32768, "output": 8192 },
+          "capabilities": { "tools": true }
+        },
+        "omni-groq": {
+          "name": "GPT-OSS 120B (Groq, 8k TPM)",
+          "modelID": "groq/openai/gpt-oss-120b",
+          "limit": { "context": 131072, "output": 16384 },
+          "capabilities": { "tools": true }
+        },
+        "omni-gemini": {
+          "name": "Gemini 3.8 Flash",
+          "modelID": "gemini/gemini-3.8-flash",
+          "limit": { "context": 1000000, "output": 65536 },
+          "capabilities": { "tools": true }
+        }
+      }
+    },
+    "omniroute-remote": {
+      "name": "OmniRoute (cloudflare tunnel)",
+      "env": ["OMNIROUTE_API_KEY"],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "https://courage-changes-phoenix-lookup.trycloudflare.com/v1",
+        "headerTimeout": 300000,
+        "chunkTimeout": 300000
+      },
+      "models": {
+        "omni-glm": {
+          "name": "GLM 4.7 Flash (Cloudflare)",
+          "modelID": "cf/@cf/zai-org/glm-4.7-flash",
+          "limit": { "context": 131072, "output": 16384 },
+          "capabilities": { "tools": true }
+        },
+        "omni-reason": {
+          "name": "QwQ 32B (Cloudflare)",
+          "modelID": "cf/@cf/qwen/qwq-32b",
+          "limit": { "context": 32768, "output": 8192 },
+          "capabilities": { "tools": true }
+        }
+      }
+    }
+  },
+  "model": "omniroute/omni-glm",
+  "small_model": "omniroute/omni-glm"
+}

@@ -697,10 +697,12 @@ D:\TraderAIG> powershell -ExecutionPolicy Bypass -File scripts\smoke_live.ps1   
   Redis (`TRADERAIG_STATE_REDIS=0`), persistence (`TRADERAIG_PERSIST=0`),
   Postgres (`POSTGRES_HOST` empty â†’ SQLite), DSPy gate (`TRADERAIG_DSPY_ENABLED`).
   New work must keep the same zero-dependency-offline behavior.
-- Blocked work: wallet/payment only; the MT5 terminus is fully wired on this box
-  (file bridge + real-time WebSocket channel, verified 2026-09-25) â€” attaching a
-  real production trading host remains a deployment decision, not a code gap.
-  Do not "implement around" them by faking external services.
+- Blocked work: wallet/payment only; MT5 live orders use the governed Python
+  executor. The current MQL5 EA publishes market/session data and rejects legacy
+  trade frames; the file/WebSocket bridge is not an EA order route. A previously
+  compiled `.ex5` may still execute frames, so compiling/deploying the updated EA
+  and verifying the production host remain deployment requirements. Do not
+  "implement around" external services by faking them.
 
 # 27. TREDERAIG INTELLIGENCE & INVESTMENT ENGINEERING RULES
 
@@ -1529,6 +1531,17 @@ Entitlement enforcement must occur server-side.
 
 The frontend must not be the sole enforcement layer.
 
+The configured primary owner receives the Institutional plan feature set and
+access to every product in the server catalogue, independently of subscription
+or product-payment state. This permanent policy exception requires a persisted
+user whose email matches `IDENTITY_PRIMARY_EMAIL` after trimming and
+case-insensitive comparison; first-user fallback is never sufficient. It does
+not rewrite the recorded plan, subscription, charge, or product-entitlement
+ledger. Status surfaces must identify the override and effective product access.
+Authentication, risk limits, provider rules, governance approval, and execution
+gates remain in force. Changing or removing the configured owner match removes
+the exception.
+
 ---
 
 ## 28.18 Security Boundary
@@ -1545,6 +1558,11 @@ Never expose through frontend code:
 * privileged tokens
 
 Secrets must remain server-side or inside the appropriate secret-management mechanism.
+
+Forgotten deployment-password recovery is a separate, owner-only flow: it requires
+a fresh, server-verified Firebase ID token with a verified email matching
+`IDENTITY_PRIMARY_EMAIL`. Ordinary password changes still require the current
+password; do not add an unauthenticated or service-token password-reset bypass.
 
 ---
 
@@ -2195,6 +2213,13 @@ entitlement. One gate, one source of truth: if a plan also carried
 "is this service active", and the two would eventually disagree. The plan answers
 what the platform may do; the product answers what was paid for.
 
+The configured primary owner is an explicit policy exception to the payment
+requirement, not an Institutional plan bundle or a fabricated purchase. Resolve
+that access through the product service and expose `owner_override`; do not
+create a charge or product-entitlement row for it. The exception grants feature
+access only and does not grant trade permission or bypass account authorization,
+provider rules, risk controls, or governance.
+
 ---
 
 ## 34.19 Upgrade Architecture
@@ -2241,6 +2266,10 @@ EXPIRED
 CANCELLED
 SUSPENDED
 ```
+
+The configured primary-owner feature override is independent of billing
+expiration and does not expire while the owner email remains configured. It
+does not change the stored subscription state or create a payment record.
 
 Billing failure must not corrupt account state or execution records.
 

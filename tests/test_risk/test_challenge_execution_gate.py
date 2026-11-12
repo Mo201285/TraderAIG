@@ -186,7 +186,10 @@ def _pay(*, email: str = "buyer@x.co") -> str:
 
 
 def _principal(monkeypatch, email: str = "buyer@x.co") -> None:
-    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", email)
+    # Keep these ordinary-user cases distinct from the permanent owner
+    # exception; without a matching configured owner, principal resolution
+    # still falls back to the first user in these one-user fixtures.
+    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", f"unmatched-{email}")
 
 
 def _challenge_check(decision) -> dict:

@@ -77,6 +77,11 @@ export default function SubscriberPage({ lang, user }: { lang: Language; user: U
                   ? "Plan unavailable — the identity service could not be reached."
                   : "الخطة غير متاحة — تعذّر الوصول إلى خدمة الهوية."}
             </div>
+            {plan.data?.expiresAt != null && plan.data.expiresAt > 0 && (
+              <div style={{ fontSize: "0.68rem", color: "var(--muted-foreground)", marginTop: 5, fontFamily: "var(--font-mono)" }}>
+                {en ? "Subscription expires" : "انتهاء الاشتراك"}: {new Date(plan.data.expiresAt * 1000).toLocaleString(en ? "en-US" : "ar")}
+              </div>
+            )}
           </div>
         </Card>
         <Card style={{ display: "flex", flexDirection: "column", gap: 8, minWidth: 220 }}>

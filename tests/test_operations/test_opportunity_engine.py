@@ -10,6 +10,7 @@ These tests reset the process-global identity singleton and the opportunity
 board singleton around themselves so sibling suites keep clean state.
 """
 
+import json
 import sys
 from pathlib import Path
 
@@ -145,6 +146,87 @@ def test_board_roundtrip_persists(tmp_path):
     assert loaded.symbol == "XAUUSD"
     assert loaded.evidence["risk_decision"]["kind"] == "approved"
     assert loaded.history[-1]["status"] == "qualified"
+
+
+def test_episode_memory_groups_idea_per_bar_and_persists_attempts(board, tmp_path):
+    first = opmod.opportunity_engine.screen(
+        _candidate(), _decision(), source="schools:structure",
+        setup_timeframe="M15", setup_bar_time=1_800_000_000,
+        account_scope="acct-1")
+    first_episode = first.evidence["episode"]
+    assert first_episode["setup_window"] == {
+        "mode": "per_bar", "timeframe": "M15", "bar_time": 1_800_000_000.0}
+    assert first_episode["attempt_count"] == 0
+
+    board.record_episode_attempt(first)
+    board.record_episode_outcome(
+        first, "rejected", rejection_class="venue_send",
+        rejection_code="invalid_stops")
+    board.update(first)
+
+    repeated = opmod.opportunity_engine.screen(
+        _candidate(candidate_id="cand_opp_2", thesis_id="t_opp_2"),
+        _decision(), source="schools:structure",
+        setup_timeframe="M15", setup_bar_time=1_800_000_000,
+        account_scope="acct-1")
+    episode = repeated.evidence["episode"]
+    assert episode["episode_id"] == first_episode["episode_id"]
+    assert episode["attempt_count"] == 1
+    assert episode["last_rejection_class"] == "venue_send"
+    assert episode["last_rejection_code"] == "invalid_stops"
+
+    board.record_episode_attempt(repeated)
+    board.record_episode_outcome(repeated, "filled")
+    board.update(repeated)
+
+    restored = OpportunityBoard(path=board.path)
+    restored_episode = restored._episodes[first_episode["episode_id"]]
+    assert restored_episode["attempt_count"] == 2
+    assert restored_episode["last_outcome"] == "filled"
+    assert restored_episode["last_rejection_class"] == "venue_send"
+    assert restored_episode["last_rejection_code"] == "invalid_stops"
+
+
+def test_episode_identity_changes_with_source_strategy_bar_or_account(board):
+    base = dict(setup_timeframe="M15", setup_bar_time=1_800_000_000,
+                account_scope="acct-1")
+    original = opmod.opportunity_engine.screen(
+        _candidate(), _decision(), source="schools:structure", **base)
+    variants = [
+        opmod.opportunity_engine.screen(
+            _candidate(candidate_id="c-source"), _decision(),
+            source="schools:ict", **base),
+        opmod.opportunity_engine.screen(
+            _candidate(candidate_id="c-strategy", strategy_id="STR-2"),
+            _decision(), source="schools:structure", **base),
+        opmod.opportunity_engine.screen(
+            _candidate(candidate_id="c-bar"), _decision(),
+            source="schools:structure", setup_timeframe="M15",
+            setup_bar_time=1_800_000_900, account_scope="acct-1"),
+        opmod.opportunity_engine.screen(
+            _candidate(candidate_id="c-account"), _decision(),
+            source="schools:structure", setup_timeframe="M15",
+            setup_bar_time=1_800_000_000, account_scope="acct-2"),
+    ]
+    assert all(item.evidence["episode"]["episode_id"] !=
+               original.evidence["episode"]["episode_id"]
+               for item in variants)
+
+
+def test_board_loads_legacy_file_without_episode_index(board, tmp_path):
+    legacy = opmod.opportunity_engine.screen(
+        _candidate(), _decision(), source="schools:structure")
+    legacy.evidence.pop("episode")
+    path = tmp_path / "legacy-opportunities.json"
+    path.write_text(json.dumps({
+        "version": 1,
+        "opportunities": [legacy.as_dict()],
+    }), encoding="utf-8")
+
+    restored = OpportunityBoard(path=path)
+
+    assert restored.get(legacy.opportunity_id) is not None
+    assert restored._episodes == {}
 
 
 def test_board_saves_are_debounced_and_updates_flush(tmp_path):
@@ -455,6 +537,8 @@ def test_approved_opportunity_executes_via_pipeline_hook(board, monkeypatch):
     assert executed_path.executed_at is not None
     assert executed_path.ticket_key == "demo-ticket-1"
     assert executed_path.execute_pending is False
+    assert executed_path.evidence["episode"]["attempt_count"] == 1
+    assert executed_path.evidence["episode"]["last_outcome"] == "filled"
 
 
 def test_pipeline_hook_skips_non_approved(board, monkeypatch):

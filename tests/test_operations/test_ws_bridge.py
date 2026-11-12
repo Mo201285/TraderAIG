@@ -153,22 +153,18 @@ def test_server_rejects_client_signal_single_authority(client):
         assert "single signal authority" in err["error"]
 
 
-def test_mt5bridge_send_signal_publishes_ws_and_writes_file(client, tmp_path):
+def test_mt5bridge_send_signal_is_disabled(monkeypatch, tmp_path):
     bridge = MT5Bridge(filename="bridge_test.json", directory=str(tmp_path))
     candidate = _candidate()
-    with client.websocket_connect("/bridge/ws") as ws:
-        ws.receive_json()
-        assert bridge.send_signal(candidate) is True
-        frame = ws.receive_json()
-        assert frame["msg"] == "signal"
-        assert frame["payload"]["symbol"] == "XAUUSD"
-        assert frame["payload"]["candidate_id"] == candidate.candidate_id
-        written = json.loads((tmp_path / "bridge_test.json").read_text(
-            encoding="utf-8"))
-        assert written["signal"] == "trade"
+    published = []
+    monkeypatch.setattr(hub, "publish", lambda *args, **kwargs: published.append(args))
+
+    assert bridge.send_signal(candidate) is False
+    assert not bridge.bridge_file.exists()
+    assert published == []
 
 
-def test_proxy_handle_signal_writes_file_and_acks(tmp_path):
+def test_proxy_handle_signal_rejects_without_file_write(tmp_path):
     bridge = MT5Bridge(filename="proxy_test.json", directory=str(tmp_path))
     payload = {"signal": "trade", "symbol": "XAUUSD", "action": "sell",
                "volume": 0.02, "sl": 100, "tp": 200, "price": 2700,
@@ -178,14 +174,13 @@ def test_proxy_handle_signal_writes_file_and_acks(tmp_path):
         {"msg": "signal", "payload": payload}, bridge, marked)
     ack = frames[0]
     assert ack["msg"] == "ack"
-    assert ack["payload"]["accepted"] is True
+    assert ack["payload"]["accepted"] is False
+    assert "trade forwarding disabled" in ack["payload"]["reason"]
     assert ack["payload"]["candidate_id"] == "cand-proxy"
     assert marked[0] is True
-    written = json.loads((tmp_path / "proxy_test.json").read_text(
-        encoding="utf-8"))
-    assert written == payload
+    assert not bridge.bridge_file.exists()
     status = proxy.build_status(bridge)
-    assert status["bridge"]["signal"] == "trade"
+    assert status["bridge"] is None
 
 
 def test_proxy_hello_returns_role_and_status(tmp_path):

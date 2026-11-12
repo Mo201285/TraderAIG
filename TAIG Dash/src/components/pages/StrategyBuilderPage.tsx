@@ -12,8 +12,9 @@ import {
 } from "../ui/shared";
 import { EmptyState, ErrorState, LoadingState } from "../../design";
 import { useData, api } from "../../lib/useData";
+import OKXEquityResearchPanel from "./OKXEquityResearchPanel";
 
-type TabId = "build" | "board";
+type TabId = "build" | "board" | "okx";
 
 const UI: Record<string, Record<string, string>> = {
   en: {
@@ -29,6 +30,7 @@ const UI: Record<string, Record<string, string>> = {
       "Proposals flow through the canonical API → Governance → Audit path.",
     buildTab: "Build",
     boardTab: "Board",
+    marketDataTab: "OKX data",
     formTitle: "Describe your strategy",
     describe: "Strategy description",
     describeHint: "Plain words: what triggers entry, what invalidates it.",
@@ -73,6 +75,7 @@ const UI: Record<string, Record<string, string>> = {
       "تُرسَّل المقترحات عبر مسار API ← الحوكمة ← التدقيق المعتمد.",
     buildTab: "الإنشاء",
     boardTab: "اللوحة",
+    marketDataTab: "بيانات OKX",
     formTitle: "صِف استراتيجيتك",
     describe: "وصف الاستراتيجية",
     describeHint: "كلمات مباشرة: ما الذي يُدخل الصف، وما الذي يُبطله.",
@@ -202,6 +205,7 @@ export default function StrategyBuilderPage({ lang }: { lang: Language }) {
   const tabs = [
     { id: "build", label: t.buildTab },
     { id: "board", label: t.boardTab },
+    { id: "okx", label: t.marketDataTab },
   ];
 
   const chipStyle = {
@@ -323,6 +327,7 @@ export default function StrategyBuilderPage({ lang }: { lang: Language }) {
               ))}
             </div>
           ))}
+      {tab === "okx" && <OKXEquityResearchPanel lang={lang} />}
     </div>
   );
 }

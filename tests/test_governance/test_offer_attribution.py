@@ -1,10 +1,12 @@
-"""Offer attribution (Skro) routing: generate link, click-only grants nothing, a signed webhook converts and grants once."""
+"""Referral links grant nothing until the operator approves a manual review."""
 import hmac
 import json
+import time
 from hashlib import sha256
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import delete
 
 from operations.api import app
 
@@ -17,13 +19,16 @@ def client():
 @pytest.fixture()
 def acting_user(monkeypatch, tmp_path):
     import governance.identity as gov
+    from governance.products import products
     from governance.identity import SubscriptionPlan, SubscriptionStatus, User
 
     idents = gov.identity
-    saved = (idents._users, idents._subscriptions, idents._audit)
+    saved = (idents._users, idents._subscriptions, idents._audit,
+             products._entitlements)
     idents._users = {}
     idents._subscriptions = {}
     idents._audit = []
+    products._entitlements = {}
 
     uid = "attr-user-1"
     user = User(user_id=uid, email=f"{uid}@x.co", display_name="Attr",
@@ -33,13 +38,54 @@ def acting_user(monkeypatch, tmp_path):
     monkeypatch.setattr("operations.api._acting_actor", lambda: uid)
     monkeypatch.setattr("operations.api.owner_scope", lambda: uid)
     yield uid
-    idents._users, idents._subscriptions, idents._audit = saved
+    (idents._users, idents._subscriptions, idents._audit,
+     products._entitlements) = saved
 
 
 @pytest.fixture()
-def offer_fixture():
+def store(monkeypatch):
+    import persistence.repositories_accounts as accounts_repo
+    import persistence.repositories_attribution as attribution_repo
+    import persistence.repositories_offers as offers_repo
+    from persistence.db import bind_test_session
+    from persistence.models_accounts import ExternalProviderRecord, ReferralRecord
+    from persistence.models_attribution import (
+        OfferAttributionRecord,
+        OfferConversionRecord,
+        OfferEntitlementGrantRecord,
+    )
+    from persistence.models_offers import CommercialOfferRecord
+
+    session = bind_test_session()
+    for model in (
+        OfferEntitlementGrantRecord,
+        OfferConversionRecord,
+        OfferAttributionRecord,
+        CommercialOfferRecord,
+        ReferralRecord,
+        ExternalProviderRecord,
+    ):
+        session.execute(delete(model))
+    session.commit()
+    monkeypatch.setattr(accounts_repo, "make_live_session", lambda: session)
+    monkeypatch.setattr(attribution_repo, "make_live_session", lambda: session)
+    monkeypatch.setattr(offers_repo, "make_live_session", lambda: session)
+    return session
+
+
+@pytest.fixture()
+def offer_fixture(store):
+    from persistence.repositories_accounts import ExternalProviderRepository
     from persistence.repositories_offers import OfferRepository
 
+    ExternalProviderRepository().register(
+        provider_id="prov-skro", name="Provider Test",
+        provider_type="funded-prop", referral_program="affiliate",
+        tracking_method="affiliate_code",
+        verification_method="operator-review",
+        affiliate_code="TEST-CODE",
+        tracking_url="https://provider.test/new?affiliateCode={affiliate_code}",
+    )
     repo = OfferRepository()
     oid = repo.create(
         title="Skro Test",
@@ -47,7 +93,7 @@ def offer_fixture():
         grant_kind="product",
         grant_ref="challenge_basic",
         referral_code="SKRO",
-        conditions={},
+        conditions={"requires_verification": True},
         starts_at=0.0,
         ends_at=0.0,
         max_redemptions=0,
@@ -101,22 +147,157 @@ def test_my_attributions_lists_it(client, acting_user, offer_fixture):
     assert len(r.json()["attributions"]) >= 1
 
 
-def test_webhook_grants_on_conversion_once(client, acting_user, offer_fixture,
-                                           webhook_secret):
+def test_webhook_never_grants_without_manual_review(client, acting_user,
+                                                    offer_fixture,
+                                                    webhook_secret,
+                                                    monkeypatch):
     from governance.products import products
 
     link = client.post(f"/offers/{offer_fixture}/referral-link")
     assert link.status_code == 200
     aid = link.json()["attribution"]["attribution_id"]
+    assert link.json()["attribution"]["tracking_url"] == (
+        "https://provider.test/new?affiliateCode=TEST-CODE")
     payload = {"conversion_id": "conv-1", "click_id": "click-1", "sub1": acting_user, "sub2": offer_fixture, "sub3": aid, "event": "signup_success"}
     r = _post_signed(client, payload)
     assert r.status_code == 200
     assert r.json()["ok"] is True
-    from governance.identity import Entitlement
-    assert products.has(acting_user, Entitlement.CHALLENGE_MANAGEMENT) is True
+    assert r.json()["reason"] == "manual_verification_required"
+    assert products.has(acting_user, "challenge_management") is False
+
+    requested = client.post(
+        f"/offers/{offer_fixture}/verification-request")
+    assert requested.status_code == 200
+    assert requested.json()["attribution"]["status"] == "pending_review"
+    assert products.has(acting_user, "challenge_management") is False
+
+    from governance.identity import SubscriptionPlan, identity
+
+    operator = identity.create_user("operator@example.test", "Operator")
+    identity.activate_subscription(
+        operator.user_id, SubscriptionPlan.INSTITUTIONAL)
+    # A second user exists now, so slice I4 turns enforcement on: the review
+    # routes must be reached with a real session, exactly as an operator would.
+    identity.set_password(operator.user_id, "operator-password-123")
+    token = client.post("/auth/login", json={
+        "email": operator.email,
+        "password": "operator-password-123"}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    monkeypatch.setattr(
+        "operations.api._acting_actor", lambda: operator.user_id)
+    review_queue = client.get("/offers/attributions/review", headers=headers)
+    assert review_queue.status_code == 200
+    assert review_queue.json()["count"] == 1
+    assert review_queue.json()["reviews"][0]["user_email"] == (
+        f"{acting_user}@x.co")
+
+    approved = client.post(
+        f"/offers/attributions/{aid}/review",
+        json={"approved": True, "note": "confirmed in provider account"},
+        headers=headers)
+    assert approved.status_code == 200
+    assert approved.json()["attribution"]["status"] == "granted"
+    entitlement = products.get(acting_user, "challenge_basic")
+    assert entitlement is not None
+    assert entitlement.expires_at - entitlement.started_at == pytest.approx(
+        30 * 86400)
+    assert entitlement.grace_until == pytest.approx(entitlement.expires_at)
+
+    repeated = client.post(
+        f"/offers/attributions/{aid}/review",
+        json={"approved": True, "note": "duplicate approval"},
+        headers=headers)
+    assert repeated.status_code == 200
+    assert repeated.json()["existing"] is True
+    assert products.get(acting_user, "challenge_basic").expires_at == (
+        entitlement.expires_at)
+
     r2 = _post_signed(client, payload)
     assert r2.status_code == 200
     assert r2.json()["ok"] is True
+
+
+def test_declined_manual_review_does_not_grant(
+        client, acting_user, offer_fixture, monkeypatch):
+    from governance.identity import SubscriptionPlan, identity
+    from governance.products import products
+
+    link = client.post(
+        f"/offers/{offer_fixture}/referral-link").json()["attribution"]
+    requested = client.post(
+        f"/offers/{offer_fixture}/verification-request")
+    assert requested.status_code == 200
+
+    operator = identity.create_user("operator@example.test", "Operator")
+    identity.activate_subscription(
+        operator.user_id, SubscriptionPlan.INSTITUTIONAL)
+    # A second user turns enforcement on (slice I4); present a real session.
+    identity.set_password(operator.user_id, "operator-password-123")
+    token = client.post("/auth/login", json={
+        "email": operator.email,
+        "password": "operator-password-123"}).json()["token"]
+    monkeypatch.setattr(
+        "operations.api._acting_actor", lambda: operator.user_id)
+    declined = client.post(
+        f"/offers/attributions/{link['attribution_id']}/review",
+        json={"approved": False, "note": "not found in provider account"},
+        headers={"Authorization": f"Bearer {token}"})
+    assert declined.status_code == 200
+    assert declined.json()["attribution"]["status"] == "declined"
+    assert products.has(acting_user, "challenge_management") is False
+
+
+def test_expired_referral_cannot_be_submitted_for_review(
+        client, acting_user, offer_fixture, store):
+    from persistence.repositories_attribution import OfferAttributionRepository
+
+    link = client.post(
+        f"/offers/{offer_fixture}/referral-link").json()["attribution"]
+    OfferAttributionRepository().update_status(
+        link["attribution_id"], "pending", expires_at=time.time() - 1)
+
+    response = client.post(
+        f"/offers/{offer_fixture}/verification-request")
+    assert response.status_code == 409
+    assert response.json()["reason"] == "referral_link_expired"
+
+
+def test_manual_review_routes_require_operator_entitlement(
+        client, acting_user):
+    assert client.get("/offers/attributions/review").status_code == 403
+    response = client.post(
+        "/offers/attributions/not-a-real-attribution/review",
+        json={"approved": True})
+    assert response.status_code == 403
+
+
+def test_another_registered_provider_can_issue_its_own_link(
+        client, acting_user, offer_fixture, store):
+    from persistence.repositories_accounts import ExternalProviderRepository
+    from persistence.repositories_offers import OfferRepository
+
+    ExternalProviderRepository(store).register(
+        provider_id="another-provider", name="Another Provider",
+        provider_type="funded-prop", referral_program="affiliate",
+        tracking_method="affiliate_code",
+        verification_method="operator-review",
+        affiliate_code="ALT-CODE",
+        tracking_url="https://another.test/challenge?ref={affiliate_code}",
+    )
+    offer = OfferRepository(store).create(
+        title="Second provider offer",
+        provider_id="another-provider",
+        grant_kind="product",
+        grant_ref="challenge_basic",
+        conditions={"requires_verification": True},
+        created_by="test",
+    )
+    response = client.post(
+        f"/offers/{offer['offer_id']}/referral-link")
+    assert response.status_code == 200
+    assert response.json()["attribution"]["tracking_url"] == (
+        "https://another.test/challenge?ref=ALT-CODE")
+    assert response.json()["attribution"]["provider"] == "another-provider"
 
 
 def test_webhook_refuses_unsigned_event_when_no_secret(client, acting_user,

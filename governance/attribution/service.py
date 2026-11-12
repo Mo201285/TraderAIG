@@ -1,4 +1,4 @@
-"""Attribution service: generate referral links, process Skro conversions, grant entitlements safely."""
+"""Provider attribution links and operator-reviewed offer entitlements."""
 from __future__ import annotations
 
 import json
@@ -6,14 +6,16 @@ import os
 import time
 import uuid
 from typing import Any, Dict
+from urllib.parse import quote
 
 from core.logging import get_logger
-from governance.products import products
+from governance.products import get_product, products
 from persistence.repositories_attribution import (
     OfferAttributionRepository,
     OfferConversionRepository,
     OfferEntitlementGrantRepository,
 )
+from persistence.repositories_accounts import ExternalProviderRepository
 from persistence.repositories_offers import OfferRepository
 
 from .models import ConversionResult
@@ -28,26 +30,51 @@ class AttributionService:
         self.convs = OfferConversionRepository()
         self.grants = OfferEntitlementGrantRepository()
         self.offers = OfferRepository()
+        self.providers = ExternalProviderRepository()
         self.skro = SkroClient()
 
     def create_referral_link(self, user_id: str, offer_id: str, expires_hours: int = 24 * 7) -> Dict[str, Any]:
         offer = self.offers.get(offer_id)
         if not offer or offer.get("status") != "active":
             return {"ok": False, "error": "offer_unavailable"}
+        if not _requires_manual_verification(offer):
+            return {"ok": False, "error": "manual_verification_required"}
+        provider = self.providers.get(str(offer.get("provider_id") or ""))
+        if not provider or provider.get("status") != "active":
+            return {"ok": False, "error": "provider_unavailable"}
+        tracking_url = str(provider.get("tracking_url") or "").strip()
+        affiliate_code = str(provider.get("affiliate_code") or "").strip()
+        if "{affiliate_code}" in tracking_url:
+            if not affiliate_code:
+                return {"ok": False, "error": "provider_affiliate_code_missing"}
+            tracking_url = tracking_url.replace(
+                "{affiliate_code}", quote(affiliate_code, safe=""))
+        elif affiliate_code:
+            return {"ok": False, "error": "provider_tracking_template_missing"}
+        if not tracking_url.startswith(("https://", "http://")):
+            return {"ok": False, "error": "provider_tracking_url_missing"}
         # Don't duplicate pending attribution for same user/offer
         existing = self.attrs.get_by_user_offer(user_id, offer_id)
-        if existing and existing.get("status") == "pending":
-            return {"ok": True, "attribution": existing, "existing": True}
+        if existing:
+            expiry = float(existing.get("expires_at") or 0.0)
+            if (
+                existing.get("status") == "pending_review"
+                or not expiry
+                or expiry >= time.time()
+            ):
+                return {"ok": True, "attribution": existing, "existing": True}
+            self.attrs.update_status(existing["attribution_id"], "expired")
+        if self.grants.has_grant_for_user_offer(user_id, offer_id):
+            return {"ok": False, "error": "offer_already_granted"}
         now = time.time()
         aid = uuid.uuid4().hex
-        tracking_url = self.skro.build_url(aid, user_id, offer_id)
         rec = self.attrs.create(
             {
                 "attribution_id": aid,
                 "user_id": user_id,
                 "offer_id": offer_id,
-                "provider": "skro",
-                "campaign_id": self.skro.campaign_id,
+                "provider": str(offer["provider_id"]),
+                "campaign_id": str(offer.get("referral_code") or ""),
                 "tracking_url": tracking_url,
                 "sub1": user_id,
                 "sub2": offer_id,
@@ -59,6 +86,116 @@ class AttributionService:
             }
         )
         return {"ok": True, "attribution": rec, "existing": False}
+
+    def request_manual_review(self, user_id: str, offer_id: str) -> Dict[str, Any]:
+        offer = self.offers.get(offer_id)
+        if not offer or not _requires_manual_verification(offer):
+            return {"ok": False, "error": "manual_verification_not_required"}
+        attr = self.attrs.get_by_user_offer(user_id, offer_id)
+        if not attr:
+            return {"ok": False, "error": "referral_link_required"}
+        if attr.get("expires_at") and float(attr["expires_at"]) < time.time():
+            return {"ok": False, "error": "referral_link_expired"}
+        if attr.get("status") == "pending_review":
+            return {"ok": True, "attribution": attr, "existing": True}
+        if attr.get("status") != "pending":
+            return {"ok": False, "error": "referral_not_reviewable"}
+        updated = self.attrs.update_status(
+            attr["attribution_id"], "pending_review",
+            converted_at=time.time())
+        if updated is None:
+            return {"ok": False, "error": "attribution_not_found"}
+        return {"ok": True, "attribution": updated, "existing": False}
+
+    def pending_manual_reviews(self) -> Dict[str, Any]:
+        reviews = []
+        from governance.identity import identity
+
+        for attr in self.attrs.list_pending_review():
+            offer = self.offers.get(attr["offer_id"])
+            user = identity.get_user(attr["user_id"])
+            product = get_product(str((offer or {}).get("grant_ref") or ""))
+            reviews.append({
+                **attr,
+                "offer_title": str((offer or {}).get("title") or ""),
+                "provider_id": str((offer or {}).get("provider_id") or ""),
+                "grant_kind": str((offer or {}).get("grant_kind") or ""),
+                "grant_ref": str((offer or {}).get("grant_ref") or ""),
+                "duration_days": (
+                    product.duration_days if product is not None else None),
+                "user_email": str(getattr(user, "email", "") or ""),
+            })
+        return {"ok": True, "reviews": reviews, "count": len(reviews)}
+
+    def review_manual_attribution(
+            self, attribution_id: str, *, approved: bool,
+            actor: str, note: str = "") -> Dict[str, Any]:
+        attr = self.attrs.get_by_id(attribution_id)
+        if not attr:
+            return {"ok": False, "error": "attribution_not_found"}
+        if attr.get("status") == "granted" and approved:
+            return {"ok": True, "attribution": attr, "existing": True}
+        if attr.get("status") != "pending_review":
+            return {"ok": False, "error": "attribution_not_pending_review"}
+        offer = self.offers.get(attr["offer_id"])
+        if not offer or not _requires_manual_verification(offer):
+            return {"ok": False, "error": "manual_verification_not_required"}
+        if not approved:
+            updated = self.attrs.update_status(
+                attribution_id, "declined", converted_at=time.time())
+            if updated is None:
+                return {"ok": False, "error": "attribution_not_found"}
+            return {"ok": True, "attribution": updated, "existing": False}
+        if offer.get("grant_kind") != "product":
+            return {"ok": False, "error": "manual_review_product_grant_required"}
+        product_id = str(offer.get("grant_ref") or "")
+        product = get_product(product_id)
+        if product is None:
+            return {"ok": False, "error": "grant_target_missing"}
+        conversion_id = f"manual:{attribution_id}"
+        if self.grants.has_grant(attribution_id, attr["offer_id"]):
+            self.attrs.mark_granted(attribution_id)
+            return {
+                "ok": True,
+                "attribution": self.attrs.get_by_id(attribution_id),
+                "existing": True,
+            }
+        charge_id = f"offer-review:{attribution_id}"
+        current = products.get(attr["user_id"], product_id)
+        if (current is not None and products.has(
+                attr["user_id"], product.entitlement)
+                and current.charge_id != charge_id):
+            return {"ok": False, "error": "product_already_active"}
+        try:
+            products.grant(
+                attr["user_id"], product_id,
+                charge_id=charge_id,
+                actor="manual_referral_review", price_usd=0.0,
+                duration_days=product.duration_days,
+                note=f"manual verification approved by {actor}: {note}".strip(),
+            )
+            grant = self.grants.create({
+                "grant_id": uuid.uuid4().hex,
+                "attribution_id": attribution_id,
+                "conversion_id": conversion_id,
+                "offer_id": attr["offer_id"],
+                "user_id": attr["user_id"],
+                "grant_kind": offer["grant_kind"],
+                "grant_ref": product_id,
+                "entitlement_ref": product_id,
+                "charge_id": f"offer-review:{attribution_id}",
+                "actor": actor,
+            })
+        except Exception:
+            log.exception("manual referral review grant failed")
+            raise
+        updated = self.attrs.mark_granted(attribution_id)
+        return {
+            "ok": True,
+            "attribution": updated,
+            "grant": grant,
+            "existing": False,
+        }
 
     def my_attributions(self, user_id: str) -> Dict[str, Any]:
         return {"ok": True, "attributions": self.attrs.list_for_user(user_id)}
@@ -134,112 +271,6 @@ class AttributionService:
                 }
             )
             return ConversionResult(ok=True, reason="already_granted", conversion_id=conversion_id)
-        if self.grants.has_grant(attribution_id, offer_id):
-            self.attrs.mark_granted(attribution_id)
-            self.convs.record(
-                {
-                    "conversion_id": conversion_id,
-                    "attribution_id": attribution_id,
-                    "click_id": click_id,
-                    "offer_id": offer_id,
-                    "user_id": user_id,
-                    "provider": "skro",
-                    "event_type": evt["event"] or evt["status"],
-                    "raw_payload": json.dumps(payload, ensure_ascii=False),
-                    "verified": 1,
-                    "matched": 1,
-                    "reason": "grant_exists",
-                }
-            )
-            return ConversionResult(ok=True, reason="grant_exists", conversion_id=conversion_id)
-        offer = self.offers.get(offer_id)
-        if not offer:
-            self.convs.record(
-                {
-                    "conversion_id": conversion_id,
-                    "attribution_id": attribution_id,
-                    "click_id": click_id,
-                    "offer_id": offer_id,
-                    "user_id": user_id,
-                    "provider": "skro",
-                    "event_type": evt["event"] or evt["status"],
-                    "raw_payload": json.dumps(payload, ensure_ascii=False),
-                    "verified": 0,
-                    "matched": 0,
-                    "reason": "offer_missing",
-                }
-            )
-            return ConversionResult(ok=False, reason="offer_missing", conversion_id=conversion_id)
-        self.attrs.mark_converted(attribution_id, click_id)
-        try:
-            if offer.get("grant_kind") == "product" and offer.get("grant_ref"):
-                try:
-                    products.grant(user_id, offer["grant_ref"], charge_id=f"skro:{conversion_id}", actor="referral_webhook")
-                except Exception:
-                    from governance.identity import identity
-
-                    identity.ensure_user(user_id)
-                    products.grant(user_id, offer["grant_ref"], charge_id=f"skro:{conversion_id}", actor="referral_webhook")
-                entitlement_ref = offer["grant_ref"]
-            elif offer.get("grant_kind") == "plan" and offer.get("grant_ref"):
-                from governance.identity import SubscriptionPlan, identity
-
-                try:
-                    plan = SubscriptionPlan(offer["grant_ref"])
-                except Exception:
-                    plan = offer["grant_ref"]
-                identity.activate_subscription(user_id, plan, actor="referral_webhook")
-                entitlement_ref = str(offer["grant_ref"])
-            else:
-                self.convs.record(
-                    {
-                        "conversion_id": conversion_id,
-                        "attribution_id": attribution_id,
-                        "click_id": click_id,
-                        "offer_id": offer_id,
-                        "user_id": user_id,
-                        "provider": "skro",
-                        "event_type": evt["event"] or evt["status"],
-                        "raw_payload": json.dumps(payload, ensure_ascii=False),
-                        "verified": 0,
-                        "matched": 0,
-                        "reason": "grant_kind_unknown",
-                    }
-                )
-                return ConversionResult(ok=False, reason="grant_kind_unknown", conversion_id=conversion_id)
-        except Exception as exc:
-            log.exception("attribution grant failed")
-            self.convs.record(
-                {
-                    "conversion_id": conversion_id,
-                    "attribution_id": attribution_id,
-                    "click_id": click_id,
-                    "offer_id": offer_id,
-                    "user_id": user_id,
-                    "provider": "skro",
-                    "event_type": evt["event"] or evt["status"],
-                    "raw_payload": json.dumps(payload, ensure_ascii=False),
-                    "verified": 0,
-                    "matched": 0,
-                    "reason": f"grant_exception:{exc}",
-                }
-            )
-            return ConversionResult(ok=False, reason="grant_exception", conversion_id=conversion_id)
-        grant_rec = self.grants.create(
-            {
-                "grant_id": uuid.uuid4().hex,
-                "attribution_id": attribution_id,
-                "conversion_id": conversion_id,
-                "offer_id": offer_id,
-                "user_id": user_id,
-                "grant_kind": offer.get("grant_kind", ""),
-                "grant_ref": offer.get("grant_ref", ""),
-                "entitlement_ref": entitlement_ref,
-                "charge_id": f"skro:{conversion_id}",
-                "actor": "referral_webhook",
-            }
-        )
-        self.attrs.mark_granted(attribution_id)
         self.convs.record(
             {
                 "conversion_id": conversion_id,
@@ -247,15 +278,24 @@ class AttributionService:
                 "click_id": click_id,
                 "offer_id": offer_id,
                 "user_id": user_id,
-                "provider": "skro",
+                "provider": str(attr.get("provider") or "skro"),
                 "event_type": evt["event"] or evt["status"],
                 "raw_payload": json.dumps(payload, ensure_ascii=False),
-                "verified": 1,
+                "verified": 0,
                 "matched": 1,
-                "reason": "granted",
+                "reason": "manual_verification_required",
             }
         )
-        return ConversionResult(ok=True, reason="granted", grant=grant_rec, attribution_id=attribution_id, conversion_id=conversion_id)
+        return ConversionResult(
+            ok=True, reason="manual_verification_required",
+            conversion_id=conversion_id, attribution_id=attribution_id,
+        )
 
 
 attribution_service = AttributionService()
+
+
+def _requires_manual_verification(offer: Dict[str, Any]) -> bool:
+    return bool(
+        str(offer.get("referral_code") or "").strip()
+        or (offer.get("conditions") or {}).get("requires_verification"))

@@ -40,3 +40,18 @@ decision/data/
 *.ex4
 bridge/
 .mt5_host_watchdog_state.json
+
+# EGM (Elephant-Goldfish Model) design artifacts - working docs, not source
+docs/designs/
+
+# Local scratch: probes, endpoint dumps and captured reports are not source
+tmp_*.py
+backend_boot.log
+api_gets_*.txt
+full_report*.md
+report_part1.md
+part2_tmp.md
+
+# Upload staging and Firebase CLI cache/logs
+.tmp.driveupload/
+.firebase/

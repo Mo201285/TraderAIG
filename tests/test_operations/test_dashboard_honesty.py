@@ -1306,6 +1306,7 @@ def test_economy_derives_every_field_from_the_payloads():
     for field in (".balance_usd", ".provider_configured",
                   ".ledger_succeeded", ".ledger_total", ".available",
                   ".selected", ".catalog", ".entitlements",
+                  ".owner_override", ".effective_entitlements",
                   ".grants_trade_permission", ".state", ".price_usd",
                   ".user_id", ".entries", ".amount_usd",
                   ".webhook_configured", ".gate_live_allowed",
@@ -1349,7 +1350,9 @@ def test_economy_is_bilingual_with_visible_states():
         "productsEmpty", "productsEmptyHint", "price", "duration",
         "grace", "entitlement", "tradePerm", "tradePermYes",
         "tradePermNo", "holdingsTitle", "holdingsEmpty",
-        "holdingsEmptyHint", "state", "expires", "verbsTitle", "verbsHint",
+        "holdingsEmptyHint", "ownerAccessTitle", "ownerAccessBody",
+        "effectiveAccessTitle", "effectiveAccessEmpty", "accessAvailable",
+        "state", "expires", "verbsTitle", "verbsHint",
         "verbEarn", "verbUse", "verbBuild", "verbPublish", "verbLicense",
         "verbResearch", "verbReward", "walletTitle", "walletEmpty",
         "walletEmptyHint", "amount", "when", "ledger",
@@ -1366,6 +1369,22 @@ def test_economy_is_bilingual_with_visible_states():
     for state in ('source === "loading"', "EmptyState"):
         assert state in body, (
             f"the XTAIG Economy page lost the {state} state")
+
+
+def test_owner_service_access_is_separate_from_the_payment_ledger():
+    economy = _strip_comments(_read(ECON_PAGE))
+    services = _strip_comments(_read(SERVICES_PAGE))
+    for label, page in (("economy", economy), ("services center", services)):
+        assert "owner_override" in page, (
+            f"{label} does not expose the configured-owner override")
+        assert "effective_entitlements" in page, (
+            f"{label} does not render server-reported effective access")
+    assert "holdings.map" in economy, (
+        "the economy page must preserve actual product-entitlement records")
+    assert "entitlementRows.map" in services, (
+        "the services center must preserve actual product-entitlement records")
+    assert "Recorded product-entitlement ledger" in economy
+    assert "RECORDED PRODUCT-ENTITLEMENT LEDGER" in services
 
 
 # -- UX-10 Developer Home (row 764): version / health / measured verification --
@@ -2402,3 +2421,124 @@ def test_learning_center_is_bilingual_with_states_and_no_inline_mocks():
     for state in ("LoadingState", "EmptyState", "ErrorState",
                   'source === "loading"'):
         assert state in body, f"the Learning Center lost the {state} state"
+
+
+SERVICES_PAGE = DASH / "components" / "pages" / "ServicesCenterPage.tsx"
+
+
+def test_services_center_is_a_bilingual_read_only_live_view():
+    assert SERVICES_PAGE.exists(), "ServicesCenterPage.tsx is missing"
+    service = _strip_comments(_read(DASH / "lib" / "api.ts"))
+    server = _read(REPO / "operations" / "api.py")
+    page = _strip_comments(_read(SERVICES_PAGE))
+    for route in ("/auth/session", "/users/current/plan", "/accounts"):
+        assert f'"{route}"' in service, (
+            f"the service layer no longer reads {route}")
+    assert "`/payments/products${query}`" in service
+    assert "`/payments/wallet/${encodeURIComponent(userId)}`" in service
+    for route in ("/auth/session", "/users/current/plan", "/accounts",
+                  "/payments/products"):
+        assert re.search(
+            r'@app\.get\("' + re.escape(route) + r'(?:"|\?)', server), (
+            f"{route} is not a registered FastAPI read")
+    assert '@app.get("/payments/wallet/{user_id}")' in server
+    for loader in ("getAuthSession", "getSubscriberPlan", "getAccounts",
+                   "getProducts", "getWallet"):
+        assert f"api.{loader}(" in page, (
+            f"the Services Center skips the {loader} loader")
+    assert "session.data.authenticated" in page
+    assert "session.data.user_id" in page
+    assert "BillingActivityCard" in page
+    assert "No authenticated session" in page
+    assert "plan.data.expiresAt" in page, (
+        "the Services Center must show recorded subscription expiry")
+    assert "ownerOverride" in page
+    assert "PRIMARY OWNER — PERMANENT PLAN ACCESS" in page
+    assert "owner_override" in page
+    assert "effective_entitlements" in page
+    assert "PRIMARY OWNER — PERMANENT SERVICE ACCESS" in page
+    assert "postJson(" not in page and "api.delete" not in page, (
+        "the Services Center must not mutate account or service state")
+    for state in ('source === "live"', 'source === "loading"', "SourceBadge",
+                  "UnreachableState", "EmptyState"):
+        assert state in page, f"the Services Center lost {state}"
+    shell = _strip_comments(_read(DASH / "components" / "AppShell.tsx"))
+    assert shell.count('{ id: "services",') == 2, (
+        "the Services Center needs both EN and AR navigation labels")
+    assert '{page === "services" &&' in shell
+
+
+def test_dashboard_api_service_uses_the_configured_deployment_origin():
+    service = _strip_comments(_read(DASH / "lib" / "api.ts"))
+    # The canonical build-time variable is VITE_API_URL. A local `.env` may also
+    # spell it VITE_API_BASE_URL, so that alias is allowed as an intermediate
+    # term -- but the localhost origin must remain the *last* fallback and must
+    # never precede the environment lookup.
+    assert re.search(
+        r"let baseUrl\s*=\s*\(\s*import\.meta\.env\.VITE_API_URL\s+as\s+"
+        r"string\s*\|\s*undefined\s*\)\s*\|\|\s*"
+        r"(?:\(\s*import\.meta\.env\.VITE_API_BASE_URL\s+as\s+string\s*"
+        r"\|\s*undefined\s*\)\s*\|\|\s*)?"
+        r'"http://127\.0\.0\.1:8000"',
+        service,
+    ), (
+        "all service-layer reads must use the build-time API URL on hosted "
+        "deployments, retaining localhost only as the development fallback")
+
+
+def test_direct_account_registration_sends_no_credentials_and_is_gated():
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "AccountsPage.tsx"))
+    service = _strip_comments(_read(DASH / "lib" / "api.ts"))
+    direct = re.search(
+        r"const runDirectRegister = async \(\) => \{(?P<body>.*?)"
+        r"\n  \};\s*\n\s*const vaultPayload",
+        page,
+        flags=re.S,
+    )
+    assert direct, "AccountsPage is missing the direct-registration path"
+    body = direct.group("body")
+    assert "if (!canRegister)" in body
+    assert "prepareChallengeProgram" not in body, (
+        "direct registration must use existing challenge policy/bindings, "
+        "not create or update them")
+    request = re.search(
+        r"api\.registerAccount\(\{(?P<payload>.*?)\}\);", body, flags=re.S)
+    assert request, "the direct path must use the account API service"
+    payload = request.group("payload")
+    for field in ("venue:", "venue_login:", "venue_server:",
+                  "account_kind:", "provider:", "display_name:"):
+        assert field in payload, f"direct registration omits {field}"
+    for secret in ("password", "api_key", "api_secret", "passphrase",
+                   "credentials", "secrets"):
+        assert secret not in payload, (
+            f"direct registration must not send {secret}")
+    assert 'authorizedFetch("/entitlements/status")' in service
+    assert 'res.data?.owner_override === true' in page
+    assert 'res.data?.subscription_status === "active"' in page
+    assert 'res.data?.entitlements?.can_trade === true' in page
+    assert "uses only the existing matching binding" in page
+
+
+def test_owner_account_registration_defaults_to_direct_without_subscription_renewal():
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "AccountsPage.tsx"))
+    assert 'setRegistrationMode(owner ? "direct" : "verify")' in page
+    assert 'setRegistrationMode(ownerOverride ? "direct" : "verify")' in page
+    assert "Permanent owner service access: no subscription renewal is required" in page
+    assert "CAN_TRADE is still required" in page
+    assert "Register without verification" in page
+    assert "Read-only verification" in page
+
+
+def test_account_cards_separate_governance_period_from_record_status():
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "AccountsPage.tsx"))
+    assert 'api.getChallengePolicies("", "")' in page
+    assert 'api.getChallengePrograms()' in page
+    assert 'if (row.venue !== "mt5" || !row.program.trim()) return null;' in page
+    assert "policy.effective_until?.slice(0, 10)" in page
+    assert "const versionCandidates = covering.length ? covering : serverCandidates;" in page
+    assert 'label={`${en ? "RECORD" : "السجل"} · ${(row.status || "—").toUpperCase()}`}' in page
+    assert "GOVERNANCE PROGRAM PERIOD" in page
+    assert "program timing only; this does not grant service or trading permission" in page

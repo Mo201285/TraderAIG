@@ -3,11 +3,13 @@ import LoginPage from "./components/LoginPage";
 import AppShell from "./components/AppShell";
 import LandingPage from "./components/pages/LandingPage";
 import OnboardingPage from "./components/pages/OnboardingPage";
-import { getSession, probeBackend, restoreSession, setSession } from "./lib/api";
+import { getApiBaseUrl, getSession, probeBackend, restoreSession, setSession } from "./lib/api";
 import { signOutFirebase } from "./lib/firebase";
 import type { Language, User, UserMode } from "./types";
 
 type Screen = "landing" | "login" | "onboarding" | "shell";
+
+const API_BASE = getApiBaseUrl();
 
 /** The dashboard's view of a server-issued session. */
 function userFromSession(email: string, plan: string, userId: string): User {
@@ -157,7 +159,7 @@ export default function App() {
           // local copy goes regardless.
           const held = getSession();
           if (held?.token) {
-            void fetch(`${(import.meta.env.VITE_API_URL as string) || "http://127.0.0.1:8000"}/auth/logout`, {
+            void fetch(`${API_BASE}/auth/logout`, {
               method: "POST",
               headers: {
                 "Content-Type": "application/json",

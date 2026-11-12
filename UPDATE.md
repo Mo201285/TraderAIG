@@ -1308,8 +1308,19 @@ Macro                Change               Bybit
 | العقد المؤسسي (Master Prompt) | ✅ **ترقية حوكمة كاملة 2026-09-26 من `D:\TraderAIG\New Expind dev.md`**: أُضيفت حرفيًا إلى `ENGINEERING MAST.md` §27 TREDERAIG INTELLIGENCE & INVESTMENT ENGINEERING RULES (27.1-27.16: سلطة القرار للGovernance OS حصرًا؛ فصل أدوار الذكاء الاصطناعي — يفسّر/يقترح ولا يضع صفقات حية ولا يرقّي؛ دورة حياة استراتيجية المستخدم DRAFT→…→PRODUCTION مع REJECTED/QUARANTINED/NEEDS_REVISION الصريحة (لا حذف صامت)؛ الفرصة≠صفقة؛ تكرارية البحث؛ لا اختصار من Backtest إلى Live؛ فصل البحث عن الإنتاج؛ حوكمة النماذج/الانجراف؛ أولوية الخطر المؤسسي؛ قاعدة تغيير الإنتاج) و§28 PRODUCT & WEBSITE ENGINEERING RULES (28.1-28.21: ثلاث أسطح منتج — موقع عام/تطبيق مستخدم/لوحة تحكم مؤسسية؛ الواجهة ليست مصدر حقيقة ولا تحمل أسرارًا؛ صدق اللوحة؛ باني استراتيجية المستخدم؛ المواصفة القانونية للاستراتيجية؛ الفوائد على الخادم؛ منتج واحد/نموذج حالة واحد/سلطة حوكمة واحدة/سجل تدقيق واحد/واجهات متعددة) + §3.1 Investment Source-of-Truth Hierarchy (نية المستخدم→المواصفة القانونية→البيانات→الميزات→الدليل→القرار→حقيقة التنفيذ→النتيجة). 10 طبقات متبقية من الوثيقة مُدرجة كـ ORPHANS على مراحل A–E — هذا القرار حوكمة/قواعد فقط بلا كود ميزات | `ENGINEERING MAST.md` (§27، §28، §3.1), `AGENTS.md`, `PROJECT_MAP.md` |
 | Portfolio Intelligence + تخصيص رأس المال (Phase A) | ✅ **جديد 2026-09-26 — أول بند من خريطة الطبقات العشر (27.14)**: `PortfolioIntelligence.snapshot()` (إجمالي/صافي/طويل/قصير حسب الرمز والاستراتيجية + تركّز) + `CapitalAllocationBoard` (سقوف دائمة لكل استراتيجية في `portfolio/data/allocation.json`؛ فوق سقف المؤسسة 20% يُغلَّق لمستوى المؤسسة إلا بتجاوز صريح) + `AllocationGate` **يمرّ افتراضيًا** (استراتيجية بلا سقف صريح لا تُحجب) + `strategy_correlation()` (Pearson بلا أرقام مختلقة؛ نافذة 3 صفقات فما فوق؛ تشتيت/تركّز). `strategy_id` على المركز/الأمر وطوابع عند فتحه في محركات MT5/CEX؛ بوابة `portfolio_allocation` تُلحق بحاكم المخاطر. API `/portfolio/state|correlation|allocation` + الكونسول `tradraig portfolio state|alloc|correlation|set|clear` (+13 اختبارًا) | `portfolio/investment.py`, `portfolio/correlation.py`, `core/state.py`, `risk/governor.py`, `operations/api.py`, `tools/tradraig.py` |
 | Entitlements جهة الخادم (28.17) | ✅ **جديد 2026-09-26 — البوابة لا تثق بالواجهة**: `operations/api.py::_guard(ent, owner_user_id)` يقفل نقاط القرار على اشتراك الهوية الأساسية قبل أي تغيير دائم. لا هوية بعد = bootstrap صادق (`/entitlements/status` تُبلغ `inactive`)؛ بوجود هوية تصبح صلبة — 403 + `entitlement.denied` في `/audit` حتى التفعيل. محمي: `/users/{id}/risk-policy` (CAN_MANAGE_RISK)، `/cex/paper/execute`+`/cex/engine/start\|stop`+`/mt5/connect\|sync\|watcher` (CAN_TRADE)، `/portfolio/allocation` POST/DELETE (CAN_MANAGE_RISK)، `/research/promote\|quarantine\|revalidate`+`/ops/review/apply`+approve/deny/cancel لطلبات التغيير+`/strategies/intake/{id}/promote` (CAN_MANAGE_RISK)، `/strategies/intake/{id}/test` (CAN_TRADE). الدفع يبقى مفتوحًا (طريق الاكتساب). برهان حي: بعد إعادة تشغيل backend، POST /portfolio/allocation → **403** مع تدقيق. (+11 اختبارًا → 656) | `operations/api.py`, `tests/test_operations/test_entitlements.py`, `governance/identity.py` |
+| استثناء المالك الأساسي الدائم (قرار 2026-11-12) | ✅ **مفعّل**: المطابقة محصورة بمستخدم مسجل يطابق `IDENTITY_PRIMARY_EMAIL` بعد trim ومقارنة غير حساسة لحالة الأحرف؛ لا امتياز من fallback لأول مستخدم. يمنح مجموعة ميزات الخطة المؤسسية وكل منتجات الكتالوج دون اشتراك/دفع، مع بقاء الخطة والحالة وسجل الرسوم كما هي. `/entitlements/status` يعرض `owner_override` و`product_entitlements`، و`/payments/products` يعرض الوصول الفعلي دون سجل شراء مصطنع، و`/users/current/plan` يصرّح بالاستثناء. لا تجاوز للمصادقة أو المخاطر أو سياسة المزوّد أو الحوكمة أو بوابات التنفيذ؛ تغيير إعداد المالك يزيل الاستثناء. | `governance/identity.py`, `governance/products.py`, `operations/api.py`, `tests/test_operations/test_entitlements.py` |
 | خزنة الأسرار (28.18 حدود الأمان) | ✅ **جديد 2026-09-27 — الأسرار خارج الواجهة وبلا تسريب**: `core/secrets_vault.py` — خزنة مشفرة عند الراحة عبر Windows DPAPI (CryptProtectData via ctypes، سلوكيات per-user وrandom-per-encrypt) في `core/secrets/data/vault.json` (gitignored، chmod 0600، كتابة ذرّية)؛ 18 خانة قانونية إلى بيئات احتياطية (CEX binance/okx/bybit حي+تجريبي، Stripe/Pi). القيم **لا تُكشف أبدًا** عبر أي واجهة (status يُظهر bool فقط + backend + persistable)؛ `resolve()` قيمة الخزنة ثم env (bootstrap)؛ غير-Windows يرفض الحفظ بلا تشفير (صادق). المستهلكون أُعيد توصيلهم: منصّات CEX (Binance/OKX/Bybit) + `build_provider` (Stripe/Pi) + مسار Stripe في API — الحارس الخاص بخانة OKX التجريبية باقٍ (testnet لا يتسرب لأسرار الحي). API `/secrets/status` (مفتوح) + PUT/DELETE `/secrets/{slot}` خلف `_guard(API_ACCESS)` (مؤسسي فقط عند وجود هوية؛ bootstrap يمر) + تدقيق `secrets.set/secrets.delete`؛ الكونسول `tradraig secrets status|set|delete` حصرًا عبر API (لا يطبع القيم أبدًا)؛ تدوير حي بلا إعادة تشغيل — `secrets.set/delete` يُعيد تشغيل المُجاهرين (`cex_gateway.refresh()` مع إبقاء دفاتر التذاكر، `payments_service.refresh_provider()` مع إبقاء دفتر المحفظة). (+14 جديدًا + اختبار منصات مُحدَّث → **674**) | `core/secrets_vault.py`, `execution/cex/venues.py`, `execution/cex/gateway.py`, `governance/payments.py`, `operations/api.py`, `tools/tradraig.py`, `tests/test_operations/test_secrets_vault.py` |
 | محرك الفرص (Phase B، 27.10/28.11: الفرصة ≠ الصفقة) | ✅ **جديد 2026-09-27 — الفرصة نوع صريح دائم بدليله الكامل**: `decision/opportunity.py` — `Opportunity` (حالة + دليل + تاريخ انتقالي) + `OpportunityBoard` دائم **محدود (250) بكتابة مؤجَّلة** (`decision/data/opportunities.json`، gitignored) حتى لا تتحوّل تسجيلات كل شمعة إلى عبء، مع كتابة فورية لأي انتقال محكوم + `flush()` + مسار بديل `TRADERAIG_OPPORTUNITY_BOARD` (اختبارات لا تكتب داخل المستودع) + `rebuild_candidate()` | `OpportunityEngine.screen()` يحزم **حكم Risk Governor الحقيقي** (`RiskDecision` بفحوصاته وسببه) + صفّ `portfolio_allocation` + مرحلة الترقية في ملف أدلة (`evidence`) — **بلا أي رقم مختلق** (الـ score = أولوية المرشّح الحقيقية). كلا نقطتَي التنفيذ في `core/pipeline.py` تسجّلان الفرصة **قبل** التنفيذ: المرفوضة مخبريًا `REJECTED` وعند البوابة التلقائية (gate=auto) يمر السجل حقيقيًا `approved -> executed` بملء حقيقي حقيقيًا ورقم التفيذ (ticket) وليس بقية معلقة بعد الملء الحقيقيًا؛ `state` يصبح `dispatched` عند الملء الحقيقي ويفقر عنده بسابًة التوقيت الصحية (UTC) بعد الإعادة بسبب الرفض الحقيقي، والمقبولة `QUALIFIED`. `TRADERAIG_OPPORTUNITY_GATE=0` (افتراضي) يُبقي التنفيذ المحكوم الآلي؛ `=1` = **تأكيد المشغّل**: لا تنفيذ تلقائي، الموافقة `POST /opportunities/{id}/approve` (`CAN_TRADE`) أو الرفض `POST .../reject` (`CAN_MANAGE_RISK`) — كلاهما موثّق — ثم ينفّذ خط الأنابيب المعتمد على **الشمعة التالية** بفحص Risk Governor **جديد وقت التنفيذ** (رفض متأخر = رفض صريح، لا تجاهل صامت)؛ `rebuild_candidate()` يقرأ من الفرصة نفسها. الأسطح: `GET /opportunities/status`، `GET /opportunities` (فلترة status)، `GET /opportunities/{id}` (الدليل الكامل + سجل الحالة)، و`GET /paper/requests` (يُغلق فجوة بطاقة Paper في اللوحة من سجل الفرص الحقيقي، بلا `pnl` مُختلق، `state` = queued/handoff/approved/dispatched/vetoed)، والكونسول `tradraig opportunity status|list|show|approve|reject` عبر API حصرًا. إضافة إلى ذلك: `tests/conftest.py` يعزل لوحة الفرص في مؤقّت، و3 اختبارات تحرس التأخير/التحديد/الكتابة الفورية (السبب الجذري: إعادة كتابة اللوحة كاملة عند كل شمعة أبطأت `test_pipeline`). (+29 جديدًا + 7 كونسول → **710**) | `decision/opportunity.py`, `core/pipeline.py`, `operations/api.py`, `tools/tradraig.py`, `tests/test_operations/test_opportunity_engine.py`, `tests/conftest.py`, `.env.example` |
+
+**Strategy Episode Memory (2026-11-12):** `evidence.episode` records a
+deterministic `per_bar` episode keyed by source, optional strategy id, symbol,
+direction, timeframe/bar timestamp, and a one-way account-scope fingerprint.
+The opportunity board persists up to 1000 episode summaries and reads older
+board files without an `episodes` field. Attempts increment immediately before
+an executor call; the latest outcome and actual rejection class/code are
+observational only and never suppress a duplicate or change risk/execution
+gates. Verified: 38 targeted opportunity/pipeline tests passed; Ruff and
+`py_compile` passed.
 
 التحقق من جاهزية الأسلاك في أي وقت (غير مدمر):
 
@@ -1346,8 +1357,9 @@ powershell -ExecutionPolicy Bypass -File scripts\smoke_live.ps1     # 7/7 على
 | --- | --- | --- | --- |
 | E1 | ربط `order→position` مفقود في سجل MT5: الصفقات الحقيقية (mt5:/mt5o:) لا تحمل `strategy_id`، فكل من `drift` وترَّبُّع الأداء per-strategy لا يستطيعان تتبّع استراتيجية بصفقة | `_deal_to_record`/`_order_to_record` metadata = origin فقط | ✅ مُعالَج (جسر ticket→strategy + exec:/mt5:/mt5o:) |
 | E2 | وضع CEX الحي ينكسر كل دورة: `PositionManager.tick` يستدعي `modify_position`/`close_partial` غير الموجودة في `CexGateway` → AttributeError | `position_manager.py:164,204-209` | ✅ مُعالَج (حُرّاس `_modify_position`/`_close_partial` بإسقاط صريح بدل AttributeError) |
-| E3 | `verify` بعد `sync` إجرائياً فارغ (الحالة تكون قد طابقت البُعد) — يُوثَّق ويُترك متابعة ولا يُدفع الآن (لا يُزعزع مسار الإسقاط) | `live_engine.py` (reconcile after sync) | ✅ مُعالَج (لقطة pre-sync «خط الأساس» في `verify` — يكشف الإغلاق الخارجي/تلاعب الحجم؛ مسار الإسقاط دون تغيير) |
+| E3 | كان `LiveEngine.cycle()` يحدّث المواضع قبل التقاط خط أساس المصالحة، فيمكن أن يختفي الإغلاق الخارجي قبل المقارنة | `operations/live_engine.py::LiveEngine.cycle` و`_reconcile` | ✅ مُعالَج (المقارنة الآن قبل مزامنة المواضع وقبل قرارات السوق؛ الاختبار يثبت تسجيل الإغلاق الخارجي. اختلافات المصالحة سجل تاريخي process-local؛ نجاح الفحص الأخير لا يمحو الصفوف السابقة) |
 | E4 | إغلاق جزئي خارجي لا يُقيّد `daily_pnl`؛ `realized_pnl=swap` (السواب يُحمَّل أرباحًا) | `mt5_adapter.py:257,490-497` | ✅ مُعالَج (حقل `swap` مستقل + `settle_realized` يُقيّد `daily_pnl` من أي إغلاق جزئي — حيًا وورقيًا؛ الإغلاق النهائي يتراكم ولا يمسح) |
+| E5 | بعد انقطاع MT5 قد تستمر دورة باستعمال لقطة حساب قديمة، أو ينجح وضع الورقي دون قراءة حساب جديدة بعد إعادة الاتصال | `operations/live_engine.py::LiveEngine.cycle` و`_cycle_paper` | ✅ مُعالَج (قراءة الحساب مطلوبة في كل دورة قبل المصالحة والقرارات، وفشلها ظاهر ويترك المحرك ليعيد المحاولة في الدورة التالية. حدّ الاستعادة بعد إعادة تشغيل العملية باقٍ: baseline المواضع وسجل المصالحة مؤقتان، وأول تشغيل حي بمواضع قائمة قد يرفضه فحص المصالحة `missing_local`؛ موثق في `docs/control-room/evidence/S1-B4_RESTART_AND_DISCONNECT_RECOVERY.md`) |
 
 ## ب3: فجوات التعلم/إغلاق الحلقة
 
@@ -1385,7 +1397,7 @@ powershell -ExecutionPolicy Bypass -File scripts\smoke_live.ps1     # 7/7 على
 | الترتيب | الأصل | السكة | الرمز (الافتراضي) | الملاحظة |
 | --- | --- | --- | --- | --- |
 | 1 | **BTC (العرب الرئيسي)** | MT5 النموذج الحي (FTTrading-Server) | `BTCUSD` في `MT5_SYMBOLS` | مُفعَّل الآن: شموع كاملة + تنفيذ حقيقي على المنصة |
-| 1′ | **BTC (نسخة CEX)** | CEX (Binance/Bybit/OKX) | `BTCUSDT` في `CEX_SYMBOLS` | نموذج ورقي مراقبة افتراضيًا (`CEX_MODE=paper`)؛ الحي خلف البوابة `CEX_LIVE_ALLOWED=1`+مفاتيح |
+| 1′ | **BTC (نسخة CEX)** | CEX (Binance/Bybit/OKX) | `BTCUSDT` في `CEX_SYMBOLS` | نموذج ورقي مراقبة افتراضيًا (`CEX_MODE=paper`)؛ غير الورقي يتطلب `CEX_ACCOUNT_ID` مسجّلًا ومفاتيح حساب مشفّرة، والحي خلف `CEX_LIVE_ALLOWED=1` |
 | 2 | **الذهب (XAUUSD)** | MT5 (FTTrading-Server) | `XAUUSD` في `MT5_SYMBOLS` | موثّق حيًا: تعبئة/إغلاق/سجل طويل |
 | 3+ | بقية الأزواج حسب الاختيار | MT5 أو CEX | تحرير `MT5_SYMBOLS` / `CEX_SYMBOLS` (قائمة مفصولة بفواصل) | كتالوج MT5 المتاح: `BTCUSD,XAUUSD,EURUSD,GBPUSD,USDJPY,USDCAD,AUDUSD,NZDUSD,USDCHF,USDCNH,USDSEK,SP500m,NVDA,AMD,MSFT,INTC` |
 
@@ -1393,12 +1405,14 @@ powershell -ExecutionPolicy Bypass -File scripts\smoke_live.ps1     # 7/7 على
 الكتالوج الدفعي؛ **سلطة التعرّف هي استعلام التيرمنال الحي** (`symbols_get()`). كل أصل
 يجري في `TradingLoop` مستقل له (نظام/توقيت/مدرس) مع إدارة مراكز/مخاطر منفصلة لكل رمز.
 
-**قناة الإشارة اللحظية (فعِّل كاملة في الإنتاج 2026-09-25):** كل قرار مفوَّض
-(A P P R O V E D) من سكة MT5 الحية يُنشر آليًا إلى (1) الملف الجسري `TraderAIG_bridge.json`
-المُعتمَد، و(2) قناة WebSocket المصدَّرة عبر `scripts/mt5_bridge_proxy.py` (جارٍ حاليًا،
-يستعيد الاتصال ذاتيًا). المُشغَّل الحقيقي هو `LiveMT5Executor.BRIDGE_PUBLISH` — فسكّة CEX
-أو الورقية لا تتسرب إلى قناة السمسار. تحقّق حي: قرار `XAUUSD sell 0.1` تدفق من
-الأنابيب العالمية إلى الملف وإلى `GET /bridge/status` (جلسة `terminal` ترصد `signal`).
+**حالة أوامر EA (تحديث 2026-11-12):** المسار الوحيد الذي يولّده التطبيق هو
+Python (`LiveMT5Executor` ثم `MT5Adapter`/عامل الحساب). أزيل النشر اللاحق
+للتعبئة من `TradingLoop`، كما أصبحت كتابات أمر التداول عبر جسر الملف/WebSocket
+مرفوضة. مصدر `mt5/TraderAIG.mq5` الحالي ينشر بيانات السوق والجلسات ويرفض
+`signal: trade` صراحةً؛ لا يحتوي مسارًا لإرسال الأوامر إلى MT5. يجب ترجمة
+المصدر ونشره قبل توصيل EA، لأن ملف `.ex5` قديمًا لا يتغير بتحديث الشفرة، ولم
+يُتحقق من نسخة منشورة على طرفية حية. إثبات الجسر الحي المؤرخ 2026-09-25 يوثق
+السلوك التاريخي فقط. لا يثبت هذا التغيير إعداد نشر أو تنفيذًا حيًا.
 
 ## Appendix A — Implementation status (live execution)
 
@@ -1677,6 +1691,17 @@ A Research Package is the object a research mission (Paperclip -> Research Missi
 | Tests | Implemented | +3 source guards in `test_dashboard_honesty.py` (now 63: the four reads end to end; word-boundary-pinned split/drift/recommendation fields with fabricated literals, protected-key loss and inline mocks banned; EN/AR keys + states) and +3 behavioural tests in `test_learning_center.py` (registered read-only stable reads; split == fresh ledger + corpus derivation, drift == fresh DriftMonitor, recommendations == live board + staged + vetoes; empty ledger -> execution 0 / drift 0 while research mirrors the real corpus) |
 | Gates | Implemented | `tsc --noEmit` 0, `vite build` 0, `ruff check .` zero; slice 98 passed (incl. `tests/test_drift.py` + the new file); 6/6 mutations caught; expected **2007 passing / 2008 collected** pending the next canonical full run |
 
+**The User Services Center ships as a read-only live view (row 832, UX-18).**
+
+| Item | Status | Evidence |
+|---|---|---|
+| Services Center | Implemented | `TAIG Dash/src/components/pages/ServicesCenterPage.tsx` combines the authenticated identity/session (`GET /auth/session`), subscription plan/status/recorded expiry/capabilities, owner-scoped trading accounts and product entitlements, plus a five-entry billing preview from the existing owner-guarded `GET /payments/wallet/{user_id}` only when the API confirms an authenticated identity; each source has independent provenance and loading/unavailable/empty states, and mock/fallback records are never rendered |
+| Acting plan contract | Corrected | `GET /users/current/plan` resolves `_acting_actor()` (the `owner_scope()` authority), returns the recorded subscription status, and derives capability access from `identity.can()` rather than the stored entitlement set |
+| Subscription expiry | Automated | The API lifespan checks expiry immediately at startup and every 60 seconds; the existing identity transition sets due ACTIVE subscriptions to EXPIRED, clears their plan entitlements, and persists/audits the transition. Failures are logged and retried on the next cycle; the loop is cancelled at API shutdown and never closes existing executions |
+| Shell + language | Implemented | AppShell nav id `services`, English and Arabic labels, page branch; no write actions or user-id input are introduced |
+| Tests | Implemented | `tests/test_operations/test_api_live_feeds.py` pins acting-identity plan selection and effective capability state; existing auth tests pin that `/auth/session` never invents an identity; `tests/test_operations/test_dashboard_honesty.py` pins all four registered reads, provenance states, and read-only wiring |
+| Gates | Verified | Targeted API + dashboard honesty tests, identity expiry tests, `ruff check` on modified Python files, dashboard `tsc --noEmit`, and `vite build` |
+
 **The post-RMI roadmap is ratified (row 772, S1..S12 + the Autonomous Improvement Loop).**
 
 | Item | Status | Evidence |
@@ -1782,7 +1807,8 @@ id yet) and are still encrypted at rest, so the at-rest posture is unchanged.
 
 | Endpoint | Semantics | Notes |
 |---|---|---|
-| `POST /accounts` | Register an account the **acting principal** owns; MT5 needs `(venue_login, venue_server)`, CEX `(venue, venue_login)` | No secret travels with registration. Owner is `owner_scope()`, never a body field, so a caller creates only for itself. Unknown venue/missing identity is 400; an identity already owned by another user is 409. |
+| `POST /accounts` | Directly register an asserted, **unverified** account identity; MT5 needs `(venue_login, venue_server)`, CEX `(venue, venue_login)` | The configured primary owner is exempt from subscription expiry; other principals need an unexpired active subscription. Everyone still needs `CAN_TRADE`; owner is the acting principal, never a body field. Credentials are refused, not ignored. The row is marked `direct:unverified_assertion`; no probe, baseline, vault write, or trading authorization is created. A declared challenge still requires a matching binding and an in-force policy. |
+| `POST /accounts/onboarding/approve` | Create the account from a scan report | Same primary-owner exception and `CAN_TRADE` gate; ownership, report TTL, classification refusal, and unverified acknowledgement checks remain in force. |
 | `PUT /accounts/{id}/credentials` | Enroll an account's credentials into the vault | Full set required; a **partial submission is refused whole** (nothing is written). Secrets never reach a database row. |
 | `GET /accounts/{id}/credentials` | Which credential fields are set (names, never values) | Owner-scoped. |
 | `DELETE /accounts/{id}` | Clear the vault slots first, then delete the row | Owner-scoped; `credentials_cleared` reported. Deleting the registration without clearing the vault is the residue this refuses to leave. |
@@ -2260,12 +2286,14 @@ other's truth.
 `scripts/account_worker.py`:
 
 * `POST /worker/order` -- accepts one candidate frame. The caller has already
-  obtained an `APPROVED` decision; the worker has no policy and cannot approve,
-  size or veto. It validates the transport contract only: a well-formed frame, a
-  positive finite volume, `direction` in `long|short`, and an `account_id` that
-  matches (or omits) its own. `candidate_id` is the idempotency key: a duplicate
-  returns the original ticket, and only successful sends are cached, so a genuine
-  retry after a rejection is still allowed. The returned position is stamped with
+  obtained an `APPROVED` decision; the worker does not own the Risk Governor or
+  approve or size trades. It validates the transport contract, then calls its
+  account-bound `MT5Adapter.place_position`, which applies the adapter's local
+  hard gate before any order send. The frame must be well-formed, have a positive
+  finite volume, use `direction` in `long|short`, and match (or omit) the worker's
+  `account_id`. `candidate_id` is the idempotency key: a duplicate returns the
+  original ticket, and only successful sends are cached, so a genuine retry
+  after a rejection is still allowed. The returned position is stamped with
   `account_id`, `venue="mt5"` and `venue_position_ref=ticket`.
 * `GET /worker/positions` -- the terminal's open positions, straight from the
   venue. The main process mirrors them; the worker's own state is never served as
@@ -2283,15 +2311,21 @@ is empty and the worker keeps its documented loopback-only default.
 
 `execution/worker_client.py` resolves an account's recorded runtime to an
 endpoint. It routes only to `starting|connected|degraded` rows with a live pid.
+No recorded worker runtime returns no endpoint and allows the configured local
+adapter path; a recorded but dead, non-routable, incomplete, or malformed worker
+runtime raises instead.
 A 5xx with a structured body is the worker reporting a venue outcome (terminal
 refused the fill, no money) and is returned so the executor can report
 `REJECTED`; a 4xx (bad frame, bad token) raises, because silently turning an auth
 failure into "rejected" would hide a misconfigured rail.
 
 `LiveMT5Executor` sends the approved candidate to that endpoint when one is
-recorded. On any failure it returns `ERROR`/`REJECTED` and **never** falls back to
-the local terminal: that terminal is a different login, so a fallback would fill
-the wrong account.
+recorded. On lookup or request failure it returns `ERROR`/`REJECTED` and never
+falls back to the local terminal: that terminal may be a different login, so a
+fallback could fill the wrong account. The same executor and MT5 adapter form
+the single Python order boundary for worker and local routes:
+`MT5Adapter.place_position` applies its gates and builds the request, and
+`MT5Adapter._dispatch` emits it through `mt5.order_send`.
 
 ### 3. Account-scoped reconciliation
 
@@ -2554,13 +2588,14 @@ All three execution sites (`_execute_approved_opportunities`, `_run_school_board
 order was filled. A refused order instead marks the opportunity rejected with
 its class and reason, updates the board, and records the attempt.
 
-**Not resolved here:** the native path and the bridge are still two ways to
-execute. If the EA is attached to the same account that the native path trades,
-a fill is written to the bridge and the EA can execute it again. The fix is a
-single-authority decision (native *or* bridge per account), and it is a
-separate change with its own evidence -- it is not something this slice may
-quietly decide. Until then, the stale `TraderAIG_bridge.json` must be
-quarantined before any EA is attached to a live account.
+The application no longer sends fills to the EA: the current EA source rejects
+legacy trade frames, and the Python file/WebSocket bridge fails closed. Live
+MT5 orders use the governed Python `LiveMT5Executor` path. This is a
+repository-source guarantee only; an older compiled `.ex5` may still execute
+frames until the updated EA is compiled and verified on the intended terminal.
+Keep BL-01 open until deployment and system-wide ingress controls are verified.
+See `docs/control-room/evidence/S1-A5_SINGLE_EXECUTION_AUTHORITY_DECISION_2026-11-12.md`
+and `docs/control-room/evidence/S1-A6_EA_TRADE_FRAME_DISABLEMENT_2026-11-12.md`.
 
 ### 5. The verification gate was cancelling itself
 
@@ -2582,14 +2617,21 @@ Two test-isolation leaks were closed in the same pass:
 
 ### 6. Next
 
-1. Quarantine the stale bridge command, then decide the single-authority
-   question before any EA touches the live account.
-2. `Strategy Episode Memory` -- now that attempts are countable and
-   classifiable, an episode can be defined as (idea, symbol, direction, setup
-   window) with attempt count, last class and last venue code, so "the same
-   idea again" is a fact rather than a guess. It belongs in the pipeline /
-   opportunity layer, never inside a strategy genome.
-3. F5d.2b -- the second live desk -- stays blocked on a second account and a
+1. **Deployment blocker (BL-01):** S1-A5 has selected the governed Python
+   `LiveMT5Executor` as the application's MT5 order path, and S1-A6 disables
+   legacy trade frames in repository source. The deployed terminal remains
+   unverified: before any live attachment, inspect the intended terminal's
+   bridge ingress and verify the EA actually attached. The local portable and
+   supplied terminal data directories contain matching updated source and
+   `.ex5` artifacts, and the saved Default charts in both roots reference
+   `Experts\TraderAIG.ex5`; no stale `TraderAIG_bridge.json` was present in
+   the inspected locations to quarantine. The terminal is stopped. Saved
+   profile references do not establish active attachment or live-trading
+   permission; the operator must review the intended profile and account
+   before restarting. This is not deployment/exclusivity certification: do
+   not send a live test order or treat the scratch proof as deployment
+   evidence.
+2. F5d.2b -- the second live desk -- stays blocked on a second account and a
    running worker.
 
 Gate: ruff clean repo-wide; 8 new rejection tests, 54 adapter/pipeline/opportunity,
@@ -2796,6 +2838,13 @@ the venue:
 * with no probe evidence the kind is the user's declaration, labelled
   `basis: asserted` -- approvable, but only with an acknowledgement.
 
+When the MT5 probe is disabled, the account form requests only the login and
+server and sends no password. The resulting scan remains explicitly unverified
+and approval still requires acknowledgement. This does not bypass the challenge
+safeguards: a challenge account still needs its own sourced program binding and
+an in-force policy. Monthly tournament names are separate programs; a prior
+month's terms are never carried forward automatically.
+
 `_uncertainties` is the visible price of honesty: `probe_unavailable`,
 `credentials_not_verified`, `account_kind_unconfirmed`,
 `trade_permission_unknown`, `login_corrected_by_probe`,
@@ -2850,47 +2899,103 @@ Two tables, neither holding a secret:
 |---|---|---|
 | `POST /accounts/onboarding/discover` | read-only | candidates + needs + questions |
 | `POST /accounts/onboarding/scan` | read-only probe | verify, classify, persist a report |
-| `POST /accounts/onboarding/approve` | governed write | create the account, never arm it |
+| `POST /accounts` | gated direct write | record an unverified assertion; configured primary owner or active subscription + `CAN_TRADE`; challenge binding + policy remain mandatory |
+| `POST /accounts/onboarding/approve` | gated write | create the account from a valid scan; configured primary owner or active subscription + `CAN_TRADE`; never arm it |
 | `GET /accounts/onboarding/policy` | read-only | sources, kinds, TTL, guarantees |
 | `GET /accounts/onboarding/servers` | read-only | non-secret memory |
 | `GET /accounts/onboarding/scans` | read-only | this owner's recent reports |
 
-Discovery works without a principal (it reads catalogues), while `scan` and
-`approve` refuse with `no_owner` (409) when no acting principal can be
-resolved: an account must belong to someone. `/system` gains an
+Discovery works without a principal (it reads catalogues), while `scan`,
+`approve`, and direct registration require an acting principal. `approve` and
+direct registration always require `CAN_TRADE`; non-owner principals also
+require an unexpired active subscription. Only the explicitly configured
+primary owner receives the subscription exception, and that exception does not
+rewrite payment or subscription records. `/system` gains an
 `account_onboarding` summary entry so the capability is discoverable.
 
 ### S7. The face (`AccountsPage.tsx`)
 
-The page is now a four-step wizard -- Source & type -> Verify -> Review ->
-Done -- in EN/AR with the direction mirrored for Arabic. Step 3 renders the one
+The page is an EN/AR wizard with two registration modes: direct registration
+(no probe, explicitly unverified) and the existing Source & type -> Verify ->
+Review -> Done evidence flow. Direct mode is offered and account-creating
+actions are enabled only when the server reports `owner_override` or an active
+subscription, together with `CAN_TRADE`; the API enforces that condition
+independently. Step 3 renders the one
 approval card: detected kind with its basis, verification status, permissions,
 risk-rule terms, warnings and named uncertainties, and a checkbox that only
-appears when the evidence is incomplete. Step 4 offers credential enrollment or
-an explicit skip, and says plainly that the account is added but live trading is
-not armed. The existing list / manage / delete surface is preserved below the
-wizard.
+appears when the evidence is incomplete. Direct registration sends no
+credentials and reports that no baseline or trading authorization was created;
+challenge accounts still need a matching binding and in-force policy; direct
+mode uses those records as-is and does not create or rewrite them. The
+verified-flow Step 4 offers credential enrollment or an explicit skip, and says
+plainly that the account is added but live trading is not armed. The existing
+list / manage / delete surface is preserved below the wizard.
+
+For the configured primary owner, direct unverified registration is the
+default; read-only verification remains optional. Owner access removes only the
+subscription-renewal requirement for registration: `CAN_TRADE` is still
+required, and direct registration creates no verification, baseline, stored
+credentials, or trading authority. The account list labels registry status
+separately from a Governance program window. It shows a program window only for
+an MT5 row with a recorded program, resolving provider, program, and server
+from the account's Governance binding when available. It prefers a policy
+version covering the account's registration date, but falls back to the newest
+matching version so an older account still shows an expired event window.
+Missing policy data or a non-matching program/server is shown as
+unavailable/unmatched; real accounts do not inherit a challenge duration. A
+displayed program expiry is not subscription or product expiry and grants no
+service or trading permission.
 
 ### S8. Referral links grant nothing on a click
 
 `OffersPage.tsx` grew the client half of the attribution loop: a "Referral link"
 button on each redeemable offer, a copyable tracking URL, and the user's own
-attribution list with a pending/verified status chip. The copy states the rule:
-opening the link grants nothing; the offer is granted only after the provider
-confirms a verified event.
+attribution list with pending / pending-review / granted / declined status. The
+link is built from the active provider registry row, replacing
+`{affiliate_code}` with the registered public code; a provider with a code but
+without a template is refused rather than given a misleading URL.
 
-The webhook behind that promise was fail-closed the same day. Previously, with
-no `SKRO_WEBHOOK_SECRET` configured, `process_skro_webhook` accepted an
-*unsigned* payload as trusted -- which would have let an anonymous POST mint an
-entitlement, exactly what the click-does-not-grant rule forbids. It now refuses
-with `webhook_secret_not_configured` before any grant path runs, and an invalid
-signature still answers `invalid_signature`. Six attribution tests sign their
-payloads with HMAC-SHA256 over the exact request bytes and one asserts the
-unsigned refusal.
+The user requests verification only after the qualifying external purchase.
+The operator queue exposes the user identity, provider, offer and attribution;
+approval requires the operator to compare the purchase with the provider's
+official account record. A click, signup event or signed webhook does not grant
+the product: signed SKRO events are recorded with
+`manual_verification_required`. Approval grants the product from the server
+catalogue once, with its configured duration; `challenge_basic` is 30 days,
+zero grace days and no automatic renewal. The product still grants no trade
+permission.
+
+The webhook remains fail-closed. With no `SKRO_WEBHOOK_SECRET`,
+`process_skro_webhook` refuses with `webhook_secret_not_configured`; an invalid
+signature answers `invalid_signature`. The review queue and decision routes
+require `API_ACCESS`, and review results are audited. Expired referral records
+cannot be submitted for review, declined requests never grant, and repeated
+approval is idempotent. Additional providers use active registry rows and
+provider-specific tracking URL templates; no provider verification API is
+assumed.
+
+### Event-specific monthly challenge policy setup
+
+The MT5 `challenge` path in `AccountsPage.tsx` collects a distinct program,
+policy version, effective window, event terms source, enrollment-source claim,
+and two separate UTC offsets. A timed policy window now requires its own
+`window_utc_offset_hours` value and source at registration; the broker/server
+offset remains separate, while existing date-only policies retain their legacy
+clock fallback. Offsets must be finite and within -14 to +14 hours.
+
+Before writing, the wizard reads the policy versions and account bindings. It
+refuses a version with different terms or a login/server already bound to a
+different program; it never replaces either. The binding source is operator
+assertion, not independent proof of enrollment. After the policy and binding
+exist, the wizard runs the read-only onboarding scan. A scan failure does not
+undo those durable registrations. This records existing policy/binding facts;
+it does not create a tournament-cycle model, account row, baseline, credential,
+or trading authorization. Unknown tournament rules remain restrictive, and
+each monthly event requires its own version and sourced terms.
 
 ### S9. Verification
 
-* `tests/test_onboarding.py` (16) -- discovery ordering and hints, verified
+* `tests/test_onboarding.py` (17) -- discovery ordering and hints, verified
   memory only on a verified pair, challenge needs binding *and* policy, probe
   evidence outranking declaration, login/server corrections surfaced,
   unverified approval requiring acknowledgement, TTL expiry, idempotent
@@ -2899,9 +3004,13 @@ unsigned refusal.
   and another owner's pair refused as `account_conflict` without re-homing it.
 * `tests/test_operations/test_onboarding_routes.py` (8) -- policy, discover,
   scan, approve, refusal envelopes, owner scoping, scan listing.
-* `tests/test_governance/test_offer_attribution.py` (6) -- link creation grants
-  nothing, a signed webhook grants once, unsigned refused when no secret,
-  mismatched user/offer refused, bad signature refused.
+* `tests/test_governance/test_offer_attribution.py` (10 cases) -- link creation grants
+  nothing, signed webhook remains review-only, operator-only review, approval
+  grants once for the configured 30 days, decline and expiry refuse the grant,
+  repeat approval is idempotent, and another registered provider can issue its
+  own link. Backend execution is currently blocked by the local Python 3.12
+  environment containing only a CPython 3.14 `pydantic_core` binary; restoring
+  the compatible package could not reach PyPI from this host.
 * Frontend: `tsc --noEmit` clean; `vite build` produced `dist/` (only the
   pre-existing Vite config/chunk-size warnings).
 
@@ -2988,8 +3097,8 @@ without them.
 
 Two methods, both honest:
 
-* **Firebase** -- sign in / create account with email+password, plus Google. On
-  sign-up, an unverified address gets a verification mail and *no* session:
+* **Firebase** -- sign in / create account with email+password, plus Google and
+  Apple. On sign-up, an unverified address gets a verification mail and *no* session:
   pressing "I have verified -- continue" re-reads the user and exchanges only
   then. A resend button sits beside it.
 * **Deployment password** -- the existing `/auth/login`, kept deliberately. An
@@ -3019,15 +3128,121 @@ cannot silently reuse the account that just left.
   routes; the full file passes alongside the new one (76 passed).
 * Backend `ruff` clean. Frontend `tsc --noEmit` clean; `vite build` produced
   `dist/assets/index-DKp0MpRF.js` and is served on `:8443`.
-* Live: `/auth/firebase/policy` answers `200 configured=false` on the running
-  API, and `POST /auth/firebase` with a bad token answers
-  `503 firebase_not_configured` -- the fail-closed path, proven on the host.
+* Initial live check: `/auth/firebase/policy` answered `configured=false` and a
+  bad token was refused as `firebase_not_configured`. On 2026-11-03, the local
+  API was configured and `/auth/firebase/policy` reported Firebase configured
+  with JWT verification available; `/system/health` returned 200, and the
+  dashboard passed `tsc --noEmit` and a Vite production build. Two focused
+  Firebase tests passed. Real provider sign-in has not yet been exercised.
+* On 2026-11-04, the policy still reported configured with verification
+  available; the `/system/health` probe exceeded six seconds. The Firebase
+  Hosting origin initially failed CORS. The API now allowlists this project's
+  exact `firebaseapp.com` and `web.app` origins; its targeted preflight test
+  passed and Ruff is clean. The already-running API has not been restarted, so
+  that CORS change is not active in the live process yet. A full Firebase test
+  file run stalled before reporting test progress and was stopped.
 
-### T6. What is still missing
+### T6. Hosting deployment and remaining production work
 
-`FIREBASE_PROJECT_ID` (backend) and `VITE_FIREBASE_API_KEY`,
-`VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID` (dashboard) are not set,
-so end-to-end sign-up/sign-in has not been exercised against real Firebase. The
-App ID (`1:875593098770:web:9a077b26cc1765e6e9dacb`) identifies the app but
-carries neither the API key nor the project ID. Until those are added and the
-dashboard rebuilt, the deployment password path is the working door.
+The Firebase Claude plugin marketplace and `firebase@firebase` plugin v1.1.0
+were installed for the user's Claude Code environment. The installed
+`firebase-hosting-basics` skill was consulted for the static SPA configuration,
+preview-channel validation, and deployment workflow. The Firebase CLI is
+authenticated and can access project `light-mountain-364518` and Web app
+`1:875593098770:web:9a077b26cc1765e6e9dacb`; the local dashboard environment
+identifiers match these values.
+
+On 2026-11-04 the dashboard passed `tsc --noEmit` and a production Vite build.
+`VITE_API_URL` was supplied only to the build process and was not persisted in
+the ignored dashboard `.env`; the built bundle points to the temporary API
+tunnel described below. The build was first deployed to the one-day preview
+channel `taig-deploy-check`, then released to live Firebase Hosting. The live
+site is `https://light-mountain-364518.web.app/`; the same deployment is served
+at `https://light-mountain-364518.firebaseapp.com/`. Both aliases returned
+HTTP 200 and the live browser loaded the TraderAIG SPA. The preview channel
+expires 2026-11-05. The repository's `TAIG Dash/firebase.json` keeps the
+`dist` public directory and SPA fallback rewrite.
+
+The Python API remains on this Windows host at port 8000; Firebase Hosting is
+static and the two Hosting aliases are not separate frontend/API hosts.
+The approved Cloudflare Quick Tunnel currently connects the built frontend to
+that API. External checks returned HTTP 200 for `/auth/firebase/policy`,
+HTTP 401 for an unauthenticated protected read, and HTTP 200 for the live
+Hosting-origin CORS preflight. This account-less tunnel has no uptime guarantee
+and its hostname is ephemeral. If it stops or changes, API-dependent features
+will stop working until a new stable HTTPS API origin is provided, the
+dashboard is rebuilt with that origin, and Hosting is redeployed. Do not treat
+this Quick Tunnel as production infrastructure.
+
+The API health route responds, but latency has been variable (up to 43 seconds
+in the latest probe) and market data is disconnected. The USB selection is
+`G:\MT5\mt5-portable\terminal64.exe`; this path is set in the local `.env`, but
+MT5 has not been connected and no trading engine was started. No end-to-end
+Firebase sign-up or session exchange was performed in the live browser.
+Google and email/password sign-in still require a real user-flow test;
+Apple remains unavailable until Apple Sign-In is configured in Firebase
+Authentication and Apple Developer (Service ID, Team ID, Key ID, private key,
+and Firebase callback URL). Never put Apple private keys in the repository or
+chat.
+
+`npx -y firebase-tools@latest` failed because the npx cache contained an
+incomplete `deep-extend` package. Deployment used the installed Firebase CLI
+v15.34.2 after verifying project and Web app access. Before production use,
+replace the Quick Tunnel with a stable, secured HTTPS API endpoint and rebuild
+the UI; keep the API and USB-attached MT5 together on Windows unless a separate
+governed execution bridge is designed.
+
+## Appendix T7 - Owner deployment-password recovery (2026-11-12)
+
+The login page offers a separate recovery path for a forgotten deployment
+password. `POST /auth/password/recover` accepts only a fresh (10-minute),
+server-verified Firebase ID token with an explicitly verified email matching
+`IDENTITY_PRIMARY_EMAIL`; the normal Firebase identity-link rules must resolve
+that token to the same local owner. Passwords remain at least 12 characters.
+Ordinary changes through `/auth/password` still require the current password.
+Recovery failures and successes are audited without recording passwords or ID
+tokens.
+
+Firebase password-reset continue URLs normalize `127.0.0.1` to `localhost`,
+avoiding `auth/unauthorized-continue-uri` when localhost is the authorized
+domain. A local `localhost:8443` reachability check returned HTTP 200. This
+change requested a Firebase password-reset email; the UI returned its generic
+sent-if-account-exists notice. Delivery and link use have not been verified,
+and no live Firebase sign-in or password reset was completed.
+
+## Appendix U - OKX X-stock research preview (read-only, 2026-11-06)
+
+`research/equities/okx.py` reads only OKX's public SPOT instrument catalogue and
+candles endpoints. It filters live `X...-(USDT|USDC)` instruments, checks that a
+requested market is still listed, and accepts only candles marked closed by
+OKX. `EquityMarketWindow` retains the underlying ticker, OKX market ID in the
+request provenance, quote currency, UTC timeframe, fetch time, and explicit
+unknown delay/corporate-action adjustment. Traded volume remains `volume`; it
+is never converted to MT5 tick volume. The research contract accepts ISO
+three-letter currencies and the OKX quote currencies USDT/USDC.
+
+The authenticated, read-only API is:
+
+* `GET /research/equities/okx/instruments`
+* `GET /research/equities/okx/candles?inst_id=XAAPL-USDT&timeframe=D1&limit=60`
+
+The Strategy Lab and Strategy Builder bilingual **OKX data** tabs show the
+public instrument catalogue and the latest closed daily bars. Provider failures remain explicit;
+there is no mock or stale-data fallback. This surface does not publish to the
+live `MarketPlane`, submit strategy proposals, or place orders.
+
+**Important boundary:** this is not yet a Strategy Lab validation source.
+The existing runner analyzes M1 bars and derives intraday sessions; the OKX
+preview provides UTC daily bars. Row 835 also hardens
+`scripts/strategy_lab_run.py::load_candles`: unsupported sources (including
+`"okx"`) and a CSV request without a path now fail explicitly instead of
+silently substituting synthetic candles. A correct daily-bar validation
+pipeline, reproducibility record, and production asset-type gate remain open
+in `PROJECT_MAP.md` ORPHANS & PENDING. The public listing does not prove
+ownership, regional availability, redemption rights, or trading eligibility.
+
+**Verified:** 25 targeted tests passed across the lab source guard, equity
+contract, OKX adapter, API routes, and dashboard source guards, plus 3 dynamic
+route-catalogue tests; Ruff and dashboard `tsc --noEmit` and Vite build passed.
+A live read-only check returned 207 eligible instruments and 59 confirmed UTC
+daily bars for `XAAPL-USDT`; the current unclosed bar was excluded.

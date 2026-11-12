@@ -11,7 +11,9 @@ REPLACES the user's whole entitlement set, so routing a $9.99 purchase through t
 plan field would take `can_trade` away from an operator who is actively trading.
 A product purchase is therefore its own record with its own lifecycle, granted by
 `payments` against a verified charge and read through its own accessor. A plan can
-never take one of these away, and one of these can never grant a plan right.
+never take one of these away, and one of these can never grant a plan right. The
+explicitly configured primary owner has a separate policy-level access override;
+it creates no purchase or product-entitlement record.
 """
 from __future__ import annotations
 
@@ -89,7 +91,7 @@ PRODUCTS: Dict[str, Product] = {
         price_usd=9.99,
         entitlement=Entitlement.CHALLENGE_MANAGEMENT,
         duration_days=30,
-        grace_days=3,
+        grace_days=0,
         grants_trade_permission=False,
         description=(
             "Challenge account policy, live position/order sync, drawdown "
@@ -202,9 +204,10 @@ class ProductService:
     """The one authority for "has this user bought this service".
 
     Deliberately separate from `IdentityService`. A plan answers "what may this
-    operator do to the platform"; a product answers "has this operator paid for
-    challenge management, and until when". Conflating them is how a $9.99 receipt
-    becomes a permission change.
+    operator do to the platform"; a product answers whether the operator has an
+    effective purchase or the configured owner exception for challenge
+    management. Conflating them is how a $9.99 receipt becomes a permission
+    change.
     """
 
     def __init__(self) -> None:
@@ -230,11 +233,13 @@ class ProductService:
         return [e for e in self._entitlements.values() if e.user_id == user_id]
 
     def has(self, user_id: str, entitlement: Entitlement | str) -> bool:
-        """True only for a live, paid-for entitlement.
+        """True for an effective product record or the configured owner.
 
         Absence of a user, an unknown entitlement or a rolled-out record all
-        answer False. This is the read the risk governor asks on every
-        candidate, so it must be cheap and must never raise.
+        answer False unless the exact user matches `IDENTITY_PRIMARY_EMAIL` and
+        the entitlement belongs to the product catalogue. This is the read the
+        risk governor asks on every candidate, so it must be cheap and must
+        never raise.
 
         Accepts the enum or its plain value: the governor passes
         `Entitlement.CHALLENGE_MANAGEMENT`, while a console or a stored row can
@@ -247,6 +252,9 @@ class ProductService:
         wanted = str(getattr(entitlement, "value", entitlement) or "").strip().lower()
         if not wanted:
             return False
+        if (identity.is_primary_owner(user_id)
+                and any(p.entitlement.value == wanted for p in PRODUCTS.values())):
+            return True
         try:
             for ent in self.entitlements_for(user_id):
                 if ent.entitlement == wanted and ent.is_effective():
@@ -262,10 +270,18 @@ class ProductService:
 
     def status(self, user_id: str) -> Dict[str, Any]:
         rows = self.entitlements_for(user_id)
+        owner_override = identity.is_primary_owner(user_id)
+        effective = {e.entitlement for e in rows if e.is_effective()}
+        if owner_override:
+            effective.update(p.entitlement.value for p in PRODUCTS.values())
+        effective_entitlements = sorted(effective)
         return {
             "user_id": user_id,
-            "challenge_management": self.has(user_id,
-                                             Entitlement.CHALLENGE_MANAGEMENT),
+            "owner_override": owner_override,
+            "challenge_management": (
+                Entitlement.CHALLENGE_MANAGEMENT.value in effective_entitlements
+            ),
+            "effective_entitlements": effective_entitlements,
             "entitlements": [e.as_dict() for e in rows],
             "catalog": self.catalog(),
         }
@@ -276,7 +292,7 @@ class ProductService:
               actor: str = "billing", price_usd: Optional[float] = None,
               duration_days: Optional[int] = None,
               note: str = "") -> ProductEntitlement:
-        """Activate a paid product. Only ever called from a confirmed charge.
+        """Activate a product from a confirmed charge or governed promotion.
 
         `price_usd` and `duration_days` are recorded, not trusted: the catalogue
         decides. They are parameters so a *promotion* (a longer free trial) can
@@ -295,6 +311,12 @@ class ProductService:
                 "a product entitlement may never grant trading (34.18)")
         if identity.get_user(user_id) is None:
             raise ValueError(f"unknown user: {user_id!r}")
+
+        self._roll(user_id, product.product_id)
+        existing = self._entitlements.get(self._key(user_id, product.product_id))
+        if (charge_id and existing is not None
+                and existing.charge_id == str(charge_id)):
+            return existing
 
         now = time.time()
         days = int(duration_days if duration_days is not None

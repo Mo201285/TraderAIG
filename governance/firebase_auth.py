@@ -100,6 +100,7 @@ class FirebaseIdentity:
     sign_in_provider: str
     issued_at: float
     expires_at: float
+    auth_time: Optional[float] = None
 
     def as_dict(self) -> Dict:
         return {
@@ -309,6 +310,11 @@ def verify_id_token(
     current = time.time() if now is None else float(now)
     issued_at = float(claims.get("iat", 0) or 0)
     expires_at = float(claims.get("exp", 0) or 0)
+    raw_auth_time = claims.get("auth_time")
+    try:
+        auth_time = float(raw_auth_time) if raw_auth_time is not None else None
+    except (TypeError, ValueError):
+        auth_time = None
     if issued_at > current + CLOCK_LEEWAY_SECONDS:
         raise FirebaseAuthError("id_token_not_accepted")
     if expires_at <= current - CLOCK_LEEWAY_SECONDS:
@@ -327,6 +333,7 @@ def verify_id_token(
         sign_in_provider=provider,
         issued_at=issued_at,
         expires_at=expires_at,
+        auth_time=auth_time,
     )
 
 

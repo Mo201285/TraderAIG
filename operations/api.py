@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import threading
 import time
@@ -46,6 +47,22 @@ from operations.alerts import alerts
 
 log = get_logger("operations.api")
 
+_SUBSCRIPTION_EXPIRY_CHECK_INTERVAL_SECONDS = 60.0
+_FIREBASE_PASSWORD_RECOVERY_MAX_AUTH_AGE_SECONDS = 600.0
+
+
+async def _subscription_expiry_loop() -> None:
+    while True:
+        try:
+            expired = identity.check_expirations()
+            if expired:
+                log.warning(
+                    "subscription expiry check expired %d subscription(s)",
+                    len(expired))
+        except Exception:  # noqa: BLE001
+            log.exception("subscription expiry check failed")
+        await asyncio.sleep(_SUBSCRIPTION_EXPIRY_CHECK_INTERVAL_SECONDS)
+
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
@@ -67,6 +84,28 @@ async def _lifespan(_app: FastAPI):
             log.info(f"market bridge poller started: {market_bridge.status()}")
     except Exception:  # noqa: BLE001
         log.exception("market bridge poller failed to start")
+    history_sync = None
+    try:
+        from operations.mt5_history_sync import (
+            enabled_by_env as mt5_history_sync_enabled_by_env,
+            mt5_history_sync,
+        )
+
+        history_sync = mt5_history_sync
+        if mt5_history_sync_enabled_by_env():
+            mt5_history_sync.configure(
+                interval_seconds=int(os.getenv(
+                    "TRADERAIG_MT5_HISTORY_SYNC_INTERVAL", "60")),
+                initial_days=int(os.getenv(
+                    "TRADERAIG_MT5_HISTORY_INITIAL_DAYS", "10000")),
+            )
+            mt5_history_sync.start()
+            log.info("MT5 history-only sync started: %s",
+                     mt5_history_sync.status())
+    except Exception as exc:  # noqa: BLE001
+        log.exception("MT5 history-only sync failed to start")
+        if history_sync is not None:
+            history_sync.report_start_error(exc)
     try:
         from providers.seed import seed_default_providers
 
@@ -99,7 +138,19 @@ async def _lifespan(_app: FastAPI):
             log.info(f"autonomous ops loop started: {autonomous_ops.status()}")
     except Exception:  # noqa: BLE001
         log.exception("autonomous ops loop failed to start")
-    yield
+    expiry_task = asyncio.create_task(
+        _subscription_expiry_loop(), name="subscription-expiry-check")
+    log.info(
+        "subscription expiry checker started interval=%.0fs",
+        _SUBSCRIPTION_EXPIRY_CHECK_INTERVAL_SECONDS)
+    try:
+        yield
+    finally:
+        if history_sync is not None:
+            history_sync.stop()
+        expiry_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await expiry_task
 
 
 #: The one source of the product version (28.4: never re-typed per surface).
@@ -214,8 +265,15 @@ app.add_middleware(
     allow_origins=[
         "http://127.0.0.1:8443",
         "http://localhost:8443",
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+        "https://light-mountain-364518.firebaseapp.com",
+        "https://light-mountain-364518.web.app",
     ],
-    allow_origin_regex=r"http://(127\.0\.0\.1|localhost):\d+",
+    allow_origin_regex=(
+        r"https://([A-Za-z0-9-]+\.)*(web\.app|firebaseapp\.com)"
+        r"|http://(127\.0\.0\.1|localhost):\d+"
+    ),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -684,7 +742,17 @@ def system_health() -> Dict:
                       "-> governance -> promotion (never learning -> production)",
         "tenancy": _tenancy_report(),
         "auth": auth.status(),
+        "mt5_history_sync": _mt5_history_sync_status(),
     }
+
+
+def _mt5_history_sync_status() -> Dict[str, Any]:
+    try:
+        from operations.mt5_history_sync import mt5_history_sync
+
+        return mt5_history_sync.status()
+    except Exception as exc:  # noqa: BLE001
+        return {"enabled": False, "state": "error", "last_error": type(exc).__name__}
 
 
 @app.get("/system/routes")
@@ -863,6 +931,16 @@ def _tenancy_report() -> Dict:
             "GET /accounts/{account_id} (403 unless the acting principal owns it)",
             "GET /accounts/{account_id}/bindings (403 unless the acting "
             "principal owns it)",
+            "POST /accounts (owner resolved from the acting tenant, never the "
+            "request body)",
+            "POST /accounts/onboarding/approve (owner resolved from the acting "
+            "tenant)",
+            "GET|PUT /accounts/{account_id}/credentials (403 unless the acting "
+            "principal owns it)",
+            "DELETE /accounts/{account_id} (403 unless the acting principal "
+            "owns it)",
+            "GET|POST /accounts/{account_id}/runtime[/start|stop] (403 unless "
+            "the acting principal owns it)",
             "GET /referrals/{referral_id} (sponsor of the code, or the owner "
             "of its attributed account)",
             "GET /users/{user_id}/referrals (403 unless it is the acting "
@@ -902,6 +980,22 @@ def _tenancy_report() -> Dict:
             "GET + POST /localization/users/{user_id}/locale (403 unless it is "
             "the acting principal's own interface-locale preference; a locale "
             "is a preference, never a permission)",
+        ],
+        "account_scoped_surfaces_not_owner_checked": [
+            "GET /challenge/status, GET /challenge/headroom, "
+            "GET /challenge/programs, GET /challenge/window (connected-account "
+            "challenge state is process-wide; session middleware may require a "
+            "credential, but these routes do not resolve an account owner)",
+            "GET /challenge/accounts/{account_id}/baseline and POST "
+            "/challenge/accounts/{account_id}/baseline, "
+            "POST /challenge/accounts/{account_id}/baseline/withdraw, "
+            "POST /challenge/accounts/{account_id}/state, "
+            "POST /challenge/accounts/{account_id}/recover (challenge storage "
+            "is keyed by broker login; mutation routes check risk and challenge "
+            "entitlements but do not resolve a registry owner)",
+            "POST /challenge/programs/bind (the payload names a broker login "
+            "and server; risk and challenge entitlements are checked, but no "
+            "registry-owner check is performed)",
         ],
         "guard_account_called_by_any_route": False,
         "still_open_by_design": [
@@ -1125,7 +1219,9 @@ def system_launch_readiness() -> Dict:
     """
     from core.config import settings
     from governance.auth import auth
-    from operations.launch import assess
+    from operations.launch import (
+        assess, collect_mt5_runtime_checks, mt5_live_enabled,
+    )
 
     registered = None
     try:
@@ -1134,8 +1230,16 @@ def system_launch_readiness() -> Dict:
     except Exception:  # noqa: BLE001
         registered = None
 
-    result = assess(settings, enforcement=auth.enforcement_enabled(),
-                    registered_accounts=registered)
+    mt5_live_allowed = mt5_live_enabled()
+    runtime_checks = (collect_mt5_runtime_checks()
+                      if mt5_live_allowed else None)
+    result = assess(
+        settings,
+        enforcement=auth.enforcement_enabled(),
+        registered_accounts=registered,
+        mt5_live_allowed=mt5_live_allowed,
+        mt5_runtime_checks=runtime_checks,
+    )
     return {"present": True, **result}
 
 
@@ -1346,75 +1450,82 @@ def get_account_bindings(account_id: str) -> Dict:
                           "ownership_verified": access["ownership_verified"]}}
 
 
-@app.post("/accounts")
-def register_account(payload: Dict) -> Dict:
-    """Register one trading account the acting principal owns.
-
-    The user-facing onboarding write (Phase F). An MT5 account is identified by
-    `(venue='mt5', login, server)`; a CEX account by `(venue, login)` with the
-    venue one of binance/okx/bybit. The owner is the acting principal resolved
-    through `owner_scope()` -- never a body field -- so a caller can only ever
-    create an account for itself. Credentials are NOT accepted here: this records
-    the account and its connection; the secrets go through
-    `PUT /accounts/{account_id}/credentials`, which writes them to the vault and
-    never to a database row.
-
-    Refusals are loud, not silent: an unknown venue or a missing identity field
-    is a 400, and an identity already owned by another user is a 409 (re-homing
-    an account is an operator decision, which the repository enforces).
-    """
-    from accounts.registry import AccountRegistry
-
-    payload = payload or {}
-    venue = str(payload.get("venue") or "").strip().lower()
-    venue_login = str(payload.get("venue_login") or payload.get("login") or "").strip()
-    venue_server = str(payload.get("venue_server") or payload.get("server") or "").strip()
-    display_name = str(payload.get("display_name") or "").strip()
-
-    if not venue:
-        raise HTTPException(status_code=400, detail="venue is required")
-    if not venue_login:
-        raise HTTPException(status_code=400, detail="venue_login is required")
-
-    principal = owner_scope() or identity.principal_user_id()
+def _require_account_registration_access(principal: Optional[str],
+                                        *, action: str) -> None:
     if not principal:
         raise HTTPException(
             status_code=409,
-            detail="no acting principal could be resolved, so there is no owner "
-                   "to register the account under; sign in first")
+            detail="no acting principal could be resolved; sign in first")
+    user = identity.get_user(principal)
+    if user is None:
+        raise HTTPException(status_code=404, detail="user not found")
+    subscription = identity.get_subscription(principal)
+    if not identity.is_primary_owner(principal) and (
+            user.subscription_status.value != "active"
+            or subscription is None or not subscription.is_active()):
+        try:
+            identity.record_audit(
+                "api", "subscription.denied", "User", principal,
+                {"action": action,
+                 "status": user.subscription_status.value,
+                 "plan": user.plan.value},
+                success=False)
+        except Exception:  # noqa: BLE001
+            pass
+        raise HTTPException(
+            status_code=403,
+            detail="an active subscription is required to register an account")
+    _guard(Entitlement.CAN_TRADE, owner_user_id=principal)
 
-    registry = AccountRegistry()
+
+@app.post("/accounts")
+def register_account(payload: Dict) -> Dict:
+    """Directly register an asserted account identity without probing it.
+
+    The configured primary owner is exempt from subscription expiry; other
+    principals need an active subscription. Everyone still needs CAN_TRADE.
+    The acting principal is always the owner; credentials, baselines, and
+    trading authorization are separate and are not created by this route.
+    """
+    from accounts.onboarding import OnboardingError
+
+    payload = payload or {}
+    principal = owner_scope() or identity.principal_user_id()
+    _require_account_registration_access(principal, action="account.register")
+
+    secret_fields = ("password", "api_key", "api_secret", "passphrase")
+    if payload.get("credentials") or any(
+            str(payload.get(field) or "").strip() for field in secret_fields):
+        raise HTTPException(
+            status_code=400,
+            detail="credentials are not accepted during direct registration")
+
+    venue = str(payload.get("venue") or "").strip().lower()
+    venue_login = str(payload.get("venue_login") or payload.get("login") or "").strip()
+    venue_server = str(payload.get("venue_server") or payload.get("server") or "").strip()
     try:
-        if venue == "mt5":
-            if not venue_server:
-                raise HTTPException(
-                    status_code=400,
-                    detail="an MT5 account needs venue_server: the same login on "
-                           "a different server is a different account")
-            account = registry.register(
-                venue=venue, venue_login=venue_login, venue_server=venue_server,
-                owner_user_id=principal, display_name=display_name)
-        elif venue in ("binance", "okx", "bybit"):
-            account = registry.register_cex(
-                venue=venue, venue_login=venue_login,
-                owner_user_id=principal, display_name=display_name)
-        else:
-            raise HTTPException(
-                status_code=400,
-                detail=f"unknown venue {venue!r}; use 'mt5' or one of "
-                       f"binance/okx/bybit")
-    except PermissionError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        result = _onboarding_service().register_unverified(
+            owner_user_id=principal,
+            source="mt5" if venue == "mt5" else "cex",
+            venue=venue,
+            venue_login=venue_login,
+            venue_server=venue_server,
+            account_kind=payload.get("account_kind") or "",
+            provider=payload.get("provider") or "",
+            display_name=payload.get("display_name") or "",
+            venue_currency=payload.get("venue_currency") or "USD",
+        )
+    except OnboardingError as exc:
+        return _onboarding_refusal(exc)
+    result["credential_fields"] = _credential_required_fields(venue)
 
-    identity.record_audit("api", "account.register", "Account",
-                          account["account_id"],
-                          {"venue": venue, "owner_user_id": principal})
-    return {"ok": True, "account": account,
-            "credential_fields": _credential_required_fields(venue),
-            "is_authorisation": False,
-            "trade_authority": "risk/governor.py"}
+    account = result["account"]
+    identity.record_audit(
+        "api", "account.register", "Account", account["account_id"],
+        {"venue": venue, "owner_user_id": principal,
+         "account_kind": result["account_kind"],
+         "verification": result["verification"]})
+    return result
 
 
 def _credential_required_fields(venue: str) -> list:
@@ -1540,6 +1651,8 @@ def onboarding_approve(payload: Dict) -> Any:
 
     payload = payload or {}
     principal = owner_scope() or identity.principal_user_id() or ""
+    _require_account_registration_access(
+        principal, action="account.onboarding.approve")
     try:
         result = _onboarding_service().approve(
             owner_user_id=principal,
@@ -1759,6 +1872,13 @@ def account_runtime(account_id: str) -> Dict:
                             content={"ok": False, "account_id": account_id,
                                      "reason": "unknown_account",
                                      "detail": "no such account in the registry"})
+    if not access["allowed"]:
+        return JSONResponse(status_code=403,
+                            content={"ok": False, "account_id": account_id,
+                                     "reason": access["reason"],
+                                     "detail": access["detail"],
+                                     "caller_authenticated":
+                                         access["caller_authenticated"]})
     try:
         view = _account_supervisor().runtime(account_id)
     except Exception as exc:  # noqa: BLE001
@@ -1790,6 +1910,13 @@ def account_runtime_start(account_id: str, payload: Dict | None = None) -> Dict:
                             content={"ok": False, "account_id": account_id,
                                      "reason": "unknown_account",
                                      "detail": "no such account in the registry"})
+    if not access["allowed"]:
+        return JSONResponse(status_code=403,
+                            content={"ok": False, "account_id": account_id,
+                                     "reason": access["reason"],
+                                     "detail": access["detail"],
+                                     "caller_authenticated":
+                                         access["caller_authenticated"]})
     payload = payload or {}
     instance = str(payload.get("instance") or "")
     try:
@@ -1828,6 +1955,13 @@ def account_runtime_stop(account_id: str, payload: Dict | None = None) -> Dict:
                             content={"ok": False, "account_id": account_id,
                                      "reason": "unknown_account",
                                      "detail": "no such account in the registry"})
+    if not access["allowed"]:
+        return JSONResponse(status_code=403,
+                            content={"ok": False, "account_id": account_id,
+                                     "reason": access["reason"],
+                                     "detail": access["detail"],
+                                     "caller_authenticated":
+                                         access["caller_authenticated"]})
     payload = payload or {}
     reason = str(payload.get("reason") or "")
     try:
@@ -3245,6 +3379,69 @@ def _research_queue_service():
     return ResearchQueueService()
 
 
+def _okx_equity_market_data():
+    from research.equities.okx import OKXPublicMarketData
+    return OKXPublicMarketData()
+
+
+@app.get("/research/equities/okx/instruments")
+def research_okx_equity_instruments() -> Dict:
+    """List live OKX X-stock spot instruments for research-only inspection."""
+    guard = _guard_factory(_acting_actor())
+    if guard is not None:
+        return guard
+    from research.equities.okx import OkxMarketDataError
+    try:
+        instruments = _okx_equity_market_data().list_instruments()
+    except OkxMarketDataError:
+        log.exception("OKX public equity instrument list failed")
+        return JSONResponse(status_code=502, content={
+            "ok": False, "reason": "provider_unavailable",
+            "detail": "OKX public instrument data is unavailable"})
+    return {
+        "ok": True,
+        "count": len(instruments),
+        "instruments": instruments,
+        "provider": "OKX public market API",
+        "read_only": True,
+        "is_authorisation": False,
+        "trade_authority": "risk/governor.py",
+    }
+
+
+@app.get("/research/equities/okx/candles")
+def research_okx_equity_candles(
+    inst_id: str,
+    timeframe: str = "D1",
+    limit: int = 100,
+) -> Dict:
+    """Read confirmed OKX candles without publishing them to the live plane."""
+    guard = _guard_factory(_acting_actor())
+    if guard is not None:
+        return guard
+    from research.equities.okx import OkxMarketDataError
+    try:
+        window = _okx_equity_market_data().fetch_window(
+            inst_id, timeframe=timeframe.upper(), limit=limit)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_market_request",
+            "detail": str(exc)})
+    except OkxMarketDataError:
+        log.exception("OKX public equity candles failed")
+        return JSONResponse(status_code=502, content={
+            "ok": False, "reason": "provider_unavailable",
+            "detail": "OKX public candle data is unavailable"})
+    return {
+        "ok": True,
+        "market_id": inst_id.strip().upper(),
+        "window": window.as_dict(),
+        "read_only": True,
+        "is_authorisation": False,
+        "trade_authority": "risk/governor.py",
+    }
+
+
 @app.post("/research/sources")
 def research_register_source(payload: Optional[Dict] = None) -> Dict:
     """Register one RMI source in the formal source ledger (row 749).
@@ -4137,6 +4334,88 @@ def set_own_password(payload: Dict, request: Request) -> Dict:
             else True}
 
 
+@app.post("/auth/password/recover")
+def recover_primary_owner_password(payload: Dict) -> Dict:
+    """Recover the configured owner's deployment password with Firebase proof.
+
+    This is deliberately separate from `/auth/password`: ordinary changes still
+    require the current password. Recovery requires a fresh, server-verified,
+    email-verified Firebase identity for the configured primary owner, and the
+    normal Firebase linking rules must resolve it to that same local user.
+    """
+    password = payload.get("password")
+    if not isinstance(password, str) or len(password) < 12:
+        raise HTTPException(
+            status_code=400,
+            detail="password required, minimum 12 characters")
+
+    try:
+        claims = firebase_auth.verify_id_token(payload.get("id_token"))
+    except firebase_auth.FirebaseAuthError as exc:
+        identity.record_audit(
+            "api", "auth.password.recovery.failed", "User", "unknown",
+            {"reason": exc.detail})
+        raise HTTPException(status_code=exc.status_code,
+                            detail=exc.detail) from None
+
+    now = time.time()
+    auth_time = claims.auth_time
+    if not claims.email_verified:
+        identity.record_audit(
+            "api", "auth.password.recovery.failed", "User", "unknown",
+            {"reason": "email_not_verified", "firebase_uid": claims.uid})
+        raise HTTPException(status_code=403, detail="email_not_verified")
+    if (not isinstance(auth_time, (int, float))
+            or not math.isfinite(auth_time)
+            or auth_time > now + 60
+            or now - auth_time > _FIREBASE_PASSWORD_RECOVERY_MAX_AUTH_AGE_SECONDS):
+        identity.record_audit(
+            "api", "auth.password.recovery.failed", "User", "unknown",
+            {"reason": "fresh_verified_firebase_auth_required"})
+        raise HTTPException(status_code=403,
+                            detail="fresh_verified_firebase_auth_required")
+
+    configured_email = os.environ.get(
+        "IDENTITY_PRIMARY_EMAIL", "").strip().lower()
+    owner_id = identity.principal_user_id()
+    owner = identity.get_user(owner_id) if owner_id else None
+    if (not configured_email or owner is None
+            or owner.email.strip().lower() != configured_email):
+        identity.record_audit(
+            "api", "auth.password.recovery.failed", "User", "unknown",
+            {"reason": "configured_owner_unavailable"})
+        raise HTTPException(status_code=409,
+                            detail="configured_owner_unavailable")
+    if claims.email.strip().lower() != configured_email:
+        identity.record_audit(
+            "api", "auth.password.recovery.failed", "User", "unknown",
+            {"reason": "owner_email_mismatch",
+             "firebase_uid": claims.uid})
+        raise HTTPException(status_code=403, detail="owner_email_mismatch")
+
+    try:
+        result = firebase_login.login(claims)
+    except firebase_login.FirebaseLoginError as exc:
+        identity.record_audit(
+            "api", "auth.password.recovery.failed", "User", owner_id,
+            {"reason": exc.detail, "firebase_uid": claims.uid})
+        raise HTTPException(status_code=exc.status_code,
+                            detail=exc.detail) from None
+    if result.user.user_id != owner_id:
+        identity.record_audit(
+            "api", "auth.password.recovery.failed", "User", owner_id,
+            {"reason": "owner_email_mismatch",
+             "firebase_uid": claims.uid})
+        raise HTTPException(status_code=403, detail="owner_email_mismatch")
+
+    identity.set_password(owner_id, password)
+    identity.record_audit(
+        "api", "auth.password.recovered", "User", owner_id,
+        {"method": "firebase_verified_owner",
+         "firebase_uid": claims.uid})
+    return {"password_set": True, "recovered": True, "user_id": owner_id}
+
+
 @app.post("/auth/login")
 def login(payload: Dict) -> Dict:
     """Exchange an email + password for a session token.
@@ -4481,7 +4760,8 @@ def revoke_subscription(user_id: str, payload: Dict) -> Dict:
     rails are gated on, and the platform will refuse its own guarded calls on
     the next watchdog tick. Sometimes that is exactly what an operator wants
     (stop the system trading), so this refuses to block it and makes the
-    operator say so instead.
+    operator say so instead. The configured primary owner's permanent override
+    survives subscription revocation, so that case does not claim a lockout.
     """
     _own(user_id, action="revoke the subscription of")
     try:
@@ -4489,7 +4769,8 @@ def revoke_subscription(user_id: str, payload: Dict) -> Dict:
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
-    lost = identity.effective_entitlements(user_id)
+    lost = (set() if identity.is_primary_owner(user_id)
+            else identity.effective_entitlements(user_id))
     if lost and user_id == identity.principal_user_id() \
             and not payload.get("confirm_lockout"):
         raise HTTPException(
@@ -4556,7 +4837,8 @@ def can_do(user_id: str, entitlement: str) -> Dict:
         ent = Entitlement(entitlement)
     except ValueError:
         raise HTTPException(status_code=400, detail=f"unknown entitlement {entitlement}")
-    return {"allowed": identity.can(user_id, ent)}
+    from governance.products import products
+    return {"allowed": identity.can(user_id, ent) or products.has(user_id, ent)}
 
 
 @app.get("/entitlements/status")
@@ -4572,8 +4854,18 @@ def entitlements_status() -> Dict:
             "actor": None,
             "bootstrap": True,
             "entitlements": {},
+            "owner_override": False,
+            "product_entitlements": [],
         }
-    ent = {e.value: identity.can(actor, e) for e in Entitlement}
+    from governance.products import products
+    product_status = products.status(actor)
+    product_entitlements = product_status["effective_entitlements"]
+    ent = {
+        e.value: (
+            identity.can(actor, e) or e.value in product_entitlements
+        )
+        for e in Entitlement
+    }
     # The acting identity's own record, so a surface can display WHO is acting
     # instead of inventing one. This endpoint previously returned the actor id
     # and nothing else, which is why the dashboard had to hard-code a user
@@ -4589,6 +4881,8 @@ def entitlements_status() -> Dict:
                                 if principal else None),
         "bootstrap": False,
         "entitlements": ent,
+        "owner_override": identity.is_primary_owner(actor),
+        "product_entitlements": product_entitlements,
     }
 
 
@@ -4678,12 +4972,13 @@ def secrets_delete(slot: str) -> Dict:
 
 @app.get("/users/current/plan")
 def current_plan() -> Dict:
-    """Primary (first) identity's plan, shaped for the dashboard subscriber card."""
-    users = identity.list_users()
-    if not users:
+    """Acting identity's plan, shaped for the dashboard subscriber card."""
+    actor = _acting_actor()
+    user = identity.get_user(actor) if actor else None
+    if user is None:
         raise HTTPException(
             status_code=404, detail="no identity yet — create one via POST /users")
-    user = users[0]
+    subscription = identity.get_subscription(actor)
     catalogue = [
         ("Read-only governance view", Entitlement.READ_ONLY),
         ("Trading + risk control", Entitlement.CAN_TRADE),
@@ -4709,10 +5004,17 @@ def current_plan() -> Dict:
         "id": f"PLAN-{plan.value.upper()}",
         "name": names[plan],
         "priceMonthly": prices[plan],
+        "status": user.subscription_status.value,
+        "ownerOverride": identity.is_primary_owner(actor),
+        "expiresAt": (
+            subscription.expires_at
+            if subscription is not None and subscription.expires_at > 0
+            else None
+        ),
         "featureSet": [
             {
                 "label": label,
-                "unlocked": ent in user.entitlements,
+                "unlocked": identity.can(actor, ent),
                 "premium": ent not in (Entitlement.READ_ONLY, Entitlement.CAN_TRADE),
             }
             for label, ent in catalogue
@@ -5183,7 +5485,12 @@ def learning_stats() -> Dict:
 
 @app.post("/system/expire-check")
 def run_expiry_check() -> Dict:
-    expired = identity.check_expirations()
+    try:
+        expired = identity.check_expirations()
+    except Exception as exc:
+        log.exception("manual subscription expiry check failed")
+        raise HTTPException(
+            status_code=500, detail="subscription expiry check failed") from exc
     return {"expired_users": expired}
 
 
@@ -5320,8 +5627,10 @@ def cex_paper_execute(payload: Dict) -> Dict:
     """Paper-only on-demand candidate execution (no live gate involved)."""
     _guard(Entitlement.CAN_TRADE)
     from core.contracts import TradeDirection
+    from core.config import settings
     from decision.thesis import TradeCandidate
-    from execution.cex.gateway import cex_gateway
+    from execution.cex.gateway import CexGateway
+    from execution.cex.venues import build_venue
     from risk.governor import RiskDecision, RiskDecisionKind
 
     candidate = TradeCandidate(
@@ -5342,8 +5651,11 @@ def cex_paper_execute(payload: Dict) -> Dict:
         kind=RiskDecisionKind.APPROVED,
         reason="manual paper execute",
     )
-    ticket = cex_gateway.execute(candidate, decision)
-    return {"ticket": getattr(ticket, "__dict__", ticket), "status": cex_gateway.status()}
+    paper_gateway = CexGateway(
+        venue=build_venue(settings.cex.venue, mode="paper"))
+    ticket = paper_gateway.execute(candidate, decision)
+    return {"ticket": getattr(ticket, "__dict__", ticket),
+            "status": paper_gateway.status()}
 
 
 @app.get("/cex/engine")
@@ -5432,20 +5744,35 @@ def mt5_engine_status() -> Dict:
     Read-only and not entitlement-gated, for the same reason as
     `/paper/engine`: an operator must be able to see that live trading is NOT
     armed without holding CAN_TRADE. The payload carries arm state, the
-    promotion-cleared strategies and engine status -- no position, credential
-    or order data.
+    promotion-cleared strategies, launch evidence, and engine status -- no
+    position, credential or order data.
 
-    `armed` and `promotion_cleared` are reported separately on purpose. Either
-    one alone refuses the start, and a single "ready" boolean would hide which
-    of the two is missing.
+    `would_start` is true only when the arm flag, an eligible strategy, and all
+    measured launch evidence pass. The evidence checks are read-only and the
+    endpoint never arms or starts the engine.
     """
     from operations.live_engine import (ORDER_ELIGIBLE_STAGES, live_engine,
                                         mt5_live_armed,
                                         promotion_cleared_strategies,
                                         quarantined_strategies)
+    from operations.launch import collect_mt5_runtime_checks
+
     cleared = promotion_cleared_strategies()
     quarantined = quarantined_strategies()
     armed = mt5_live_armed()
+    launch_checks = (
+        collect_mt5_runtime_checks(
+            engine=live_engine, eligible_strategies=cleared)
+        if armed and cleared else [])
+    launch_blockers = [check for check in launch_checks if not check["ok"]]
+    refusals = ([] if armed else ["MT5_LIVE_TRADING is not enabled"])
+    if not cleared:
+        refusals.extend(
+            ["no strategy is at the paper/production stage"] + [
+                f"quarantined: {q['strategy_id']} ({q['reason']})"
+                for q in quarantined])
+    refusals.extend(
+        f"{check['id']}: {check['detail']}" for check in launch_blockers)
     return {
         "armed": armed,
         "arm_flag": "MT5_LIVE_TRADING",
@@ -5453,13 +5780,9 @@ def mt5_engine_status() -> Dict:
         "promotion_cleared_count": len(cleared),
         "quarantined": quarantined,
         "eligible_stages": list(ORDER_ELIGIBLE_STAGES),
-        "would_start": bool(armed and cleared),
-        "refusals": ([] if armed else
-                     ["MT5_LIVE_TRADING is not enabled"]) + (
-                         [] if cleared else
-                         ["no strategy is at the paper/production stage"] + [
-                             f"quarantined: {q['strategy_id']} ({q['reason']})"
-                             for q in quarantined]),
+        "would_start": bool(armed and cleared and not launch_blockers),
+        "launch_checks": launch_checks,
+        "refusals": refusals,
         "status": live_engine.status(),
     }
 
@@ -5468,10 +5791,9 @@ def mt5_engine_status() -> Dict:
 def mt5_engine_start(payload: Dict) -> Dict:
     """Start the live MT5 decision loop, placing real venue orders.
 
-    Gated three ways, and the refusal reasons are returned rather than logged
-    and swallowed: CAN_TRADE, the `MT5_LIVE_TRADING` arm flag, and at least one
-    promotion-cleared strategy. The engine re-checks the last two itself, so
-    this route is convenience rather than the security boundary.
+    Requires CAN_TRADE, explicit MT5 live consent, an order-eligible strategy,
+    and static launch evidence. Static evidence is checked before stopping the
+    paper desk; the engine repeats its checks at the execution boundary.
     """
     _guard(Entitlement.CAN_TRADE)
     from operations.live_engine import (live_engine, mt5_live_armed,
@@ -5489,6 +5811,18 @@ def mt5_engine_start(payload: Dict) -> Dict:
             detail="no strategy is at the paper/production stage, so the "
                    "governor would veto every candidate. Promote a validated "
                    "strategy first.")
+    from operations.launch import collect_mt5_runtime_checks
+
+    static_checks = collect_mt5_runtime_checks(
+        engine=live_engine, eligible_strategies=cleared,
+        include_operational=False)
+    static_blockers = [
+        check["id"] for check in static_checks if not check["ok"]]
+    if static_blockers:
+        raise HTTPException(
+            status_code=403,
+            detail="live launch evidence failed: "
+                   + ", ".join(static_blockers))
     interval = float(payload.get("interval", 30))
     # One account, one desk. Stop the paper desk here as well as inside the
     # engine, so the rule is visible at the route and does not depend on the
@@ -8493,7 +8827,23 @@ def challenge_policy_register(payload: Dict) -> Dict:
                 status_code=400,
                 detail=f"'{name}' needs a 'source' naming where the number came "
                        "from (the provider document, or the terminal's own clock)")
-        return float(raw["value"])
+        try:
+            value = float(raw["value"])
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"'{name}' value must be a finite number") from exc
+        if not math.isfinite(value):
+            raise HTTPException(
+                status_code=400,
+                detail=f"'{name}' value must be a finite number")
+        return value
+
+    def measured_source(name: str) -> Optional[str]:
+        raw = payload.get(name)
+        if not isinstance(raw, dict):
+                       return None
+        return str(raw.get("source", "") or "").strip() or None
 
     def weekend_schedules() -> Dict[str, Dict[str, Any]]:
         """Per-symbol weekend boundaries, as read from MT5.
@@ -8589,11 +8939,33 @@ def challenge_policy_register(payload: Dict) -> Dict:
                 detail=f"invalid field '{name}' must be one of "
                        + ", ".join(r.value for r in Restriction))
 
+    window_offset = measured("window_utc_offset_hours")
+    server_offset = measured("server_utc_offset_hours")
+    for field_name, offset in (
+        ("window_utc_offset_hours", window_offset),
+        ("server_utc_offset_hours", server_offset),
+    ):
+        if offset is not None and abs(offset) > 14:
+            raise HTTPException(
+                status_code=400,
+                detail=f"'{field_name}' must be between -14 and 14 hours")
+    effective_from = payload.get("effective_from")
+    effective_until = payload.get("effective_until")
+    has_timed_window = any(
+        isinstance(value, str) and "T" in value
+        for value in (effective_from, effective_until)
+    )
+    if has_timed_window and window_offset is None:
+        raise HTTPException(
+            status_code=400,
+            detail="'window_utc_offset_hours' is required for a timed policy "
+                   "window; legacy date-only policies retain broker-clock fallback")
+
     policy = ChallengePolicy(
         provider=provider, program=program, policy_version=version,
         account_size=float(payload.get("account_size", 0.0) or 0.0),
-        effective_from=payload.get("effective_from"),
-        effective_until=payload.get("effective_until"),
+        effective_from=effective_from,
+        effective_until=effective_until,
         profit_target=rule("profit_target"),
         daily_loss_limit=rule("daily_loss_limit"),
         max_drawdown=rule("max_drawdown"),
@@ -8634,7 +9006,10 @@ def challenge_policy_register(payload: Dict) -> Dict:
         internal_margin_floor_source=(
             str((payload.get("internal_margin_floor") or {}).get("source", "") or "").strip()
             or None),
-        server_utc_offset_hours=measured("server_utc_offset_hours"),
+        server_utc_offset_hours=server_offset,
+        server_utc_offset_source=measured_source("server_utc_offset_hours"),
+        window_utc_offset_hours=window_offset,
+        window_utc_offset_source=measured_source("window_utc_offset_hours"),
         weekend_close_lead_minutes=weekend_lead,
         weekend_risk_multiplier=weekend_multiplier,
         symbol_schedules=weekend_schedules(),
@@ -9100,9 +9475,9 @@ def _offer_service():
 
 @app.post("/offers/{offer_id}/referral-link")
 def create_offer_referral_link(offer_id: str) -> Dict:
-    """Generate a Skro referral link for the acting principal (account created first).
+    """Generate a provider referral link for the signed-in user.
 
-    Clicks alone never grant; grants only happen on a verified webhook conversion.
+    Clicks and webhook events never grant; operator review is required.
     """
     try:
         from governance.attribution import attribution_service
@@ -9137,6 +9512,94 @@ def my_offer_attributions() -> Dict:
     except Exception:  # noqa: BLE001
         log.exception("offer attributions list failed")
         raise HTTPException(status_code=500, detail="attributions_failed")
+
+
+@app.post("/offers/{offer_id}/verification-request")
+def request_offer_verification(offer_id: str) -> Dict:
+    """Ask the operator to verify the provider account against its official record."""
+    actor = _acting_actor()
+    if actor is None:
+        return JSONResponse(status_code=409, content={
+            "ok": False, "reason": "no_principal",
+            "detail": "no acting principal exists to request verification"})
+    try:
+        from governance.attribution import attribution_service
+
+        result = attribution_service.request_manual_review(actor, offer_id)
+    except Exception:  # noqa: BLE001
+        log.exception("manual offer verification request failed")
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "store_unavailable",
+            "detail": "the verification request could not be recorded"})
+    if not result.get("ok"):
+        reason = result.get("error", "verification_request_refused")
+        return JSONResponse(status_code=409, content={
+            "ok": False, "reason": reason,
+            "detail": "the offer is not ready for manual verification"})
+    identity.record_audit(actor, "offer.verification.request",
+                          "OfferAttribution",
+                          result["attribution"]["attribution_id"],
+                          {"offer_id": offer_id})
+    return result
+
+
+@app.get("/offers/attributions/review")
+def pending_offer_verifications() -> Dict:
+    """Operator-only queue of provider accounts awaiting manual verification."""
+    _guard(Entitlement.API_ACCESS)
+    actor = _acting_actor()
+    if actor is None:
+        return JSONResponse(status_code=409, content={
+            "ok": False, "reason": "no_principal",
+            "detail": "no acting principal exists to review verifications"})
+    try:
+        from governance.attribution import attribution_service
+
+        return attribution_service.pending_manual_reviews()
+    except Exception:  # noqa: BLE001
+        log.exception("pending offer verifications could not be read")
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "store_unavailable",
+            "detail": "pending verifications could not be read"})
+
+
+@app.post("/offers/attributions/{attribution_id}/review")
+def review_offer_attribution(attribution_id: str,
+                             payload: Optional[Dict] = None) -> Dict:
+    """Approve or decline a referral after checking the provider's official account."""
+    _guard(Entitlement.API_ACCESS)
+    actor = _acting_actor()
+    if actor is None:
+        return JSONResponse(status_code=409, content={
+            "ok": False, "reason": "no_principal",
+            "detail": "no acting principal exists to review an attribution"})
+    payload = payload or {}
+    approved = payload.get("approved")
+    if not isinstance(approved, bool):
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_decision",
+            "detail": "approved must be a boolean"})
+    note = str(payload.get("note") or "").strip()
+    try:
+        from governance.attribution import attribution_service
+
+        result = attribution_service.review_manual_attribution(
+            attribution_id, approved=approved, actor=actor, note=note)
+    except Exception:  # noqa: BLE001
+        log.exception("manual offer attribution review failed")
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "review_failed",
+            "detail": "the review could not be completed"})
+    if not result.get("ok"):
+        reason = result.get("error", "review_refused")
+        status_code = 404 if reason == "attribution_not_found" else 409
+        return JSONResponse(status_code=status_code, content={
+            "ok": False, "reason": reason,
+            "detail": "the attribution is not eligible for this review"})
+    identity.record_audit(
+        actor, "offer.attribution.review", "OfferAttribution",
+        attribution_id, {"approved": approved, "note": note})
+    return result
 
 
 @app.get("/offers")

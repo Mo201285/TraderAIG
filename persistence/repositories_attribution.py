@@ -1,4 +1,4 @@
-"""Repository for offer attribution (Skro)."""
+"""Repositories for provider-offer attribution, conversions, and grants."""
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
@@ -32,7 +32,7 @@ class OfferAttributionRepository:
             stmt = select(OfferAttributionRecord).where(
                 OfferAttributionRecord.user_id == user_id,
                 OfferAttributionRecord.offer_id == offer_id,
-                OfferAttributionRecord.status == "pending",
+                OfferAttributionRecord.status.in_(("pending", "pending_review")),
             ).order_by(OfferAttributionRecord.created_at.desc())
             rec = session.execute(stmt).scalars().first()
             return self._to_dict(rec) if rec else None
@@ -42,6 +42,15 @@ class OfferAttributionRepository:
             stmt = select(OfferAttributionRecord).where(
                 OfferAttributionRecord.user_id == user_id
             ).order_by(OfferAttributionRecord.created_at.desc())
+            return [self._to_dict(r) for r in session.execute(stmt).scalars().all()]
+
+    def list_pending_review(self, limit: int = 200) -> List[Dict[str, Any]]:
+        with make_live_session() as session:
+            stmt = select(OfferAttributionRecord).where(
+                OfferAttributionRecord.status == "pending_review"
+            ).order_by(
+                OfferAttributionRecord.created_at.asc()
+            ).limit(max(1, min(int(limit), 500)))
             return [self._to_dict(r) for r in session.execute(stmt).scalars().all()]
 
     def update_status(self, attribution_id: str, status: str, **extra: Any) -> Optional[Dict[str, Any]]:
@@ -142,6 +151,14 @@ class OfferEntitlementGrantRepository:
         with make_live_session() as session:
             stmt = select(OfferEntitlementGrantRecord).where(
                 OfferEntitlementGrantRecord.attribution_id == attribution_id,
+                OfferEntitlementGrantRecord.offer_id == offer_id,
+            )
+            return session.execute(stmt).scalars().first() is not None
+
+    def has_grant_for_user_offer(self, user_id: str, offer_id: str) -> bool:
+        with make_live_session() as session:
+            stmt = select(OfferEntitlementGrantRecord).where(
+                OfferEntitlementGrantRecord.user_id == user_id,
                 OfferEntitlementGrantRecord.offer_id == offer_id,
             )
             return session.execute(stmt).scalars().first() is not None

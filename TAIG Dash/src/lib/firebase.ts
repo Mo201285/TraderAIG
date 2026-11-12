@@ -14,11 +14,15 @@ import { getApp, getApps, initializeApp, type FirebaseApp, type FirebaseOptions 
 import {
   createUserWithEmailAndPassword,
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
+  OAuthProvider,
   sendEmailVerification,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
+  sendPasswordResetEmail,
   updateProfile,
   type Auth,
   type User as FirebaseUser,
@@ -106,11 +110,57 @@ export async function signInWithGoogle() {
   // Always show the chooser: silently reusing a browser session is how the wrong
   // Google account gets linked to a trading identity.
   provider.setCustomParameters({ prompt: "select_account" });
+  await signInWithRedirect(requireAuth(), provider);
+}
+
+export async function popUpSignInWithGoogle(): Promise<FirebaseUser> {
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: "select_account" });
+  const credential = await signInWithPopup(requireAuth(), provider);
+  return credential.user;
+}
+
+export async function redirectSignInWithGoogle(): Promise<void> {
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: "select_account" });
+  return signInWithRedirect(requireAuth(), provider);
+}
+
+export async function consumeGoogleRedirect(): Promise<FirebaseUser | null> {
+  let timeoutId: number | undefined;
+  const result = await Promise.race([
+    getRedirectResult(requireAuth()),
+    new Promise<never>((_, reject) => {
+      timeoutId = window.setTimeout(
+        () => reject(new Error("firebase-redirect-check-timed-out")),
+        45000,
+      );
+    }),
+  ]);
+  if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+  return result?.user ?? null;
+}
+
+export async function signInWithApple() {
+  const provider = new OAuthProvider("apple.com");
+  provider.addScope("email");
+  provider.addScope("name");
   return signInWithPopup(requireAuth(), provider);
 }
 
 export async function sendVerification(user: FirebaseUser): Promise<void> {
   await sendEmailVerification(user);
+}
+
+export async function requestPasswordReset(email: string): Promise<void> {
+  const continueUrl = new URL(window.location.origin);
+  if (continueUrl.hostname === "127.0.0.1") {
+    continueUrl.hostname = "localhost";
+  }
+  await sendPasswordResetEmail(requireAuth(), email.trim(), {
+    url: continueUrl.origin,
+    handleCodeInApp: false,
+  });
 }
 
 export async function reloadUser(user: FirebaseUser): Promise<FirebaseUser> {
@@ -176,8 +226,8 @@ export function firebaseErrorMessage(error: unknown, isRtl: boolean): string {
       ? "محاولات كثيرة. انتظر قليلًا ثم أعد المحاولة."
       : "Too many attempts. Wait a moment and try again.",
     "auth/popup-closed-by-user": isRtl
-      ? "أُغلقت نافذة Google قبل إكمال الدخول."
-      : "The Google window closed before sign-in completed.",
+      ? "أُغلقت نافذة تسجيل الدخول قبل اكتماله."
+      : "The sign-in window closed before authentication completed.",
     "auth/popup-blocked": isRtl
       ? "المتصفّح منع النافذة المنبثقة. اسمح بها ثم أعد المحاولة."
       : "The browser blocked the popup. Allow it and try again.",
@@ -187,13 +237,23 @@ export function firebaseErrorMessage(error: unknown, isRtl: boolean): string {
     "auth/network-request-failed": isRtl
       ? "تعذّر الوصول إلى Firebase — تحقّق من الاتصال."
       : "Firebase could not be reached — check the connection.",
+    "firebase-redirect-check-timed-out": isRtl
+      ? "استغرق التحقق من إعادة توجيه Firebase وقتًا أطول من المتوقع. أعد المحاولة."
+      : "Firebase redirect verification timed out. Please try again.",
+    "invalid-auth-response": isRtl
+      ? "أعاد الخادم استجابة دخول غير مكتملة أو غير صالحة؛ لم تُنشأ جلسة."
+      : "The server returned an incomplete or invalid sign-in response; no session was created.",
     "auth/unauthorized-domain": isRtl
       ? "هذا النطاق غير مسجّل في قائمة النطاقات المصرّح بها في Firebase."
       : "This domain is not in the Firebase authorized-domains list.",
+    "auth/unauthorized-continue-uri": isRtl
+      ? "نطاق رابط المتابعة غير مسموح في Firebase. افتح اللوحة عبر localhost أو أضف النطاق إلى النطاقات المصرّح بها."
+      : "Firebase does not allow this continue URL. Open the dashboard through localhost or allowlist the domain.",
     "firebase-not-configured": isRtl
       ? "لم يُضبط Firebase في هذه النسخة."
       : "Firebase is not configured in this build.",
   };
   if (code && messages[code]) return messages[code];
+  if (fallback && messages[fallback]) return messages[fallback];
   return fallback.replace(/^Firebase:\s*/i, "") || code || "unknown error";
 }

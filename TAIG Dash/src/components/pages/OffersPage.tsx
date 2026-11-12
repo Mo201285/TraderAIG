@@ -35,6 +35,7 @@ const STATUS_COLOR: Record<string, string> = {
   pending: "#f59e0b",
   declined: "#f87171",
   failed: "#ef4444",
+  pending_review: "#38bdf8",
 };
 
 function grantLabel(kind: string, ref: string): string {
@@ -50,6 +51,10 @@ export default function OffersPage({ lang }: { lang: Language }) {
   const catalog = useData(async () => api.getOffers(), version);
   const available = useData(async () => api.getAvailableOffers(), version);
   const redemptions = useData(async () => api.getMyRedemptions(), version);
+  const reviews = useData(
+    async () => api.getOfferAttributionReviews(),
+    version,
+  );
 
   // Create form.
   const [title, setTitle] = useState("");
@@ -57,7 +62,7 @@ export default function OffersPage({ lang }: { lang: Language }) {
   const [grantKind, setGrantKind] = useState<string>("product");
   const [grantRef, setGrantRef] = useState("challenge_basic");
   const [referralCode, setReferralCode] = useState("");
-  const [requiresVerification, setRequiresVerification] = useState(false);
+  const [requiresVerification, setRequiresVerification] = useState(true);
   const [maxRedemptions, setMaxRedemptions] = useState("");
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
@@ -134,6 +139,38 @@ export default function OffersPage({ lang }: { lang: Language }) {
     setVersion((v) => v + 1);
   };
 
+  const requestVerification = async (offerId: string) => {
+    setRowError(null);
+    setRowNote(null);
+    setBusyId(offerId);
+    const res = await api.requestOfferVerification(offerId);
+    setBusyId(null);
+    if (!res.ok) {
+      setRowError(res.error ?? (en ? "Verification request failed" : "فشل طلب التحقق"));
+      return;
+    }
+    setRowNote(en ? "Submitted for operator verification" : "أُرسل الطلب للتحقق من المشغّل");
+    setVersion((v) => v + 1);
+  };
+
+  const reviewAttribution = async (attributionId: string, approved: boolean) => {
+    setRowError(null);
+    setRowNote(null);
+    setBusyId(attributionId);
+    const res = await api.reviewOfferAttribution(attributionId, approved);
+    setBusyId(null);
+    if (!res.ok) {
+      setRowError(res.error ?? (en ? "Review failed" : "فشلت المراجعة"));
+      return;
+    }
+    setRowNote(
+      approved
+        ? en ? "Verified; 30-day service activated" : "تم التحقق وتفعيل الخدمة لمدة 30 يوماً"
+        : en ? "Referral declined" : "رُفضت الإحالة",
+    );
+    setVersion((v) => v + 1);
+  };
+
   const offers = catalog.data ?? [];
 
   const submitOffer = async () => {
@@ -163,7 +200,7 @@ export default function OffersPage({ lang }: { lang: Language }) {
     setTitle("");
     setReferralCode("");
     setMaxRedemptions("");
-    setRequiresVerification(false);
+    setRequiresVerification(true);
     setCreateNote(en ? "Offer created" : "أُنشئ العرض");
     setVersion((v) => v + 1);
   };
@@ -257,6 +294,55 @@ export default function OffersPage({ lang }: { lang: Language }) {
         )}
       </Card>
 
+      {reviews.source === "live" && reviews.data && (
+        <Card style={{ marginBottom: "1.25rem" }}>
+          <SectionLabel lang={lang}>
+            {en ? "OPERATOR — MANUAL REFERRAL REVIEW" : "المشغّل — مراجعة الإحالات يدوياً"}
+          </SectionLabel>
+          {reviews.data.count === 0 ? (
+            <EmptyState
+              lang={lang}
+              title={en ? "No referrals awaiting review" : "لا إحالات بانتظار المراجعة"}
+              hint={en
+                ? "Check the user's provider account on the provider's official site before approving."
+                : "تحقّق من حساب المستخدم لدى المزوّد في موقعه الرسمي قبل الاعتماد."}
+            />
+          ) : reviews.data.reviews.map((review) => (
+            <div
+              key={review.attribution_id}
+              style={{ borderTop: "1px solid var(--border)", padding: "10px 0" }}
+            >
+              <div style={{ fontFamily: ff(lang), fontSize: "0.78rem" }}>
+                {review.user_email || review.user_id} · {review.provider_id} · {review.offer_title}
+              </div>
+              <div style={{ fontFamily: "var(--font-mono)", fontSize: "0.64rem", color: "var(--muted-foreground)", marginTop: 4 }}>
+                {review.attribution_id} · {grantLabel(review.grant_kind, review.grant_ref)}
+              </div>
+              <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
+                <Btn
+                  variant="primary"
+                  onClick={() => reviewAttribution(review.attribution_id, true)}
+                  disabled={busyId === review.attribution_id}
+                >
+                  {review.duration_days === null
+                    ? en ? "Review" : "مراجعة"
+                    : en
+                      ? `Verify and grant ${review.duration_days} days`
+                      : `تحقق وامنح ${review.duration_days} يوماً`}
+                </Btn>
+                <Btn
+                  variant="danger"
+                  onClick={() => reviewAttribution(review.attribution_id, false)}
+                  disabled={busyId === review.attribution_id}
+                >
+                  {en ? "Decline" : "رفض"}
+                </Btn>
+              </div>
+            </div>
+          ))}
+        </Card>
+      )}
+
       {/* ---- Client face: what YOU may redeem ---- */}
       <Card style={{ marginBottom: "1.25rem" }}>
         <SectionLabel lang={lang}>{en ? "AVAILABLE TO YOU" : "متاح لك"}</SectionLabel>
@@ -302,12 +388,15 @@ export default function OffersPage({ lang }: { lang: Language }) {
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-                  <Btn onClick={() => getReferralLink(o.offer_id)} disabled={busyId === o.offer_id}>
-                    {en ? "Referral link" : "رابط الإحالة"}
-                  </Btn>
-                  <Btn variant="primary" onClick={() => redeem(o.offer_id)} disabled={busyId === o.offer_id}>
-                    {busyId === o.offer_id ? (en ? "Working…" : "جارٍ التنفيذ…") : en ? "Redeem" : "استرداد"}
-                  </Btn>
+                  {o.requires_verification ? (
+                    <Btn onClick={() => getReferralLink(o.offer_id)} disabled={busyId === o.offer_id}>
+                      {en ? "Referral link" : "رابط الإحالة"}
+                    </Btn>
+                  ) : (
+                    <Btn variant="primary" onClick={() => redeem(o.offer_id)} disabled={busyId === o.offer_id}>
+                      {busyId === o.offer_id ? (en ? "Working…" : "جارٍ التنفيذ…") : en ? "Redeem" : "استرداد"}
+                    </Btn>
+                  )}
                 </div>
               </div>
             ))}
@@ -334,8 +423,8 @@ export default function OffersPage({ lang }: { lang: Language }) {
           <SectionLabel lang={lang}>{en ? "YOUR REFERRAL LINK" : "رابط الإحالة الخاص بك"}</SectionLabel>
           <div style={{ fontSize: "0.72rem", color: "var(--muted-foreground)", fontFamily: ff(lang), marginBottom: 8 }}>
             {en
-              ? "Share this link. Opening it grants nothing: the offer is granted only after the provider confirms a verified event for your account."
-              : "شارك هذا الرابط. فتحه لا يمنح شيئاً: لا يُمنح العرض إلا بعد أن يؤكد المزوّد حدثاً موثّقاً لحسابك."}
+            ? "Share this provider link. After purchasing the eligible challenge, request verification below. The operator checks the provider's official account; opening the link grants nothing."
+            : "شارك رابط المزوّد. بعد شراء التحدي المؤهل، اطلب التحقق أدناه. يراجع المشغّل الحساب في الموقع الرسمي؛ فتح الرابط لا يمنح شيئاً."}
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
             <input
@@ -361,14 +450,14 @@ export default function OffersPage({ lang }: { lang: Language }) {
         </Card>
       )}
 
-      {/* ---- Client face: attribution status (pending → verified/granted) ---- */}
+      {/* ---- Client face: attribution status (pending → manual review → granted) ---- */}
       <Card style={{ marginBottom: "1.25rem" }}>
         <SectionLabel lang={lang}>{en ? "YOUR REFERRAL ATTRIBUTIONS" : "إحالاتك"}</SectionLabel>
         {myAttrs.length === 0 && (
           <div style={{ fontSize: "0.74rem", color: "var(--muted-foreground)", fontFamily: ff(lang) }}>
             {en
-              ? "No referral links yet. Generate one from an offer above; it stays pending until a verified provider event."
-              : "لا روابط إحالة بعد. أنشئ واحداً من عرض متاح أعلاه؛ يبقى معلّقاً حتى يصل حدث موثّق من المزوّد."}
+              ? "No referral links yet. Generate one from an offer above, then submit it for review after your qualifying provider purchase."
+              : "لا روابط إحالة بعد. أنشئ رابطاً من عرض متاح، ثم أرسله للمراجعة بعد الشراء المؤهل لدى المزوّد."}
           </div>
         )}
         {myAttrs.map((row, idx) => {
@@ -397,6 +486,15 @@ export default function OffersPage({ lang }: { lang: Language }) {
               </div>
               <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
                 <StateChip label={status.toUpperCase()} color={STATUS_COLOR[status] ?? "var(--muted-foreground)"} />
+                {status === "pending" && (
+                  <Btn
+                    variant="primary"
+                    onClick={() => requestVerification(String(row.offer_id ?? ""))}
+                    disabled={busyId === String(row.offer_id ?? "")}
+                  >
+                    {en ? "Submit for verification" : "إرسال للتحقق"}
+                  </Btn>
+                )}
                 {trackingUrl && (
                   <Btn onClick={() => copyReferral(trackingUrl)}>{en ? "Copy" : "نسخ"}</Btn>
                 )}

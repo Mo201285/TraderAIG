@@ -152,6 +152,16 @@ def _offer(offers, code, **kw):
     return offers.create(**payload)["offer"]
 
 
+def _plain_offer(offers, **kw):
+    """A campaign with no referral code: the immediate-grant path.
+
+    A referral code makes an offer require verification before it grants
+    (DECISION_LOG rows 782/857), so the grant mechanics below are exercised on
+    a code-less campaign. Referral campaigns are covered by the pending test.
+    """
+    return _offer(offers, "", **kw)
+
+
 # -- schema ---------------------------------------------------------------
 
 
@@ -277,7 +287,7 @@ def test_offer_window_pure():
 
 
 def test_redeem_grants_a_product_and_records_granted(offers, referral_code):
-    o = _offer(offers, referral_code)
+    o = _plain_offer(offers)
     user = _user()
     result = offers.redeem(user.user_id, o["offer_id"])
     assert result["status"] == "granted"
@@ -305,7 +315,7 @@ def test_has_answers_the_same_for_the_enum_and_its_value(offers, referral_code):
     stored string by console/row paths. A string used to reach `.value` on a
     `str`, raise AttributeError, and be swallowed into a False -- a paid-for
     service reported as absent."""
-    o = _offer(offers, referral_code)
+    o = _plain_offer(offers)
     user = _user()
     offers.redeem(user.user_id, o["offer_id"])
 
@@ -315,8 +325,26 @@ def test_has_answers_the_same_for_the_enum_and_its_value(offers, referral_code):
     assert products.has(user.user_id, "no_such_entitlement") is False
 
 
+def test_primary_owner_product_access_is_not_a_fake_purchase(monkeypatch):
+    owner = identity.create_user("owner@example.com", "Owner")
+    identity.activate_subscription(owner.user_id, SubscriptionPlan.FREE)
+    non_owner = identity.create_user("non-owner@example.com", "Non-owner")
+    identity.activate_subscription(non_owner.user_id, SubscriptionPlan.FREE)
+    identity.expire_subscription(owner.user_id)
+    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", owner.email)
+
+    assert products.has(owner.user_id, Entitlement.CHALLENGE_MANAGEMENT) is True
+    assert products.has(non_owner.user_id, Entitlement.CHALLENGE_MANAGEMENT) is False
+
+    status = products.status(owner.user_id)
+    assert status["owner_override"] is True
+    assert status["challenge_management"] is True
+    assert status["effective_entitlements"] == ["challenge_management"]
+    assert status["entitlements"] == []
+
+
 def test_redeem_is_idempotent(offers, referral_code):
-    o = _offer(offers, referral_code)
+    o = _plain_offer(offers)
     user = _user()
     first = offers.redeem(user.user_id, o["offer_id"])
     second = offers.redeem(user.user_id, o["offer_id"])
@@ -336,7 +364,7 @@ def test_redeem_of_unknown_offer_declines(offers, referral_code):
 
 
 def test_redeem_exhausted_offer_declines(offers, referral_code):
-    o = _offer(offers, referral_code, max_redemptions=1)
+    o = _plain_offer(offers, max_redemptions=1)
     first = _user(plan=SubscriptionPlan.PRO)
     second = _user(plan=SubscriptionPlan.FREE)
     assert offers.redeem(first.user_id, o["offer_id"])["status"] == "granted"
@@ -357,7 +385,7 @@ def test_redeem_refuses_when_plan_not_allowed(offers, referral_code):
 
 
 def test_redeem_grants_a_plan_and_persists_it(offers, referral_code):
-    o = _offer(offers, referral_code, grant_kind="plan", grant_ref="pro")
+    o = _plain_offer(offers, grant_kind="plan", grant_ref="pro")
     user = _user(plan=SubscriptionPlan.FREE)
     result = offers.redeem(user.user_id, o["offer_id"])
     assert result["status"] == "granted"
@@ -367,7 +395,7 @@ def test_redeem_grants_a_plan_and_persists_it(offers, referral_code):
 
 def test_a_plan_offer_may_only_upgrade(offers, referral_code):
     """Granting a lower plan would strip entitlements; the offer declines."""
-    o = _offer(offers, referral_code, grant_kind="plan", grant_ref="free")
+    o = _plain_offer(offers, grant_kind="plan", grant_ref="free")
     user = _user(plan=SubscriptionPlan.INSTITUTIONAL)
     result = offers.redeem(user.user_id, o["offer_id"])
     assert result["status"] == "declined"

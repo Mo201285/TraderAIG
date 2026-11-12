@@ -108,6 +108,22 @@ def test_the_window_is_read_on_the_brokers_clock_not_the_hosts():
     assert got.window_open is True
 
 
+def test_tournament_window_offset_is_independent_of_broker_clock():
+    """Event timestamps may be UTC while the broker day rolls on another clock."""
+    reg = PolicyRegistry()
+    utc_now = datetime.now(timezone.utc).replace(tzinfo=None)
+    reg.register(_policy(
+        effective_from=(utc_now - timedelta(minutes=15)).isoformat(),
+        effective_until=(utc_now + timedelta(minutes=15)).isoformat(),
+        server_utc_offset_hours=1.0,
+        window_utc_offset_hours=0.0))
+
+    got = reg.resolve_ex(PROVIDER, PROGRAM, server=SERVER)
+
+    assert got.resolved is True
+    assert got.window_open is True
+
+
 def test_window_start_is_inclusive_and_end_is_exclusive():
     """A tournament ending at 13:00 is not open at 13:00.
 

@@ -27,7 +27,9 @@ anyone has supplied provider terms.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
+from datetime import datetime, time
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
@@ -296,6 +298,49 @@ class NewsPolicy:
         }
 
 
+@dataclass(frozen=True)
+class WeeklyWindow:
+    weekday: str
+    start_time: str
+    duration_hours: float
+    source: str
+
+    def __post_init__(self) -> None:
+        weekday = str(self.weekday).strip().lower()
+        if weekday not in {
+            "monday", "tuesday", "wednesday", "thursday",
+            "friday", "saturday", "sunday",
+        }:
+            raise ValueError("weekly window weekday must be a weekday name")
+        object.__setattr__(self, "weekday", weekday)
+
+        try:
+            start = time.fromisoformat(str(self.start_time).strip())
+        except ValueError as exc:
+            raise ValueError("weekly window start_time must be an ISO local time") from exc
+        if start.tzinfo is not None:
+            raise ValueError("weekly window start_time must be a local wall time")
+        object.__setattr__(self, "start_time", start.isoformat())
+
+        duration = float(self.duration_hours)
+        if not math.isfinite(duration) or not 0.0 < duration <= 168.0:
+            raise ValueError("weekly window duration_hours must be in (0, 168]")
+        object.__setattr__(self, "duration_hours", duration)
+
+        source = str(self.source or "").strip()
+        if not source:
+            raise ValueError("weekly window source is required")
+        object.__setattr__(self, "source", source)
+
+    def as_dict(self) -> Dict[str, Any]:
+        return {
+            "weekday": self.weekday,
+            "start_time": self.start_time,
+            "duration_hours": self.duration_hours,
+            "source": self.source,
+        }
+
+
 @dataclass
 class ChallengePolicy:
     """A versioned rule set for one provider/program/account-size combination.
@@ -325,6 +370,7 @@ class ChallengePolicy:
 
     effective_from: Optional[str] = None   # ISO date; policies are versioned in time
     effective_until: Optional[str] = None
+    weekly_window: Optional[WeeklyWindow] = None
 
     profit_target: RuleValue = field(default_factory=RuleValue.unknown)
     daily_loss_limit: RuleValue = field(default_factory=RuleValue.unknown)
@@ -395,6 +441,12 @@ class ChallengePolicy:
     # UTC": that is precisely the silence that turns an unknown rule into a
     # permissive one.
     server_utc_offset_hours: Optional[float] = None
+    server_utc_offset_source: Optional[str] = None
+
+    # Tournament effective dates may use a different clock from the broker's
+    # trading-day boundary. None preserves the historical server-clock fallback.
+    window_utc_offset_hours: Optional[float] = None
+    window_utc_offset_source: Optional[str] = None
 
     # --- weekend handling, per symbol -------------------------------------
     #
@@ -430,6 +482,38 @@ class ChallengePolicy:
 
     custom_rules: Dict[str, Any] = field(default_factory=dict)
     notes: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if self.weekly_window is None:
+            return
+        if not isinstance(self.weekly_window, WeeklyWindow):
+            raise ValueError("weekly_window must be a WeeklyWindow")
+        if not self.effective_from:
+            raise ValueError("weekly_window requires effective_from as its first occurrence")
+        try:
+            anchor = datetime.fromisoformat(
+                str(self.effective_from).strip().replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError("weekly_window effective_from must be an ISO local datetime") from exc
+        if anchor.tzinfo is not None:
+            raise ValueError("weekly_window effective_from must use the registered local offset")
+        weekdays = (
+            "monday", "tuesday", "wednesday", "thursday",
+            "friday", "saturday", "sunday",
+        )
+        if (weekdays[anchor.weekday()] != self.weekly_window.weekday
+                or anchor.time() != time.fromisoformat(self.weekly_window.start_time)):
+            raise ValueError(
+                "weekly_window effective_from must match its first weekday and start_time")
+        if self.effective_until:
+            try:
+                end = datetime.fromisoformat(
+                    str(self.effective_until).strip().replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise ValueError("weekly_window effective_until must be an ISO local datetime") from exc
+            if end.tzinfo is not None or end <= anchor:
+                raise ValueError(
+                    "weekly_window effective_until must be a later local datetime")
 
     @property
     def is_fully_specified(self) -> bool:
@@ -608,6 +692,8 @@ which is the same question this boolean used to answer by accident.
             "policy_version": self.policy_version,
             "effective_from": self.effective_from,
             "effective_until": self.effective_until,
+            "weekly_window": (
+                self.weekly_window.as_dict() if self.weekly_window else None),
             "profit_target": self.profit_target.as_dict(),
             "daily_loss_limit": self.daily_loss_limit.as_dict(),
             "max_drawdown": self.max_drawdown.as_dict(),
@@ -616,6 +702,9 @@ which is the same question this boolean used to answer by accident.
             "drawdown_type": self.drawdown_type.value if self.drawdown_type else None,
             "consistency_rule": self.consistency_rule,
             "server_utc_offset_hours": self.server_utc_offset_hours,
+            "server_utc_offset_source": self.server_utc_offset_source,
+            "window_utc_offset_hours": self.window_utc_offset_hours,
+            "window_utc_offset_source": self.window_utc_offset_source,
             "weekend_close_lead_minutes": self.weekend_close_lead_minutes,
             "weekend_risk_multiplier": self.weekend_risk_multiplier,
             # These four were absent here, so a restored policy came back with no
@@ -735,6 +824,21 @@ def policy_from_dict(payload: Dict[str, Any]) -> ChallengePolicy:
         except ValueError as exc:
             raise ValueError("drawdown_type is not a basis: %r" % drawdown_raw) from exc
 
+    weekly_raw = payload.get("weekly_window")
+    weekly_window = None
+    if weekly_raw is not None:
+        if not isinstance(weekly_raw, dict):
+            raise ValueError("weekly_window is not an object")
+        try:
+            weekly_window = WeeklyWindow(
+                weekday=str(weekly_raw["weekday"]),
+                start_time=str(weekly_raw["start_time"]),
+                duration_hours=float(weekly_raw["duration_hours"]),
+                source=str(weekly_raw["source"]),
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("weekly_window is invalid: %s" % exc) from exc
+
     def opt_float(name: str) -> Optional[float]:
         raw = payload.get(name)
         return None if raw is None else float(raw)
@@ -747,6 +851,7 @@ def policy_from_dict(payload: Dict[str, Any]) -> ChallengePolicy:
         policy_version=str(payload.get("policy_version") or ""),
         effective_from=payload.get("effective_from"),
         effective_until=payload.get("effective_until"),
+        weekly_window=weekly_window,
         profit_target=rule("profit_target"),
         daily_loss_limit=rule("daily_loss_limit"),
         max_drawdown=rule("max_drawdown"),
@@ -755,6 +860,9 @@ def policy_from_dict(payload: Dict[str, Any]) -> ChallengePolicy:
         drawdown_type=drawdown,
         consistency_rule=payload.get("consistency_rule"),
         server_utc_offset_hours=opt_float("server_utc_offset_hours"),
+        server_utc_offset_source=payload.get("server_utc_offset_source"),
+        window_utc_offset_hours=opt_float("window_utc_offset_hours"),
+        window_utc_offset_source=payload.get("window_utc_offset_source"),
         weekend_close_lead_minutes=payload.get("weekend_close_lead_minutes"),
         weekend_risk_multiplier=payload.get("weekend_risk_multiplier"),
         symbol_schedules=dict(payload.get("symbol_schedules") or {}),

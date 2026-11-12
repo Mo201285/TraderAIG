@@ -89,10 +89,11 @@ def test_an_unauthenticated_call_is_not_reported_as_authenticated(repo,
 
 def test_authenticated_and_unanuthenticated_agree_for_the_owner(repo,
                                                                monkeypatch):
-    """Turning authentication on must not change what an owner may read.
+    """The legacy flag reports policy posture, not request-level authentication.
 
-    If it did, enabling `TRADERAIG_AUTH` would lock the operator out of their own
-    account, which is the kind of failure that gets discovered in production.
+    `own_record_access` compares the supplied principal with the owner in both
+    postures. It cannot prove a user session by itself; that is enforced by
+    request middleware.
     """
     account = _account(repo, "1", OPERATOR)
     monkeypatch.setattr("accounts.isolation.enforced", lambda: True)
@@ -102,6 +103,8 @@ def test_authenticated_and_unanuthenticated_agree_for_the_owner(repo,
     assert authenticated["allowed"] == anonymous["allowed"] is True
     assert authenticated["caller_authenticated"] is True
     assert anonymous["caller_authenticated"] is False
+    assert authenticated["auth_enforced"] is True
+    assert anonymous["auth_enforced"] is False
 
 
 def test_an_unowned_account_is_not_handed_to_anyone(repo, session):
@@ -145,6 +148,43 @@ def test_a_broken_store_denies(repo):
 
     assert own_record_access(OPERATOR, "whatever",
                              repo=Broken())["reason"] == "store_unavailable"
+
+
+def test_guard_distinguishes_fail_closed_denial_reasons(repo, session,
+                                                        monkeypatch):
+    monkeypatch.setattr("accounts.isolation.enforced", lambda: True)
+    unknown = isolation.guard_account(OPERATOR, "missing", repo=repo)
+    assert unknown["allowed"] is False
+    assert unknown["reason"] == "unknown_account"
+
+    account = _account(repo, "1", OPERATOR)
+    session.execute(
+        update(AccountRecord)
+        .where(AccountRecord.account_id == account["account_id"])
+        .values(owner_user_id=""))
+    session.commit()
+    unowned = isolation.guard_account(
+        OPERATOR, account["account_id"], repo=repo)
+    assert unowned["allowed"] is False
+    assert unowned["reason"] == "unowned_account"
+
+
+def test_guard_reports_store_failure_and_foreign_owner(repo, monkeypatch):
+    monkeypatch.setattr("accounts.isolation.enforced", lambda: True)
+
+    class Broken:
+        def get(self, _account_id):
+            raise RuntimeError("store unavailable")
+
+    unavailable = isolation.guard_account(
+        OPERATOR, "account", repo=Broken())
+    assert unavailable["allowed"] is False
+    assert unavailable["reason"] == "store_unavailable"
+
+    account = _account(repo, "1", OTHER_USER)
+    foreign = isolation.guard_account(OPERATOR, account["account_id"], repo=repo)
+    assert foreign["allowed"] is False
+    assert foreign["reason"] == "not_owner"
 
 
 # -- the list form --------------------------------------------------------

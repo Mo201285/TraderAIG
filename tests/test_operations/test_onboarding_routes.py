@@ -10,6 +10,7 @@ without arming it.
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -17,6 +18,12 @@ from fastapi.testclient import TestClient
 from accounts.onboarding import (
     MT5_TRADE_MODE_REAL,
     ProbeResult,
+)
+from governance.identity import (
+    Subscription,
+    SubscriptionPlan,
+    SubscriptionStatus,
+    User,
 )
 from operations.api import app
 from persistence.repositories_onboarding import OnboardingRepository
@@ -30,7 +37,6 @@ def client():
 @pytest.fixture()
 def acting_user(monkeypatch):
     import governance.identity as gov
-    from governance.identity import SubscriptionPlan, SubscriptionStatus, User
 
     idents = gov.identity
     saved = (idents._users, idents._subscriptions, idents._audit)
@@ -39,11 +45,17 @@ def acting_user(monkeypatch):
     idents._audit = []
 
     uid = "onboarding-user-1"
+    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", "primary-owner@example.com")
     user = User(user_id=uid, email=f"{uid}@x.co", display_name="Onboard",
-                plan=SubscriptionPlan.FREE,
+                plan=SubscriptionPlan.PRO,
                 subscription_status=SubscriptionStatus.ACTIVE)
     user.grant_plan_entitlements()
     idents._users[uid] = user
+    now = time.time()
+    idents._subscriptions[uid] = Subscription(
+        subscription_id=f"sub-{uid}", user_id=uid,
+        plan=SubscriptionPlan.PRO, status=SubscriptionStatus.ACTIVE,
+        started_at=now, expires_at=now + 3600)
     monkeypatch.setattr("operations.api._acting_actor", lambda: uid)
     monkeypatch.setattr("operations.api.owner_scope", lambda: uid)
     yield uid
@@ -131,14 +143,18 @@ def test_verified_scan_then_approve_adds_an_account(client, acting_user,
     assert any(a["account_id"] == result["account"]["account_id"] for a in rows)
 
 
-def test_challenge_without_binding_is_refused_end_to_end(client, acting_user):
+def test_challenge_without_binding_is_refused_end_to_end(
+        client, acting_user, monkeypatch):
+    monkeypatch.setenv("TRADERAIG_MT5_PROBE", "0")
     scan = client.post("/accounts/onboarding/scan", json={
         "source": "mt5", "account_kind": "challenge", "venue": "mt5",
-        "login": "910002", "password": "x", "server": "Prop-Looking-Server"})
+        "login": "910002", "server": "FTTrading-Server"})
     assert scan.status_code == 200
     body = scan.json()
     # No MT5 probe is enabled in this test, so the kind is unknown either way;
     # what matters is that a prop-looking server name produced no challenge.
+    assert body["report"]["verification"]["status"] == "unverified"
+    assert body["report"]["approval"]["requires_acknowledgement"] is True
     assert body["report"]["account_kind"] == "unknown"
     assert "challenge_requires_binding" in body["report"]["approval"]["refusals"]
 
@@ -167,7 +183,8 @@ def test_unverified_scan_needs_acknowledgement(client, acting_user):
         "onboarding:unverified_acknowledged"
 
 
-def test_missing_credentials_are_a_400(client, acting_user):
+def test_missing_credentials_are_a_400(client, acting_user, monkeypatch):
+    monkeypatch.setenv("TRADERAIG_MT5_PROBE", "1")
     r = client.post("/accounts/onboarding/scan", json={
         "source": "mt5", "account_kind": "real", "venue": "mt5",
         "login": "910004"})
@@ -197,3 +214,140 @@ def test_recent_scans_are_scoped_and_carry_no_secret(client, acting_user,
     assert body["count"] >= 1
     assert secret not in json.dumps(body, default=str)
     assert all(row["owner_user_id"] == acting_user for row in body["scans"])
+
+
+def test_direct_registration_is_unverified_and_uses_the_session_owner(
+        client, acting_user):
+    response = client.post("/accounts", json={
+        "venue": "mt5",
+        "venue_login": "DIRECT-ROUTE-910011",
+        "venue_server": "Direct-Route-Server",
+        "display_name": "Direct account",
+        "account_kind": "real",
+        "owner_user_id": "attacker-controlled-owner",
+    })
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["account"]["owner_user_id"] == acting_user
+    assert body["account"]["binding_source"] == "direct:unverified_assertion"
+    assert body["verification"] == "unverified"
+    assert body["credentials_stored"] is False
+    assert body["baseline_created"] is False
+    assert body["arms_trading"] is False
+
+
+def test_direct_registration_rejects_credentials(client, acting_user):
+    response = client.post("/accounts", json={
+        "venue": "mt5",
+        "venue_login": "DIRECT-ROUTE-910012",
+        "venue_server": "Direct-Route-Server",
+        "password": "must-not-be-accepted",
+    })
+
+    assert response.status_code == 400
+    assert "credentials are not accepted" in response.json()["detail"]
+
+
+def test_direct_registration_requires_an_unexpired_subscription(
+        client, acting_user):
+    import governance.identity as gov
+
+    gov.identity._subscriptions[acting_user].expires_at = time.time() - 1
+    response = client.post("/accounts", json={
+        "venue": "mt5",
+        "venue_login": "DIRECT-ROUTE-910013",
+        "venue_server": "Direct-Route-Server",
+    })
+
+    assert response.status_code == 403
+    assert "active subscription" in response.json()["detail"]
+
+
+def test_primary_owner_can_register_without_an_active_subscription(
+        client, acting_user, monkeypatch):
+    import governance.identity as gov
+
+    user = gov.identity.get_user(acting_user)
+    user.subscription_status = SubscriptionStatus.EXPIRED
+    gov.identity._subscriptions.pop(acting_user)
+    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", user.email)
+    response = client.post("/accounts", json={
+        "venue": "mt5",
+        "venue_login": "DIRECT-ROUTE-910016",
+        "venue_server": "Direct-Route-Server",
+    })
+
+    assert response.status_code == 200
+    assert response.json()["account"]["owner_user_id"] == acting_user
+    assert response.json()["verification"] == "unverified"
+    assert response.json()["arms_trading"] is False
+
+
+def test_direct_registration_requires_can_trade(client, acting_user):
+    import governance.identity as gov
+
+    user = gov.identity.get_user(acting_user)
+    user.plan = SubscriptionPlan.FREE
+    user.grant_plan_entitlements()
+    subscription = gov.identity.get_subscription(acting_user)
+    subscription.plan = SubscriptionPlan.FREE
+    response = client.post("/accounts", json={
+        "venue": "mt5",
+        "venue_login": "DIRECT-ROUTE-910014",
+        "venue_server": "Direct-Route-Server",
+    })
+
+    assert response.status_code == 403
+    assert "can_trade" in response.json()["detail"]
+
+
+def test_direct_challenge_registration_requires_binding_and_policy(
+        client, acting_user):
+    response = client.post("/accounts", json={
+        "venue": "mt5",
+        "venue_login": "DIRECT-ROUTE-CHALLENGE",
+        "venue_server": "Direct-Route-Server",
+        "account_kind": "challenge",
+    })
+
+    assert response.status_code == 409
+    assert response.json()["reason"] == "challenge_requires_binding"
+
+
+def test_onboarding_approval_also_requires_an_active_subscription(
+        client, acting_user, verified_mt5):
+    scan = client.post("/accounts/onboarding/scan", json={
+        "source": "mt5", "account_kind": "real", "venue": "mt5",
+        "login": "910015", "password": "not-a-real-password",
+        "server": "Route-Server-15"})
+    assert scan.status_code == 200
+
+    import governance.identity as gov
+    gov.identity._subscriptions[acting_user].expires_at = time.time() - 1
+    response = client.post("/accounts/onboarding/approve", json={
+        "scan_id": scan.json()["scan_id"]})
+
+    assert response.status_code == 403
+    assert "active subscription" in response.json()["detail"]
+
+
+def test_primary_owner_can_approve_without_an_active_subscription(
+        client, acting_user, verified_mt5, monkeypatch):
+    import governance.identity as gov
+
+    scan = client.post("/accounts/onboarding/scan", json={
+        "source": "mt5", "account_kind": "real", "venue": "mt5",
+        "login": "910017", "password": "not-a-real-password",
+        "server": "Route-Server-17"})
+    assert scan.status_code == 200
+
+    user = gov.identity.get_user(acting_user)
+    user.subscription_status = SubscriptionStatus.EXPIRED
+    gov.identity._subscriptions.pop(acting_user)
+    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", user.email)
+    response = client.post("/accounts/onboarding/approve", json={
+        "scan_id": scan.json()["scan_id"]})
+
+    assert response.status_code == 200
+    assert response.json()["account"]["owner_user_id"] == acting_user

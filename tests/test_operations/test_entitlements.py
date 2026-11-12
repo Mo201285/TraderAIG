@@ -100,6 +100,45 @@ def test_primary_identity_flips_enforcement_active(client):
     assert st["entitlements"]["can_trade"] is True
 
 
+def test_primary_owner_override_is_reported_without_faking_a_subscription(
+        client, monkeypatch):
+    user_id = _spawn(client, "free", activate=True)
+    owner = identity.get_user(user_id)
+    assert owner is not None
+    identity.expire_subscription(user_id)
+    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", owner.email)
+
+    status = client.get("/entitlements/status").json()
+    assert status["owner_override"] is True
+    assert status["plan"] == "free"
+    assert status["subscription_status"] == "expired"
+    assert status["entitlements"]["can_trade"] is True
+    assert status["entitlements"]["challenge_management"] is True
+    assert status["product_entitlements"] == ["challenge_management"]
+    assert client.post(
+        "/portfolio/allocation",
+        json={"strategy_id": "ent-owner:test", "cap": 0.10},
+    ).status_code == 200
+
+    product_status = client.get("/payments/products").json()["entitlements"]
+    assert product_status["owner_override"] is True
+    assert product_status["challenge_management"] is True
+    assert product_status["effective_entitlements"] == ["challenge_management"]
+    assert product_status["entitlements"] == []
+    assert client.get(
+        f"/users/{user_id}/can/challenge_management").json()["allowed"] is True
+    assert client.get("/users/current/plan").json()["ownerOverride"] is True
+
+    revoked = client.post(
+        f"/users/{user_id}/subscription/revoke", json={})
+    assert revoked.status_code == 200
+    assert revoked.json()["revoked_entitlements"] == []
+    after_revoke = client.get("/entitlements/status").json()
+    assert after_revoke["subscription_status"] == "cancelled"
+    assert after_revoke["owner_override"] is True
+    assert after_revoke["entitlements"]["can_trade"] is True
+
+
 # -- bootstrap pass (no identity yet) -------------------------------------
 
 
@@ -185,25 +224,26 @@ def test_explicit_primary_email_selects_the_acting_identity(client, monkeypatch)
     assert st["bootstrap"] is False
 
 
-def test_gate_follows_the_principal_not_the_first_user(client, monkeypatch):
-    """First-created user is fully entitled, the named principal is not:
-    the gate must deny, which proves it reads the principal.
+def test_unmatched_owner_email_does_not_upgrade_the_fallback_principal(
+        client, monkeypatch):
+    """A first-user principal fallback is not the permanent owner override.
 
     Slice I4: multi-tenant, so the named principal authenticates before the
     gate is judged — the 403 that follows is the entitlement one, not auth.
     """
-    privileged = client.post("/users", json={
-        "email": "privileged@x.co", "plan": "institutional"}).json()["user_id"]
-    client.post(f"/users/{privileged}/subscription/activate",
+    fallback = client.post("/users", json={
+        "email": "fallback@x.co", "plan": "free"}).json()["user_id"]
+    client.post(f"/users/{fallback}/subscription/activate",
+                json={"plan": "free"})
+    other = client.post("/users", json={
+        "email": "other@x.co", "plan": "institutional"}).json()["user_id"]
+    client.post(f"/users/{other}/subscription/activate",
                 json={"plan": "institutional"})
-    principal = client.post("/users", json={
-        "email": "principal@x.co", "plan": "free"}).json()["user_id"]
-    client.post(f"/users/{principal}/subscription/activate", json={"plan": "free"})
-    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", "principal@x.co")
+    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", "unmatched@x.co")
 
     r = client.post("/portfolio/allocation",
-                    json={"strategy_id": "ent-principal:test", "cap": 0.10},
-                    headers=_session_for(principal))
+                    json={"strategy_id": "ent-fallback:test", "cap": 0.10},
+                    headers=_session_for(fallback))
 
     assert r.status_code == 403
     assert "can_manage_risk" in r.json()["detail"]

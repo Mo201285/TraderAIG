@@ -40,6 +40,20 @@ def test_synthetic_run_writes_all_artifacts(tmp_path):
     assert (tmp_path / "observations_btcusd.jsonl").exists()
 
 
+def test_unknown_source_is_rejected_instead_of_using_synthetic_candles():
+    import pytest
+
+    with pytest.raises(ValueError, match="unsupported candle source 'okx'"):
+        slr.load_candles("okx", "XAAPL-USDT", 60)
+
+
+def test_csv_source_requires_a_path_instead_of_using_synthetic_candles():
+    import pytest
+
+    with pytest.raises(ValueError, match="csv_path is required"):
+        slr.load_candles("csv", "XAUUSD", 60)
+
+
 def test_synthetic_run_deterministic_registry(tmp_path):
     a = slr.run_all(source="synthetic", count=150, output_dir=tmp_path)
     b = slr.run_all(source="synthetic", count=150, output_dir=tmp_path)

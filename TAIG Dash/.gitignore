@@ -3,6 +3,8 @@ dist/
 build/
 .cache/
 .env*
+.firebase/
+serviceAccountKey*.json
 # The documented build-time contract must be trackable: `.env` is the operator's
 # and stays ignored, `.env.example` is the only place the required VITE_* names
 # are written down (the root repo tracks its own `.env.example` the same way).

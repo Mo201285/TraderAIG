@@ -1,16 +1,13 @@
-"""Authentication for a control plane that currently trusts every caller.
+"""Authentication policy and caller credentials for the control plane.
 
 Why this module exists
 ----------------------
-Three milestones of work have ended at the same sentence: this deployment has
-no authentication layer, so `IDENTITY_PRIMARY_EMAIL` names an acting principal
-and *every* caller that reaches the port acts with that principal's authority.
-`_own()` stopped a caller redirecting that authority at another user's record;
-the revocation routes stopped authority disappearing by accident. Neither
-establishes who the caller is. This is the part that does — and it is written
-so that saying "it is on" is a fact the system can be asked about, because a
-login form that authenticates nothing is exactly the fabrication the dashboard
-milestone deleted.
+Authentication identifies the request caller when a valid user session or
+developer token is presented. Without a user credential, the application may
+still resolve the configured principal for its single-operator compatibility
+mode; that fallback is not proof of caller identity. The policy is exposed
+through `auth_policy()` so authentication and tenant data isolation are not
+mistaken for the same guarantee.
 
 What this is NOT
 ----------------
@@ -25,12 +22,13 @@ adds no dependency. The signing secret comes from the existing DPAPI vault, so
 it is encrypted at rest on this host rather than sitting in a `.env` like the
 credential that was committed by mistake last week.
 
-Enforcement is opt-in (`TRADERAIG_AUTH=1`) and, when on, is described by
-`auth_policy()` rather than assumed. The 24/7 supervisor POSTs to the API, so
-turning enforcement on without a service token would have the watchdog
-authenticating the rails and failing — the same "platform takes itself offline"
-shape this project keeps having to undo. `service_token_configured()` is reported
-in `/system/health` for that reason.
+Enforcement is on by default and opt-out only with an explicit false-like
+`TRADERAIG_AUTH` value. Multi-tenant mode can force it on regardless. The
+effective policy is described by `auth_policy()` rather than assumed. The 24/7
+supervisor POSTs to the API, so turning enforcement on without a service token
+would have the watchdog authenticating the rails and failing — the same
+"platform takes itself offline" shape this project keeps having to undo.
+`service_token_configured()` is reported in `/system/health` for that reason.
 """
 from __future__ import annotations
 
@@ -79,6 +77,7 @@ OPEN_PATHS = frozenset({
     "/auth/firebase/policy",
     "/auth/session",
     "/auth/password",
+    "/auth/password/recover",
     "/system/health",
     "/payments/webhook",
     "/site",
@@ -202,10 +201,12 @@ def _multi_tenant() -> bool:
     try:
         return bool(_multi_tenant_provider())
     except Exception:  # noqa: BLE001
-        # A provider that cannot answer must not silently disable enforcement;
-        # failing closed here would gate a one-operator box, so fail to the
-        # state the operator can see and describe: not multi-tenant.
-        return False
+        # If tenant count cannot be established, retain the stronger auth
+        # boundary. A false result here would silently open access precisely
+        # when the policy source is unavailable.
+        log.exception(
+            "multi-tenant provider failed; enabling authentication enforcement")
+        return True
 
 
 def _b64(raw: bytes) -> str:

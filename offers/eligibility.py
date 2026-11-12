@@ -153,6 +153,9 @@ class OfferService:
                 f"no registered provider {provider_id!r}; an offer must be "
                 "against a provider the registry knows")
         referral_code = str(referral_code or "").strip()
+        conditions = dict(conditions or {})
+        if referral_code:
+            conditions["requires_verification"] = True
         if referral_code and self._referrals.get_by_code(
                 provider_id, referral_code) is None:
             raise ValueError(
@@ -213,6 +216,7 @@ class OfferService:
                      "provider_id": offer["provider_id"],
                      "grant_kind": offer["grant_kind"],
                      "grant_ref": offer["grant_ref"],
+                     "requires_verification": _requires_verification(offer),
                      "reason": verdict["reason"]}
             if verdict["eligible"]:
                 eligible.append(entry)
@@ -394,7 +398,7 @@ class OfferService:
         if min_plan and _plan_rank(user.plan.value) < _plan_rank(min_plan):
             return _v(False, "plan_not_allowed")
 
-        requires = bool(conditions.get("requires_verification"))
+        requires = _requires_verification(offer)
         return _v(True, "eligible", requires_verification=requires)
 
 
@@ -413,6 +417,12 @@ def _v(eligible: bool, reason: str,
 
 def verification_reason() -> str:
     return "verification_required"
+
+
+def _requires_verification(offer: Dict[str, Any]) -> bool:
+    return bool(
+        str(offer.get("referral_code") or "").strip()
+        or (offer.get("conditions") or {}).get("requires_verification"))
 
 
 def _plan(value: str) -> Optional[SubscriptionPlan]:

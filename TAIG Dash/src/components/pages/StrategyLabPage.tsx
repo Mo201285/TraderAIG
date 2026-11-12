@@ -23,6 +23,7 @@ import {
   isRtl,
 } from "../ui/shared";
 import { useData, api } from "../../lib/useData";
+import OKXEquityResearchPanel from "./OKXEquityResearchPanel";
 
 // --- stage + family labelling (EN / AR) --------------------------------------
 
@@ -124,6 +125,7 @@ const AI_UI: Record<Language, Record<string, string>> = {
     govPromoted: "Promoted",
     govAlerts: "Alerts",
     govNoAlerts: "No governance alerts",
+    marketDataTab: "OKX data",
   },
   ar: {
     aiTab: "برامج الذكاء الاصطناعي",
@@ -177,6 +179,7 @@ const AI_UI: Record<Language, Record<string, string>> = {
     govPromoted: "مُرقَّى",
     govAlerts: "التنبيهات",
     govNoAlerts: "لا تنبيهات حوكمة",
+    marketDataTab: "بيانات OKX",
   },
 };
 
@@ -336,6 +339,7 @@ export default function StrategyLabPage({ lang }: { lang: Language }) {
         { id: "promotions", label: "Promotion Queue" },
         { id: "audit", label: "Audit Trail" },
         { id: "ai", label: t.aiTab },
+        { id: "okx", label: t.marketDataTab },
       ]
     : [
         { id: "contracts", label: "عقود الاستراتيجيات" },
@@ -343,6 +347,7 @@ export default function StrategyLabPage({ lang }: { lang: Language }) {
         { id: "promotions", label: "قائمة الترقية" },
         { id: "audit", label: "مسار التدقيق" },
         { id: "ai", label: t.aiTab },
+        { id: "okx", label: t.marketDataTab },
       ];
 
   return (
@@ -981,6 +986,8 @@ export default function StrategyLabPage({ lang }: { lang: Language }) {
           )}
         </div>
       )}
+
+      {tab === "okx" && <OKXEquityResearchPanel lang={lang} />}
     </div>
   );
 }

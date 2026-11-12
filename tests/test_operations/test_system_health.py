@@ -25,6 +25,10 @@ def test_system_health_shape(client):
     assert isinstance(body["ok"], bool)
     assert body["overall"] in ALLOWED
     assert "generated_at" in body
+    history_sync = body["mt5_history_sync"]
+    assert history_sync["read_only"] is True
+    assert history_sync["state"] in ("disabled", "connecting", "success", "error")
+    assert "account" not in history_sync
     for label in COMPONENT_LABELS:
         comp = body["components"][label]
         assert comp["status"] in ALLOWED

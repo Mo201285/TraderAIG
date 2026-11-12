@@ -147,6 +147,38 @@ def test_another_users_record_is_403(client, two_accounts, acting_as_operator):
     assert "account" not in body
 
 
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("get", "/accounts/{account_id}/runtime"),
+        ("post", "/accounts/{account_id}/runtime/start"),
+        ("post", "/accounts/{account_id}/runtime/stop"),
+    ],
+)
+def test_runtime_routes_deny_another_users_account(
+        client, two_accounts, acting_as_operator, monkeypatch,
+        method, path):
+    _, theirs = two_accounts
+    calls = []
+
+    class Supervisor:
+        def __getattr__(self, name):
+            def called(*_args, **_kwargs):
+                calls.append(name)
+                return {"account_id": theirs["account_id"]}
+            return called
+
+    monkeypatch.setattr("operations.api._guard", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr("operations.api._account_supervisor",
+                        lambda: Supervisor())
+
+    response = getattr(client, method)(
+        path.format(account_id=theirs["account_id"]))
+    assert response.status_code == 403
+    assert response.json()["reason"] == "not_owner"
+    assert calls == []
+
+
 def test_an_unknown_account_is_404(client, two_accounts, acting_as_operator):
     """Distinct from 403 on purpose: "no such account" and "not yours" are
     different operator problems, and collapsing them would send the operator
@@ -172,6 +204,10 @@ def test_isolation_route_does_not_claim_a_guard_is_wired(client,
     assert body["auth_enforced"] is False
     assert body["guard_account_called_by_any_route"] is False
     assert "GET /accounts" in body["ownership_checked_on"]
+    assert "POST /accounts/{account_id}/runtime/start" in \
+        body["ownership_checked_on"]
+    assert any("/challenge/accounts/{account_id}/baseline" in route
+               for route in body["not_owner_scoped_surfaces"])
 
 
 def test_isolation_is_readable_before_the_list(client, acting_as_operator):
@@ -190,6 +226,11 @@ def test_the_tenancy_report_lists_the_account_routes(client,
     body = client.get("/system/health").json()["tenancy"]
     assert "GET /accounts (filtered to the acting principal's own rows)" in \
         body["ownership_enforced_on"]
+    assert any("runtime" in line for line in body["ownership_enforced_on"])
+    assert any("/challenge/accounts/{account_id}/baseline" in line
+               for line in body["account_scoped_surfaces_not_owner_checked"])
+    assert any("GET /challenge/status" in line
+               for line in body["account_scoped_surfaces_not_owner_checked"])
     assert body["guard_account_called_by_any_route"] is False
 
 

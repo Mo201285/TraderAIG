@@ -1,4 +1,4 @@
-"""Attribution models for referral offers (Skro).
+"""Attribution models for provider referral offers.
 
 These tables are append-only for conversions/webhooks: payloads are preserved
 for audit, grants are idempotent by attribution/conversion, and nothing here

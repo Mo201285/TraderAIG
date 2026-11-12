@@ -11,6 +11,7 @@ account it does not own.
 """
 
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -68,6 +69,7 @@ def acting_as_operator(monkeypatch):
     """
     import governance.identity as gov
     from governance.identity import (
+        Subscription,
         SubscriptionPlan,
         SubscriptionStatus,
         User,
@@ -85,6 +87,16 @@ def acting_as_operator(monkeypatch):
                 subscription_status=SubscriptionStatus.ACTIVE)
     user.grant_plan_entitlements()
     idents._users[OPERATOR] = user
+    # The registration gate reads the subscription record, not just the user's
+    # status flag: a non-owner needs a live subscription to add an account.
+    idents._subscriptions[OPERATOR] = Subscription(
+        subscription_id=f"test-sub-{OPERATOR}",
+        user_id=OPERATOR,
+        plan=SubscriptionPlan.INSTITUTIONAL,
+        status=SubscriptionStatus.ACTIVE,
+        started_at=time.time(),
+        expires_at=time.time() + 3600,
+    )
 
     monkeypatch.setattr("operations.api.identity.principal_user_id",
                         lambda: OPERATOR)

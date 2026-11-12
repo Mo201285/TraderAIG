@@ -89,7 +89,8 @@ class Entitlement(str, Enum):
     # exact silent-downgrade footgun the runbook documents. This value is
     # therefore granted by `governance.products` against a charge, lives on its
     # own record with its own lifecycle, and is checked through a different
-    # accessor. INSTITUTIONAL inherits it via `set(Entitlement)`.
+    # accessor. The configured primary-owner exception is also evaluated by the
+    # product service; it does not turn this into a plan entitlement.
     CHALLENGE_MANAGEMENT = "challenge_management"
 
 
@@ -261,6 +262,9 @@ class IdentityService:
     def get_user(self, user_id: str) -> Optional[User]:
         return self._users.get(user_id)
 
+    def get_subscription(self, user_id: str) -> Optional[Subscription]:
+        return self._subscriptions.get(user_id)
+
     def get_user_by_email(self, email: str) -> Optional[User]:
         """Resolve an email address to its user.
 
@@ -310,6 +314,16 @@ class IdentityService:
                 f"falling back to {users[0].email}"
             )
         return users[0].user_id
+
+    def is_primary_owner(self, user_id: str) -> bool:
+        """Match only the explicitly configured owner; never use principal fallback."""
+        user = self._users.get(user_id)
+        configured = os.environ.get("IDENTITY_PRIMARY_EMAIL", "").strip().lower()
+        return bool(
+            user
+            and configured
+            and user.email.strip().lower() == configured
+        )
 
     def rehydrate(self) -> int:
         """Reload users/subscription mirrors from persistence into memory."""
@@ -381,6 +395,10 @@ class IdentityService:
     def effective_entitlements(self, user_id: str) -> set[Entitlement]:
         """What this user can actually do right now.
 
+        The explicitly configured primary owner receives the institutional
+        plan's feature set independently of subscription state. Product access
+        remains a separate decision in `governance.products`.
+
         `user.entitlements` is a stored set, but it only counts while the
         subscription is ACTIVE — that is what `User.has_entitlement` checks, so
         a stale set on an expired or revoked subscription grants nothing. Any
@@ -389,6 +407,8 @@ class IdentityService:
         that was never live.
         """
         user = self._get_or_raise(user_id)
+        if self.is_primary_owner(user_id):
+            return set(PLAN_ENTITLEMENTS[SubscriptionPlan.INSTITUTIONAL])
         if user.subscription_status != SubscriptionStatus.ACTIVE:
             return set()
         return set(user.entitlements)
@@ -445,8 +465,11 @@ class IdentityService:
 
         Empty when the user holds nothing effective, which is the point: this is
         the safe basis for a downgrade guard, because it only fires when there is
-        real authority to lose.
+        real authority to lose. The configured owner override is independent of
+        the recorded plan, so a plan change cannot remove those capabilities.
         """
+        if self.is_primary_owner(user_id):
+            return set()
         return self.effective_entitlements(user_id) - set(
             PLAN_ENTITLEMENTS.get(plan, set()))
 
@@ -461,10 +484,14 @@ class IdentityService:
         could strip `can_trade` from the operating principal and leave the
         watchdog's own boot call 403ing. Revoking is a different, named,
         separately audited act, and it records WHAT was taken.
+
+        For the configured primary owner, revocation changes the billing record
+        only; the permanent feature override remains effective.
         """
         user = self._get_or_raise(user_id)
         sub = self._subscriptions[user_id]
-        lost = self.effective_entitlements(user_id)
+        lost = (set() if self.is_primary_owner(user_id)
+                else self.effective_entitlements(user_id))
         sub.plan = SubscriptionPlan.FREE
         sub.status = SubscriptionStatus.CANCELLED
         user.plan = SubscriptionPlan.FREE
@@ -512,7 +539,7 @@ class IdentityService:
         """Expire any subscriptions past their expiry. Returns impacted user_ids."""
         expired = []
         now = time.time()
-        for user_id, sub in self._subscriptions.items():
+        for user_id, sub in list(self._subscriptions.items()):
             if sub.status == SubscriptionStatus.ACTIVE and sub.expires_at <= now:
                 self.expire_subscription(user_id)
                 expired.append(user_id)
@@ -523,7 +550,7 @@ class IdentityService:
         user = self._users.get(user_id)
         if user is None:
             return False
-        return user.has_entitlement(entitlement)
+        return entitlement in self.effective_entitlements(user_id)
 
     # -- Audit ----------------------------------------------------------
     def _log(self, actor: str, action: str, object_type: str,

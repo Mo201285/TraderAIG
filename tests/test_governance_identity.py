@@ -107,6 +107,27 @@ def test_expire_subscription_revokes_entitlements_and_updates_db(monkeypatch):
     assert row.entitlements_json == "[]"
 
 
+def test_check_expirations_expires_due_subscriptions_once(monkeypatch):
+    service = IdentityService()
+    monkeypatch.setattr(identity_mod, "_persist_user", lambda *_args: None)
+    due = service.create_user(
+        "due@example.com", "Due User", SubscriptionPlan.STARTER)
+    future = service.create_user(
+        "future@example.com", "Future User", SubscriptionPlan.STARTER)
+    service.activate_subscription(
+        due.user_id, SubscriptionPlan.STARTER, duration_seconds=-1)
+    service.activate_subscription(
+        future.user_id, SubscriptionPlan.STARTER, duration_seconds=3600)
+
+    assert service.check_expirations() == [due.user_id]
+    assert due.subscription_status == SubscriptionStatus.EXPIRED
+    assert due.entitlements == set()
+    assert service.can(due.user_id, Entitlement.CAN_TRADE) is False
+    assert future.subscription_status == SubscriptionStatus.ACTIVE
+    assert service.can(future.user_id, Entitlement.CAN_TRADE) is True
+    assert service.check_expirations() == []
+
+
 def test_rehydrate_restores_users_subscriptions_and_entitlements(monkeypatch):
     session = bind_test_session()
 
@@ -161,6 +182,46 @@ def test_principal_email_match_is_case_insensitive(monkeypatch):
     monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", "  FOUNDER@example.com  ")
 
     assert svc.principal_user_id() == founder.user_id
+
+
+def test_configured_owner_keeps_institutional_access_after_expiry(monkeypatch):
+    svc = IdentityService()
+    monkeypatch.setattr(identity_mod, "_persist_user", lambda *_args: None)
+    owner = svc.create_user(
+        "owner@example.com", "Owner", SubscriptionPlan.FREE)
+    svc.activate_subscription(owner.user_id, SubscriptionPlan.FREE)
+    svc.expire_subscription(owner.user_id)
+    risk_policy = owner.risk_policy.as_dict()
+    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", " OWNER@example.com ")
+
+    assert svc.is_primary_owner(owner.user_id) is True
+    assert svc.effective_entitlements(owner.user_id) == (
+        identity_mod.PLAN_ENTITLEMENTS[SubscriptionPlan.INSTITUTIONAL])
+    assert svc.can(owner.user_id, Entitlement.CAN_TRADE) is True
+    assert svc.can(owner.user_id, Entitlement.CAN_MANAGE_RISK) is True
+    assert svc.can(owner.user_id, Entitlement.CHALLENGE_MANAGEMENT) is False
+    assert svc.entitlements_lost_by_plan(
+        owner.user_id, SubscriptionPlan.FREE) == set()
+    assert owner.plan is SubscriptionPlan.FREE
+    assert owner.subscription_status is SubscriptionStatus.EXPIRED
+    assert owner.risk_policy.as_dict() == risk_policy
+
+
+def test_owner_override_never_uses_first_user_or_unmatched_email(monkeypatch):
+    svc = IdentityService()
+    monkeypatch.setattr(identity_mod, "_persist_user", lambda *_args: None)
+    first = svc.create_user("first@example.com", "First", SubscriptionPlan.FREE)
+    svc.activate_subscription(first.user_id, SubscriptionPlan.FREE)
+    monkeypatch.delenv("IDENTITY_PRIMARY_EMAIL", raising=False)
+
+    assert svc.principal_user_id() == first.user_id
+    assert svc.is_primary_owner(first.user_id) is False
+    assert svc.can(first.user_id, Entitlement.CAN_TRADE) is False
+
+    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", "missing@example.com")
+    assert svc.principal_user_id() == first.user_id
+    assert svc.is_primary_owner(first.user_id) is False
+    assert svc.can(first.user_id, Entitlement.CAN_TRADE) is False
 
 
 def test_unknown_principal_email_falls_back_to_first_user(monkeypatch):

@@ -1,32 +1,25 @@
-"""Account isolation checks for account-scoped reads.
+"""Account isolation checks for account-scoped reads and writes.
 
 This module answers one question -- "may this principal touch this account?" --
 and it is written so that the answer is **deny** whenever it cannot establish
 otherwise. Every failure mode resolves that way on purpose.
 
-The context this exists in, stated plainly rather than implied: the deployment
-runs with `TRADERAIG_AUTH` unset, which `governance/auth.py` reads as
-enforcement **off**, and `_tenancy_report()` publishes `"reads_gated": False`.
-That is a deliberate, documented posture for a single-operator deployment on one
-port, and this module does not pretend to change it. What this module does is
-provide the single place the check lives, so that when enforcement is switched
-on there is one function to wire rather than a per-endpoint audit -- and, in the
-meantime, so that any caller which does use it gets deny-by-default behaviour
-instead of the implicit allow that an unwired guard amounts to.
+The deployment's effective authentication posture is runtime configuration.
+`governance/auth.py` defaults `TRADERAIG_AUTH` to enforcement **on**; explicitly
+setting it to `0`/`false`/`no`/`off` disables that gate unless multi-tenant mode
+forces it back on. This module reports the effective policy and does not pretend
+that comparing a row with the server-selected principal authenticates a human
+caller. Any deployment-specific claim must be checked against its live health
+report, not inferred from this source file.
 
-**It is wired into `operations/api.py` only for `/accounts`.** The routes there
-call `own_record_access()`, which is the redirect check: it never returns another
-user's record, and it states in every response whether the caller itself was
-authenticated. `guard_account()` is still called by no route, because switching
-authentication on is what makes the stronger question answerable, and pretending
-otherwise would produce a control that reads as isolation and enforces nothing:
-`principal_user_id()` returns the first created user for every anonymous caller,
-so a per-principal comparison would pass for the one user on the host and pass for
-nobody else, while reporting that the endpoint is account-scoped. That is the
-"guarantee proved in a test but not in production" failure PROJECT_MAP rows
-730/732 record this repo having already had once. `enforced()` below exists so a
-status or health endpoint can state the true state of that wiring instead of
-assuming it.
+`own_record_access()` is wired into account-registry and account-attribution
+routes. It checks whether the resolved principal owns the row; it does not
+identify the HTTP caller. In particular, when auth enforcement is off, the
+request can fall back to `principal_user_id()`, which is the server-selected
+principal rather than proof of who is asking. `guard_account()` is not called by
+those API routes; it refuses while auth enforcement is off instead of presenting
+that fallback as verified ownership. `enforced()` reports effective policy,
+not whether the current request has a user session.
 """
 
 from __future__ import annotations
@@ -45,13 +38,11 @@ auth = AuthService()
 
 
 def enforced() -> bool:
-    """Whether a principal is actually proven for a caller right now.
+    """Whether authentication enforcement is enabled by effective policy.
 
-    This is the honest answer to "is account isolation active on this
-    deployment?", and it is deliberately not hardcoded to True. With
-    `TRADERAIG_AUTH` off it returns False, because `principal_user_id()` will
-    hand every anonymous caller the same acting principal and a per-principal
-    comparison against it is not an ownership check.
+    This does not prove that the current request carried a user session: a
+    service token is authenticated as a machine and an enforcement flag is
+    deployment policy, not caller identity.
     """
     return bool(auth.enforcement_enabled())
 
@@ -103,12 +94,12 @@ def guard_account(principal_user_id: str, account_id: str, *,
 
     The `enforced` field is in every result, including the allowed ones. A
     caller must not be able to read "allowed: true" and conclude that ownership
-    was verified when authentication is off and the principal was assumed.
+    was verified when authentication enforcement is off and the principal was
+    assumed.
 
-    The API routes do not call this; they call `own_record_access()`, which asks
-    the narrower question that is still answerable without authentication ("is
-    this the acting principal's own record?") instead of denying every read. See
-    that function for why the two are not interchangeable.
+    API routes use `own_record_access()` to preserve a narrower
+    principal-ownership check in the explicit auth opt-out posture. This guard
+    requires the effective auth policy to be enabled before it can allow access.
     """
     if not enforced():
         return {
@@ -128,18 +119,11 @@ def guard_account(principal_user_id: str, account_id: str, *,
             "enforced": True,
             "account_id": str(account_id or ""),
         }
-    if owns_account(principal_user_id, account_id, repo=repo):
-        return {
-            "allowed": True,
-            "reason": "owner",
-            "detail": "",
-            "enforced": True,
-            "account_id": str(account_id or ""),
-        }
+    access = own_record_access(principal_user_id, account_id, repo=repo)
     return {
-        "allowed": False,
-        "reason": "not_owner",
-        "detail": "account is registered to another user",
+        "allowed": access["allowed"],
+        "reason": access["reason"],
+        "detail": access["detail"],
         "enforced": True,
         "account_id": str(account_id or ""),
     }
@@ -178,11 +162,11 @@ def own_record_access(principal_user_id: str, account_id: str, *,
     another user's record; it does not establish who the caller is.
 
     So this never returns another user's account, on any deployment, and it is
-    never *stronger* than `guard_account`: with authentication on, the two agree
-    for the owner and both deny everyone else. What differs is only the reason
-    given when authentication is off, and that is published in the result as
-    `caller_authenticated: False` so a reader cannot mistake "it is yours" for
-    "it is yours, and we know who you are".
+    never *stronger* than `guard_account`: with authentication enforcement on,
+    the two agree for the owner and both deny everyone else. The legacy
+    `caller_authenticated` field mirrors policy enforcement for compatibility;
+    it is not proof that this request used a user session. `auth_enforced` names
+    that policy explicitly.
 
     Deny by default: unknown account, missing principal, no recorded owner and an
     unreachable store all return `allowed: False`. An account with no owner is not
@@ -190,7 +174,8 @@ def own_record_access(principal_user_id: str, account_id: str, *,
     """
     result = {"allowed": False, "reason": "", "detail": "",
               "ownership_verified": False,
-              "caller_authenticated": enforced(),
+              "caller_authenticated": False,
+              "auth_enforced": enforced(),
               "account_id": str(account_id or ""),
               "owner_user_id": None}
     if not principal_user_id:
@@ -220,6 +205,9 @@ def own_record_access(principal_user_id: str, account_id: str, *,
         result["allowed"] = True
         result["reason"] = "owner"
         result["ownership_verified"] = True
+        # This is a compatibility field for existing API clients. It reports
+        # the policy setting, not whether this request used a user session.
+        result["caller_authenticated"] = result["auth_enforced"]
         return result
     result["reason"] = "not_owner"
     result["detail"] = "this account is registered to another user"
@@ -246,9 +234,10 @@ def isolation_report(repo: Optional[AccountRegistryRepository] = None
     """The true state of account isolation, for a status or health endpoint.
 
     Reports what is enforced, not what is configured. `wired_into_api` names the
-    routes that call `own_record_access()` and, separately, states that no route
-    calls `guard_account()` -- so the report cannot be read as "account isolation
-    is active" on a deployment where `auth_enforced` is False.
+    account routes that derive or check registry ownership and, separately,
+    states that no route calls `guard_account()` -- so the report cannot be read
+    as "account isolation is active" on a deployment where `auth_enforced` is
+    False.
     """
     try:
         from persistence.repositories_accounts import AccountConsistencyChecker
@@ -264,12 +253,38 @@ def isolation_report(repo: Optional[AccountRegistryRepository] = None
             "GET /accounts",
             "GET /accounts/{account_id}",
             "GET /accounts/{account_id}/bindings",
+            "POST /accounts (owner resolved from acting tenant)",
+            "POST /accounts/onboarding/approve (owner resolved from acting tenant)",
+            "GET /accounts/{account_id}/credentials",
+            "PUT /accounts/{account_id}/credentials",
+            "DELETE /accounts/{account_id}",
+            "GET /accounts/{account_id}/runtime",
+            "POST /accounts/{account_id}/runtime/start",
+            "POST /accounts/{account_id}/runtime/stop",
+        ],
+        "not_owner_scoped_surfaces": [
+            "GET /challenge/status, GET /challenge/headroom, "
+            "GET /challenge/programs, GET /challenge/window (connected-account "
+            "challenge state is process-wide; session middleware may require a "
+            "credential, but these routes do not resolve an account owner)",
+            "GET /challenge/accounts/{account_id}/baseline and POST "
+            "/challenge/accounts/{account_id}/baseline, "
+            "POST /challenge/accounts/{account_id}/baseline/withdraw, "
+            "POST /challenge/accounts/{account_id}/state, "
+            "POST /challenge/accounts/{account_id}/recover (challenge storage "
+            "is keyed by broker login; mutation routes check risk and challenge "
+            "entitlements but do not resolve a registry owner)",
+            "POST /challenge/programs/bind (the payload names a broker login "
+            "and server; risk and challenge entitlements are checked, but no "
+            "registry-owner check is performed)",
         ],
         "guard_account_called_by_any_route": False,
         "registry_consistent": bool(report.get("ok")),
         "detail": report,
         "note": (
-            "the routes above check that the acting principal OWNS the record. "
+            "the routes in ownership_checked_on check that the acting principal "
+            "OWNS the record. The separate not_owner_scoped_surfaces list names "
+            "shared/login-keyed challenge APIs, not additional protected routes. "
             "With TRADERAIG_AUTH off no caller has a proven principal, so that "
             "check stops a caller reaching another user's account but does not "
             "identify the caller -- guard_account() is still called by no route, "

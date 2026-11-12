@@ -71,7 +71,7 @@ def service(session):
     )
 
 
-def _verified_mt5(login="1400167", server="FTTrading-Server",
+def _verified_mt5(login="TEST-ACCT-ONBOARD", server="FTTrading-Server",
                   trade_mode=MT5_TRADE_MODE_REAL) -> ProbeResult:
     return ProbeResult(
         ok=True, venue="mt5", login=login, server=server,
@@ -84,7 +84,7 @@ def _verified_mt5(login="1400167", server="FTTrading-Server",
     )
 
 
-def _seed_challenge(session, *, login="1400167", server="FTTrading-Server",
+def _seed_challenge(session, *, login="TEST-ACCT-ONBOARD", server="FTTrading-Server",
                     provider="ForTraders", program="FTMO-100K",
                     version="2026.10", with_policy=True):
     repo = ChallengeRepository(session=session)
@@ -151,7 +151,7 @@ def test_challenge_binding_without_policy_is_refused(service, session):
     _seed_challenge(session, with_policy=False)
     result = service.scan(owner_user_id="u-1", source="mt5",
                           requested_kind="challenge", venue="mt5",
-                          credentials={"login": "1400167", "password": "x",
+                          credentials={"login": "TEST-ACCT-ONBOARD", "password": "x",
                                        "server": "FTTrading-Server"})
     assert result["report"]["account_kind"] == "unknown"
     assert result["report"]["kind_basis"] == "binding_without_policy"
@@ -162,7 +162,7 @@ def test_binding_and_policy_classify_challenge_and_approve(service, session):
     _seed_challenge(session)
     result = service.scan(owner_user_id="u-1", source="mt5",
                           requested_kind="challenge", venue="mt5",
-                          credentials={"login": "1400167", "password": "x",
+                          credentials={"login": "TEST-ACCT-ONBOARD", "password": "x",
                                        "server": "FTTrading-Server"})
     report = result["report"]
     assert report["account_kind"] == "challenge"
@@ -191,7 +191,7 @@ def test_approve_is_idempotent(service, session):
     _seed_challenge(session)
     result = service.scan(owner_user_id="u-1", source="mt5",
                           requested_kind="challenge", venue="mt5",
-                          credentials={"login": "1400167", "password": "x",
+                          credentials={"login": "TEST-ACCT-ONBOARD", "password": "x",
                                        "server": "FTTrading-Server"})
     first = service.approve(owner_user_id="u-1", scan_id=result["scan_id"])
     second = service.approve(owner_user_id="u-1", scan_id=result["scan_id"])
@@ -263,7 +263,7 @@ def test_another_owners_pair_is_a_conflict(service, session):
 def test_probe_evidence_beats_the_declared_kind(service):
     result = service.scan(owner_user_id="u-1", source="mt5",
                           requested_kind="demo", venue="mt5",
-                          credentials={"login": "1400167", "password": "x",
+                          credentials={"login": "TEST-ACCT-ONBOARD", "password": "x",
                                        "server": "FTTrading-Server"})
     report = result["report"]
     assert report["account_kind"] == "real"
@@ -286,7 +286,7 @@ def test_contest_mode_without_binding_is_refused(service):
         _verified_mt5(trade_mode=MT5_TRADE_MODE_CONTEST))
     result = service.scan(owner_user_id="u-1", source="mt5",
                           requested_kind="real", venue="mt5",
-                          credentials={"login": "1400167", "password": "x",
+                          credentials={"login": "TEST-ACCT-ONBOARD", "password": "x",
                                        "server": "FTTrading-Server"})
     assert result["report"]["account_kind"] == "unknown"
     assert "challenge_requires_binding" in result["report"]["approval"]["refusals"]
@@ -297,7 +297,7 @@ def test_demo_from_evidence_is_confirmed(service):
         _verified_mt5(trade_mode=MT5_TRADE_MODE_DEMO))
     result = service.scan(owner_user_id="u-1", source="mt5",
                           requested_kind="demo", venue="mt5",
-                          credentials={"login": "1400167", "password": "x",
+                          credentials={"login": "TEST-ACCT-ONBOARD", "password": "x",
                                        "server": "FTTrading-Server"})
     assert result["report"]["account_kind"] == "demo"
     assert result["report"]["kind_confirmed"] is True
@@ -310,7 +310,7 @@ def test_unverified_requires_explicit_acknowledgement(service, session):
         reason="mt5_probe_disabled", detail="probe is off"))
     result = service.scan(owner_user_id="u-1", source="mt5",
                           requested_kind="real", venue="mt5",
-                          credentials={"login": "1400167", "password": "x",
+                          credentials={"login": "TEST-ACCT-ONBOARD", "password": "x",
                                        "server": "Unverified-Server"})
     report = result["report"]
     assert report["verification"]["status"] == "unverified"
@@ -330,11 +330,75 @@ def test_unverified_requires_explicit_acknowledgement(service, session):
         hint="Unverified-Server") == []
 
 
+def test_direct_registration_is_unverified_and_does_not_arm_or_store_secrets(
+        service):
+    from persistence.repositories_accounts import AccountConnectionRepository
+
+    result = service.register_unverified(
+        owner_user_id="u-1", source="mt5", venue="mt5",
+        venue_login="DIRECT-REAL-1", venue_server="Direct-Server",
+        account_kind="real", display_name="Direct real account")
+
+    assert result["account_kind"] == "real"
+    assert result["kind_basis"] == "asserted"
+    assert result["verification"] == "unverified"
+    assert result["credentials_stored"] is False
+    assert result["baseline_created"] is False
+    assert result["arms_trading"] is False
+    assert result["account"]["owner_user_id"] == "u-1"
+    assert result["account"]["binding_source"] == "direct:unverified_assertion"
+    connections = AccountConnectionRepository(
+        session=service._registry._session).list_for_account(
+            result["account"]["account_id"])
+    assert [row["connection_kind"] for row in connections] == ["mt5_terminal"]
+
+
+def test_direct_challenge_registration_keeps_binding_and_policy_gate(
+        service, session):
+    login = "DIRECT-CHALLENGE-1"
+    server = "Direct-Challenge-Server"
+    with pytest.raises(OnboardingError) as exc:
+        service.register_unverified(
+            owner_user_id="u-1", source="mt5", venue="mt5",
+            venue_login=login, venue_server=server, account_kind="challenge")
+    assert exc.value.reason == "challenge_requires_binding"
+
+    _seed_challenge(session, login=login, server=server, with_policy=False)
+    with pytest.raises(OnboardingError) as exc:
+        service.register_unverified(
+            owner_user_id="u-1", source="mt5", venue="mt5",
+            venue_login=login, venue_server=server, account_kind="challenge")
+    assert exc.value.reason == "challenge_requires_policy"
+
+    _seed_challenge(session, login=login, server=server, with_policy=True)
+    result = service.register_unverified(
+        owner_user_id="u-1", source="mt5", venue="mt5",
+        venue_login=login, venue_server=server, account_kind="challenge")
+    assert result["kind_basis"] == "binding+policy"
+    assert result["verification"] == "unverified"
+    assert result["account"]["provider"] == "ForTraders"
+    assert result["account"]["program"] == "FTMO-100K"
+
+
+def test_disabled_mt5_probe_does_not_require_or_store_a_password(service):
+    from accounts.onboarding import MT5Probe
+
+    service._probes["mt5"] = MT5Probe(enabled=False)
+    result = service.scan(
+        owner_user_id="u-1", source="mt5", requested_kind="real",
+        venue="mt5",
+        credentials={"login": "1400168", "server": "Unverified-Server"})
+
+    assert result["report"]["verification"]["status"] == "unverified"
+    assert result["report"]["approval"]["requires_acknowledgement"] is True
+    assert "password" not in json.dumps(result, default=str)
+
+
 def test_report_and_scan_row_never_contain_credentials(service, session):
     secret = "super-secret-password-value"
     result = service.scan(owner_user_id="u-1", source="mt5",
                           requested_kind="real", venue="mt5",
-                          credentials={"login": "1400167", "password": secret,
+                          credentials={"login": "TEST-ACCT-ONBOARD", "password": secret,
                                        "server": "FTTrading-Server"})
     assert secret not in json.dumps(result, default=str)
     stored = OnboardingRepository(session=session).get_scan(result["scan_id"])
@@ -347,7 +411,7 @@ def test_scan_expires(service):
     service.ttl_seconds = -1
     result = service.scan(owner_user_id="u-1", source="mt5",
                           requested_kind="real", venue="mt5",
-                          credentials={"login": "1400167", "password": "x",
+                          credentials={"login": "TEST-ACCT-ONBOARD", "password": "x",
                                        "server": "FTTrading-Server"})
     with pytest.raises(OnboardingError) as exc:
         service.approve(owner_user_id="u-1", scan_id=result["scan_id"],
@@ -359,7 +423,7 @@ def test_scan_expires(service):
 def test_scan_belongs_to_its_owner(service):
     result = service.scan(owner_user_id="u-1", source="mt5",
                           requested_kind="real", venue="mt5",
-                          credentials={"login": "1400167", "password": "x",
+                          credentials={"login": "TEST-ACCT-ONBOARD", "password": "x",
                                        "server": "FTTrading-Server"})
     with pytest.raises(OnboardingError) as exc:
         service.approve(owner_user_id="u-2", scan_id=result["scan_id"])
@@ -371,7 +435,7 @@ def test_missing_credentials_are_named(service):
     with pytest.raises(OnboardingError) as exc:
         service.scan(owner_user_id="u-1", source="mt5",
                      requested_kind="real", venue="mt5",
-                     credentials={"login": "1400167"})
+                     credentials={"login": "TEST-ACCT-ONBOARD"})
     assert exc.value.reason == "credentials_incomplete"
     assert "password" in exc.value.payload["missing_fields"]
     assert "server" in exc.value.payload["missing_fields"]

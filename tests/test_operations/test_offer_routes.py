@@ -163,7 +163,10 @@ def test_available_lists_an_eligible_offer(client, store, acting_as_operator):
 
 
 def test_redeem_grants_and_is_idempotent(client, store, acting_as_operator):
-    offer_id = _create_offer(client).json()["offer"]["offer_id"]
+    # No referral code: this is the immediate-grant path. A referral campaign
+    # requires verification first (DECISION_LOG rows 782/857), covered below.
+    offer_id = _create_offer(
+        client, referral_code="").json()["offer"]["offer_id"]
     first = client.post(f"/offers/{offer_id}/redeem")
     assert first.status_code == 200
     assert first.json()["status"] == "granted"

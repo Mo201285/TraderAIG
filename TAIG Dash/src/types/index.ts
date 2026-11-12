@@ -475,7 +475,26 @@ export interface SubscriberPlan {
   id: string;
   name: string;
   priceMonthly: number;
+  status?: string;
+  ownerOverride?: boolean;
+  expiresAt?: number | null;
   featureSet: { label: string; unlocked: boolean; premium: boolean }[];
+}
+
+export interface AuthSessionView {
+  authenticated: boolean;
+  via: string | null;
+  user_id?: string;
+  email?: string;
+  plan?: string;
+  enforcement_enabled?: boolean;
+  server_selected_principal?: string | null;
+  session?: {
+    issued_at: number;
+    expires_at: number;
+    ttl_seconds: number;
+  };
+  note?: string;
 }
 
 export interface Recommendation {
@@ -755,6 +774,44 @@ export interface ResearchSourceRow {
   updated_at: string;
   is_authorisation?: boolean;
   trade_authority?: string;
+}
+
+export interface OkxEquityInstrument {
+  market_id: string;
+  symbol: string;
+  quote_currency: "USDT" | "USDC";
+  state: "live";
+  tick_size: string | null;
+  lot_size: string | null;
+  listed_at: string | null;
+}
+
+export interface OkxEquityBar {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export interface OkxEquityMarketWindow {
+  source_id: string;
+  provider: string;
+  source_uri: string;
+  instrument_type: "tokenized_equity";
+  symbol: string;
+  exchange: string;
+  currency: string;
+  timeframe: string;
+  session_timezone: string;
+  price_adjustment: string;
+  delayed: boolean | null;
+  fetched_at: number;
+  data_as_of: number;
+  bars: OkxEquityBar[];
+  is_authorisation: false;
+  trade_authority: string;
 }
 
 // ─── Evidence Partners (S9 ecosystem): /research/partners --------------------
@@ -1746,7 +1803,9 @@ export interface ProductsView {
   actor: string | null;
   entitlements: {
     user_id: string;
+    owner_override?: boolean;
     challenge_management: boolean;
+    effective_entitlements?: string[];
     entitlements: ProductEntitlementInfo[];
     catalog: ProductInfo[];
   };
@@ -1904,6 +1963,7 @@ export interface TradingAccount {
   status: string;
   provider: string;
   program: string;
+  binding_source?: string;
   created_at: string;
   updated_at: string;
 }
@@ -1930,6 +1990,25 @@ export interface CredentialStatus {
 export interface AccountRow extends TradingAccount {
   connections?: AccountConnection[];
   credentials?: CredentialStatus;
+}
+
+export interface EntitlementsStatus {
+  subscription_status?: string | null;
+  entitlements?: Record<string, boolean>;
+  owner_override?: boolean;
+}
+
+export interface AccountRegistrationResult {
+  account: AccountRow;
+  account_kind: string;
+  kind_basis: string;
+  verification: string;
+  credentials_stored: boolean;
+  baseline_created: boolean;
+  arms_trading: boolean;
+  credential_fields: string[];
+  is_authorisation: boolean;
+  trade_authority: string;
 }
 
 // Smart Account Onboarding: one discover -> scan -> approve flow for every
@@ -2089,7 +2168,30 @@ export interface OfferEligibilityEntry {
   provider_id: string;
   grant_kind: string;
   grant_ref: string;
+  requires_verification: boolean;
   reason: string;
+}
+
+export interface OfferAttributionReview {
+  attribution_id: string;
+  user_id: string;
+  user_email: string;
+  offer_id: string;
+  offer_title: string;
+  provider_id: string;
+  grant_kind: string;
+  grant_ref: string;
+  duration_days: number | null;
+  tracking_url: string;
+  status: string;
+  created_at: string;
+  converted_at: number;
+}
+
+export interface OfferAttributionReviewsView {
+  ok: boolean;
+  reviews: OfferAttributionReview[];
+  count: number;
 }
 
 export interface AvailableOffersView {

@@ -3,7 +3,9 @@
 //   api.setBaseUrl("http://127.0.0.1:8000"); api.live = true;
 import type {
   AuditEntry,
+  AuthSessionView,
   AccountRow,
+  AccountRegistrationResult,
   ChangeRequest,
   ChangeStatus,
   ChallengeStatusView,
@@ -21,6 +23,7 @@ import type {
   DspyModelsView,
   DspyRegistryView,
   DspyStatusView,
+  EntitlementsStatus,
   AllocationProposalView,
   AllocationBoardView,
   CorrelationView,
@@ -43,6 +46,8 @@ import type {
   HealthView,
   IntakeEntry,
   IntelligenceRouterView,
+  OkxEquityInstrument,
+  OkxEquityMarketWindow,
   KnowledgeView,
   LearningExperience,
   LearningSplitView,
@@ -91,6 +96,7 @@ import type {
   WalletView,
   CredentialStatus,
   OfferRow,
+  OfferAttributionReviewsView,
   AvailableOffersView,
   RedemptionsView,
   RedeemResult,
@@ -153,6 +159,28 @@ interface Envelope<T> {
   error?: string;
 }
 
+interface ChallengePolicyDetail {
+  provider?: string;
+  program?: string;
+  policy_version: string;
+  account_size: number;
+  server?: string | null;
+  effective_from?: string | null;
+  effective_until?: string | null;
+  max_drawdown?: { value?: number | null };
+  margin_level_stop_out?: number | null;
+  news?: { mode?: string };
+  server_utc_offset_hours?: number | null;
+  window_utc_offset_hours?: number | null;
+}
+
+interface ChallengeProgramBinding {
+  account_login: string;
+  server: string;
+  provider: string;
+  program: string;
+}
+
 export type DrawdownModeKind = "governed" | "lab_veto" | "gov_approve";
 
 export interface DrawdownPolicyState {
@@ -162,11 +190,28 @@ export interface DrawdownPolicyState {
   gov_override: boolean;
 }
 
-let baseUrl = "http://127.0.0.1:8000";
+let baseUrl =
+  (import.meta.env.VITE_API_URL as string | undefined) ||
+  (import.meta.env.VITE_API_BASE_URL as string | undefined) ||
+  "http://127.0.0.1:8000";
+
+export function getApiBaseUrl(): string {
+  const envUrl = (import.meta.env.VITE_API_URL as string | undefined) ||
+    (import.meta.env.VITE_API_BASE_URL as string | undefined) ||
+    "";
+  const candidate = envUrl.trim();
+  if (candidate) {
+    baseUrl = candidate.replace(/\/$/, "");
+    return baseUrl;
+  }
+  return baseUrl;
+}
 
 export function setBaseUrl(url: string) {
   baseUrl = url.replace(/\/$/, "");
 }
+
+getApiBaseUrl();
 
 /**
  * The session the server actually issued, kept so every request can carry it.
@@ -831,6 +876,22 @@ export const api = {
       featureSet: [],
     });
   },
+  async getAuthSession(): Promise<Envelope<AuthSessionView | null>> {
+    if (!health.live) {
+      return { ok: false, data: null, source: "mock", error: "API is offline" };
+    }
+    try {
+      const res = await authorizedFetch("/auth/session");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return {
+        ok: true,
+        data: (await res.json()) as AuthSessionView,
+        source: "live",
+      };
+    } catch (e) {
+      return { ok: false, data: null, source: "mock", error: String(e) };
+    }
+  },
   async getRecommendations(): Promise<Envelope<Recommendation[]>> {
     return resolve("recommendations", mockRecommendations, "/recommendations", []);
   },
@@ -1419,6 +1480,65 @@ export const api = {
   }): Promise<Envelope<{ entry: IntakeEntry }>> {
     return postJson("/strategies/intake", body);
   },
+  async getOkxEquityInstruments(): Promise<Envelope<OkxEquityInstrument[]>> {
+    if (!health.live) {
+      return {
+        ok: false,
+        data: [],
+        source: "mock",
+        error: "The API must be reachable to read OKX market data.",
+      };
+    }
+    try {
+      const res = await authorizedFetch("/research/equities/okx/instruments");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const body = (await res.json()) as {
+        instruments?: OkxEquityInstrument[];
+      };
+      return {
+        ok: true,
+        data: body.instruments ?? [],
+        source: "live",
+      };
+    } catch (e) {
+      return { ok: false, data: [], source: "mock", error: String(e) };
+    }
+  },
+  async getOkxEquityCandles(
+    marketId: string,
+    timeframe = "D1",
+    limit = 60,
+  ): Promise<Envelope<OkxEquityMarketWindow | null>> {
+    if (!health.live) {
+      return {
+        ok: false,
+        data: null,
+        source: "mock",
+        error: "The API must be reachable to read OKX market data.",
+      };
+    }
+    try {
+      const query = new URLSearchParams({
+        inst_id: marketId,
+        timeframe,
+        limit: String(limit),
+      });
+      const res = await authorizedFetch(
+        `/research/equities/okx/candles?${query.toString()}`,
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const body = (await res.json()) as {
+        window?: OkxEquityMarketWindow;
+      };
+      return {
+        ok: true,
+        data: body.window ?? null,
+        source: "live",
+      };
+    } catch (e) {
+      return { ok: false, data: null, source: "mock", error: String(e) };
+    }
+  },
   // -- UX-08 Strategy Lab AI segment (row 762): DSPy + model registry --------
   async getDspyStatus(): Promise<Envelope<DspyStatusView | null>> {
     if (!health.live) return { ok: true, data: null, source: "mock" };
@@ -1594,10 +1714,20 @@ export const api = {
   },
 
   // -- Accounts (Phase F onboarding) ---------------------------------------
-  // An account is a venue identity the caller owns; its credentials live in the
-  // vault, never in the row. Every call below is owner-scoped by the backend's
-  // `owner_scope()`, so the UI never sends an owner id -- a caller can only
-  // register, credential, or delete accounts it already owns.
+  // Direct registration is explicitly unverified. The backend requires an
+  // active subscription plus CAN_TRADE and resolves ownership from the session.
+  async getEntitlementsStatus(): Promise<Envelope<EntitlementsStatus | null>> {
+    if (!health.live) {
+      return { ok: false, data: null, source: "mock", error: "API is not live" };
+    }
+    try {
+      const res = await authorizedFetch("/entitlements/status");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: await res.json(), source: "live" };
+    } catch (e) {
+      return { ok: false, data: null, source: "mock", error: String(e) };
+    }
+  },
   async getAccounts(): Promise<Envelope<AccountRow[]>> {
     if (!health.live) return { ok: true, data: mockAccounts, source: "mock" };
     try {
@@ -1616,10 +1746,12 @@ export const api = {
     venue: string;
     venue_login: string;
     venue_server?: string;
+    account_kind?: string;
+    provider?: string;
     display_name?: string;
     venue_currency?: string;
-  }): Promise<Envelope<AccountRow>> {
-    return postJson<AccountRow>("/accounts", {
+  }): Promise<Envelope<AccountRegistrationResult>> {
+    return postJson<AccountRegistrationResult>("/accounts", {
       venue_server: "",
       display_name: "",
       venue_currency: "",
@@ -1761,6 +1893,47 @@ export const api = {
   }): Promise<Envelope<OnboardingScanView>> {
     return postJson<OnboardingScanView>("/accounts/onboarding/scan", input);
   },
+  async getChallengePolicies(provider: string, program: string): Promise<Envelope<{
+    detail: ChallengePolicyDetail[];
+  }>> {
+    const empty = { detail: [] as ChallengePolicyDetail[] };
+    if (!health.live) {
+      return { ok: false, data: empty, source: "mock", error: "API is not live" };
+    }
+    try {
+      const qs = new URLSearchParams({ provider, program, detail: "1" });
+      const res = await authorizedFetch(`/challenge/policies?${qs.toString()}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: await res.json(), source: "live" };
+    } catch (e) {
+      return { ok: false, data: empty, source: "mock", error: String(e) };
+    }
+  },
+  async registerChallengePolicy(input: Record<string, unknown>): Promise<Envelope<Record<string, unknown>>> {
+    return postJson<Record<string, unknown>>("/challenge/policies", input);
+  },
+  async getChallengePrograms(): Promise<Envelope<{ bindings: ChallengeProgramBinding[] }>> {
+    const empty = { bindings: [] as ChallengeProgramBinding[] };
+    if (!health.live) {
+      return { ok: false, data: empty, source: "mock", error: "API is not live" };
+    }
+    try {
+      const res = await authorizedFetch("/challenge/programs");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: await res.json(), source: "live" };
+    } catch (e) {
+      return { ok: false, data: empty, source: "mock", error: String(e) };
+    }
+  },
+  async bindChallengeProgram(input: {
+    account_login: string;
+    provider: string;
+    program: string;
+    server: string;
+    source: string;
+  }): Promise<Envelope<Record<string, unknown>>> {
+    return postJson<Record<string, unknown>>("/challenge/programs/bind", input);
+  },
   async onboardingApprove(input: {
     scan_id: string;
     acknowledge_unverified?: boolean;
@@ -1886,6 +2059,51 @@ export const api = {
     return postJson<{ ok: boolean; attribution: Record<string, unknown> }>(
       `/offers/${encodeURIComponent(offerId)}/referral-link`,
       undefined,
+    );
+  },
+  async requestOfferVerification(
+    offerId: string,
+  ): Promise<Envelope<{ ok: boolean; attribution: Record<string, unknown> }>> {
+    return postJson<{ ok: boolean; attribution: Record<string, unknown> }>(
+      `/offers/${encodeURIComponent(offerId)}/verification-request`,
+      undefined,
+    );
+  },
+  async getOfferAttributionReviews(): Promise<
+    Envelope<OfferAttributionReviewsView>
+  > {
+    if (!health.live) {
+      return {
+        ok: false,
+        data: null as unknown as OfferAttributionReviewsView,
+        source: "mock",
+        error: "API is offline",
+      };
+    }
+    try {
+      const res = await authorizedFetch("/offers/attributions/review");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return {
+        ok: true,
+        data: (await res.json()) as OfferAttributionReviewsView,
+        source: "live",
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        data: null as unknown as OfferAttributionReviewsView,
+        source: "mock",
+        error: String(e),
+      };
+    }
+  },
+  async reviewOfferAttribution(
+    attributionId: string,
+    approved: boolean,
+  ): Promise<Envelope<{ ok: boolean; attribution: Record<string, unknown> }>> {
+    return postJson<{ ok: boolean; attribution: Record<string, unknown> }>(
+      `/offers/attributions/${encodeURIComponent(attributionId)}/review`,
+      { approved },
     );
   },
   async getMyOfferAttributions(): Promise<

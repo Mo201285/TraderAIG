@@ -1,12 +1,16 @@
 import { useEffect, useState } from "react";
 import type {
   AccountRow,
+  AccountDecisionDeskView,
+  AccountRuntimeStartView,
+  AccountLearningRecord,
   AccountRegistrationResult,
   Language,
   OnboardingApproval,
   OnboardingCandidate,
   OnboardingDiscovery,
   OnboardingScanView,
+  StrategyContract,
 } from "../../types";
 import {
   Btn,
@@ -20,7 +24,9 @@ import {
   ff,
   fd,
 } from "../ui/shared";
+import { ErrorState } from "../../design";
 import { useData, api } from "../../lib/useData";
+import ChallengeManager from "./ChallengeManager";
 
 // Venue identity is not uniform -- an MT5 account is addressed by (login,
 // server) because the same login on another server is a different account,
@@ -155,6 +161,7 @@ export default function AccountsPage({ lang }: { lang: Language }) {
   // Re-read the list after a successful mutation by bumping `version`; the
   // page never keeps a second copy of server state it might drift from.
   const [version, setVersion] = useState(0);
+  const [competitionView, setCompetitionView] = useState(false);
   const accounts = useData(async () => {
     const res = await api.getAccounts();
     if (!res.ok || res.source !== "live") return res;
@@ -206,26 +213,8 @@ export default function AccountsPage({ lang }: { lang: Language }) {
   const [wizardBusy, setWizardBusy] = useState(false);
   const [wizardError, setWizardError] = useState<string | null>(null);
   const [mt5ProbeEnabled, setMt5ProbeEnabled] = useState<boolean | null>(null);
-  const [challengeProgram, setChallengeProgram] = useState("November Clash");
-  const [challengePolicyVersion, setChallengePolicyVersion] = useState("2026-11");
-  const [challengeAccountSize, setChallengeAccountSize] = useState("100000");
-  const [challengeMaxDrawdown, setChallengeMaxDrawdown] = useState("10");
-  const [challengeStartsAt, setChallengeStartsAt] = useState("2026-11-02T10:00");
-  const [challengeEndsAt, setChallengeEndsAt] = useState("2026-11-30T21:00");
-  const [challengeWindowOffset, setChallengeWindowOffset] = useState("0");
-  const [challengeServerOffset, setChallengeServerOffset] = useState("1");
-  const [challengeTermsSource, setChallengeTermsSource] = useState(
-    "For Traders November Clash tournament details (operator-provided screenshot)",
-  );
-  const [challengeEnrollmentSource, setChallengeEnrollmentSource] = useState(
-    "Operator-confirmed enrollment; not independently verified",
-  );
-  const [challengeWindowOffsetSource, setChallengeWindowOffsetSource] = useState(
-    "Operator-confirmed UTC±0; the linked general terms do not state a timezone",
-  );
-  const [challengeServerOffsetSource, setChallengeServerOffsetSource] = useState(
-    "FTTrading-Server Market Watch compared with host UTC, observed 2026-11-12",
-  );
+  const [challengeProgram, setChallengeProgram] = useState("");
+  const [challengeEnrollmentSource, setChallengeEnrollmentSource] = useState("");
   const [challengeSetupConfirmed, setChallengeSetupConfirmed] = useState(false);
 
   useEffect(() => {
@@ -261,6 +250,8 @@ export default function AccountsPage({ lang }: { lang: Language }) {
 
   // Per-account credential editor: which account is open, and its draft.
   const [openId, setOpenId] = useState<string | null>(null);
+  const [learningOpenId, setLearningOpenId] = useState<string | null>(null);
+  const [deskOpenId, setDeskOpenId] = useState<string | null>(null);
   const [draft, setDraft] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [rowError, setRowError] = useState<string | null>(null);
@@ -363,23 +354,8 @@ export default function AccountsPage({ lang }: { lang: Language }) {
     setAcknowledge(false);
     setRegistrationMode(ownerOverride ? "direct" : "verify");
     setWizardError(null);
-    setChallengeProgram("November Clash");
-    setChallengePolicyVersion("2026-11");
-    setChallengeAccountSize("100000");
-    setChallengeMaxDrawdown("10");
-    setChallengeStartsAt("2026-11-02T10:00");
-    setChallengeEndsAt("2026-11-30T21:00");
-    setChallengeWindowOffset("0");
-    setChallengeServerOffset("1");
-    setChallengeTermsSource(
-      "For Traders November Clash tournament details (operator-provided screenshot)",
-    );
-    setChallengeWindowOffsetSource(
-      "Operator-confirmed UTC±0; the linked general terms do not state a timezone",
-    );
-    setChallengeServerOffsetSource(
-      "FTTrading-Server Market Watch compared with host UTC, observed 2026-11-12",
-    );
+    setChallengeProgram("");
+    setChallengeEnrollmentSource("");
     setChallengeSetupConfirmed(false);
   };
 
@@ -461,74 +437,21 @@ export default function AccountsPage({ lang }: { lang: Language }) {
 
     const provider = hint.trim();
     const program = challengeProgram.trim();
-    const versionLabel = challengePolicyVersion.trim();
     const serverName = server.trim();
-    const accountSize = Number(challengeAccountSize);
-    const maxDrawdownPercent = Number(challengeMaxDrawdown);
-    const windowOffset = Number(challengeWindowOffset);
-    const serverOffset = Number(challengeServerOffset);
-    const validDateTime = (value: string) => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value);
-
     if (
       !challengeSetupConfirmed ||
       !provider ||
       !program ||
-      !versionLabel ||
       !serverName ||
-      !challengeTermsSource.trim() ||
-      !challengeEnrollmentSource.trim() ||
-      !challengeWindowOffsetSource.trim() ||
-      !challengeServerOffsetSource.trim() ||
-      !validDateTime(challengeStartsAt) ||
-      !validDateTime(challengeEndsAt) ||
-      challengeStartsAt >= challengeEndsAt ||
-      !Number.isFinite(accountSize) ||
-      accountSize <= 0 ||
-      !Number.isFinite(maxDrawdownPercent) ||
-      maxDrawdownPercent <= 0 ||
-      maxDrawdownPercent > 100 ||
-      !Number.isFinite(windowOffset) ||
-      Math.abs(windowOffset) > 14 ||
-      !Number.isFinite(serverOffset) ||
-      Math.abs(serverOffset) > 14
+      !challengeEnrollmentSource.trim()
     ) {
       setWizardError(
         en
-          ? "Confirm the program, provide valid terms and clock sources, and enter a valid event window."
-          : "أكّد البرنامج وأدخل الشروط ومصادر الساعات ونافذة زمنية صحيحة.",
+          ? "Confirm the enrollment and provide its source. Register the event policy in Competition Management first."
+          : "أكّد التسجيل وأدخل مصدره. سجّل سياسة الفعالية أولاً في إدارة المسابقات.",
       );
       return false;
     }
-
-    const policyInput = {
-      provider,
-      program,
-      policy_version: versionLabel,
-      account_size: accountSize,
-      server: serverName,
-      effective_from: challengeStartsAt,
-      effective_until: challengeEndsAt,
-      max_drawdown: {
-        value: maxDrawdownPercent / 100,
-        source: challengeTermsSource.trim(),
-      },
-      margin_level_stop_out: {
-        value: 95,
-        source: "https://help.fortraders.com/en/articles/10066978-tournaments-for-traders",
-      },
-      news_mode: "allowed",
-      news: { source: challengeTermsSource.trim() },
-      server_utc_offset_hours: {
-        value: serverOffset,
-        source: challengeServerOffsetSource.trim(),
-      },
-      window_utc_offset_hours: {
-        value: windowOffset,
-        source: challengeWindowOffsetSource.trim(),
-      },
-      notes:
-        "Only sourced terms are recorded. The linked general terms do not state the event timezone; UTC±0 is operator-confirmed. Any other missing tournament rule remains UNKNOWN and restrictive.",
-    };
 
     const policyList = await api.getChallengePolicies(provider, program);
     if (!policyList.ok || policyList.source !== "live") {
@@ -536,31 +459,16 @@ export default function AccountsPage({ lang }: { lang: Language }) {
       return false;
     }
 
-    const existingPolicy = policyList.data.detail.find(
-      (row) =>
-        row.policy_version === versionLabel &&
-        (row.server ?? "").trim().toLowerCase() === serverName.toLowerCase(),
+    const policyExists = policyList.data.detail.some(
+      (row) => (row.server ?? "").trim().toLowerCase() === serverName.toLowerCase(),
     );
-    if (existingPolicy) {
-      const sameNumber = (actual: number | null | undefined, expected: number) =>
-        typeof actual === "number" && Number.isFinite(actual) && Math.abs(actual - expected) < 1e-8;
-      const matches =
-        sameNumber(existingPolicy.account_size, accountSize) &&
-        existingPolicy.effective_from === challengeStartsAt &&
-        existingPolicy.effective_until === challengeEndsAt &&
-        sameNumber(existingPolicy.max_drawdown?.value, maxDrawdownPercent / 100) &&
-        sameNumber(existingPolicy.margin_level_stop_out, 95) &&
-        sameNumber(existingPolicy.server_utc_offset_hours, serverOffset) &&
-        sameNumber(existingPolicy.window_utc_offset_hours, windowOffset) &&
-        existingPolicy.news?.mode === "allowed";
-      if (!matches) {
-        setWizardError(
-          en
-            ? "This policy version already exists with different terms. Choose a new version; history will not be overwritten."
-            : "إصدار السياسة موجود بشروط مختلفة. اختر إصداراً جديداً؛ لن نستبدل السجل.",
-        );
-        return false;
-      }
+    if (!policyExists) {
+      setWizardError(
+        en
+          ? "No policy is registered for this provider, program, and MT5 server. Add a sourced version in Competition Management first."
+          : "لا توجد سياسة مسجلة لهذا المزوّد والبرنامج وخادم MT5. أضف إصداراً موثقاً أولاً في إدارة المسابقات.",
+      );
+      return false;
     }
 
     const programState = await api.getChallengePrograms();
@@ -581,14 +489,6 @@ export default function AccountsPage({ lang }: { lang: Language }) {
             ? "This login and server are already bound to another program. No binding was changed."
             : "هذا الحساب والخادم مرتبطان ببرنامج آخر. لم يتم تغيير الربط.",
         );
-        return false;
-      }
-    }
-
-    if (!existingPolicy) {
-      const registered = await api.registerChallengePolicy(policyInput);
-      if (!registered.ok || registered.source !== "live") {
-        setWizardError(registered.error ?? (en ? "Policy registration refused." : "رُفض تسجيل السياسة."));
         return false;
       }
     }
@@ -826,6 +726,31 @@ export default function AccountsPage({ lang }: { lang: Language }) {
         }
       />
 
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: "1rem" }}>
+        <Btn
+          variant={!competitionView ? "primary" : "ghost"}
+          onClick={() => setCompetitionView(false)}
+        >
+          {en ? "Accounts" : "الحسابات"}
+        </Btn>
+        <Btn
+          variant={competitionView ? "primary" : "ghost"}
+          onClick={() => setCompetitionView(true)}
+        >
+          {en ? "Competition Management" : "إدارة المسابقات"}
+        </Btn>
+      </div>
+
+      {competitionView ? (
+        <ChallengeManager
+          lang={lang}
+          accounts={rows}
+          accountsSource={accounts.source}
+          accountsError={accounts.error}
+          onChanged={() => setVersion((current) => current + 1)}
+        />
+      ) : (
+      <>
       {/* Smart Account Onboarding wizard */}
       <Card style={{ marginBottom: "1.25rem" }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
@@ -1066,11 +991,11 @@ export default function AccountsPage({ lang }: { lang: Language }) {
             {source === "mt5" && accountKind === "challenge" &&
               registrationMode !== "direct" && (
               <div style={{ marginTop: 12, padding: 12, border: "1px solid var(--border)", borderRadius: 8 }}>
-                <div style={labelStyle}>{en ? "EVENT-SPECIFIC CHALLENGE POLICY" : "سياسة تحدٍّ خاصة بالفعالية"}</div>
+                <div style={labelStyle}>{en ? "COMPETITION ENROLLMENT" : "تسجيل المسابقة"}</div>
                 <div style={{ ...hintStyle(en, lang), marginBottom: 10 }}>
                   {en
-                    ? "Each monthly event needs its own version and sourced terms. The enrollment source is an operator assertion, not independent provider verification. This step registers only the policy and account binding; it does not create an account row or baseline. Unknown rules remain restrictive, and trading stays off."
-                    : "لكل فعالية شهرية إصدار وشروط موثّقة مستقلة. مصدر التسجيل إقرار من المشغّل وليس تحققًا مستقلًا من المزوّد. تسجّل هذه الخطوة السياسة وربط الحساب فقط؛ ولا تنشئ سجل حساب أو خط أساس. تبقى القواعد المجهولة مقيّدة ويظل التداول متوقفاً."}
+                    ? "Create a versioned, sourced policy in Competition Management first. This enrollment step records only the login/server binding; the source is your claim, not independent provider verification. It creates no baseline and does not enable trading."
+                    : "أنشئ سياسة ذات إصدار ومصادر في إدارة المسابقات أولاً. تسجّل هذه الخطوة ربط الدخول والخادم فقط؛ ومصدر التسجيل إقرار منك وليس تحققاً مستقلاً. لا تنشئ خط أساس ولا تفعّل التداول."}
                 </div>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "end" }}>
                   <Field
@@ -1084,110 +1009,10 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                   />
                   <Field
                     lang={lang}
-                    label={en ? "unique policy version" : "إصدار سياسة فريد"}
-                    value={challengePolicyVersion}
-                    onChange={(value) => {
-                      setChallengePolicyVersion(value);
-                      setChallengeSetupConfirmed(false);
-                    }}
-                  />
-                  <Field
-                    lang={lang}
-                    label={en ? "starting balance (policy)" : "رصيد البداية (للسياسة)"}
-                    type="number"
-                    step="1000"
-                    value={challengeAccountSize}
-                    onChange={(value) => {
-                      setChallengeAccountSize(value);
-                      setChallengeSetupConfirmed(false);
-                    }}
-                  />
-                  <Field
-                    lang={lang}
-                    label={en ? "max drawdown (%)" : "أقصى تراجع (%)"}
-                    type="number"
-                    step="0.01"
-                    value={challengeMaxDrawdown}
-                    onChange={(value) => {
-                      setChallengeMaxDrawdown(value);
-                      setChallengeSetupConfirmed(false);
-                    }}
-                  />
-                  <Field
-                    lang={lang}
-                    label={en ? "event starts (event timezone)" : "بداية الفعالية (توقيتها)"}
-                    type="datetime-local"
-                    value={challengeStartsAt}
-                    onChange={(value) => {
-                      setChallengeStartsAt(value);
-                      setChallengeSetupConfirmed(false);
-                    }}
-                  />
-                  <Field
-                    lang={lang}
-                    label={en ? "event ends (event timezone)" : "نهاية الفعالية (توقيتها)"}
-                    type="datetime-local"
-                    value={challengeEndsAt}
-                    onChange={(value) => {
-                      setChallengeEndsAt(value);
-                      setChallengeSetupConfirmed(false);
-                    }}
-                  />
-                  <Field
-                    lang={lang}
-                    label={en ? "event UTC offset hours" : "إزاحة توقيت الفعالية عن UTC"}
-                    type="number"
-                    step="0.25"
-                    value={challengeWindowOffset}
-                    onChange={(value) => {
-                      setChallengeWindowOffset(value);
-                      setChallengeSetupConfirmed(false);
-                    }}
-                  />
-                  <Field
-                    lang={lang}
-                    label={en ? "MT5 server UTC offset hours" : "إزاحة خادم MT5 عن UTC"}
-                    type="number"
-                    step="0.25"
-                    value={challengeServerOffset}
-                    onChange={(value) => {
-                      setChallengeServerOffset(value);
-                      setChallengeSetupConfirmed(false);
-                    }}
-                  />
-                  <Field
-                    lang={lang}
-                    label={en ? "event terms source" : "مصدر شروط الفعالية"}
-                    value={challengeTermsSource}
-                    onChange={(value) => {
-                      setChallengeTermsSource(value);
-                      setChallengeSetupConfirmed(false);
-                    }}
-                  />
-                  <Field
-                    lang={lang}
                     label={en ? "account enrollment source" : "مصدر تسجيل الحساب في الفعالية"}
                     value={challengeEnrollmentSource}
                     onChange={(value) => {
                       setChallengeEnrollmentSource(value);
-                      setChallengeSetupConfirmed(false);
-                    }}
-                  />
-                  <Field
-                    lang={lang}
-                    label={en ? "event timezone source" : "مصدر توقيت الفعالية"}
-                    value={challengeWindowOffsetSource}
-                    onChange={(value) => {
-                      setChallengeWindowOffsetSource(value);
-                      setChallengeSetupConfirmed(false);
-                    }}
-                  />
-                  <Field
-                    lang={lang}
-                    label={en ? "MT5 clock measurement source" : "مصدر قياس ساعة MT5"}
-                    value={challengeServerOffsetSource}
-                    onChange={(value) => {
-                      setChallengeServerOffsetSource(value);
                       setChallengeSetupConfirmed(false);
                     }}
                   />
@@ -1201,8 +1026,8 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                   />
                   <span>
                     {en
-                      ? `I confirm MT5 login ${login || "—"} is enrolled in ${challengeProgram || "this event"}, and the displayed terms, window, and clock sources are accurate.`
-                      : `أؤكد أن حساب MT5 ${login || "—"} مسجّل في ${challengeProgram || "هذه الفعالية"}، وأن الشروط والنافذة ومصادر الساعات المعروضة صحيحة.`}
+                      ? `I confirm MT5 login ${login || "—"} on ${server || "this server"} is enrolled in ${challengeProgram || "this competition"}.`
+                      : `أؤكد أن حساب MT5 ${login || "—"} على ${server || "هذا الخادم"} مسجل في ${challengeProgram || "هذه المسابقة"}.`}
                   </span>
                 </label>
               </div>
@@ -1220,8 +1045,8 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                     />
                     <span>
                       {en
-                        ? `I confirm MT5 login ${login || "—"} is enrolled in ${challengeProgram || "this event"}. Direct registration uses only the existing matching binding and in-force policy; it will not create or change either.`
-                        : `أؤكد تسجيل حساب MT5 ${login || "—"} في ${challengeProgram || "هذه الفعالية"}. يستخدم التسجيل المباشر الربط المطابق والسياسة السارية المسجلين مسبقاً فقط؛ ولا ينشئ أياً منهما أو يغيّره.`}
+                        ? "I understand direct registration requires a previously recorded matching competition binding and policy; it will not create or change them."
+                        : "أفهم أن التسجيل المباشر يتطلب ربطاً وسياسة مسجلين مسبقاً للمسابقة؛ ولن ينشئهما أو يغيّرهما."}
                     </span>
                   </label>
                 </div>
@@ -1501,6 +1326,32 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                   <Btn onClick={() => openEditor(row)}>
                     {open ? (en ? "Close" : "إغلاق") : en ? "Manage" : "إدارة"}
                   </Btn>
+                  <Btn
+                    variant="ghost"
+                    onClick={() =>
+                      setLearningOpenId((current) =>
+                        current === row.account_id ? null : row.account_id,
+                      )
+                    }
+                  >
+                    {learningOpenId === row.account_id
+                      ? en ? "Hide learning" : "إخفاء التعلم"
+                      : en ? "Learning history" : "سجل التعلم"}
+                  </Btn>
+                  {row.venue === "mt5" && (
+                    <Btn
+                      variant="ghost"
+                      onClick={() =>
+                        setDeskOpenId((current) =>
+                          current === row.account_id ? null : row.account_id,
+                        )
+                      }
+                    >
+                      {deskOpenId === row.account_id
+                        ? en ? "Hide strategy & desk" : "إخفاء الاستراتيجية والمكتب"
+                        : en ? "Strategy & desk" : "الاستراتيجية والمكتب"}
+                    </Btn>
+                  )}
                 </div>
               </div>
 
@@ -1552,6 +1403,22 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                 </div>
               )}
 
+              {learningOpenId === row.account_id && (
+                <AccountLearningPanel
+                  accountId={row.account_id}
+                  lang={lang}
+                  version={version}
+                />
+              )}
+
+              {deskOpenId === row.account_id && row.venue === "mt5" && (
+                <AccountDecisionDeskPanel
+                  accountId={row.account_id}
+                  lang={lang}
+                  version={version}
+                />
+              )}
+
               {!complete && creds && creds.missing.length > 0 && (
                 <div style={{ marginTop: 8, fontSize: "0.72rem", color: "#f59e0b", fontFamily: ff(lang) }}>
                   {en ? `Missing: ${creds.missing.join(", ")}` : `الناقص: ${creds.missing.join(", ")}`}
@@ -1598,6 +1465,862 @@ export default function AccountsPage({ lang }: { lang: Language }) {
             </Card>
           );
         })}
+      </>
+      )}
+    </div>
+  );
+}
+
+function AccountDecisionDeskPanel({
+  accountId,
+  lang,
+  version,
+}: {
+  accountId: string;
+  lang: Language;
+  version: number;
+}) {
+  const en = lang === "en";
+  const [refreshVersion, setRefreshVersion] = useState(0);
+  const [selectedStrategy, setSelectedStrategy] = useState("");
+  const [symbolsInput, setSymbolsInput] = useState("");
+  const [timeframe, setTimeframe] = useState("M15");
+  const [intervalInput, setIntervalInput] = useState("30");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionNote, setActionNote] = useState<string | null>(null);
+  const desk = useData(
+    () => api.getAccountDecisionDesk(accountId),
+    version + refreshVersion,
+  );
+  const strategyState = useData(() => api.getStrategies(), version);
+
+  const bindings = desk.data?.bindings.bindings ?? [];
+  const bindableStrategies =
+    strategyState.source === "live"
+      ? (strategyState.data ?? []).filter((strategy) =>
+          ["validated", "paper", "production"].includes(strategy.stage),
+        )
+      : [];
+  const selected = bindableStrategies.find(
+    (strategy) => strategy.id === selectedStrategy,
+  );
+  const selectedAlreadyEnabled = Boolean(
+    selected &&
+      bindings.some(
+        (binding) =>
+          binding.strategy_id === selected.id &&
+          binding.status === "enabled" &&
+          (!selected.variantHash ||
+            binding.variant_hash === selected.variantHash),
+      ),
+  );
+  const worker = desk.data?.worker;
+  const workerReady =
+    worker?.connected === true || worker?.process_alive === true;
+  const workerStartable =
+    worker?.known_connection === false ||
+    worker?.process_alive === false ||
+    (worker?.known_connection === true &&
+      worker.pid == null &&
+      worker.status === "disconnected");
+  const hasEnabledBinding =
+    strategyState.source === "live" &&
+    bindings.some((binding) => {
+      if (
+        binding.status !== "enabled" ||
+        !binding.in_registry ||
+        !["validated", "paper", "production"].includes(
+          binding.registry_stage ?? "",
+        )
+      ) {
+        return false;
+      }
+      const current = strategyState.data?.find(
+        (strategy) => strategy.id === binding.strategy_id,
+      );
+      return Boolean(
+        current &&
+          ["validated", "paper", "production"].includes(current.stage) &&
+          (!current.variantHash ||
+            current.variantHash === binding.variant_hash),
+      );
+    });
+  const interval = Number(intervalInput);
+  const symbols = symbolsInput
+    .split(",")
+    .map((symbol) => symbol.trim())
+    .filter(Boolean);
+
+  async function mutate<T>(
+    key: string,
+    request: () => Promise<{
+      ok: boolean;
+      data: T;
+      source: "live" | "mock";
+      error?: string;
+    }>,
+    success: string,
+  ): Promise<T | null> {
+    setBusy(key);
+    setActionError(null);
+    setActionNote(null);
+    try {
+      const result = await request();
+      if (!result.ok || result.source !== "live") {
+        setActionError(
+          result.error ??
+            (en ? "The API did not confirm the action." : "لم تؤكد الواجهة تنفيذ الإجراء."),
+        );
+        return null;
+      }
+      setActionNote(success);
+      setRefreshVersion((current) => current + 1);
+      return result.data;
+    } catch (error) {
+      setActionError(String(error));
+      return null;
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function bindSelectedStrategy() {
+    if (!selected || selectedAlreadyEnabled) return;
+    await mutate(
+      "bind",
+      () => api.bindAccountStrategy(accountId, selected.id),
+      en ? "Current registry version bound to this account." : "رُبط إصدار السجل الحالي بهذا الحساب.",
+    );
+  }
+
+  async function startWorker() {
+    if (!desk.data || desk.data.running || !workerStartable) return;
+    const confirmed = window.confirm(
+      en
+        ? "Start a separate worker for this account using its stored MT5 credentials? This attaches to the account terminal but does not start the decision desk or submit an order. The worker may serve later governed decisions; the Risk Governor remains authoritative."
+        : "هل تريد تشغيل عامل منفصل لهذا الحساب باستخدام بيانات MT5 المحفوظة؟ سيتصل العامل بطرفية الحساب، لكنه لن يشغّل مكتب القرارات أو يرسل أمراً. قد يخدم العامل قرارات محكومة لاحقاً، ويظل حاكم المخاطر صاحب القرار.",
+    );
+    if (!confirmed) return;
+    const result = await mutate(
+      "worker-start",
+      () => api.startAccountRuntime(accountId),
+      en
+        ? "Worker process launched. Verify that it connects before starting the decision desk."
+        : "بدأت عملية العامل. تحقّق من اتصاله قبل تشغيل مكتب القرارات.",
+    );
+    if (
+      result &&
+      (result.account_id !== accountId ||
+        result.started !== true ||
+        result.process_alive !== true ||
+        result.is_authorisation !== false ||
+        result.trade_authority !== "risk/governor.py")
+    ) {
+      setActionError(
+        en
+          ? "The API response did not confirm this account's live worker and authority. Check the worker status and logs before proceeding."
+          : "لم تؤكد استجابة الواجهة العامل الحي لهذا الحساب وحدود الصلاحية. تحقّق من حالة العامل وسجلاته قبل المتابعة.",
+      );
+      setActionNote(null);
+    }
+  }
+
+  async function removeBinding(binding: (typeof bindings)[number]) {
+    const confirmed = window.confirm(
+      en
+        ? `Remove ${binding.strategy_id} from this account? This changes the account's strategy selection.`
+        : `إزالة ${binding.strategy_id} من هذا الحساب؟ سيغيّر ذلك اختيار استراتيجيات الحساب.`,
+    );
+    if (!confirmed) return;
+    await mutate(
+      `unbind:${binding.strategy_id}`,
+      () =>
+        api.unbindAccountStrategy(
+          accountId,
+          binding.strategy_id,
+          binding.variant_hash,
+        ),
+      en ? "Account strategy binding removed." : "أُزيل ربط الاستراتيجية بالحساب.",
+    );
+  }
+
+  async function startDesk() {
+    if (
+      !desk.data ||
+      desk.data.running ||
+      !workerReady ||
+      !hasEnabledBinding ||
+      symbols.length === 0 ||
+      !timeframe.trim() ||
+      !Number.isFinite(interval) ||
+      interval <= 0
+    ) {
+      setActionError(
+        en
+          ? "A live worker, an enabled binding, symbols, a timeframe, and a positive interval are required."
+          : "يلزم عامل حي وربط مفعّل ورموز وإطار زمني وفترة موجبة.",
+      );
+      return;
+    }
+    const confirmed = window.confirm(
+      en
+        ? "Starting this account desk is operational. If the live rail is armed and every server gate passes, it may reach governed live execution. The Risk Governor remains authoritative. Continue?"
+        : "تشغيل مكتب الحساب إجراء تشغيلي. إذا كان مسار التداول الحي مفعّلاً واجتازت بوابات الخادم، فقد يصل إلى تنفيذ حي محكوم. يظل حاكم المخاطر صاحب القرار. هل تريد المتابعة؟",
+    );
+    if (!confirmed) return;
+    const result = await mutate(
+      "start",
+      () =>
+        api.startAccountDecisionDesk(accountId, {
+          symbols,
+          timeframe: timeframe.trim(),
+          interval,
+        }),
+      en ? "Account decision desk started." : "بدأ مكتب قرارات الحساب.",
+    );
+    if (result && !result.running) {
+      setActionError(
+        en
+          ? "The API responded, but the desk is not running."
+          : "استجابت الواجهة، لكن مكتب الحساب ليس قيد التشغيل.",
+      );
+      setActionNote(null);
+    }
+  }
+
+  async function stopDesk() {
+    if (!desk.data?.running) return;
+    const confirmed = window.confirm(
+      en
+        ? "Stop this account's decision loop? Open positions are not closed by this action."
+        : "إيقاف حلقة قرارات هذا الحساب؟ لن يُغلق هذا الإجراء المراكز المفتوحة.",
+    );
+    if (!confirmed) return;
+    const result = await mutate(
+      "stop",
+      () => api.stopAccountDecisionDesk(accountId),
+      en ? "Account decision desk stopped; open positions were not closed." : "أُوقف مكتب الحساب؛ ولم تُغلق المراكز المفتوحة.",
+    );
+    if (result?.running) {
+      setActionError(
+        en
+          ? "The API responded, but the desk still reports running."
+          : "استجابت الواجهة، لكن المكتب ما زال يبلّغ عن التشغيل.",
+      );
+      setActionNote(null);
+    }
+  }
+
+  const statusLabel = (status: AccountDecisionDeskView["status"]) => {
+    if (status === "running") return en ? "RUNNING" : "يعمل";
+    if (status === "stopped") return en ? "STOPPED" : "متوقف";
+    return en ? "NOT STARTED" : "لم يبدأ";
+  };
+  const workerLabel =
+    worker?.connected === true
+      ? en
+        ? "Connected"
+        : "متصل"
+      : worker?.process_alive === true
+        ? en
+          ? "Process alive; terminal attachment not confirmed"
+          : "العملية حية؛ لم يُؤكّد اتصال الطرفية"
+        : worker?.process_alive === false
+          ? en
+            ? "Worker process is not alive"
+            : "عملية العامل غير حيّة"
+          : worker?.known_connection === true &&
+              worker.pid == null &&
+              worker.status === "disconnected"
+            ? en
+              ? "No worker process is recorded"
+              : "لا توجد عملية عامل مسجّلة"
+          : worker?.known_connection === false
+            ? en
+              ? "No worker runtime is recorded"
+              : "لا يوجد تشغيل عامل مسجّل"
+            : en
+              ? "Worker state unavailable"
+              : "حالة العامل غير متاحة";
+
+  return (
+    <div
+      style={{
+        marginTop: 12,
+        borderTop: "1px solid var(--border)",
+        paddingTop: 12,
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          gap: 8,
+          marginBottom: 8,
+        }}
+      >
+        <SectionLabel lang={lang}>
+          {en ? "STRATEGY & ACCOUNT DECISION DESK" : "الاستراتيجية ومكتب قرارات الحساب"}
+        </SectionLabel>
+        <StateChip
+          label={
+            desk.source === "live" && desk.data
+              ? statusLabel(desk.data.status)
+              : desk.source === "loading"
+                ? en ? "LOADING" : "جارٍ التحميل"
+                : en ? "UNAVAILABLE" : "غير متاح"
+          }
+          color={
+            desk.source === "live" && desk.data?.running
+              ? "#22c55e"
+              : desk.source === "live"
+                ? "#f59e0b"
+                : "var(--muted-foreground)"
+          }
+        />
+      </div>
+      <div style={{ ...hintStyle(en, lang), marginBottom: 10 }}>
+        {en
+          ? "Bindings select an eligible research version; they do not authorize trades. Starting the desk is operational and the server rechecks all account, worker, entitlement, challenge, policy, and Risk Governor gates. The worker runtime is a separate rail."
+          : "تختار الروابط إصداراً بحثياً مؤهلاً ولا تمنح صلاحية التداول. تشغيل المكتب إجراء تشغيلي، ويعيد الخادم فحص الحساب والعامل والاستحقاقات والتحدي والسياسة وبوابات حاكم المخاطر. تشغيل العامل مسار منفصل."}
+      </div>
+
+      {desk.source === "loading" ? (
+        <LoadingState
+          label={en ? "Reading account desk…" : "جارٍ قراءة مكتب الحساب…"}
+          lang={lang}
+        />
+      ) : desk.source !== "live" || !desk.data ? (
+        <ErrorState
+          title={en ? "Account desk unavailable" : "مكتب الحساب غير متاح"}
+          hint={
+            desk.error ??
+            (en
+              ? "The owner-scoped decision-desk route could not be read."
+              : "تعذّرت قراءة مسار مكتب الحساب المقيّد بالمالك.")
+          }
+          lang={lang}
+        />
+      ) : (
+        <>
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              gap: 8,
+              marginBottom: 10,
+              fontSize: "0.7rem",
+              color: "var(--muted-foreground)",
+              fontFamily: ff(lang),
+            }}
+          >
+            <span>
+              {en ? "Worker" : "العامل"}: {workerLabel}
+              {worker?.port ? ` · ${worker.port}` : ""}
+            </span>
+            <span>
+              {en ? "Cycles" : "الدورات"}: {desk.data.cycles}
+            </span>
+            <span>
+              {en ? "Open positions" : "المراكز المفتوحة"}:{" "}
+              {desk.data.positions_open ?? "—"}
+            </span>
+            {desk.data.running && (
+              <span>
+                {desk.data.symbols.join(", ") || "—"} · {desk.data.timeframe || "—"}
+              </span>
+            )}
+          </div>
+          {desk.data.last_error && (
+            <div
+              role="alert"
+              style={{
+                color: "#f59e0b",
+                fontSize: "0.72rem",
+                marginBottom: 8,
+                fontFamily: ff(lang),
+              }}
+            >
+              {en ? "Desk / worker issue: " : "مشكلة في المكتب / العامل: "}
+              {desk.data.last_error}
+            </div>
+          )}
+
+          <div style={{ marginBottom: 12 }}>
+            <SectionLabel lang={lang}>
+              {en ? "ACCOUNT BINDINGS" : "روابط الحساب"}
+            </SectionLabel>
+            {bindings.length === 0 ? (
+              <EmptyState
+                title={en ? "No strategies are bound" : "لا توجد استراتيجيات مرتبطة"}
+                hint={
+                  en
+                    ? "Only registry strategies at validated, paper, or production stage may be bound."
+                    : "لا يُربط إلا ما بلغ مرحلة validated أو paper أو production في السجل."
+                }
+                lang={lang}
+              />
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {bindings.map((binding) => (
+                  <div
+                    key={`${binding.strategy_id}:${binding.variant_hash}`}
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 8,
+                      flexWrap: "wrap",
+                      border: "1px solid var(--border)",
+                      borderRadius: 6,
+                      padding: "0.5rem 0.6rem",
+                      fontSize: "0.7rem",
+                      fontFamily: ff(lang),
+                    }}
+                  >
+                    <span>
+                      {binding.strategy_id} · {binding.status.toUpperCase()} ·{" "}
+                      {binding.registry_stage ?? (en ? "unknown stage" : "مرحلة غير معروفة")}
+                      {!binding.in_registry
+                        ? en ? " · missing from registry" : " · غير موجودة في السجل"
+                        : ""}
+                      {binding.variant_hash
+                        ? ` · ${binding.variant_hash.slice(0, 12)}`
+                        : ""}
+                    </span>
+                    <Btn
+                      variant="danger"
+                      disabled={busy !== null}
+                      onClick={() => removeBinding(binding)}
+                    >
+                      {en ? "Remove binding" : "إزالة الربط"}
+                    </Btn>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {strategyState.source === "loading" ? (
+              <LoadingState
+                label={en ? "Reading the live strategy registry…" : "جارٍ قراءة سجل الاستراتيجيات الحي…"}
+                lang={lang}
+              />
+            ) : strategyState.source !== "live" ? (
+              <ErrorState
+                title={en ? "Strategy registry unavailable" : "سجل الاستراتيجيات غير متاح"}
+                hint={
+                  strategyState.error ??
+                  (en
+                    ? "Eligible strategies cannot be offered without the live registry."
+                    : "لا يمكن عرض استراتيجيات مؤهلة دون السجل الحي.")
+                }
+                lang={lang}
+              />
+            ) : bindableStrategies.length === 0 ? (
+              <EmptyState
+                title={en ? "No bindable strategy versions" : "لا توجد إصدارات قابلة للربط"}
+                hint={en ? "Source: live /strategies registry." : "المصدر: سجل /strategies الحي."}
+                lang={lang}
+              />
+            ) : (
+              <div
+                style={{
+                  display: "flex",
+                  gap: 8,
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  marginTop: 8,
+                }}
+              >
+                <label
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 4,
+                    color: "var(--muted-foreground)",
+                    fontSize: "0.68rem",
+                    fontFamily: ff(lang),
+                  }}
+                >
+                  {en ? "Validated strategy version" : "إصدار استراتيجية مُتحقق"}
+                  <select
+                    aria-label={en ? "Validated strategy version" : "إصدار استراتيجية مُتحقق"}
+                    value={selectedStrategy}
+                    onChange={(event) => setSelectedStrategy(event.target.value)}
+                    style={{
+                      minWidth: 240,
+                      color: "var(--foreground)",
+                      background: "var(--background)",
+                      border: "1px solid var(--border)",
+                      borderRadius: 6,
+                      padding: "0.45rem 0.55rem",
+                    }}
+                  >
+                    <option value="">
+                      {en ? "Select from live registry" : "اختر من السجل الحي"}
+                    </option>
+                    {bindableStrategies.map((strategy) => (
+                      <option
+                        key={`${strategy.id}:${strategy.variantHash ?? ""}`}
+                        value={strategy.id}
+                      >
+                        {strategy.name} · {strategy.stage} ·{" "}
+                        {strategy.id.slice(0, 8)} ·{" "}
+                        {strategy.variantHash?.slice(0, 12) ??
+                          (en ? "unversioned" : "بلا بصمة إصدار")}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <Btn
+                  variant="primary"
+                  disabled={
+                    busy !== null ||
+                    !selected ||
+                    selectedAlreadyEnabled ||
+                    strategyState.source !== "live"
+                  }
+                  onClick={bindSelectedStrategy}
+                >
+                  {busy === "bind"
+                    ? en ? "Binding…" : "جارٍ الربط…"
+                    : selectedAlreadyEnabled
+                      ? en ? "Current version already bound" : "الإصدار الحالي مرتبط"
+                      : en ? "Bind current version" : "ربط الإصدار الحالي"}
+                </Btn>
+              </div>
+            )}
+          </div>
+
+          <div
+            style={{
+              borderTop: "1px solid var(--border)",
+              paddingTop: 10,
+              display: "flex",
+              flexDirection: "column",
+              gap: 8,
+            }}
+          >
+            <SectionLabel lang={lang}>
+              {en ? "DECISION DESK" : "مكتب القرارات"}
+            </SectionLabel>
+            {!workerReady && !desk.data.running && (
+              <>
+                <div
+                  role="status"
+                  style={{
+                    color: "#f59e0b",
+                    fontSize: "0.72rem",
+                    fontFamily: ff(lang),
+                  }}
+                >
+                  {workerStartable
+                    ? en
+                      ? "The account worker is separate from the decision desk. Start it with stored MT5 credentials, then verify its connection before starting the desk."
+                      : "عامل الحساب منفصل عن مكتب القرارات. شغّله ببيانات MT5 المحفوظة، ثم تحقّق من اتصاله قبل تشغيل المكتب."
+                    : en
+                      ? "Worker status is unavailable or ambiguous. The start control stays disabled until the runtime status is clear."
+                      : "حالة العامل غير متاحة أو ملتبسة. سيظل التشغيل معطلاً حتى تتضح حالة التشغيل."}
+                </div>
+                <Btn
+                  variant="primary"
+                  disabled={busy !== null || !workerStartable}
+                  onClick={startWorker}
+                >
+                  {busy === "worker-start"
+                    ? en ? "Starting worker…" : "جارٍ تشغيل العامل…"
+                    : en ? "Start account worker" : "تشغيل عامل الحساب"}
+                </Btn>
+              </>
+            )}
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <label
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 4,
+                  color: "var(--muted-foreground)",
+                  fontSize: "0.68rem",
+                  fontFamily: ff(lang),
+                }}
+              >
+                {en ? "Symbols (comma-separated)" : "الرموز (افصل بينها بفواصل)"}
+                <input
+                  aria-label={en ? "Symbols (comma-separated)" : "الرموز (افصل بينها بفواصل)"}
+                  value={symbolsInput}
+                  onChange={(event) => setSymbolsInput(event.target.value)}
+                  placeholder={en ? "e.g. a registered symbol" : "مثال: رمز مسجّل"}
+                  style={{
+                    color: "var(--foreground)",
+                    background: "var(--background)",
+                    border: "1px solid var(--border)",
+                    borderRadius: 6,
+                    padding: "0.45rem 0.55rem",
+                  }}
+                />
+              </label>
+              <label
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 4,
+                  color: "var(--muted-foreground)",
+                  fontSize: "0.68rem",
+                  fontFamily: ff(lang),
+                }}
+              >
+                {en ? "Timeframe" : "الإطار الزمني"}
+                <input
+                  aria-label={en ? "Timeframe" : "الإطار الزمني"}
+                  value={timeframe}
+                  onChange={(event) => setTimeframe(event.target.value)}
+                  style={{
+                    color: "var(--foreground)",
+                    background: "var(--background)",
+                    border: "1px solid var(--border)",
+                    borderRadius: 6,
+                    padding: "0.45rem 0.55rem",
+                  }}
+                />
+              </label>
+              <label
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 4,
+                  color: "var(--muted-foreground)",
+                  fontSize: "0.68rem",
+                  fontFamily: ff(lang),
+                }}
+              >
+                {en ? "Cycle interval (seconds)" : "فترة الدورة (ثوانٍ)"}
+                <input
+                  aria-label={en ? "Cycle interval (seconds)" : "فترة الدورة (ثوانٍ)"}
+                  type="number"
+                  min="1"
+                  step="1"
+                  value={intervalInput}
+                  onChange={(event) => setIntervalInput(event.target.value)}
+                  style={{
+                    color: "var(--foreground)",
+                    background: "var(--background)",
+                    border: "1px solid var(--border)",
+                    borderRadius: 6,
+                    padding: "0.45rem 0.55rem",
+                    width: 130,
+                  }}
+                />
+              </label>
+              <div style={{ display: "flex", gap: 8, alignItems: "flex-end" }}>
+                <Btn
+                  variant="primary"
+                  disabled={
+                    busy !== null ||
+                    desk.data.running ||
+                    !workerReady ||
+                    !hasEnabledBinding ||
+                    symbols.length === 0 ||
+                    !timeframe.trim() ||
+                    !Number.isFinite(interval) ||
+                    interval <= 0
+                  }
+                  onClick={startDesk}
+                >
+                  {busy === "start"
+                    ? en ? "Starting…" : "جارٍ التشغيل…"
+                    : en ? "Start decision desk" : "تشغيل مكتب القرارات"}
+                </Btn>
+                <Btn
+                  variant="danger"
+                  disabled={busy !== null || !desk.data.running}
+                  onClick={stopDesk}
+                >
+                  {busy === "stop"
+                    ? en ? "Stopping…" : "جارٍ الإيقاف…"
+                    : en ? "Stop decision desk" : "إيقاف مكتب القرارات"}
+                </Btn>
+              </div>
+            </div>
+          </div>
+        </>
+      )}
+      {actionError && (
+        <div
+          role="alert"
+          style={{
+            color: "#f87171",
+            fontSize: "0.72rem",
+            marginTop: 8,
+            fontFamily: ff(lang),
+          }}
+        >
+          {actionError}
+        </div>
+      )}
+      {actionNote && (
+        <div
+          role="status"
+          style={{
+            color: "#22c55e",
+            fontSize: "0.72rem",
+            marginTop: 8,
+            fontFamily: ff(lang),
+          }}
+        >
+          {actionNote}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AccountLearningPanel({
+  accountId,
+  lang,
+  version,
+}: {
+  accountId: string;
+  lang: Language;
+  version: number;
+}) {
+  const en = lang === "en";
+  const learning = useData(() => api.getAccountLearning(accountId), version);
+  const rows = learning.data?.records ?? [];
+  return (
+    <div
+      style={{
+        marginTop: 12,
+        borderTop: "1px solid var(--border)",
+        paddingTop: 12,
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          gap: 8,
+          marginBottom: 8,
+        }}
+      >
+        <SectionLabel lang={lang}>
+          {en ? "ACCOUNT LEARNING" : "تعلم الحساب"}
+        </SectionLabel>
+        <StateChip
+          label={
+            learning.source === "live"
+              ? en ? "LIVE" : "مباشر"
+              : learning.source === "loading"
+                ? en ? "LOADING" : "جارٍ التحميل"
+                : en ? "UNAVAILABLE" : "غير متاح"
+          }
+          color={learning.source === "live" ? "#22c55e" : "#f59e0b"}
+        />
+      </div>
+      {learning.source === "loading" ? (
+        <LoadingState
+          label={en ? "Reading account learning history…" : "جارٍ قراءة سجل تعلم الحساب…"}
+          lang={lang}
+        />
+      ) : learning.source !== "live" ? (
+        <ErrorState
+          title={en ? "Account learning unavailable" : "تعلم الحساب غير متاح"}
+          hint={
+            learning.error ??
+            (en
+              ? "The account learning route could not be reached."
+              : "تعذر الوصول إلى مسار تعلم الحساب.")
+          }
+          lang={lang}
+        />
+      ) : (
+        <>
+          {learning.data?.history_sync_error && (
+            <div
+              role="status"
+              style={{
+                marginBottom: 8,
+                color: "#f59e0b",
+                fontSize: "0.72rem",
+                fontFamily: ff(lang),
+              }}
+            >
+              {en ? "History sync issue: " : "مشكلة في مزامنة السجل: "}
+              {learning.data.history_sync_error}
+            </div>
+          )}
+          {learning.data?.storage_enabled === false && (
+            <div
+              style={{
+                marginBottom: 8,
+                color: "var(--muted-foreground)",
+                fontSize: "0.7rem",
+                fontFamily: ff(lang),
+              }}
+            >
+              {en
+                ? "Durable storage is disabled; these records may not survive restart."
+                : "التخزين الدائم معطّل؛ قد لا تبقى هذه السجلات بعد إعادة التشغيل."}
+            </div>
+          )}
+          {rows.length === 0 ? (
+            <EmptyState
+              title={en ? "No account experiences yet" : "لا توجد خبرات لهذا الحساب بعد"}
+              hint={
+                en
+                  ? "Only closed-deal history attributed to this account appears here."
+                  : "يظهر هنا فقط تاريخ الصفقات المغلقة المنسوب إلى هذا الحساب."
+              }
+              lang={lang}
+            />
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              {rows.map((record: AccountLearningRecord) => (
+                <div
+                  key={record.id}
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 10,
+                    flexWrap: "wrap",
+                    border: "1px solid var(--border)",
+                    borderRadius: 6,
+                    padding: "0.55rem 0.65rem",
+                    fontSize: "0.7rem",
+                    fontFamily: "var(--font-mono)",
+                  }}
+                >
+                  <div>
+                    <div style={{ fontWeight: 600 }}>
+                      {record.symbol || record.title}
+                      {record.direction ? ` · ${record.direction}` : ""}
+                    </div>
+                    <div style={{ color: "var(--muted-foreground)", marginTop: 3 }}>
+                      {record.at || "—"} · {record.detail}
+                    </div>
+                  </div>
+                  <span
+                    style={{
+                      color:
+                        (record.pnl ?? 0) > 0
+                          ? "#22c55e"
+                          : (record.pnl ?? 0) < 0
+                            ? "#ef4444"
+                            : "var(--muted-foreground)",
+                      fontWeight: 600,
+                    }}
+                  >
+                    {record.pnl == null ? "—" : record.pnl.toFixed(2)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      )}
     </div>
   );
 }

@@ -6,6 +6,15 @@ import type {
   AuthSessionView,
   AccountRow,
   AccountRegistrationResult,
+  AccountLearningRecord,
+  AccountLearningView,
+  AccountDecisionDeskView,
+  AccountRuntimeStartView,
+  AccountStrategyBindingsView,
+  AccountChallengeView,
+  ChallengeProgramBinding,
+  ChallengePolicyRecord,
+  ChallengePolicyRegistration,
   ChangeRequest,
   ChangeStatus,
   ChallengeStatusView,
@@ -157,28 +166,6 @@ interface Envelope<T> {
   data: T;
   source: "live" | "mock";
   error?: string;
-}
-
-interface ChallengePolicyDetail {
-  provider?: string;
-  program?: string;
-  policy_version: string;
-  account_size: number;
-  server?: string | null;
-  effective_from?: string | null;
-  effective_until?: string | null;
-  max_drawdown?: { value?: number | null };
-  margin_level_stop_out?: number | null;
-  news?: { mode?: string };
-  server_utc_offset_hours?: number | null;
-  window_utc_offset_hours?: number | null;
-}
-
-interface ChallengeProgramBinding {
-  account_login: string;
-  server: string;
-  provider: string;
-  program: string;
 }
 
 export type DrawdownModeKind = "governed" | "lab_veto" | "gov_approve";
@@ -845,6 +832,216 @@ export const api = {
     } catch (e) {
       return { ok: false, data: [], source: "mock", error: String(e) };
     }
+  },
+  async getAccountLearning(
+    accountId: string,
+  ): Promise<Envelope<AccountLearningView>> {
+    const empty: AccountLearningView = {
+      account_id: accountId,
+      count: 0,
+      records: [],
+      history_sync_error: null,
+      storage_enabled: false,
+    };
+    if (!health.live) return { ok: true, data: empty, source: "mock" };
+    try {
+      const res = await authorizedFetch(
+        `/accounts/${encodeURIComponent(accountId)}/learning?limit=50`,
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const body = (await res.json()) as Record<string, any>;
+      if (
+        body.account_id !== accountId ||
+        !Number.isInteger(body.count) ||
+        body.count < 0 ||
+        typeof body.storage_enabled !== "boolean" ||
+        (body.history_sync_error !== null &&
+          typeof body.history_sync_error !== "string") ||
+        !Array.isArray(body.records) ||
+        !body.records.every(
+          (row: unknown) =>
+            row !== null && typeof row === "object" && !Array.isArray(row),
+        )
+      ) {
+        throw new Error("invalid account learning response");
+      }
+      const rows = body.records as Record<string, any>[];
+      const records: AccountLearningRecord[] = rows.map((row) => {
+        const experience = adaptExperience(row);
+        const result =
+          row.actual_result && typeof row.actual_result === "object"
+            ? (row.actual_result as Record<string, unknown>)
+            : {};
+        const metadata =
+          row.metadata && typeof row.metadata === "object"
+            ? (row.metadata as Record<string, unknown>)
+            : {};
+        const pnl = Number(result.pnl);
+        return {
+          ...experience,
+          strategyId:
+            typeof metadata.strategy_id === "string"
+              ? metadata.strategy_id
+              : experience.strategyId,
+          symbol: typeof result.symbol === "string" ? result.symbol : undefined,
+          direction:
+            typeof result.direction === "string"
+              ? result.direction
+              : undefined,
+          pnl: Number.isFinite(pnl) ? pnl : undefined,
+        };
+      });
+      return {
+        ok: true,
+        data: {
+          account_id: body.account_id,
+          count: body.count,
+          records,
+          history_sync_error: body.history_sync_error,
+          storage_enabled: body.storage_enabled,
+        },
+        source: "live",
+      };
+    } catch (e) {
+      return { ok: false, data: empty, source: "mock", error: String(e) };
+    }
+  },
+  async getAccountDecisionDesk(
+    accountId: string,
+  ): Promise<Envelope<AccountDecisionDeskView>> {
+    const empty: AccountDecisionDeskView = {
+      account_id: accountId,
+      status: "not_started",
+      running: false,
+      symbols: [],
+      timeframe: null,
+      cycles: 0,
+      worker: {},
+      bindings: {
+        account_id: accountId,
+        count: 0,
+        by_status: {},
+        bindings: [],
+        is_authorisation: false,
+        authoritative_body: "risk/governor.py",
+      },
+      positions_open: null,
+      last_error: null,
+      is_authorisation: false,
+      trade_authority: "risk/governor.py",
+    };
+    if (!health.live) {
+      return {
+        ok: false,
+        data: empty,
+        source: "mock",
+        error: "API is not live",
+      };
+    }
+    try {
+      const res = await authorizedFetch(
+        `/accounts/${encodeURIComponent(accountId)}/decision-desk`,
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const body = (await res.json()) as Record<string, any>;
+      const bindings = body.bindings as Record<string, any> | undefined;
+      const worker = body.worker as Record<string, unknown> | undefined;
+      const validBindings =
+        bindings !== undefined &&
+        bindings.account_id === accountId &&
+        Number.isInteger(bindings.count) &&
+        bindings.count >= 0 &&
+        bindings.by_status !== null &&
+        typeof bindings.by_status === "object" &&
+        !Array.isArray(bindings.by_status) &&
+        bindings.is_authorisation === false &&
+        bindings.authoritative_body === "risk/governor.py" &&
+        Array.isArray(bindings.bindings) &&
+        bindings.count === bindings.bindings.length &&
+        bindings.bindings.every(
+          (row: unknown) =>
+            row !== null &&
+            typeof row === "object" &&
+            !Array.isArray(row) &&
+            typeof (row as Record<string, unknown>).account_id === "string" &&
+            typeof (row as Record<string, unknown>).strategy_id === "string" &&
+            typeof (row as Record<string, unknown>).variant_hash === "string" &&
+            typeof (row as Record<string, unknown>).status === "string" &&
+            typeof (row as Record<string, unknown>).in_registry === "boolean" &&
+            ((row as Record<string, unknown>).registry_stage === null ||
+              typeof (row as Record<string, unknown>).registry_stage ===
+                "string"),
+        );
+      if (
+        body.account_id !== accountId ||
+        !["running", "stopped", "not_started"].includes(body.status) ||
+        typeof body.running !== "boolean" ||
+        !Array.isArray(body.symbols) ||
+        !body.symbols.every((symbol: unknown) => typeof symbol === "string") ||
+        !Number.isInteger(body.cycles) ||
+        body.cycles < 0 ||
+        worker === undefined ||
+        !validBindings ||
+        (body.positions_open !== null &&
+          (!Number.isInteger(body.positions_open) || body.positions_open < 0)) ||
+        (body.last_error !== null && typeof body.last_error !== "string") ||
+        body.is_authorisation !== false ||
+        body.trade_authority !== "risk/governor.py"
+      ) {
+        throw new Error("invalid account decision-desk response");
+      }
+      return {
+        ok: true,
+        data: body as AccountDecisionDeskView,
+        source: "live",
+      };
+    } catch (e) {
+      return { ok: false, data: empty, source: "mock", error: String(e) };
+    }
+  },
+  async bindAccountStrategy(
+    accountId: string,
+    strategyId: string,
+  ): Promise<Envelope<AccountStrategyBindingsView>> {
+    return putJson<AccountStrategyBindingsView>(
+      `/accounts/${encodeURIComponent(accountId)}/bindings/${encodeURIComponent(strategyId)}`,
+      {},
+    );
+  },
+  async unbindAccountStrategy(
+    accountId: string,
+    strategyId: string,
+    variantHash: string,
+  ): Promise<Envelope<AccountStrategyBindingsView>> {
+    const query = new URLSearchParams({ variant_hash: variantHash });
+    return deleteJson<AccountStrategyBindingsView>(
+      `/accounts/${encodeURIComponent(accountId)}/bindings/${encodeURIComponent(strategyId)}?${query.toString()}`,
+    );
+  },
+  async startAccountDecisionDesk(
+    accountId: string,
+    payload: { symbols: string[]; timeframe: string; interval: number },
+  ): Promise<Envelope<AccountDecisionDeskView>> {
+    return postJson<AccountDecisionDeskView>(
+      `/accounts/${encodeURIComponent(accountId)}/decision-desk/start`,
+      payload,
+    );
+  },
+  async stopAccountDecisionDesk(
+    accountId: string,
+  ): Promise<Envelope<AccountDecisionDeskView>> {
+    return postJson<AccountDecisionDeskView>(
+      `/accounts/${encodeURIComponent(accountId)}/decision-desk/stop`,
+      {},
+    );
+  },
+  async startAccountRuntime(
+    accountId: string,
+  ): Promise<Envelope<AccountRuntimeStartView>> {
+    return postJson<AccountRuntimeStartView>(
+      `/accounts/${encodeURIComponent(accountId)}/runtime/start`,
+      {},
+    );
   },
   async getLearningStats(): Promise<Envelope<LearningStatsView>> {
     if (!health.live) return { ok: true, data: { counts: {}, total: 0, distinct: 0 }, source: "mock" };
@@ -1894,9 +2091,9 @@ export const api = {
     return postJson<OnboardingScanView>("/accounts/onboarding/scan", input);
   },
   async getChallengePolicies(provider: string, program: string): Promise<Envelope<{
-    detail: ChallengePolicyDetail[];
+    detail: ChallengePolicyRecord[];
   }>> {
-    const empty = { detail: [] as ChallengePolicyDetail[] };
+    const empty = { detail: [] as ChallengePolicyRecord[] };
     if (!health.live) {
       return { ok: false, data: empty, source: "mock", error: "API is not live" };
     }
@@ -1909,7 +2106,7 @@ export const api = {
       return { ok: false, data: empty, source: "mock", error: String(e) };
     }
   },
-  async registerChallengePolicy(input: Record<string, unknown>): Promise<Envelope<Record<string, unknown>>> {
+  async registerChallengePolicy(input: ChallengePolicyRegistration): Promise<Envelope<Record<string, unknown>>> {
     return postJson<Record<string, unknown>>("/challenge/policies", input);
   },
   async getChallengePrograms(): Promise<Envelope<{ bindings: ChallengeProgramBinding[] }>> {
@@ -1933,6 +2130,68 @@ export const api = {
     source: string;
   }): Promise<Envelope<Record<string, unknown>>> {
     return postJson<Record<string, unknown>>("/challenge/programs/bind", input);
+  },
+  async getAccountChallenge(accountId: string): Promise<Envelope<AccountChallengeView>> {
+    const empty = {} as AccountChallengeView;
+    if (!health.live) {
+      return { ok: false, data: empty, source: "mock", error: "API is not live" };
+    }
+    try {
+      const res = await authorizedFetch(
+        `/accounts/${encodeURIComponent(accountId)}/challenge`,
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: await res.json(), source: "live" };
+    } catch (e) {
+      return { ok: false, data: empty, source: "mock", error: String(e) };
+    }
+  },
+  async bindAccountChallenge(input: {
+    account_id: string;
+    provider: string;
+    program: string;
+    source: string;
+    replace?: boolean;
+    reason?: string;
+  }): Promise<Envelope<Record<string, unknown>>> {
+    return postJson<Record<string, unknown>>(
+      `/accounts/${encodeURIComponent(input.account_id)}/challenge-binding`,
+      {
+        provider: input.provider,
+        program: input.program,
+        source: input.source,
+        replace: input.replace,
+        reason: input.reason,
+      },
+    );
+  },
+  async unbindAccountChallenge(input: {
+    account_id: string;
+    reason: string;
+  }): Promise<Envelope<Record<string, unknown>>> {
+    return postJson<Record<string, unknown>>(
+      `/accounts/${encodeURIComponent(input.account_id)}/challenge-binding/unbind`,
+      { reason: input.reason },
+    );
+  },
+  async declareAccountChallengeBaseline(input: {
+    account_id: string;
+    start_equity: number;
+    source: string;
+    verified: boolean;
+    replace_existing?: boolean;
+    reason?: string;
+  }): Promise<Envelope<Record<string, unknown>>> {
+    return postJson<Record<string, unknown>>(
+      `/accounts/${encodeURIComponent(input.account_id)}/challenge-baseline`,
+      {
+        start_equity: input.start_equity,
+        source: input.source,
+        verified: input.verified,
+        replace_existing: input.replace_existing,
+        reason: input.reason,
+      },
+    );
   },
   async onboardingApprove(input: {
     scan_id: string;

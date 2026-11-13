@@ -70,6 +70,7 @@ export function adaptStrategy(e: Record<string, any>): StrategyContract {
 
   return {
     id: s(e.strategy_id),
+    variantHash: s(e.variant_hash),
     name: `${famLabel(s(e.family))} — ${s(e.asset).toUpperCase()} M1`,
     symbol: s(e.asset, "XAUUSD").toUpperCase(),
     family: s(e.family),

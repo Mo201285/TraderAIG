@@ -53,6 +53,7 @@ export interface MarketRegime {
 
 export interface StrategyContract {
   id: string;
+  variantHash?: string;
   name: string;
   symbol: string;
   family: string; // matrix family id (e.g. "ob_mitigation")
@@ -453,6 +454,69 @@ export interface LearningExperience {
   session?: string;
   regimeKey?: string;
   impact: "low" | "medium" | "high";
+}
+
+export interface AccountLearningRecord extends LearningExperience {
+  symbol?: string;
+  direction?: string;
+  pnl?: number;
+}
+
+export interface AccountLearningView {
+  account_id: string;
+  count: number;
+  records: AccountLearningRecord[];
+  history_sync_error?: string | null;
+  storage_enabled: boolean;
+}
+
+export interface AccountStrategyBinding {
+  account_id: string;
+  strategy_id: string;
+  variant_hash: string;
+  status: string;
+  registry_stage: string | null;
+  in_registry: boolean;
+}
+
+export interface AccountStrategyBindingsView {
+  account_id: string;
+  count: number;
+  by_status: Record<string, number>;
+  bindings: AccountStrategyBinding[];
+  is_authorisation: false;
+  authoritative_body: string;
+}
+
+export interface AccountDecisionDeskView {
+  account_id: string;
+  status: "running" | "stopped" | "not_started";
+  running: boolean;
+  symbols: string[];
+  timeframe: string | null;
+  cycles: number;
+  worker: {
+    known_connection?: boolean;
+    pid?: number | null;
+    process_alive?: boolean | null;
+    connected?: boolean;
+    status?: string | null;
+    port?: number | null;
+    last_error?: string | null;
+  };
+  bindings: AccountStrategyBindingsView;
+  positions_open: number | null;
+  last_error: string | null;
+  is_authorisation: false;
+  trade_authority: string;
+}
+
+export interface AccountRuntimeStartView {
+  account_id: string;
+  started: boolean;
+  process_alive: boolean | null;
+  is_authorisation: false;
+  trade_authority: string;
 }
 
 export interface ExerciseStatus {
@@ -1990,6 +2054,133 @@ export interface CredentialStatus {
 export interface AccountRow extends TradingAccount {
   connections?: AccountConnection[];
   credentials?: CredentialStatus;
+}
+
+export interface ChallengeRuleValue {
+  value?: number | null;
+  status: "known" | "unknown" | "conflicted" | "not_applicable";
+  source?: string | null;
+  note?: string | null;
+}
+
+export interface ChallengePolicyRecord {
+  provider: string;
+  program: string;
+  account_size: number;
+  account_size_source?: string | null;
+  server?: string | null;
+  server_source?: string | null;
+  policy_version: string;
+  effective_from?: string | null;
+  effective_until?: string | null;
+  effective_window_source?: string | null;
+  profit_target?: ChallengeRuleValue;
+  daily_loss_limit?: ChallengeRuleValue;
+  max_drawdown?: ChallengeRuleValue;
+  minimum_trading_days?: ChallengeRuleValue;
+  max_leverage?: ChallengeRuleValue;
+  drawdown_type?: string | null;
+  drawdown_type_source?: string | null;
+  consistency_rule?: number | null;
+  consistency_rule_source?: string | null;
+  server_utc_offset_hours?: number | null;
+  server_utc_offset_source?: string | null;
+  window_utc_offset_hours?: number | null;
+  window_utc_offset_source?: string | null;
+  weekend_close_lead_minutes?: number | null;
+  weekend_close_lead_source?: string | null;
+  weekend_risk_multiplier?: number | null;
+  weekend_risk_multiplier_source?: string | null;
+  instruments?: {
+    default?: string;
+    allowed_symbols?: string[];
+    denied_symbols?: string[];
+    source?: string | null;
+  };
+  news?: {
+    mode?: string;
+    minutes_before?: number | null;
+    minutes_after?: number | null;
+    source?: string | null;
+  };
+  overnight?: string;
+  overnight_source?: string | null;
+  weekend?: string;
+  weekend_source?: string | null;
+  max_lot?: number | null;
+  max_lot_source?: string | null;
+  margin_level_stop_out?: number | null;
+  margin_level_stop_out_source?: string | null;
+  internal_margin_floor?: number | null;
+  internal_margin_floor_source?: string | null;
+  symbol_schedules?: Record<string, {
+    observed_close: number;
+    observed_at: number;
+    next_open?: number | null;
+    source?: string | null;
+  }>;
+  notes?: string | null;
+  missing_rules?: string[];
+  is_fully_specified?: boolean;
+  is_fully_resolved?: boolean;
+  [key: string]: unknown;
+}
+
+export interface ChallengeProgramBinding {
+  account_login: string;
+  server: string;
+  provider: string;
+  program: string;
+  source: string;
+}
+
+export interface ChallengeBaselineStatus {
+  account_id: string;
+  has_baseline: boolean;
+  gradeable: boolean;
+  origin: string;
+  source: string | null;
+  restored: boolean;
+  start_equity: number | null;
+  equity_low: number | null;
+  equity_peak: number | null;
+  day_start_equity: number | null;
+  day_low_equity: number | null;
+  day_epoch: number | null;
+  trading_days: number;
+  last_seen: number | null;
+  reason: string | null;
+}
+
+export interface AccountChallengeView {
+  ok: boolean;
+  account_id: string;
+  account_login: string;
+  server: string;
+  binding: ChallengeProgramBinding | null;
+  binding_conflict: boolean;
+  baseline: ChallengeBaselineStatus;
+  baseline_ambiguous: boolean;
+  durability?: Record<string, unknown>;
+  is_authorisation: false;
+  isolation?: {
+    caller_authenticated: boolean;
+    ownership_verified: boolean;
+  };
+}
+
+export interface ChallengePolicyRegistration {
+  provider: string;
+  program: string;
+  policy_version: string;
+  account_size: number;
+  account_size_source: string;
+  server?: string;
+  server_source?: string;
+  effective_from?: string;
+  effective_until?: string;
+  effective_window_source?: string;
+  [key: string]: unknown;
 }
 
 export interface EntitlementsStatus {

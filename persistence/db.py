@@ -123,6 +123,9 @@ def _required_schema() -> dict[str, dict[str, str]]:
     return {
         "experiences": {"metadata_json": "TEXT DEFAULT '{}'", "owner_user_id": "TEXT"},
         "users": {"password_hash": "TEXT", "password_set_at": "FLOAT"},
+        # Per-account risk overrides; an empty object means the account inherits
+        # its owner's policy. Additive so existing account ownership is intact.
+        "accounts": {"risk_policy_json": "TEXT DEFAULT '{}'"},
         # The trailing high-water mark. Nullable so the ALTER is additive and no
         # existing row is rewritten: a row written before trailing existed has
         # no peak, and inventing one here would be a fabricated limit wearing a

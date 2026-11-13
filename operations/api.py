@@ -931,6 +931,13 @@ def _tenancy_report() -> Dict:
             "GET /accounts/{account_id} (403 unless the acting principal owns it)",
             "GET /accounts/{account_id}/bindings (403 unless the acting "
             "principal owns it)",
+            "PUT|DELETE /accounts/{account_id}/bindings/{strategy_id} (403 "
+            "unless the acting principal owns it)",
+            "GET|POST /accounts/{account_id}/decision-desk[/start|stop] and "
+            "GET /accounts/{account_id}/positions|opportunities (403 unless "
+            "the acting principal owns it)",
+            "POST /accounts/{account_id}/opportunities/{opportunity_id}/"
+            "approve|reject (403 unless the acting principal owns it)",
             "POST /accounts (owner resolved from the acting tenant, never the "
             "request body)",
             "POST /accounts/onboarding/approve (owner resolved from the acting "
@@ -1450,6 +1457,176 @@ def get_account_bindings(account_id: str) -> Dict:
                           "ownership_verified": access["ownership_verified"]}}
 
 
+@app.put("/accounts/{account_id}/bindings/{strategy_id}")
+def bind_account_strategy(account_id: str, strategy_id: str,
+                          payload: Dict = Body(default={})) -> Dict:
+    """Enable one registry-known strategy version for its account.
+
+    The binding only narrows which strategy may be considered. Promotion stage,
+    current account policy and all live checks still run through the Risk
+    Governor for each candidate and again before confirmed execution.
+    """
+    from accounts.strategy_bindings import (
+        BINDING_ENABLED,
+        AccountStrategyBindings,
+        StrategyBindingError,
+    )
+
+    principal, access = _account_risk_policy_access(account_id)
+    _guard(Entitlement.MULTI_ACCOUNT, owner_user_id=principal)
+    _guard(Entitlement.CAN_TRADE, owner_user_id=principal)
+    payload = payload or {}
+    unknown = set(payload) - {"variant_hash"}
+    if unknown:
+        raise HTTPException(status_code=400, detail={
+            "code": "unknown_binding_fields",
+            "fields": sorted(unknown),
+        })
+    try:
+        binding = AccountStrategyBindings().bind(
+            account_id=account_id,
+            strategy_id=strategy_id,
+            variant_hash=str(payload.get("variant_hash") or "").strip(),
+            status=BINDING_ENABLED,
+            bound_by_user_id=principal,
+        )
+    except StrategyBindingError as exc:
+        raise HTTPException(status_code=409, detail={
+            "code": "strategy_binding_refused", "message": str(exc)}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={
+            "code": "invalid_strategy_binding", "message": str(exc)}) from exc
+    identity.record_audit(
+        principal, "account.strategy_binding.enable", "Account", account_id,
+        {"strategy_id": strategy_id,
+         "variant_hash": binding.get("variant_hash"),
+         "status": binding.get("status")},
+        account_id=account_id)
+    summary = AccountStrategyBindings.summary(account_id)
+    return {"ok": True, **summary,
+            "isolation": {
+                "caller_authenticated": access["caller_authenticated"],
+                "ownership_verified": access["ownership_verified"],
+            }}
+
+
+@app.delete("/accounts/{account_id}/bindings/{strategy_id}")
+def unbind_account_strategy(account_id: str, strategy_id: str,
+                            variant_hash: str = Query("")) -> Dict:
+    """Remove an account's strategy binding; future checks refuse that strategy."""
+    from accounts.strategy_bindings import AccountStrategyBindings
+
+    principal, access = _account_risk_policy_access(account_id)
+    _guard(Entitlement.MULTI_ACCOUNT, owner_user_id=principal)
+    _guard(Entitlement.CAN_TRADE, owner_user_id=principal)
+    bindings = AccountStrategyBindings()
+    row = bindings.get(account_id, strategy_id, variant_hash)
+    if row is None:
+        raise HTTPException(status_code=404, detail={
+            "code": "binding_not_found", "message": "no such account strategy binding"})
+    removed = bindings.unbind(
+        account_id, strategy_id,
+        str(variant_hash or row.get("variant_hash") or ""))
+    if not removed:
+        raise HTTPException(status_code=409, detail={
+            "code": "binding_removal_failed",
+            "message": "the account strategy binding was not removed"})
+    identity.record_audit(
+        principal, "account.strategy_binding.remove", "Account", account_id,
+        {"strategy_id": strategy_id,
+         "variant_hash": str(variant_hash or row.get("variant_hash") or "")},
+        account_id=account_id)
+    summary = AccountStrategyBindings.summary(account_id)
+    return {"ok": True, **summary,
+            "isolation": {
+                "caller_authenticated": access["caller_authenticated"],
+                "ownership_verified": access["ownership_verified"],
+            }}
+
+
+def _account_risk_policy_access(account_id: str) -> tuple[str, Dict]:
+    from accounts import isolation
+
+    principal = owner_scope() or identity.principal_user_id()
+    access = isolation.own_record_access(principal, account_id)
+    if access["reason"] == "unknown_account":
+        raise HTTPException(status_code=404, detail="unknown account")
+    if not access["allowed"]:
+        raise HTTPException(status_code=403, detail={
+            "reason": access["reason"],
+            "detail": access["detail"],
+            "caller_authenticated": access["caller_authenticated"],
+        })
+    return principal, access
+
+
+@app.get("/accounts/{account_id}/risk-policy")
+def get_account_risk_policy(account_id: str) -> Dict:
+    """Effective risk limits for an owned account; this is not trade approval."""
+    from accounts.risk_profiles import AccountRiskProfileError
+    from accounts.risk_profiles import AccountRiskProfileService
+
+    principal, access = _account_risk_policy_access(account_id)
+    del principal
+    try:
+        profile = AccountRiskProfileService().get(account_id)
+    except AccountRiskProfileError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    return {**profile,
+            "isolation": {
+                "caller_authenticated": access["caller_authenticated"],
+                "ownership_verified": access["ownership_verified"],
+            }}
+
+
+@app.put("/accounts/{account_id}/risk-policy")
+def set_account_risk_policy(account_id: str, payload: Dict) -> Dict:
+    """Set owner-scoped account limits; tighter than owner/institutional caps."""
+    from accounts.risk_profiles import AccountRiskProfileError
+    from accounts.risk_profiles import AccountRiskProfileService
+
+    principal, access = _account_risk_policy_access(account_id)
+    _guard(Entitlement.CAN_MANAGE_RISK, owner_user_id=principal)
+    try:
+        profile = AccountRiskProfileService().update(account_id, payload)
+    except AccountRiskProfileError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    identity.record_audit(
+        principal, "account.risk_policy.update", "Account", account_id,
+        {"override": profile["override"], "policy": profile["policy"]},
+        account_id=account_id)
+    return {**profile,
+            "isolation": {
+                "caller_authenticated": access["caller_authenticated"],
+                "ownership_verified": access["ownership_verified"],
+            }}
+
+
+@app.delete("/accounts/{account_id}/risk-policy")
+def reset_account_risk_policy(account_id: str) -> Dict:
+    """Remove account overrides and resume inheriting the owner's policy."""
+    from accounts.risk_profiles import AccountRiskProfileError
+    from accounts.risk_profiles import AccountRiskProfileService
+
+    principal, access = _account_risk_policy_access(account_id)
+    _guard(Entitlement.CAN_MANAGE_RISK, owner_user_id=principal)
+    try:
+        profile = AccountRiskProfileService().reset(account_id)
+    except AccountRiskProfileError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    identity.record_audit(
+        principal, "account.risk_policy.reset", "Account", account_id,
+        {"policy": profile["policy"]}, account_id=account_id)
+    return {**profile,
+            "isolation": {
+                "caller_authenticated": access["caller_authenticated"],
+                "ownership_verified": access["ownership_verified"],
+            }}
+
+
 def _require_account_registration_access(principal: Optional[str],
                                         *, action: str) -> None:
     if not principal:
@@ -1851,7 +2028,7 @@ def delete_account(account_id: str) -> Dict:
 
 def _account_supervisor():
     from accounts.supervisor import AccountSupervisor
-    return AccountSupervisor()
+    return AccountSupervisor.with_launcher()
 
 
 @app.get("/accounts/{account_id}/runtime")
@@ -1977,6 +2154,230 @@ def account_runtime_stop(account_id: str, payload: Dict | None = None) -> Dict:
     identity.record_audit("api", "account.runtime.stop", "Account", account_id,
                           {"forgot_pid": result.get("forgot_pid")})
     return {"ok": True, **result}
+
+
+def _account_decision_desk_manager():
+    from accounts.desk import account_decision_desks
+
+    return account_decision_desks
+
+
+def _account_desk_error(exc: Exception) -> HTTPException:
+    from accounts.desk import AccountDeskError
+
+    if isinstance(exc, AccountDeskError):
+        return HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)})
+    raise exc
+
+
+@app.get("/accounts/{account_id}/decision-desk")
+def account_decision_desk_status(account_id: str) -> Dict:
+    principal, access = _account_risk_policy_access(account_id)
+    del principal
+    try:
+        body = _account_decision_desk_manager().status(account_id)
+    except Exception as exc:
+        raise _account_desk_error(exc)
+    return {**body, "isolation": {
+        "caller_authenticated": access["caller_authenticated"],
+        "ownership_verified": access["ownership_verified"],
+    }}
+
+
+@app.post("/accounts/{account_id}/decision-desk/start")
+def account_decision_desk_start(account_id: str,
+                                payload: Dict = Body(default={})) -> Dict:
+    """Start an owner-scoped in-process desk after all live launch checks pass."""
+    principal, access = _account_risk_policy_access(account_id)
+    _guard(Entitlement.MULTI_ACCOUNT, owner_user_id=principal)
+    _guard(Entitlement.CAN_TRADE, owner_user_id=principal)
+    payload = payload or {}
+    unknown = set(payload) - {"symbols", "timeframe", "interval"}
+    if unknown:
+        raise HTTPException(status_code=400, detail={
+            "code": "unknown_decision_desk_fields",
+            "fields": sorted(unknown),
+        })
+    try:
+        result = _account_decision_desk_manager().start(
+            account_id,
+            symbols=payload.get("symbols"),
+            timeframe=payload.get("timeframe", "M15"),
+            interval=payload.get("interval", 30.0),
+        )
+    except Exception as exc:
+        raise _account_desk_error(exc)
+    identity.record_audit(
+        principal, "account.decision_desk.start", "Account", account_id,
+        {"symbols": result.get("symbols", []),
+         "timeframe": result.get("timeframe")},
+        account_id=account_id)
+    return {**result, "isolation": {
+        "caller_authenticated": access["caller_authenticated"],
+        "ownership_verified": access["ownership_verified"],
+    }}
+
+
+@app.post("/accounts/{account_id}/decision-desk/stop")
+def account_decision_desk_stop(account_id: str) -> Dict:
+    """Stop the account desk; stopping remains available without trade access."""
+    principal, access = _account_risk_policy_access(account_id)
+    try:
+        result = _account_decision_desk_manager().stop(account_id)
+    except Exception as exc:
+        raise _account_desk_error(exc)
+    identity.record_audit(
+        principal, "account.decision_desk.stop", "Account", account_id,
+        {"status": result.get("status")}, account_id=account_id)
+    return {**result, "isolation": {
+        "caller_authenticated": access["caller_authenticated"],
+        "ownership_verified": access["ownership_verified"],
+    }}
+
+
+@app.get("/accounts/{account_id}/positions")
+def account_decision_desk_positions(account_id: str) -> Dict:
+    principal, access = _account_risk_policy_access(account_id)
+    del principal
+    try:
+        positions = _account_decision_desk_manager().positions(account_id)
+    except Exception as exc:
+        raise _account_desk_error(exc)
+    return {
+        "ok": True, "account_id": account_id, "positions": positions,
+        "is_authorisation": False, "trade_authority": "risk/governor.py",
+        "isolation": {
+            "caller_authenticated": access["caller_authenticated"],
+            "ownership_verified": access["ownership_verified"],
+        },
+    }
+
+
+@app.get("/accounts/{account_id}/learning")
+def account_learning(account_id: str, limit: int = Query(50, ge=1, le=500)) -> Dict:
+    principal, access = _account_risk_policy_access(account_id)
+    try:
+        result = _account_decision_desk_manager().learning(
+            account_id, owner_user_id=principal, limit=limit)
+    except Exception as exc:
+        raise _account_desk_error(exc)
+    return {
+        "ok": True, **result,
+        "isolation": {
+            "caller_authenticated": access["caller_authenticated"],
+            "ownership_verified": access["ownership_verified"],
+        },
+    }
+
+
+@app.get("/accounts/{account_id}/opportunities")
+def account_decision_desk_opportunities(
+        account_id: str, status_filter: Optional[str] = Query(None, alias="status")
+        ) -> Dict:
+    principal, access = _account_risk_policy_access(account_id)
+    del principal
+    statuses = ([value.strip() for value in status_filter.split(",")
+                 if value.strip()] if status_filter else None)
+    allowed_statuses = {item.value for item in OpportunityStatus}
+    if statuses and not set(statuses) <= allowed_statuses:
+        raise HTTPException(status_code=400, detail={
+            "code": "invalid_opportunity_status",
+            "allowed": sorted(allowed_statuses),
+        })
+    try:
+        opportunities = _account_decision_desk_manager().opportunities(
+            account_id, statuses=statuses)
+    except Exception as exc:
+        raise _account_desk_error(exc)
+    return {
+        "ok": True, "account_id": account_id,
+        "opportunities": opportunities, "is_authorisation": False,
+        "trade_authority": "risk/governor.py",
+        "isolation": {
+            "caller_authenticated": access["caller_authenticated"],
+            "ownership_verified": access["ownership_verified"],
+        },
+    }
+
+
+@app.post(
+    "/accounts/{account_id}/opportunities/{opportunity_id}/approve")
+def account_decision_desk_approve_opportunity(
+        account_id: str, opportunity_id: str) -> Dict:
+    principal, access = _account_risk_policy_access(account_id)
+    _guard(Entitlement.CAN_TRADE, owner_user_id=principal)
+    from decision.opportunity import opportunity_gate_mode
+
+    board = _account_decision_desk_manager().opportunity_board(account_id)
+    opportunity = board.get(opportunity_id)
+    if opportunity is None:
+        raise HTTPException(status_code=404, detail={
+            "code": "opportunity_not_found", "account_id": account_id})
+    if opportunity.status != OpportunityStatus.QUALIFIED:
+        raise HTTPException(status_code=409, detail={
+            "code": "opportunity_not_awaiting_approval",
+            "status": opportunity.status.value,
+        })
+    opportunity.approve(note="operator approved via account decision desk")
+    board.update(opportunity)
+    identity.record_audit(
+        principal, "account.opportunity.approve", "Opportunity",
+        opportunity_id,
+        {"account_id": account_id, "mode": opportunity_gate_mode(),
+         "symbol": opportunity.symbol, "direction": opportunity.direction},
+        account_id=account_id)
+    return {**opportunity.as_dict(), "account_id": account_id,
+            "is_authorisation": False,
+            "trade_authority": "risk/governor.py",
+            "isolation": {
+                "caller_authenticated": access["caller_authenticated"],
+                "ownership_verified": access["ownership_verified"],
+            }}
+
+
+@app.post(
+    "/accounts/{account_id}/opportunities/{opportunity_id}/reject")
+def account_decision_desk_reject_opportunity(
+        account_id: str, opportunity_id: str,
+        payload: Dict = Body(default={})) -> Dict:
+    principal, access = _account_risk_policy_access(account_id)
+    _guard(Entitlement.CAN_MANAGE_RISK, owner_user_id=principal)
+    board = _account_decision_desk_manager().opportunity_board(account_id)
+    opportunity = board.get(opportunity_id)
+    if opportunity is None:
+        raise HTTPException(status_code=404, detail={
+            "code": "opportunity_not_found", "account_id": account_id})
+    if (opportunity.status in (OpportunityStatus.REJECTED,
+                               OpportunityStatus.EXPIRED)
+            or opportunity.executed_at is not None):
+        raise HTTPException(status_code=409, detail={
+            "code": "opportunity_already_closed",
+            "status": opportunity.status.value,
+        })
+    payload = payload or {}
+    unknown = set(payload) - {"reason"}
+    if unknown:
+        raise HTTPException(status_code=400, detail={
+            "code": "unknown_rejection_fields", "fields": sorted(unknown)})
+    reason = str(payload.get("reason") or
+                 "operator rejected via account decision desk").strip()
+    if not reason:
+        raise HTTPException(status_code=400, detail={
+            "code": "rejection_reason_required"})
+    opportunity.reject(reason)
+    board.update(opportunity)
+    identity.record_audit(
+        principal, "account.opportunity.reject", "Opportunity",
+        opportunity_id, {"account_id": account_id, "reason": reason},
+        account_id=account_id)
+    return {**opportunity.as_dict(), "account_id": account_id,
+            "is_authorisation": False,
+            "trade_authority": "risk/governor.py",
+            "isolation": {
+                "caller_authenticated": access["caller_authenticated"],
+                "ownership_verified": access["ownership_verified"],
+            }}
 
 
 @app.get("/providers")
@@ -8666,6 +9067,245 @@ def challenge_programs(provider: str = "") -> Dict:
     }
 
 
+def _owned_mt5_challenge_account(account_id: str) -> tuple[str, Dict, Dict]:
+    principal, access = _account_risk_policy_access(account_id)
+    from persistence.repositories_accounts import AccountRegistryRepository
+
+    account = AccountRegistryRepository().get(account_id)
+    if account is None:
+        raise HTTPException(status_code=404, detail="unknown account")
+    if str(account.get("venue") or "").lower() != "mt5":
+        raise HTTPException(status_code=409, detail={
+            "code": "challenge_requires_mt5",
+            "message": "challenge programs are registered to MT5 accounts",
+        })
+    return principal, access, account
+
+
+@app.get("/accounts/{account_id}/challenge")
+def account_challenge_state(account_id: str) -> Dict:
+    """Read challenge terms and provenance for an account owned by the caller."""
+    from challenge.service import challenge_service as svc
+    from persistence.repositories_accounts import AccountRegistryRepository
+
+    _, access, account = _owned_mt5_challenge_account(account_id)
+    login = str(account.get("venue_login") or "").strip()
+    server = str(account.get("venue_server") or "").strip()
+    matching = [
+        row for row in svc.program_bindings()
+        if str(row.get("account_login") or "").strip() == login
+        and str(row.get("server") or "").strip().casefold() == server.casefold()
+    ]
+    duplicate_login = any(
+        str(row.get("account_id") or "") != account_id
+        and str(row.get("venue") or "").lower() == "mt5"
+        and str(row.get("venue_login") or "").strip() == login
+        for row in AccountRegistryRepository().list_all()
+    )
+    return {
+        "ok": True,
+        "account_id": account_id,
+        "account_login": login,
+        "server": server,
+        "binding": matching[0] if len(matching) == 1 else None,
+        "binding_conflict": len(matching) > 1,
+        "baseline": svc.baseline_status(login),
+        "baseline_ambiguous": duplicate_login,
+        "durability": svc.durability,
+        "is_authorisation": False,
+        "isolation": {
+            "caller_authenticated": access["caller_authenticated"],
+            "ownership_verified": access["ownership_verified"],
+        },
+    }
+
+
+@app.post("/accounts/{account_id}/challenge-binding")
+def account_challenge_bind(account_id: str, payload: Dict) -> Dict:
+    """Bind an owned MT5 account to one sourced competition enrollment."""
+    from challenge.service import challenge_service as svc
+
+    principal, access, account = _owned_mt5_challenge_account(account_id)
+    _guard(Entitlement.CAN_MANAGE_RISK, owner_user_id=principal)
+    _guard_challenge()
+    payload = payload or {}
+    allowed = {"provider", "program", "source", "replace", "reason"}
+    unknown = set(payload) - allowed
+    if unknown:
+        raise HTTPException(status_code=400, detail={
+            "code": "unknown_challenge_binding_fields",
+            "fields": sorted(unknown),
+        })
+    provider = str(payload.get("provider") or "").strip()
+    program = str(payload.get("program") or "").strip()
+    source = str(payload.get("source") or "").strip()
+    if not provider or not program or not source:
+        raise HTTPException(status_code=400, detail={
+            "code": "challenge_binding_fields_required",
+            "fields": ["provider", "program", "source"],
+        })
+    login = str(account.get("venue_login") or "").strip()
+    server = str(account.get("venue_server") or "").strip()
+    matching = [
+        row for row in svc.program_bindings()
+        if str(row.get("account_login") or "").strip() == login
+        and str(row.get("server") or "").strip().casefold() == server.casefold()
+    ]
+    if len(matching) > 1:
+        raise HTTPException(status_code=409, detail={
+            "code": "challenge_binding_conflict",
+            "message": "multiple competition bindings exist for this MT5 account",
+        })
+    existing = matching[0] if matching else None
+    replacing = bool(existing and (
+        str(existing.get("provider") or "").strip() != provider
+        or str(existing.get("program") or "").strip() != program
+    ))
+    reason = str(payload.get("reason") or "").strip()
+    if replacing and (payload.get("replace") is not True or not reason):
+        raise HTTPException(status_code=409, detail={
+            "code": "challenge_binding_confirmation_required",
+            "message": "replacing a competition binding requires replace=true "
+                       "and a non-empty reason",
+        })
+    try:
+        result = svc.bind_program(
+            login, provider=provider, program=program, server=server,
+            source=source)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={
+            "code": "invalid_challenge_binding", "message": str(exc)}) from exc
+    identity.record_audit(
+        principal,
+        "account.challenge_binding.replace" if replacing
+        else "account.challenge_binding.bind",
+        "Account", account_id,
+        {"previous": existing, "provider": provider, "program": program,
+         "source": source, "reason": reason or None},
+        account_id=account_id)
+    return {
+        "ok": True, **result, "account_id": account_id,
+        "is_authorisation": False,
+        "isolation": {
+            "caller_authenticated": access["caller_authenticated"],
+            "ownership_verified": access["ownership_verified"],
+        },
+    }
+
+
+@app.post("/accounts/{account_id}/challenge-binding/unbind")
+def account_challenge_unbind(account_id: str, payload: Dict) -> Dict:
+    """Remove an owned account's competition claim with an audit reason."""
+    from challenge.service import challenge_service as svc
+
+    principal, access, account = _owned_mt5_challenge_account(account_id)
+    _guard(Entitlement.CAN_MANAGE_RISK, owner_user_id=principal)
+    _guard_challenge()
+    payload = payload or {}
+    unknown = set(payload) - {"reason"}
+    if unknown:
+        raise HTTPException(status_code=400, detail={
+            "code": "unknown_challenge_unbind_fields", "fields": sorted(unknown)})
+    reason = str(payload.get("reason") or "").strip()
+    if not reason:
+        raise HTTPException(status_code=400, detail={
+            "code": "challenge_unbind_reason_required"})
+    login = str(account.get("venue_login") or "").strip()
+    server = str(account.get("venue_server") or "").strip()
+    removed = svc.unbind_program(login, server)
+    if not removed:
+        raise HTTPException(status_code=404, detail={
+            "code": "challenge_binding_not_found"})
+    identity.record_audit(
+        principal, "account.challenge_binding.unbind", "Account", account_id,
+        {"reason": reason}, account_id=account_id)
+    return {
+        "ok": True, "account_id": account_id, "unbound": True,
+        "is_authorisation": False,
+        "isolation": {
+            "caller_authenticated": access["caller_authenticated"],
+            "ownership_verified": access["ownership_verified"],
+        },
+    }
+
+
+@app.post("/accounts/{account_id}/challenge-baseline")
+def account_challenge_baseline(account_id: str, payload: Dict) -> Dict:
+    """Declare one account's opening balance without permitting a login clash."""
+    from challenge.service import challenge_service as svc
+    from persistence.repositories_accounts import AccountRegistryRepository
+
+    principal, access, account = _owned_mt5_challenge_account(account_id)
+    _guard(Entitlement.CAN_MANAGE_RISK, owner_user_id=principal)
+    _guard_challenge()
+    payload = payload or {}
+    allowed = {"start_equity", "source", "verified", "replace_existing", "reason"}
+    unknown = set(payload) - allowed
+    if unknown:
+        raise HTTPException(status_code=400, detail={
+            "code": "unknown_challenge_baseline_fields",
+            "fields": sorted(unknown),
+        })
+    login = str(account.get("venue_login") or "").strip()
+    ambiguous = any(
+        str(row.get("account_id") or "") != account_id
+        and str(row.get("venue") or "").lower() == "mt5"
+        and str(row.get("venue_login") or "").strip() == login
+        for row in AccountRegistryRepository().list_all()
+    )
+    if ambiguous:
+        raise HTTPException(status_code=409, detail={
+            "code": "challenge_baseline_login_ambiguous",
+            "message": "the baseline store is keyed by MT5 login; this login "
+                       "is registered on more than one server",
+        })
+    amount = payload.get("start_equity")
+    source = str(payload.get("source") or "").strip()
+    verified = payload.get("verified", False)
+    if isinstance(amount, bool) or (
+            amount is not None and not isinstance(amount, (int, float))):
+        raise HTTPException(status_code=400, detail={
+            "code": "invalid_challenge_baseline",
+            "message": "start_equity must be a positive number",
+        })
+    if amount is None or not source or not isinstance(verified, bool):
+        raise HTTPException(status_code=400, detail={
+            "code": "challenge_baseline_fields_required",
+            "message": "start_equity, source, and a boolean verified value are required",
+        })
+    before = svc.baseline_status(login)
+    replacing = before.get("origin") == "declared"
+    reason = str(payload.get("reason") or "").strip()
+    if replacing and (payload.get("replace_existing") is not True or not reason):
+        raise HTTPException(status_code=409, detail={
+            "code": "challenge_baseline_confirmation_required",
+            "message": "replacing a declared baseline requires "
+                       "replace_existing=true and a non-empty reason",
+        })
+    try:
+        result = svc.declare_baseline(
+            login, float(amount), source=source, verified=verified)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail={
+            "code": "invalid_challenge_baseline", "message": str(exc)}) from exc
+    identity.record_audit(
+        principal,
+        "account.challenge_baseline.replace" if replacing
+        else "account.challenge_baseline.declare",
+        "Account", account_id,
+        {"start_equity": result["start_equity"], "source": source,
+         "verified": verified, "reason": reason or None},
+        account_id=account_id)
+    return {
+        "ok": True, **result, "account_id": account_id,
+        "is_authorisation": False,
+        "isolation": {
+            "caller_authenticated": access["caller_authenticated"],
+            "ownership_verified": access["ownership_verified"],
+        },
+    }
+
+
 @app.get("/challenge/window")
 def challenge_window() -> Dict:
     """Whether a tournament governs the connected account, and whether it is open.
@@ -8791,27 +9431,55 @@ def challenge_policy_register(payload: Dict) -> Dict:
                 detail=f"'{name}' must be an object with 'value' and 'source'; "
                        "a bare number carries no provenance and cannot be "
                        "verified")
-        if "value" not in raw:
-            return RuleValue.unknown(str(raw.get("note", "")) or "no value")
+        status = str(raw.get("status") or "").strip().lower()
         source = str(raw.get("source", "") or "").strip()
+        note = str(raw.get("note", "") or "").strip() or None
+        if status == "unknown":
+            if "value" in raw:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"'{name}' cannot contain a value when status is unknown")
+            return RuleValue.unknown(note or "not verified")
+        if status == "not_applicable":
+            if "value" in raw:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"'{name}' cannot contain a value when not applicable")
+            if not source:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"'{name}' needs a source establishing that the rule "
+                           "does not apply")
+            return RuleValue.not_applicable(source=source, note=note)
+        if status not in {"", "known"}:
+            raise HTTPException(
+                status_code=400,
+                detail=f"'{name}' status must be known, unknown, or not_applicable")
+        if "value" not in raw:
+            return RuleValue.unknown(note or "no value")
         if not source:
             raise HTTPException(
                 status_code=400,
                 detail=f"'{name}' needs a 'source' naming the provider document "
                        "the rule came from; 34.6 requires authoritative terms")
-        return RuleValue.known(float(raw["value"]), source=source,
-                               verified_at=raw.get("verified_at"),
-                               note=raw.get("note"))
+        try:
+            value = float(raw["value"])
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"'{name}' value must be a finite number") from exc
+        if not math.isfinite(value):
+            raise HTTPException(
+                status_code=400,
+                detail=f"'{name}' value must be a finite number")
+        return RuleValue.known(value, source=source,
+                               verified_at=raw.get("verified_at"), note=note)
 
     def measured(name: str) -> Optional[float]:
         """A number about the *venue*, carrying provenance like a term does.
 
-        The server offset, the weekend lead and the weekend multiplier are not
-        tournament rules, but each of them decides when the daily allowance
-        resets or when a close window opens, so a bare number is refused on the
-        same grounds `rule()` refuses one: an offset nobody recorded cannot be
-        told apart from a guessed one, and a guessed offset hands the account a
-        fresh daily allowance at the wrong hour.
+        Clock observations and additional numeric terms carry their source so
+        the registry never presents an unsupported number as a verified fact.
         """
         raw = payload.get(name)
         if raw is None:
@@ -8916,6 +9584,8 @@ def challenge_policy_register(payload: Dict) -> Dict:
             detail=f"'weekend_risk_multiplier' must be in (0, 1]; got "
                    f"{weekend_multiplier}. A value above 1 raises risk during the "
                    "window that lowers it")
+    consistency_rule = measured("consistency_rule")
+    max_lot = measured("max_lot")
     weekend_lead = measured("weekend_close_lead_minutes")
     if weekend_lead is not None and weekend_lead < 0.0:
         raise HTTPException(
@@ -8951,6 +9621,34 @@ def challenge_policy_register(payload: Dict) -> Dict:
                 detail=f"'{field_name}' must be between -14 and 14 hours")
     effective_from = payload.get("effective_from")
     effective_until = payload.get("effective_until")
+    account_size_raw = payload.get("account_size")
+    try:
+        account_size = float(account_size_raw)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="'account_size' must be a positive number with a source") from exc
+    if not math.isfinite(account_size) or account_size <= 0:
+        raise HTTPException(
+            status_code=400,
+            detail="'account_size' must be a positive finite number")
+    account_size_source = str(payload.get("account_size_source") or "").strip()
+    if not account_size_source:
+        raise HTTPException(
+            status_code=400,
+            detail="'account_size_source' is required")
+    server_name = str(payload.get("server") or "").strip()
+    server_source = str(payload.get("server_source") or "").strip()
+    if server_name and not server_source:
+        raise HTTPException(
+            status_code=400,
+            detail="'server_source' is required when the policy is server-scoped")
+    effective_window_source = str(
+        payload.get("effective_window_source") or "").strip()
+    if (effective_from or effective_until) and not effective_window_source:
+        raise HTTPException(
+            status_code=400,
+            detail="'effective_window_source' is required for policy dates")
     has_timed_window = any(
         isinstance(value, str) and "T" in value
         for value in (effective_from, effective_until)
@@ -8961,18 +9659,84 @@ def challenge_policy_register(payload: Dict) -> Dict:
             detail="'window_utc_offset_hours' is required for a timed policy "
                    "window; legacy date-only policies retain broker-clock fallback")
 
+    drawdown_raw = payload.get("drawdown_type")
+    drawdown_type = None
+    drawdown_type_source = str(
+        payload.get("drawdown_type_source")
+        or (drawdown_raw.get("source") if isinstance(drawdown_raw, dict) else "")
+        or "").strip()
+    if drawdown_raw is not None:
+        if isinstance(drawdown_raw, dict):
+            drawdown_raw = drawdown_raw.get("value")
+        try:
+            drawdown_type = DrawdownType(str(drawdown_raw).strip())
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"invalid field 'drawdown_type': {exc}") from exc
+        if not drawdown_type_source:
+            raise HTTPException(
+                status_code=400,
+                detail="'drawdown_type_source' is required")
+
+    instrument_default = restriction(
+        "instruments.default", Restriction.UNKNOWN,
+        raw=instrument_default_raw)
+    instrument_source = str(instruments_raw.get("source") or "").strip()
+    if not instrument_source and isinstance(instrument_default_raw, dict):
+        # The legacy flat spelling carries its provenance on the value itself
+        # (`instruments_default: {value, source}`); demanding a second nested
+        # source would make the documented fallback unusable for the policies
+        # already registered that way.
+        instrument_source = str(
+            instrument_default_raw.get("source") or "").strip()
+    instrument_lists = (
+        instruments_raw.get("denied_symbols") or
+        instruments_raw.get("allowed_symbols") or []
+    )
+    if ((instrument_default != Restriction.UNKNOWN or instrument_lists)
+            and not instrument_source):
+        raise HTTPException(
+            status_code=400,
+            detail="'instruments.source' is required for sourced restrictions")
+    news_mode = restriction("news_mode", Restriction.UNKNOWN,
+                            raw=news_raw.get("mode", _UNSET))
+    news_source = str(news_raw.get("source") or "").strip()
+    if news_mode != Restriction.UNKNOWN and not news_source:
+        raise HTTPException(
+            status_code=400,
+            detail="'news.source' is required for a known news restriction")
+    overnight = restriction("overnight", Restriction.UNKNOWN)
+    overnight_source = str(payload.get("overnight_source") or "").strip()
+    if overnight != Restriction.UNKNOWN and not overnight_source:
+        raise HTTPException(
+            status_code=400,
+            detail="'overnight_source' is required for a known restriction")
+    weekend = restriction("weekend", Restriction.UNKNOWN)
+    weekend_source = str(payload.get("weekend_source") or "").strip()
+    if weekend != Restriction.UNKNOWN and not weekend_source:
+        raise HTTPException(
+            status_code=400,
+            detail="'weekend_source' is required for a known restriction")
+
     policy = ChallengePolicy(
         provider=provider, program=program, policy_version=version,
-        account_size=float(payload.get("account_size", 0.0) or 0.0),
+        account_size=account_size,
+        account_size_source=account_size_source,
+        server=server_name or None,
+        server_source=server_source or None,
         effective_from=effective_from,
         effective_until=effective_until,
+        effective_window_source=effective_window_source or None,
         profit_target=rule("profit_target"),
         daily_loss_limit=rule("daily_loss_limit"),
         max_drawdown=rule("max_drawdown"),
         minimum_trading_days=rule("minimum_trading_days"),
         max_leverage=rule("max_leverage"),
-        drawdown_type=None,
-        consistency_rule=payload.get("consistency_rule"),
+        drawdown_type=drawdown_type,
+        drawdown_type_source=drawdown_type_source or None,
+        consistency_rule=consistency_rule,
+        consistency_rule_source=measured_source("consistency_rule"),
         instruments=InstrumentPolicy(
             denied_symbols=list(instruments_raw.get("denied_symbols", []) or []),
             allowed_symbols=list(
@@ -8983,17 +9747,19 @@ def challenge_policy_register(payload: Dict) -> Dict:
             # `instruments` -- so a caller who wrote the obvious nested payload
             # got a silently UNKNOWN default and no error. The flat key stays
             # readable for the policies already registered that way.
-            default=restriction("instruments.default", Restriction.UNKNOWN,
-                                raw=instrument_default_raw),
-            source=instruments_raw.get("source")),
+            default=instrument_default,
+            source=instrument_source or None),
         news=NewsPolicy(
-            mode=restriction("news_mode", Restriction.UNKNOWN),
+            mode=news_mode,
             minutes_before=news_raw.get("minutes_before"),
             minutes_after=news_raw.get("minutes_after"),
-            source=news_raw.get("source")),
-        overnight=restriction("overnight", Restriction.UNKNOWN),
-        weekend=restriction("weekend", Restriction.UNKNOWN),
-        max_lot=payload.get("max_lot"),
+            source=news_source or None),
+        overnight=overnight,
+        overnight_source=overnight_source or None,
+        weekend=weekend,
+        weekend_source=weekend_source or None,
+        max_lot=max_lot,
+        max_lot_source=measured_source("max_lot"),
         notes=payload.get("notes"),
         # A stopout with no source cannot be source-confirmed, and the
         # confirmation is what lets the engine treat it as a real limit rather
@@ -9011,23 +9777,14 @@ def challenge_policy_register(payload: Dict) -> Dict:
         window_utc_offset_hours=window_offset,
         window_utc_offset_source=measured_source("window_utc_offset_hours"),
         weekend_close_lead_minutes=weekend_lead,
+        weekend_close_lead_source=measured_source(
+            "weekend_close_lead_minutes"),
         weekend_risk_multiplier=weekend_multiplier,
+        weekend_risk_multiplier_source=measured_source(
+            "weekend_risk_multiplier"),
         symbol_schedules=weekend_schedules(),
         custom_rules=dict(payload.get("custom_rules") or {}),
-        server=payload.get("server"),
     )
-    # Extract drawdown_type properly via rule value or raw
-    try:
-        dtraw = payload.get("drawdown_type")
-        if dtraw is not None:
-            if isinstance(dtraw, dict) and "value" in dtraw:
-                dtval = str(dtraw["value"]).strip()
-            else:
-                dtval = str(dtraw).strip()
-            if dtval:
-                policy.drawdown_type = DrawdownType(dtval)
-    except (ValueError, AttributeError) as exc:
-        raise HTTPException(status_code=422, detail=f"invalid field 'drawdown_type': {exc}") from exc
     try:
         result = svc.register_policy(policy)
     except ValueError as exc:

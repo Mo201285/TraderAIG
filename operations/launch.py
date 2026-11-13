@@ -57,6 +57,7 @@ def collect_mt5_runtime_checks(*, settings=None, engine=None, accounts=None,
                                identity_service=None, challenge=None,
                                reconciliation=None, canonical_state=None,
                                enforcement: Optional[bool] = None,
+                               risk_policy=None,
                                eligible_strategies: Optional[List[str]] = None,
                                include_operational: bool = True,
                                now: Optional[float] = None) -> List[Dict[str, Any]]:
@@ -149,7 +150,8 @@ def collect_mt5_runtime_checks(*, settings=None, engine=None, accounts=None,
         if account_ready and owner is not None and owner_can_trade else
         "the registered owner is missing or lacks the trade entitlement"))
 
-    policy = getattr(owner, "risk_policy", None)
+    policy = risk_policy if risk_policy is not None \
+        else getattr(owner, "risk_policy", None)
     risk_ready = False
     try:
         risk_values = (

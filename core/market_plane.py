@@ -334,12 +334,12 @@ class MarketPlane:
                  stale_quote_seconds: float = 120.0,
                  min_pull_interval: float = 5.0) -> None:
         self._lock = threading.RLock()
-        self._windows: Dict[Tuple[str, str], FeedWindow] = {}
-        self._last_pull_at: Dict[Tuple[str, str], float] = {}
-        self._quotes: Dict[str, MarketState] = {}
-        self._quote_meta: Dict[str, Dict[str, Any]] = {}
-        self._quote_shadow: Dict[str, List[Dict[str, Any]]] = {}
-        self._feeds: Dict[str, CandleFetcher] = {}
+        self._windows: Dict[Tuple[str, str, str], FeedWindow] = {}
+        self._last_pull_at: Dict[Tuple[str, str, str], float] = {}
+        self._quotes: Dict[Tuple[str, str], MarketState] = {}
+        self._quote_meta: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._quote_shadow: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        self._feeds: Dict[Tuple[str, str], CandleFetcher] = {}
         self._max_bars = max_bars
         self._max_windows = max_windows
         self._max_shadow = max_shadow
@@ -354,29 +354,42 @@ class MarketPlane:
         # an operator or test resets.
         self._seq = 0
 
+    def scope(self, account_id: str) -> "MarketPlaneScope":
+        scope = str(account_id or "").strip()
+        if not scope:
+            raise ValueError("an account-scoped market plane needs an account_id")
+        return MarketPlaneScope(self, scope)
+
     # -- feed registry ---------------------------------------------------
-    def register_feed(self, source: str, fetcher: CandleFetcher) -> None:
+    def register_feed(self, source: str, fetcher: CandleFetcher, *,
+                      account_scope: str = "") -> None:
         """Register a live fetcher the plane may pull on a cache miss.
 
         Dependency inversion on purpose: the plane never imports a venue or a
         terminal adapter. Engines register their own feed at startup.
         """
+        scope = str(account_scope or "").strip()
         with self._lock:
-            self._feeds[str(source).strip().lower()] = fetcher
-        log.info(f"market plane: feed registered source={source}")
+            self._feeds[(scope, str(source).strip().lower())] = fetcher
+        log.info(f"market plane: feed registered source={source} "
+                 f"scope={scope or 'shared'}")
 
-    def unregister_feed(self, source: str) -> None:
+    def unregister_feed(self, source: str, *, account_scope: str = "") -> None:
         with self._lock:
-            self._feeds.pop(str(source).strip().lower(), None)
+            self._feeds.pop((str(account_scope or "").strip(),
+                             str(source).strip().lower()), None)
 
-    def feeds(self) -> List[str]:
+    def feeds(self, *, account_scope: str = "") -> List[str]:
+        scope = str(account_scope or "").strip()
         with self._lock:
-            return sorted(self._feeds)
+            return sorted(source for feed_scope, source in self._feeds
+                          if feed_scope == scope)
 
     # -- quotes (ticks) --------------------------------------------------
     def publish_quote(self, quote: MarketState, source: str = "mt5",
                       *, derived: bool = False,
-                      mirror_state: bool = True) -> MarketState:
+                      mirror_state: bool = True,
+                      account_scope: str = "") -> MarketState:
         """Single writer path for a quote/tick.
 
         The plane keeps the canonical copy and mirrors the *same object* into
@@ -393,15 +406,17 @@ class MarketPlane:
         owner (mt5) and the pair would silently read as two sources. A higher-
         or equal-ranked real tick takes over.
         """
+        scope = str(account_scope or "").strip()
         with self._lock:
             sym = canonical_symbol(quote.symbol)
             src = source or "unknown"
-            prior = self._quote_meta.get(sym)
+            key = (scope, sym)
+            prior = self._quote_meta.get(key)
             if prior is not None:
                 prior_derived = bool(prior.get("derived"))
                 if (source_rank(str(prior.get("source"))) > source_rank(src)
                         or (derived and not prior_derived)):
-                    shadow = self._quote_shadow.setdefault(sym, [])
+                    shadow = self._quote_shadow.setdefault(key, [])
                     shadow.append({
                         "source": src, "at": _now(), "derived": bool(derived),
                         "owner": prior.get("source"),
@@ -410,10 +425,10 @@ class MarketPlane:
                                 else "lower priority than the quote owner"),
                     })
                     del shadow[:-self._max_shadow]
-                    return self._quotes[sym]
+                    return self._quotes[key]
             quote.symbol = sym
-            self._quotes[sym] = quote
-            self._quote_meta[sym] = {
+            self._quotes[key] = quote
+            self._quote_meta[key] = {
                 "source": src,
                 "published_at": _now(),
                 "derived": bool(derived),
@@ -424,22 +439,29 @@ class MarketPlane:
             self._publishes += 1
         return quote
 
-    def quote_shadow(self, symbol: str) -> List[Dict[str, Any]]:
+    def quote_shadow(self, symbol: str, *,
+                     account_scope: str = "") -> List[Dict[str, Any]]:
         """Lower-priority quote publishes that were refused for a symbol."""
         with self._lock:
-            return list(self._quote_shadow.get(canonical_symbol(symbol), []))
+            key = (str(account_scope or "").strip(), canonical_symbol(symbol))
+            return list(self._quote_shadow.get(key, []))
 
-    def quote(self, symbol: str) -> Optional[MarketState]:
+    def quote(self, symbol: str, *,
+              account_scope: str = "") -> Optional[MarketState]:
         """The canonical MarketState object (same instance mirrored to state)."""
         with self._lock:
-            return self._quotes.get(canonical_symbol(symbol))
+            key = (str(account_scope or "").strip(), canonical_symbol(symbol))
+            return self._quotes.get(key)
 
-    def quote_read(self, symbol: str, now: Optional[float] = None) -> MarketRead:
+    def quote_read(self, symbol: str, now: Optional[float] = None, *,
+                   account_scope: str = "") -> MarketRead:
         """Canonical quote read with real age + provenance."""
+        scope = str(account_scope or "").strip()
         with self._lock:
             sym = canonical_symbol(symbol)
-            quote = self._quotes.get(sym)
-            meta = dict(self._quote_meta.get(sym) or {})
+            key = (scope, sym)
+            quote = self._quotes.get(key)
+            meta = dict(self._quote_meta.get(key) or {})
         now = _now() if now is None else now
         age = self._age_of(quote, now)
         if quote is None:
@@ -453,11 +475,15 @@ class MarketPlane:
                          quote_age_seconds=age, freshness=freshness,
                          derived_quote=bool(meta.get("derived")))
 
-    def quote_age(self, symbol: str, now: Optional[float] = None) -> Optional[float]:
-        return self._age_of(self.quote(symbol), _now() if now is None else now)
+    def quote_age(self, symbol: str, now: Optional[float] = None, *,
+                  account_scope: str = "") -> Optional[float]:
+        return self._age_of(self.quote(symbol, account_scope=account_scope),
+                            _now() if now is None else now)
 
-    def quote_freshness(self, symbol: str, now: Optional[float] = None) -> str:
-        return self.quote_read(symbol, now).freshness
+    def quote_freshness(self, symbol: str, now: Optional[float] = None, *,
+                        account_scope: str = "") -> str:
+        return self.quote_read(symbol, now,
+                               account_scope=account_scope).freshness
 
     @staticmethod
     def _age_of(quote: Optional[MarketState], now: float) -> Optional[float]:
@@ -466,14 +492,20 @@ class MarketPlane:
         tick_time = float(getattr(quote, "last_tick_time", 0.0) or 0.0)
         return max(0.0, now - tick_time) if tick_time else None
 
-    def symbols(self) -> List[str]:
+    def symbols(self, *, account_scope: str = "") -> List[str]:
+        scope = str(account_scope or "").strip()
         with self._lock:
-            return sorted(set(self._quotes) | {s for s, _ in self._windows})
+            return sorted(
+                {symbol for item_scope, symbol in self._quotes
+                 if item_scope == scope}
+                | {symbol for item_scope, symbol, _ in self._windows
+                   if item_scope == scope})
 
     # -- candles (bars): full-series publish ----------------------------
     def publish_candles(self, symbol: str, timeframe: str,
                         candles: Sequence[Candle], source: str = "mt5",
-                        *, fetched_at: Optional[float] = None) -> Optional[FeedWindow]:
+                        *, fetched_at: Optional[float] = None,
+                        account_scope: str = "") -> Optional[FeedWindow]:
         """Publish a real bar window for (symbol, timeframe) from a live feed.
 
         The window is replaced by the incoming series (that is what a full
@@ -483,10 +515,12 @@ class MarketPlane:
         """
         if not candles:
             return None
+        scope = str(account_scope or "").strip()
         with self._lock:
             sym = canonical_symbol(symbol)
             tf = canonical_timeframe(timeframe)
-            win = self._existing(sym, tf)
+            key = (scope, sym, tf)
+            win = self._existing(sym, tf, scope)
             if win is not None and win.source and \
                     source_rank(win.source) > source_rank(source):
                 win.shadowed.append({"source": source, "at": _now(),
@@ -499,7 +533,7 @@ class MarketPlane:
                 return None
             if win is None:
                 win = FeedWindow(symbol=sym, timeframe=tf)
-                self._windows[(sym, tf)] = win
+                self._windows[key] = win
             win.bars = bars[-self._max_bars:]
             win.source = source or win.source or "unknown"
             win.version += 1
@@ -513,7 +547,8 @@ class MarketPlane:
     # -- candles (bars): streaming append (bridge / EA) -----------------
     def append_bars(self, symbol: str, timeframe: str,
                     bars: Sequence[Candle], source: str = "bridge",
-                    *, fetched_at: Optional[float] = None) -> int:
+                    *, fetched_at: Optional[float] = None,
+                    account_scope: str = "") -> int:
         """Append streaming bars by bar time (bridge/terminal semantics).
 
         A streaming producer sends the newest bar(s), not the full history, so
@@ -524,10 +559,12 @@ class MarketPlane:
         """
         if not bars:
             return 0
+        scope = str(account_scope or "").strip()
         with self._lock:
             sym = canonical_symbol(symbol)
             tf = canonical_timeframe(timeframe)
-            win = self._existing(sym, tf)
+            key = (scope, sym, tf)
+            win = self._existing(sym, tf, scope)
             if win is not None and win.source and \
                     source_rank(win.source) > source_rank(source):
                 win.shadowed.append({"source": source, "at": _now(),
@@ -537,7 +574,7 @@ class MarketPlane:
                 return 0
             if win is None:
                 win = FeedWindow(symbol=sym, timeframe=tf)
-                self._windows[(sym, tf)] = win
+                self._windows[key] = win
             accepted = 0
             for bar in bars:
                 bar = self._normalize_bar(bar, sym, tf)
@@ -566,7 +603,8 @@ class MarketPlane:
             return accepted
 
     def publish_tick_bar(self, payload: Dict[str, Any], source: str = "bridge",
-                         *, fetched_at: Optional[float] = None) -> Optional[FeedWindow]:
+                         *, fetched_at: Optional[float] = None,
+                         account_scope: str = "") -> Optional[FeedWindow]:
         """Ingest one streaming bar frame (the MQL5/file-bridge wire format).
 
         Nothing is invented: a frame missing o/h/l/c is rejected, not defaulted.
@@ -577,9 +615,12 @@ class MarketPlane:
             log.warning(f"market plane: rejected {source} bar frame ({exc})")
             return None
         if not self.append_bars(bar.symbol, bar.timeframe, [bar], source=source,
-                                fetched_at=fetched_at):
-            return self.window(bar.symbol, bar.timeframe)
-        return self.window(bar.symbol, bar.timeframe)
+                                fetched_at=fetched_at,
+                                account_scope=account_scope):
+            return self.window(bar.symbol, bar.timeframe,
+                               account_scope=account_scope)
+        return self.window(bar.symbol, bar.timeframe,
+                           account_scope=account_scope)
 
     @staticmethod
     def _bar_from_payload(payload: Dict[str, Any]) -> Candle:
@@ -612,18 +653,23 @@ class MarketPlane:
 
     def publish_bridge_quote(self, quote: MarketState, source: str = "bridge",
                              timeframe: str = "M1",
-                             fetched_at: Optional[float] = None) -> Optional[FeedWindow]:
+                             fetched_at: Optional[float] = None,
+                             account_scope: str = "") -> Optional[FeedWindow]:
         """Ingest a terminal tick frame: the quote plus its tick bar."""
-        self.publish_quote(quote, source=source)
+        self.publish_quote(quote, source=source,
+                           account_scope=account_scope)
         bar = self._tick_bar(quote, timeframe)
         if bar is None:
             return None
         self.append_bars(bar.symbol, bar.timeframe, [bar], source=source,
-                         fetched_at=fetched_at)
-        return self.window(bar.symbol, bar.timeframe)
+                         fetched_at=fetched_at,
+                         account_scope=account_scope)
+        return self.window(bar.symbol, bar.timeframe,
+                           account_scope=account_scope)
 
     def ingest_bridge_frame(self, payload: Dict[str, Any], source: str = "bridge",
-                            *, fetched_at: Optional[float] = None) -> Dict[str, Any]:
+                            *, fetched_at: Optional[float] = None,
+                            account_scope: str = "") -> Dict[str, Any]:
         """Ingest a full bridge market frame: `{symbol, timeframe, quote, bars}`.
 
         The proxy/EA may send a tick quote, a bar list, or both. Every value
@@ -662,7 +708,8 @@ class MarketPlane:
                     return got
             if parsed:
                 published = self.append_bars(sym, tf, parsed, source=source,
-                                             fetched_at=fetched_at)
+                                             fetched_at=fetched_at,
+                                             account_scope=account_scope)
         quote = payload.get("quote")
         if isinstance(quote, dict) and quote:
             try:
@@ -676,7 +723,8 @@ class MarketPlane:
                     return got
             if parsed_quote is not None:
                 self.publish_quote(parsed_quote, source=source,
-                                   derived=bool(payload.get("derived")))
+                                   derived=bool(payload.get("derived")),
+                                   account_scope=account_scope)
                 got["quote"] = True
         if not got.get("quote") and not published:
             got["rejected"] = "frame carried no quote and no usable bars"
@@ -730,22 +778,27 @@ class MarketPlane:
             volume_max=float(quote.get("volume_max") or 0.0))
 
     # -- the canonical read ---------------------------------------------
-    def window(self, symbol: str, timeframe: str) -> Optional[FeedWindow]:
+    def window(self, symbol: str, timeframe: str, *,
+               account_scope: str = "") -> Optional[FeedWindow]:
         with self._lock:
-            return self._windows.get(
-                (canonical_symbol(symbol), canonical_timeframe(timeframe)))
+            return self._windows.get((
+                str(account_scope or "").strip(),
+                canonical_symbol(symbol),
+                canonical_timeframe(timeframe)))
 
     def candles(self, symbol: str, timeframe: str,
-                limit: Optional[int] = None) -> List[Candle]:
+                limit: Optional[int] = None, *,
+                account_scope: str = "") -> List[Candle]:
         """Canonical bar read from cache only. Use `read()` to allow a pull."""
-        win = self.window(symbol, timeframe)
+        win = self.window(symbol, timeframe, account_scope=account_scope)
         if win is None:
             return []
         return list(win.bars[-int(limit):] if limit else win.bars)
 
     def read(self, symbol: str, timeframe: str, count: int = 300,
              *, allow_pull: bool = True,
-             max_age_seconds: Optional[float] = None) -> MarketRead:
+             max_age_seconds: Optional[float] = None,
+             account_scope: str = "") -> MarketRead:
         """THE canonical market read (28.6): bars + quote + provenance.
 
         On a cache miss — or when the window is behind the market, stale, or
@@ -760,13 +813,14 @@ class MarketPlane:
         """
         sym = canonical_symbol(symbol)
         tf = canonical_timeframe(timeframe)
+        scope = str(account_scope or "").strip()
         now = _now()
-        win = self.window(sym, tf)
+        win = self.window(sym, tf, account_scope=scope)
         if allow_pull and self._needs_pull(win, sym, tf, count, now,
-                                           max_age_seconds):
-            self._pull(sym, tf, count, now)
-            win = self.window(sym, tf)
-        quote_read = self.quote_read(sym, now)
+                                           max_age_seconds, scope):
+            self._pull(sym, tf, count, now, scope)
+            win = self.window(sym, tf, account_scope=scope)
+        quote_read = self.quote_read(sym, now, account_scope=scope)
         with self._lock:
             self._reads += 1
             if win is None or not win.bars:
@@ -785,23 +839,28 @@ class MarketPlane:
                 freshness=win.freshness(now),
                 derived_quote=quote_read.derived_quote)
 
-    def _existing(self, sym: str, tf: str) -> Optional[FeedWindow]:
-        return self._windows.get((sym, tf))
+    def _existing(self, sym: str, tf: str,
+                  account_scope: str = "") -> Optional[FeedWindow]:
+        return self._windows.get((account_scope, sym, tf))
 
     def _needs_pull(self, win: Optional[FeedWindow], symbol: str, timeframe: str,
                     count: int, now: float,
-                    max_age_seconds: Optional[float] = None) -> bool:
+                    max_age_seconds: Optional[float] = None,
+                    account_scope: str = "") -> bool:
         """True only when a pull is genuinely due (never more often than the
         throttle). Without the throttle, a feed that stopped moving would be
         re-hammered on every read by every consumer — the exact N-round-trip
         problem the plane exists to remove."""
         with self._lock:
-            if not self._feeds:
+            feeds = {source: fetcher for (scope, source), fetcher
+                     in self._feeds.items() if scope == account_scope}
+            if not feeds:
                 return False
-            last_pull = self._last_pull_at.get((symbol, timeframe), 0.0)
+            last_pull = self._last_pull_at.get(
+                (account_scope, symbol, timeframe), 0.0)
             if last_pull and now - last_pull < self._min_pull_interval:
                 return False
-            owner_registered = win.source in self._feeds if win is not None else False
+            owner_registered = win.source in feeds if win is not None else False
         if win is None or not win.bars:
             return True
         # A window owned by a publishing producer that is NOT a registered
@@ -811,8 +870,6 @@ class MarketPlane:
         # fresh forever, so the rank-100 owner is never consulted and the
         # canonical read stays history-starved while health reports "fresh".
         if not owner_registered:
-            with self._lock:
-                feeds = dict(self._feeds)
             if win.source and any(source_rank(f) > source_rank(win.source)
                                   for f in feeds):
                 return True
@@ -826,7 +883,7 @@ class MarketPlane:
         return win.freshness(now) == "stale"
 
     def _pull(self, symbol: str, timeframe: str, count: int,
-              now: float) -> Optional[FeedWindow]:
+              now: float, account_scope: str = "") -> Optional[FeedWindow]:
         """Pull from the highest-ranked registered feed for this symbol.
 
         Preference: the source that already owns the window *if it is a
@@ -837,8 +894,9 @@ class MarketPlane:
         starve a higher-ranked feed that holds real history.
         """
         with self._lock:
-            feeds = dict(self._feeds)
-            win = self._windows.get((symbol, timeframe))
+            feeds = {source: fetcher for (scope, source), fetcher
+                     in self._feeds.items() if scope == account_scope}
+            win = self._windows.get((account_scope, symbol, timeframe))
             owner = win.source if win is not None else ""
         if not feeds:
             return None
@@ -848,13 +906,16 @@ class MarketPlane:
             # Highest rank wins; a rank tie resolves by name so the pull target
             # is never left to dict ordering.
             source = sorted(feeds, key=lambda s: (source_rank(s), s))[-1]
-        return self._fetch_into(source, feeds[source], symbol, timeframe, count, now)
+        return self._fetch_into(source, feeds[source], symbol, timeframe, count,
+                                now, account_scope)
 
     def _fetch_into(self, source: str, fetcher: CandleFetcher, symbol: str,
                     timeframe: str, count: int,
-                    now: float) -> Optional[FeedWindow]:
+                    now: float,
+                    account_scope: str = "") -> Optional[FeedWindow]:
         with self._lock:
-            self._last_pull_at[(symbol, timeframe)] = now
+            key = (account_scope, symbol, timeframe)
+            self._last_pull_at[key] = now
         try:
             bars = fetcher(symbol, timeframe, int(count) or 300)
         except Exception as exc:  # noqa: BLE001 - a dead feed is not a crash
@@ -862,10 +923,10 @@ class MarketPlane:
                 # Record the failure on a real window (created empty if the feed
                 # has never answered), so health and the operator surface can see
                 # *why* a symbol has no data instead of showing a silent gap.
-                win = self._windows.get((symbol, timeframe))
+                win = self._windows.get(key)
                 if win is None:
                     win = FeedWindow(symbol=symbol, timeframe=timeframe)
-                    self._windows[(symbol, timeframe)] = win
+                    self._windows[key] = win
                 win.errors.append(f"{source}: {exc}")
                 del win.errors[:-self._max_errors]
             log.warning(f"market plane: pull failed {source} {symbol} "
@@ -874,10 +935,12 @@ class MarketPlane:
         with self._lock:
             self._pulls += 1
         return self.publish_candles(symbol, timeframe, list(bars or []),
-                                    source=source, fetched_at=now)
+                                    source=source, fetched_at=now,
+                                    account_scope=account_scope)
 
     def refresh(self, symbol: str, timeframe: str, count: int = 300,
-                source: Optional[str] = None) -> Optional[FeedWindow]:
+                source: Optional[str] = None, *,
+                account_scope: str = "") -> Optional[FeedWindow]:
         """Force a pull now, optionally from one specific registered feed."""
         sym = canonical_symbol(symbol)
         tf = canonical_timeframe(timeframe)
@@ -885,13 +948,16 @@ class MarketPlane:
         if source:
             key = str(source).strip().lower()
             with self._lock:
-                fetcher = self._feeds.get(key)
+                fetcher = self._feeds.get((str(account_scope or "").strip(),
+                                           key))
             if fetcher is None:
                 log.warning(f"market plane: refresh asked for unregistered "
                             f"feed {source}")
                 return None
-            return self._fetch_into(key, fetcher, sym, tf, count, now)
-        return self._pull(sym, tf, count, now)
+            return self._fetch_into(key, fetcher, sym, tf, count, now,
+                                    str(account_scope or "").strip())
+        return self._pull(sym, tf, count, now,
+                          str(account_scope or "").strip())
 
     def expire_stale(self, max_age_seconds: Optional[float] = None) -> int:
         """Drop windows whose newest bar is older than the operator's ceiling.
@@ -936,11 +1002,18 @@ class MarketPlane:
         return bar
 
     def reset(self, symbol: Optional[str] = None,
-              timeframe: Optional[str] = None) -> int:
+              timeframe: Optional[str] = None, *,
+              account_scope: Optional[str] = None) -> int:
         """Drop market data (windows + quotes) for one symbol/timeframe, one
-        symbol, or everything. Used by tests, reboots and a venue handover."""
+        symbol, or everything. Used by tests, reboots and a venue handover.
+
+        Omitting `account_scope` keeps the historical reset-all behaviour. A
+        named scope limits the reset to one account's partition.
+        """
+        scope = (None if account_scope is None
+                 else str(account_scope or "").strip())
         with self._lock:
-            if symbol is None:
+            if symbol is None and scope is None:
                 n = len(self._windows) + len(self._quotes)
                 self._windows.clear()
                 self._last_pull_at.clear()
@@ -948,19 +1021,38 @@ class MarketPlane:
                 self._quote_meta.clear()
                 self._quote_shadow.clear()
                 return n
-            sym = canonical_symbol(symbol)
+
+            sym = canonical_symbol(symbol) if symbol is not None else None
             if timeframe is None:
-                keys = [k for k in self._windows if k[0] == sym]
-                for key in keys:
-                    self._windows.pop(key, None)
-                    self._last_pull_at.pop(key, None)
-                n = len(keys) + (1 if self._quotes.pop(sym, None) is not None else 0)
-                self._quote_meta.pop(sym, None)
-                self._quote_shadow.pop(sym, None)
-                return n
-            key = (sym, canonical_timeframe(timeframe))
-            self._last_pull_at.pop(key, None)
-            return 1 if self._windows.pop(key, None) is not None else 0
+                window_keys = [
+                    key for key in self._windows
+                    if (sym is None or key[1] == sym)
+                    and (scope is None or key[0] == scope)
+                ]
+            else:
+                tf = canonical_timeframe(timeframe)
+                window_keys = [
+                    key for key in self._windows
+                    if (sym is None or key[1] == sym)
+                    and key[2] == tf
+                    and (scope is None or key[0] == scope)
+                ]
+            for key in window_keys:
+                self._windows.pop(key, None)
+                self._last_pull_at.pop(key, None)
+
+            quote_keys = []
+            if timeframe is None:
+                quote_keys = [
+                    key for key in self._quotes
+                    if (sym is None or key[1] == sym)
+                    and (scope is None or key[0] == scope)
+                ]
+            for key in quote_keys:
+                self._quotes.pop(key, None)
+                self._quote_meta.pop(key, None)
+                self._quote_shadow.pop(key, None)
+            return len(window_keys) + len(quote_keys)
 
     def reset_counters(self) -> None:
         """Zero the publish/read/pull statistics (not the market data)."""
@@ -971,14 +1063,19 @@ class MarketPlane:
             self._appends = 0
 
     # -- honest snapshot (API + health) ---------------------------------
-    def snapshot(self) -> Dict[str, Any]:
+    def snapshot(self, *, account_scope: str = "") -> Dict[str, Any]:
         """Real feed truth for the operator surface: sources, freshness, ages."""
+        scope = str(account_scope or "").strip()
         now = _now()
         with self._lock:
-            windows = [w.as_dict() for w in self._windows.values()]
+            windows = [w.as_dict() for (item_scope, _, _), w
+                       in self._windows.items() if item_scope == scope]
             quotes: Dict[str, Any] = {}
-            for sym, meta in self._quote_meta.items():
-                q = self._quotes.get(sym)
+            for (item_scope, sym), meta in self._quote_meta.items():
+                if item_scope != scope:
+                    continue
+                key = (item_scope, sym)
+                q = self._quotes.get(key)
                 age = self._age_of(q, now)
                 if q is None:
                     freshness = "missing"
@@ -997,7 +1094,7 @@ class MarketPlane:
                     "freshness": freshness,
                     "derived": bool(meta.get("derived")),
                     "published_at": meta.get("published_at"),
-                    "shadowed": list(self._quote_shadow.get(sym, [])),
+                    "shadowed": list(self._quote_shadow.get(key, [])),
                 }
             windows.sort(key=lambda w: (w["symbol"], w["timeframe"]))
             counters = {"publishes": self._publishes, "appends": self._appends,
@@ -1010,7 +1107,8 @@ class MarketPlane:
             # puller that never published must never be reported as the
             # origin of a price, or the health line would name a source the
             # data did not come from.
-            feeds = sorted(self._feeds)
+            feeds = sorted(source for item_scope, source in self._feeds
+                           if item_scope == scope)
             sources = sorted({w["source"] for w in windows if w.get("source")}
                              | {q["source"] for q in quotes.values()
                                 if q.get("source")})
@@ -1034,6 +1132,83 @@ class MarketPlane:
                              or any(w["freshness"] == "fresh" for w in windows)),
             },
         }
+
+
+@dataclass(frozen=True)
+class MarketPlaneScope:
+    """Account view over the single process-wide market plane."""
+
+    plane: MarketPlane
+    account_scope: str
+
+    def register_feed(self, source: str, fetcher: CandleFetcher) -> None:
+        self.plane.register_feed(source, fetcher,
+                                 account_scope=self.account_scope)
+
+    def unregister_feed(self, source: str) -> None:
+        self.plane.unregister_feed(source, account_scope=self.account_scope)
+
+    def feeds(self) -> List[str]:
+        return self.plane.feeds(account_scope=self.account_scope)
+
+    def publish_quote(self, quote: MarketState, source: str = "mt5", *,
+                      derived: bool = False,
+                      mirror_state: bool = False) -> MarketState:
+        return self.plane.publish_quote(
+            quote, source, derived=derived, mirror_state=mirror_state,
+            account_scope=self.account_scope)
+
+    def publish_candles(self, symbol: str, timeframe: str,
+                        candles: Sequence[Candle], source: str = "mt5", *,
+                        fetched_at: Optional[float] = None) -> Optional[FeedWindow]:
+        return self.plane.publish_candles(
+            symbol, timeframe, candles, source, fetched_at=fetched_at,
+            account_scope=self.account_scope)
+
+    def append_bars(self, symbol: str, timeframe: str,
+                    bars: Sequence[Candle], source: str = "bridge", *,
+                    fetched_at: Optional[float] = None) -> int:
+        return self.plane.append_bars(
+            symbol, timeframe, bars, source, fetched_at=fetched_at,
+            account_scope=self.account_scope)
+
+    def read(self, symbol: str, timeframe: str, count: int = 300, *,
+             allow_pull: bool = True,
+             max_age_seconds: Optional[float] = None) -> MarketRead:
+        return self.plane.read(
+            symbol, timeframe, count, allow_pull=allow_pull,
+            max_age_seconds=max_age_seconds,
+            account_scope=self.account_scope)
+
+    def window(self, symbol: str, timeframe: str) -> Optional[FeedWindow]:
+        return self.plane.window(symbol, timeframe,
+                                 account_scope=self.account_scope)
+
+    def candles(self, symbol: str, timeframe: str,
+                limit: Optional[int] = None) -> List[Candle]:
+        return self.plane.candles(symbol, timeframe, limit,
+                                  account_scope=self.account_scope)
+
+    def quote(self, symbol: str) -> Optional[MarketState]:
+        return self.plane.quote(symbol, account_scope=self.account_scope)
+
+    def quote_read(self, symbol: str,
+                   now: Optional[float] = None) -> MarketRead:
+        return self.plane.quote_read(symbol, now,
+                                     account_scope=self.account_scope)
+
+    def refresh(self, symbol: str, timeframe: str, count: int = 300,
+                source: Optional[str] = None) -> Optional[FeedWindow]:
+        return self.plane.refresh(symbol, timeframe, count, source,
+                                  account_scope=self.account_scope)
+
+    def reset(self, symbol: Optional[str] = None,
+              timeframe: Optional[str] = None) -> int:
+        return self.plane.reset(symbol, timeframe,
+                                account_scope=self.account_scope)
+
+    def snapshot(self) -> Dict[str, Any]:
+        return self.plane.snapshot(account_scope=self.account_scope)
 
 
 # The live process-wide plane. Backtests/labs/tests instantiate their own.

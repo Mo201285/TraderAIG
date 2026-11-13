@@ -2517,7 +2517,8 @@ def test_direct_account_registration_sends_no_credentials_and_is_gated():
     assert 'res.data?.owner_override === true' in page
     assert 'res.data?.subscription_status === "active"' in page
     assert 'res.data?.entitlements?.can_trade === true' in page
-    assert "uses only the existing matching binding" in page
+    assert "uses its existing binding and policy" in page
+    assert "it will not create or change them" in page
 
 
 def test_owner_account_registration_defaults_to_direct_without_subscription_renewal():
@@ -2542,3 +2543,153 @@ def test_account_cards_separate_governance_period_from_record_status():
     assert 'label={`${en ? "RECORD" : "السجل"} · ${(row.status || "—").toUpperCase()}`}' in page
     assert "GOVERNANCE PROGRAM PERIOD" in page
     assert "program timing only; this does not grant service or trading permission" in page
+
+
+def test_account_learning_panel_uses_owner_scoped_live_history():
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "AccountsPage.tsx"))
+    service = _strip_comments(_read(DASH / "lib" / "api.ts"))
+    server = _read(REPO / "operations" / "api.py")
+    assert "api.getAccountLearning(accountId)" in page
+    assert "ACCOUNT LEARNING" in page
+    assert "history_sync_error" in page
+    assert "No account experiences yet" in page
+    assert '`/accounts/${encodeURIComponent(accountId)}/learning?limit=50`' in service
+    assert '@app.get("/accounts/{account_id}/learning")' in server
+    assert 'record.metadata.get("account_id") == account_id' in _read(
+        REPO / "accounts" / "desk.py")
+
+
+def test_account_strategy_and_desk_controls_use_registered_owner_scoped_routes():
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "AccountsPage.tsx"))
+    service = _strip_comments(_read(DASH / "lib" / "api.ts"))
+    server = _read(REPO / "operations" / "api.py")
+
+    assert "AccountDecisionDeskPanel" in page
+    for loader in ("getAccountDecisionDesk", "getStrategies"):
+        assert f"api.{loader}(" in page
+        assert f"async {loader}(" in service
+    for action in (
+        "bindAccountStrategy",
+        "unbindAccountStrategy",
+        "startAccountDecisionDesk",
+        "stopAccountDecisionDesk",
+    ):
+        assert f"api.{action}(" in page
+        assert f"async {action}(" in service
+    assert "authorizedFetch(" not in page and "postJson(" not in page, (
+        "account controls must go through the typed API service")
+    assert "Only registry strategies at validated, paper, or production stage" in page
+    assert "Risk Governor remains authoritative" in page
+    assert "window.confirm(" in page
+    assert "process_alive" in page and "hasEnabledBinding" in page
+
+    for method, route in (
+        ("get", "/accounts/{account_id}/decision-desk"),
+        ("post", "/accounts/{account_id}/decision-desk/start"),
+        ("post", "/accounts/{account_id}/decision-desk/stop"),
+        ("get", "/accounts/{account_id}/bindings"),
+        ("put", "/accounts/{account_id}/bindings/{strategy_id}"),
+        ("delete", "/accounts/{account_id}/bindings/{strategy_id}"),
+        ("get", "/strategies"),
+    ):
+        assert f'@app.{method}("{route}")' in server, (
+            f"{method.upper()} {route} is not registered")
+
+
+def test_account_decision_desk_start_is_confirmed_and_never_closes_positions():
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "AccountsPage.tsx"))
+    start = re.search(
+        r"async function startDesk\(\) \{(?P<body>.*?)\n  \}",
+        page,
+        flags=re.S,
+    )
+    stop = re.search(
+        r"async function stopDesk\(\) \{(?P<body>.*?)\n  \}",
+        page,
+        flags=re.S,
+    )
+    assert start and stop, "the account decision-desk actions are missing"
+    assert start.group("body").index("window.confirm(") < start.group(
+        "body"
+    ).index("api.startAccountDecisionDesk("), (
+        "starting a desk can reach governed execution and needs confirmation")
+    assert "may reach governed live execution" in start.group("body")
+    assert stop.group("body").index("window.confirm(") < stop.group(
+        "body"
+    ).index("api.stopAccountDecisionDesk(")
+    assert "Open positions are not closed by this action" in stop.group("body")
+
+
+def test_account_worker_start_is_confirmed_and_uses_the_runtime_route():
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "AccountsPage.tsx"))
+    service = _strip_comments(_read(DASH / "lib" / "api.ts"))
+    server = _read(REPO / "operations" / "api.py")
+    assert "async startAccountRuntime(" in service
+    assert '@app.post("/accounts/{account_id}/runtime/start")' in server
+    start = re.search(
+        r"async function startWorker\(\) \{(?P<body>.*?)\n  \}",
+        page,
+        flags=re.S,
+    )
+    assert start, "the account-worker action is missing"
+    assert start.group("body").index("window.confirm(") < start.group(
+        "body"
+    ).index("api.startAccountRuntime(")
+    assert "does not start the decision desk or submit an order" in start.group(
+        "body"
+    )
+    assert "process_alive !== true" in start.group("body")
+    assert 'trade_authority !== "risk/governor.py"' in start.group("body")
+    assert "workerStartable" in page
+    assert 'worker.status === "disconnected"' in page
+
+
+def test_competition_manager_uses_owned_account_routes_and_no_policy_defaults():
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "AccountsPage.tsx"))
+    manager = _strip_comments(
+        _read(DASH / "components" / "pages" / "ChallengeManager.tsx"))
+    service = _strip_comments(_read(DASH / "lib" / "api.ts"))
+    server = _read(REPO / "operations" / "api.py")
+
+    assert "<ChallengeManager" in page
+    assert "Competition Management" in page
+    assert 'useState("")' in page
+    for guessed_default in (
+        'useState("November Clash")',
+        'setChallengeWindowOffset("0")',
+        'setChallengeServerOffset("1")',
+        'news_mode: "allowed"',
+    ):
+        assert guessed_default not in page
+
+    for action in (
+        "getAccountChallenge",
+        "bindAccountChallenge",
+        "unbindAccountChallenge",
+        "declareAccountChallengeBaseline",
+        "registerChallengePolicy",
+    ):
+        assert f"api.{action}(" in manager
+        assert f"async {action}(" in service
+    assert "status: \"unknown\"" in manager
+    assert "status: \"not_applicable\"" in manager
+    assert "source not recorded" in manager
+    assert "window.confirm(" in manager
+    for method, route in (
+        ("get", "/accounts/{account_id}/challenge"),
+        ("post", "/accounts/{account_id}/challenge-binding"),
+        ("post", "/accounts/{account_id}/challenge-binding/unbind"),
+        ("post", "/accounts/{account_id}/challenge-baseline"),
+    ):
+        assert f'@app.{method}("{route}")' in server
+    assert "ChallengePolicyRegistration" in service
+    assert "worker.pid == null" in page
+    assert "`/accounts/${encodeURIComponent(accountId)}/runtime/start`" in service
+    assert '@app.post("/accounts/{account_id}/runtime/start")' in server
+    assert "strategy.id.slice(0, 8)" in page
+    assert "strategy.variantHash?.slice(0, 12)" in page

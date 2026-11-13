@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from core.contracts import Candle, RegimeSnapshot, TradeDirection
 from core.logging import get_logger
@@ -35,6 +35,7 @@ from learning.experience import (
     MarketSnapshot,
     ledger,
 )
+from governance.identity import RiskPolicy
 from risk.governor import RiskDecision, RiskDecisionKind, risk_governor
 from schools.board import Deliberation, school_board
 from schools.base import Suggestion
@@ -116,7 +117,11 @@ class TradingLoop:
                  school_board_ref: Optional[Any] = None,
                  governor_ref: Optional[Any] = None,
                  ledger_ref: Optional[Any] = None,
-                 account_id: str = "") -> None:
+                 account_id: str = "",
+                 risk_policy_resolver: Optional[
+                     Callable[[str], RiskPolicy]] = None,
+                 strategy_prior_resolver: Optional[Callable[..., Any]] = None
+                 ) -> None:
         self.symbol = symbol
         self.timeframe = timeframe
         self.enable_execution = enable_execution
@@ -142,6 +147,8 @@ class TradingLoop:
                           else risk_governor)
         self._ledger = ledger_ref if ledger_ref is not None else ledger
         self.account_id = str(account_id or "")
+        self._risk_policy_resolver = risk_policy_resolver
+        self._strategy_prior_resolver = strategy_prior_resolver
         self._htf: Optional[RegimeSnapshot] = None
         self._htf_last_bar_time: float = 0.0
         self.regime = RegimeEngine(symbol, timeframe)
@@ -220,6 +227,20 @@ class TradingLoop:
             rejection_code=metadata.get("rejection_code"),
         )
 
+    def _policy_for(self, context) -> Optional[RiskPolicy]:
+        if self._risk_policy_resolver is not None:
+            if not self.account_id:
+                raise RuntimeError(
+                    "account risk policy cannot be resolved without account_id")
+            policy = self._risk_policy_resolver(self.account_id)
+            if not isinstance(policy, RiskPolicy):
+                raise RuntimeError(
+                    f"account risk policy resolver returned no policy for "
+                    f"{self.account_id}")
+            return policy
+        policy = getattr(context, "user_policy", None)
+        return policy if policy else None
+
     # -- Opportunity Engine: operator-approved execution (gate=confirm) ------
     def _execute_approved_opportunities(self, candles: Sequence[Candle],
                                         context) -> None:
@@ -239,8 +260,7 @@ class TradingLoop:
             try:
                 decision = self._governor.veto_reason(
                     candidate,
-                    policy=context.user_policy
-                    if getattr(context, "user_policy", None) else None,
+                    policy=self._policy_for(context),
                     spread_ratio_limit=self._spread_ratio_limit)
             except Exception as exc:  # noqa: BLE001 - never brick a bar
                 log.warning(f"{self.symbol}: approved opportunity {opp.opportunity_id} "
@@ -317,8 +337,7 @@ class TradingLoop:
             self._executor.last_family_meta = _fm
 
         decision = self._governor.veto_reason(candidate,
-                                             policy=context.user_policy
-                                             if getattr(context, "user_policy", None) else None,
+                                             policy=self._policy_for(context),
                                              spread_ratio_limit=self._spread_ratio_limit)
         if decision.kind != RiskDecisionKind.APPROVED:
             # A vetoed setup is still an opportunity the operator must be able
@@ -335,8 +354,7 @@ class TradingLoop:
 
         self._resolve_position_size(candidate, delib)
         decision = self._governor.veto_reason(candidate,
-                                             policy=context.user_policy
-                                             if getattr(context, "user_policy", None) else None,
+                                             policy=self._policy_for(context),
                                              spread_ratio_limit=self._spread_ratio_limit)
         if decision.kind != RiskDecisionKind.APPROVED:
             # Late veto (post-sizing): surface it as REJECTED with the true
@@ -437,6 +455,9 @@ class TradingLoop:
         unavailable provider (no run, corrupt file) simply yields None so the
         runtime behaves exactly as before.
         """
+        if self._strategy_prior_resolver is not None:
+            return self._strategy_prior_resolver(
+                symbol, regime=regime, session=session)
         try:
             from research.strategy_lab.priors import default_provider
             prior = default_provider().best_for(
@@ -633,7 +654,8 @@ class TradingLoop:
 
         # 4) Risk
         decision = self._governor.veto_reason(
-            candidate, spread_ratio_limit=self._spread_ratio_limit)
+            candidate, policy=self._policy_for(context),
+            spread_ratio_limit=self._spread_ratio_limit)
         if decision.kind != RiskDecisionKind.APPROVED:
             # Surface the vetoed setup as REJECTED with the real reason (28.11)
             # instead of dropping it silently.

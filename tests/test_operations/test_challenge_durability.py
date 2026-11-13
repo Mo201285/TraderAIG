@@ -899,13 +899,16 @@ def _register_payload():
     return {
         "provider": "For Traders", "program": "challenge",
         "policy_version": "oct-2026-wire", "account_size": 100000,
-        "server": "FTTrading-Server",
+        "account_size_source": src,
+        "server": "FTTrading-Server", "server_source": src,
         "profit_target": rule(0.10), "daily_loss_limit": rule(0.03),
         "max_drawdown": rule(0.10), "minimum_trading_days": rule(1),
-        "max_leverage": rule(500), "drawdown_type": "trailing",
+        "max_leverage": rule(500),
+        "drawdown_type": "trailing", "drawdown_type_source": src,
         "instruments": {"allowed_symbols": ["EURUSD", "XAUUSD", "BTCUSD"],
                         "default": "denied", "source": src},
-        "overnight": "allowed", "weekend": "allowed",
+        "overnight": "allowed", "overnight_source": src,
+        "weekend": "allowed", "weekend_source": src,
         "server_utc_offset_hours": {"value": 1.0, "source": src},
     }
 
@@ -960,21 +963,22 @@ def test_flat_instrument_default_and_not_applicable_rules_survive_a_restart(back
     payload = {
         "provider": "For Traders", "program": "challenge",
         "policy_version": "oct-2026-flat-default", "account_size": 100000,
-        "server": "FTTrading-Server",
+        "account_size_source": src,
+        "server": "FTTrading-Server", "server_source": src,
         "profit_target": {"value": 0.10, "source": src},
         "daily_loss_limit": {"value": 0.03, "source": src},
         "max_drawdown": {"value": 0.10, "source": src},
-        "minimum_trading_days": {"value": 1, "source": src},
         "max_leverage": {"value": 500, "source": src},
         # A rule the tournament does not impose, declared as such rather than
         # as a number -- the case that raised TypeError on restore.
-        "minimum_trading_days_na": {
+        "minimum_trading_days": {
             "status": "not_applicable", "source": src,
             "note": "no minimum day count for this program"},
-"drawdown_type": "trailing",
+        "drawdown_type": "trailing", "drawdown_type_source": src,
         # Flat spelling: no nested "instruments" at all.
         "instruments_default": {"value": "denied", "source": src},
-        "overnight": "allowed", "weekend": "allowed",
+        "overnight": "allowed", "overnight_source": src,
+        "weekend": "allowed", "weekend_source": src,
         "server_utc_offset_hours": {"value": 1.0, "source": src},
     }
 

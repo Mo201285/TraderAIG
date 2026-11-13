@@ -99,7 +99,9 @@ def binding_session(monkeypatch, registry):
     session.commit()
     monkeypatch.setattr("persistence.repositories_trades.make_live_session",
                         lambda: session)
-    return session
+    yield session
+    session.execute(delete(AccountStrategyBindingRecord))
+    session.commit()
 
 
 def _seed_binding(account_id: str, strategy_id: str, variant_hash: str,

@@ -38,11 +38,11 @@ def client():
 
 
 @pytest.fixture()
-def temp_vault(tmp_path):
-    old = sv.vault
-    sv.vault = sv.SecretsVault(data_dir=tmp_path / "secrets")
-    yield sv.vault
-    sv.vault = old
+def temp_vault(tmp_path, monkeypatch):
+    test_vault = sv.SecretsVault(data_dir=tmp_path / "secrets")
+    monkeypatch.setattr(sv, "vault", test_vault)
+    monkeypatch.setattr("accounts.registry.vault", test_vault)
+    return test_vault
 
 
 @pytest.fixture

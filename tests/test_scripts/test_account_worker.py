@@ -32,6 +32,7 @@ class _FakeAdapter:
         self.attach_mode = None
         self._last_error = None
         self.syncs = []
+        self.history_days = []
 
     def connect(self):
         self.connected = bool(self._connect_ok)
@@ -43,6 +44,10 @@ class _FakeAdapter:
     def run_sync_cycle(self, symbols=None):
         self.syncs.append(symbols)
         return {"account": 1, "positions": 2}
+
+    def sync_history(self, days=7):
+        self.history_days.append(days)
+        return []
 
     def disconnect(self):
         self.connected = False
@@ -171,6 +176,43 @@ def test_sync_swallows_adapter_error_into_the_report(monkeypatch):
     assert state.health()["last_error"] == "terminal went away"
 
 
+def test_history_reads_only_records_scoped_to_this_worker(monkeypatch):
+    from learning.experience import ExperienceRecord
+
+    class Ledger:
+        def __init__(self):
+            self.records = [
+                ExperienceRecord(
+                    record_id="mt5:acct-1:deal-1",
+                    decision_id="deal-1",
+                    timestamp=aw.time.time(),
+                    metadata={"account_id": "acct-1"},
+                ),
+                ExperienceRecord(
+                    record_id="mt5:acct-2:deal-1",
+                    decision_id="deal-1",
+                    timestamp=aw.time.time(),
+                    metadata={"account_id": "acct-2"},
+                ),
+            ]
+
+        def all(self):
+            return self.records
+
+    ledger = Ledger()
+    monkeypatch.setattr("learning.experience.ledger", ledger)
+    state = aw.WorkerState("acct-1")
+    adapter = _FakeAdapter()
+    state.attach(adapter)
+
+    result = state.history(10000)
+
+    assert result["ok"] is True
+    assert result["count"] == 1
+    assert result["records"][0]["metadata"]["account_id"] == "acct-1"
+    assert adapter.history_days == [10000]
+
+
 # -- HTTP handler ---------------------------------------------------------
 
 
@@ -215,6 +257,16 @@ def test_handler_sync_route(live_worker):
         body = json.loads(r.read().decode())
     assert body["ok"] is True
     assert state.cycles == 1
+
+
+def test_handler_history_route(live_worker):
+    port, state = live_worker
+    status, body = _get(
+        f"http://127.0.0.1:{port}/worker/history?days=365")
+    assert status == 200
+    assert body["account_id"] == "acct-1"
+    assert body["is_authorisation"] is False
+    assert state._adapter.history_days == [365]
 
 
 def test_handler_unknown_route_is_404(live_worker):

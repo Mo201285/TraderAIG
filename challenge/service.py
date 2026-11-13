@@ -801,7 +801,8 @@ class ChallengeService:
         with self._lock:
             kept = [r for r in self._program_bindings
                     if not (str(r.get("account_login") or "").strip() == login
-                            and str(r.get("server") or "") == record["server"])]
+                            and str(r.get("server") or "").strip().casefold()
+                            == record["server"].strip().casefold())]
             kept.append(record)
             self._program_bindings = kept
         decision = self.resolve_account_program(
@@ -819,7 +820,8 @@ class ChallengeService:
             self._program_bindings = [
                 r for r in self._program_bindings
                 if not (str(r.get("account_login") or "").strip() == login
-                        and str(r.get("server") or "") == str(server or ""))]
+                        and str(r.get("server") or "").strip().casefold()
+                        == str(server or "").strip().casefold())]
             return len(self._program_bindings) < before
 
     def resolve_account_program(self, provider: str, *, login: Any = None,

@@ -13,7 +13,7 @@ import json
 import os
 import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from core.config import settings
 from core.logging import get_logger
@@ -21,6 +21,8 @@ from core.market_plane import MarketPlane, market_plane
 from core.pipeline import TradingLoop, recon_engine
 from core.state import state
 from execution.mt5_adapter import LiveMT5Executor, MT5Adapter, mt5_adapter
+from execution.worker_client import WorkerError
+from governance.identity import RiskPolicy
 from learning.experience import ledger
 from operations.backtest import PaperExecutor
 from operations.macro_feed import macro_updater
@@ -126,7 +128,28 @@ class LiveEngine:
                  poll_seconds: float = 15.0,
                  plane: Optional["MarketPlane"] = None,
                  paper: bool = False,
-                 ledger_name: str = "position_manager.json") -> None:
+                 ledger_name: str = "position_manager.json",
+                 risk_policy_resolver: Optional[
+                     Callable[[str], RiskPolicy]] = None,
+                 state_ref: Optional[Any] = None,
+                 candidate_board_ref: Optional[Any] = None,
+                 opportunity_board_ref: Optional[Any] = None,
+                 opportunity_engine_ref: Optional[Any] = None,
+                 school_board_ref: Optional[Any] = None,
+                 governor_ref: Optional[Any] = None,
+                 ledger_ref: Optional[Any] = None,
+                 reconciliation_ref: Optional[Any] = None,
+                 position_manager_ref: Optional[Any] = None,
+                 strategy_prior_resolver: Optional[Callable[..., Any]] = None,
+                 eligible_strategies_provider: Optional[
+                     Callable[[], List[str]]] = None,
+                 launch_checks_provider: Optional[
+                     Callable[["LiveEngine", bool], List[Dict[str, Any]]]] = None,
+                 require_worker: bool = False,
+                 history_sync_enabled: bool = True,
+                 history_sync_interval: float = 0.0,
+                 history_initial_days: int = 7,
+                 stop_paper_engine_on_live: bool = True) -> None:
         self._adapter = adapter or mt5_adapter
         self._symbols = list(symbols) if symbols else self._default_symbols()
         self._timeframe = timeframe
@@ -136,14 +159,39 @@ class LiveEngine:
         self._htf_refresh_seconds = htf_refresh_seconds
         self._poll_seconds = float(poll_seconds)
         self._paper = paper
+        self._risk_policy_resolver = risk_policy_resolver
+        self._state = state_ref if state_ref is not None else state
+        self._candidate_board = candidate_board_ref
+        self._opportunity_board = opportunity_board_ref
+        self._opportunity_engine = opportunity_engine_ref
+        self._school_board = (school_board_ref if school_board_ref is not None
+                              else school_board)
+        self._governor = governor_ref
+        self._ledger = ledger_ref if ledger_ref is not None else ledger
+        self._reconciliation = (
+            reconciliation_ref if reconciliation_ref is not None
+            else recon_engine)
+        self._strategy_prior_resolver = strategy_prior_resolver
+        self._eligible_strategies_provider = eligible_strategies_provider
+        self._launch_checks_provider = launch_checks_provider
+        self._require_worker = bool(require_worker)
+        self._history_sync_enabled = bool(history_sync_enabled)
+        self._history_sync_interval = max(0.0, float(history_sync_interval))
+        self._history_initial_days = int(history_initial_days)
+        if self._history_initial_days < 1:
+            raise ValueError("history_initial_days must be positive")
+        self._history_last_sync = 0.0
+        self._history_initial_pending = True
+        self._stop_paper_engine_on_live = bool(stop_paper_engine_on_live)
         self._paper_seeded = False
         self._paper_desks: Dict[str, PaperExecutor] = {}
         try:
             self._account_id = self._adapter.account_id()
         except Exception:  # noqa: BLE001 - identity is optional metadata
             self._account_id = ""
-        self._executor = LiveMT5Executor(self._adapter,
-                                         account_id=self._account_id or None)
+        self._executor = LiveMT5Executor(
+            self._adapter, account_id=self._account_id or None,
+            state_ref=self._state, require_worker=self._require_worker)
         self._loops = {}
         # The engine is the wiring point for the live feed: the plane never
         # imports MetaTrader, it is *given* this terminal's candle fetcher, and
@@ -154,7 +202,8 @@ class LiveEngine:
         self._plane.register_feed("mt5", self._adapter.fetch_candles)
         self._pos_manager = PositionManager(
             adapter=self._adapter, paper=paper,
-            ledger_path=str(settings.logging.directory / ledger_name))
+            ledger_path=str(settings.logging.directory / ledger_name),
+            state_ref=self._state)
         for sym in self._symbols:
             desk = PaperExecutor() if paper else None
             if desk is not None:
@@ -163,7 +212,18 @@ class LiveEngine:
                 sym, timeframe, enable_execution=True,
                 executor=desk if paper else self._executor,
                 use_school_board=use_school_board,
-                htf_timeframe=htf_timeframe or "H1")
+                htf_timeframe=htf_timeframe or "H1",
+                account_id=self._account_id,
+                state_ref=self._state,
+                candidate_board_ref=self._candidate_board,
+                opportunity_board_ref=self._opportunity_board,
+                opportunity_engine_ref=self._opportunity_engine,
+                school_board_ref=self._school_board,
+                governor_ref=self._governor,
+                ledger_ref=self._ledger,
+                risk_policy_resolver=(None if paper
+                                      else self._risk_policy_resolver),
+                strategy_prior_resolver=self._strategy_prior_resolver)
         self._last_bar_time: Dict[str, float] = {}
         self._htf_last_fetch: Dict[str, float] = {}
         self._macro_last_refresh: float = 0.0
@@ -171,6 +231,7 @@ class LiveEngine:
         self._thread: Optional[threading.Thread] = None
         self._cycles: int = 0
         self._errors: List[str] = []
+        self._reconciled_once = False
 
     # -- Bootstrap ------------------------------------------------------
     @staticmethod
@@ -199,7 +260,25 @@ class LiveEngine:
         # Compare before syncing so external venue changes are still visible.
         # _reconcile synchronizes positions after taking its own baseline.
         self._reconcile()
-        self._adapter.sync_history()
+        now = time.monotonic()
+        if self._history_sync_enabled and (
+                self._history_last_sync == 0.0
+                or self._history_sync_interval == 0.0
+                or now - self._history_last_sync >= self._history_sync_interval):
+            sync_history = getattr(self._adapter, "sync_history", None)
+            if callable(sync_history):
+                self._history_last_sync = now
+                days = self._history_initial_days if self._history_initial_pending else 7
+                try:
+                    if days == 7:
+                        sync_history()
+                    else:
+                        sync_history(days=days)
+                except WorkerError as exc:
+                    self._errors.append(f"history sync: {exc}")
+                    log.warning("LiveEngine account history sync failed: %s", exc)
+                else:
+                    self._history_initial_pending = False
 
         latest: Dict[str, Any] = {}
         for sym in self._symbols:
@@ -242,11 +321,12 @@ class LiveEngine:
                 self._errors.append(str(exc))
 
         self._cycles += 1
-        self._executor.sync_remote_accounts()
-        self._pos_manager.tick(latest, attribution=school_board)
+        if not self._require_worker:
+            self._executor.sync_remote_accounts()
+        self._pos_manager.tick(latest, attribution=self._school_board)
         if self._use_school_board and self._cycles % self._learn_every == 0:
-            school_board.learn_from_ledger(ledger.all())
-            self._feed_labs(ledger.all())
+            self._school_board.learn_from_ledger(self._ledger.all())
+            self._feed_labs(self._ledger.all())
         return self._cycles
 
     def _cycle_paper(self) -> int:
@@ -260,7 +340,7 @@ class LiveEngine:
         if not self._paper_seeded:
             self._paper_seeded = True
             log.info(f"Paper desk seeded from live account "
-                     f"({state.account.balance:.2f})")
+                     f"({self._state.get_account().balance:.2f})")
 
         latest: Dict[str, Any] = {}
         for sym in self._symbols:
@@ -296,10 +376,10 @@ class LiveEngine:
                 self._errors.append(str(exc))
 
         self._cycles += 1
-        self._pos_manager.tick(latest, attribution=school_board)
+        self._pos_manager.tick(latest, attribution=self._school_board)
         if self._use_school_board and self._cycles % self._learn_every == 0:
-            school_board.learn_from_ledger(ledger.all())
-            self._feed_labs(ledger.all())
+            self._school_board.learn_from_ledger(self._ledger.all())
+            self._feed_labs(self._ledger.all())
         return self._cycles
 
     def _feed_labs(self, records: Sequence[Any]) -> None:
@@ -338,17 +418,35 @@ class LiveEngine:
         # cannot see them, and each worker's own sync owns their closure.
         acct = self._account_id
         before = {p.position_id: p.as_dict()
-                  for p in state.open_positions()
+                  for p in self._state.open_positions()
                   if not acct or not p.account_id or p.account_id == acct}
         remote = [p.as_dict() for p in self._adapter.sync_positions()]
-        recon_engine.verify(remote, baseline=before)
+        if not self._reconciled_once and not before:
+            # A newly materialised account desk has no independent local
+            # position snapshot yet. Its first worker read establishes that
+            # baseline; later reads compare against the pre-sync canonical state.
+            before = {str(row["position_id"]): row for row in remote}
+        self._reconciled_once = True
+        self._reconciliation.verify(remote, baseline=before)
+
+    def _eligible_strategies(self) -> List[str]:
+        if self._eligible_strategies_provider is not None:
+            return self._eligible_strategies_provider()
+        return promotion_cleared_strategies()
+
+    def _launch_checks(self, include_operational: bool
+                       ) -> List[Dict[str, Any]]:
+        if self._launch_checks_provider is not None:
+            return self._launch_checks_provider(self, include_operational)
+        from operations.launch import collect_mt5_runtime_checks
+
+        return collect_mt5_runtime_checks(
+            engine=self, include_operational=include_operational)
 
     # -- Background loop ------------------------------------------------
     def start(self, interval: float = 30.0) -> bool:
         if self._thread and self._thread.is_alive():
             if not self._paper:
-                from operations.launch import collect_mt5_runtime_checks
-
                 if not mt5_live_armed():
                     log.error("LiveEngine live start refused: "
                               "MT5_LIVE_TRADING is not enabled")
@@ -356,8 +454,7 @@ class LiveEngine:
                         "live start refused: MT5_LIVE_TRADING not enabled")
                     self.stop()
                     return False
-                current_checks = collect_mt5_runtime_checks(
-                    engine=self, include_operational=True)
+                current_checks = self._launch_checks(include_operational=True)
                 blockers = [check["id"] for check in current_checks
                             if not check["ok"]]
                 if blockers:
@@ -390,7 +487,7 @@ class LiveEngine:
                           "not enabled, so real venue orders stay off")
                 self._errors.append("live start refused: MT5_LIVE_TRADING not enabled")
                 return False
-            cleared = promotion_cleared_strategies()
+            cleared = self._eligible_strategies()
             if not cleared:
                 # Name the quarantined strategies and their reasons: a desk
                 # that refuses to start must say what is holding it back.
@@ -405,10 +502,7 @@ class LiveEngine:
                     "live start refused: no promotion-cleared strategy"
                     + (f"; quarantined: {names}" if names else ""))
                 return False
-            from operations.launch import collect_mt5_runtime_checks
-
-            static_checks = collect_mt5_runtime_checks(
-                engine=self, include_operational=False)
+            static_checks = self._launch_checks(include_operational=False)
             static_blockers = [
                 check["id"] for check in static_checks if not check["ok"]]
             if static_blockers:
@@ -424,7 +518,8 @@ class LiveEngine:
             # the same symbols would both consume the same opportunities and
             # count as two exposures, and the paper one would report fills the
             # live account never took.
-            if paper_engine is not None and paper_engine is not self:
+            if self._stop_paper_engine_on_live \
+                    and paper_engine is not None and paper_engine is not self:
                 if paper_engine.status().get("running"):
                     log.warning("LiveEngine live start: stopping the paper desk "
                                 "so the account is not traded twice")
@@ -432,6 +527,24 @@ class LiveEngine:
         self._stop.clear()
         if not self.connect():
             return False
+        if self._risk_policy_resolver is not None and not self._paper:
+            try:
+                self._account_id = self._adapter.account_id()
+                if not self._account_id:
+                    raise RuntimeError("MT5 account identity is unavailable")
+                for loop in self._loops.values():
+                    loop.account_id = self._account_id
+                policy = self._risk_policy_resolver(self._account_id)
+                if not isinstance(policy, RiskPolicy):
+                    raise RuntimeError("account risk policy is invalid")
+            except Exception as exc:  # noqa: BLE001 - unverifiable policy refuses launch
+                log.error("LiveEngine live start refused: account risk policy "
+                          f"could not be verified ({type(exc).__name__}: {exc})")
+                self._errors.append(
+                    "live start refused: account risk policy could not be verified "
+                    f"({type(exc).__name__}: {exc})")
+                self._adapter.disconnect()
+                return False
         if not self._paper:
             # A live desk must prove the venue account before it starts: an
             # unverifiable account is a refusal, not a warning. The paper desk
@@ -450,8 +563,7 @@ class LiveEngine:
                 self._adapter.disconnect()
                 return False
         if not self._paper:
-            operational_checks = collect_mt5_runtime_checks(
-                engine=self, include_operational=True)
+            operational_checks = self._launch_checks(include_operational=True)
             operational_blockers = [
                 check["id"] for check in operational_checks if not check["ok"]]
             if operational_blockers:
@@ -509,7 +621,13 @@ class LiveEngine:
         return base
 
 
-live_engine = LiveEngine()
+def _resolve_account_risk_policy(account_id: str) -> RiskPolicy:
+    from accounts.risk_profiles import policy_for_account
+
+    return policy_for_account(account_id)
+
+
+live_engine = LiveEngine(risk_policy_resolver=_resolve_account_risk_policy)
 
 # The paper watch is a SECOND ENGINE IN THIS PROCESS, never a second process.
 #

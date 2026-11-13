@@ -656,7 +656,7 @@ def test_feed_errors_are_recorded_bounded_on_the_window():
     p = MarketPlane(max_errors=1, min_pull_interval=0.0)
     p.register_feed("mt5", flaky)
     p.read("XAUUSD", "M15", count=2)
-    win = p._windows.get(("XAUUSD", "M15"))
+    win = p._windows.get(("", "XAUUSD", "M15"))
     assert win is not None and len(win.errors) == 1
     p.read("XAUUSD", "M15", count=2)          # succeeds
     p.read("XAUUSD", "M15", count=2)          # fails again
@@ -937,7 +937,7 @@ def test_snapshot_marks_a_stale_quote_and_window():
     p = MarketPlane(stale_quote_seconds=60.0)
     p.publish_quote(quote(tick=BASE), source="mt5")
     p.publish_candles("XAUUSD", "M15", series(1, start=BASE), source="mt5")
-    p._quotes["XAUUSD"].last_tick_time = BASE - 10_000
+    p._quotes[("", "XAUUSD")].last_tick_time = BASE - 10_000
     for w in p._windows.values():
         w.bars[-1].time = BASE - 10_000
     snap = p.snapshot()

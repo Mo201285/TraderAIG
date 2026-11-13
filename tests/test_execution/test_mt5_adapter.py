@@ -455,6 +455,29 @@ def test_deal_records_carry_the_attached_account(monkeypatch):
     assert seen[-1].metadata["account"] == "TEST-ACCT-777"
 
 
+def test_worker_deal_record_id_and_metadata_are_account_scoped(monkeypatch):
+    seen = []
+    monkeypatch.setattr("learning.experience.ledger.record",
+                        lambda rec: seen.append(rec), raising=False)
+    deal = SimpleNamespace(
+        deal=79, ticket=79, time=1500, symbol="XAUUSD", volume=0.1,
+        price=4000.0, type=1, entry=1, profit=20.0, commission=0.0, swap=0.0,
+        magic=123456, comment="TraderAIG:xyz", position=99,
+    )
+    adapter_a = MT5Adapter()
+    adapter_a._account_scope_id = "account-a"
+    adapter_b = MT5Adapter()
+    adapter_b._account_scope_id = "account-b"
+
+    adapter_a._deal_to_record(deal)
+    adapter_b._deal_to_record(deal)
+
+    assert seen[0].record_id == "mt5:account-a:79"
+    assert seen[1].record_id == "mt5:account-b:79"
+    assert seen[0].metadata["account_id"] == "account-a"
+    assert seen[1].metadata["account_id"] == "account-b"
+
+
 def test_sync_preserves_partial_realized_and_keeps_swap_separate(monkeypatch, adapter):
     """E4 (appendix B): a broker sync must NOT mislabel swap as realized PnL
     nor wipe the realized accumulation from our own partial closes."""

@@ -64,6 +64,7 @@ class FakeAdapter:
         self._last_error = ""
         self.synced = 0
         self.positions = []
+        self.history_days = []
         self.fetch_candles = MagicMock()
 
     @property
@@ -96,8 +97,8 @@ class FakeAdapter:
     def sync_market(self, symbol):
         pass
 
-    def sync_history(self):
-        pass
+    def sync_history(self, days=None):
+        self.history_days.append(days)
 
     def place_position(self, candidate, decision_kind):
         if self.result is None:
@@ -168,6 +169,32 @@ def test_live_engine_cycle_feeds_pipeline():
 
     assert cycles == 1
     assert len(engine.status()["errors"]) == 0
+
+
+def test_live_engine_history_sync_uses_initial_window_then_throttles():
+    from core.market_plane import MarketPlane
+    from operations.live_engine import LiveEngine
+
+    adapter = FakeAdapter(FakePos())
+    adapter.fetch_candles.return_value = []
+    engine = LiveEngine(
+        symbols=["XAUUSD"],
+        adapter=adapter,
+        plane=MarketPlane(min_pull_interval=0.0),
+        history_sync_enabled=True,
+        history_sync_interval=60,
+        history_initial_days=10000,
+    )
+
+    engine.cycle()
+    assert adapter.history_days == [10000]
+
+    engine.cycle()
+    assert adapter.history_days == [10000]
+
+    engine._history_last_sync -= 61
+    engine.cycle()
+    assert adapter.history_days == [10000, None]
 
 
 def test_live_engine_keeps_evaluating_after_the_bar_window_fills():

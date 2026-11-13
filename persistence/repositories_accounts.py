@@ -278,6 +278,38 @@ class AccountRegistryRepository:
             session.commit()
             return True
 
+    def get_risk_policy(self, account_id: str) -> Optional[Dict[str, Any]]:
+        with self._db() as session:
+            row = session.get(AccountRecord, str(account_id or ""))
+            if row is None:
+                return None
+            raw = row.risk_policy_json or "{}"
+            try:
+                policy = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(
+                    f"account {account_id!r} has malformed risk policy data"
+                ) from exc
+        if not isinstance(policy, dict):
+            raise RuntimeError(
+                f"account {account_id!r} risk policy must be a JSON object")
+        return policy
+
+    def set_risk_policy(self, account_id: str,
+                        policy: Dict[str, Any]) -> bool:
+        if not isinstance(policy, dict):
+            raise ValueError("account risk policy must be a JSON object")
+        encoded = json.dumps(policy, sort_keys=True, separators=(",", ":"),
+                             allow_nan=False)
+        with self._db() as session:
+            row = session.get(AccountRecord, str(account_id or ""))
+            if row is None:
+                return False
+            row.risk_policy_json = encoded
+            row.updated_at = datetime.now(timezone.utc).isoformat()
+            session.commit()
+        return True
+
     def delete(self, account_id: str) -> bool:
         """Forget an account's registration.
 

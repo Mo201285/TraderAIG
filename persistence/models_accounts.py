@@ -98,6 +98,7 @@ class AccountRecord(Base):
     provider: Mapped[str] = mapped_column(String(128), default="", index=True)
     program: Mapped[str] = mapped_column(String(128), default="", index=True)
     binding_source: Mapped[str] = mapped_column(Text, default="")
+    risk_policy_json: Mapped[str] = mapped_column(Text, default="{}")
     created_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
     updated_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
 

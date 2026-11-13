@@ -1,0 +1,99 @@
+import sys
+from pathlib import Path
+
+import pytest
+from sqlalchemy import delete
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from accounts.risk_profiles import (  # noqa: E402
+    AccountRiskProfileError,
+    AccountRiskProfileService,
+)
+from governance.identity import RiskPolicy  # noqa: E402
+from persistence.db import bind_test_session  # noqa: E402
+from persistence.models_accounts import AccountRecord  # noqa: E402
+from persistence.repositories_accounts import (  # noqa: E402
+    AccountRegistryRepository,
+)
+
+
+@pytest.fixture
+def risk_profiles():
+    session = bind_test_session()
+    session.execute(delete(AccountRecord))
+    session.commit()
+    repo = AccountRegistryRepository(session)
+    first = repo.register(venue="mt5", venue_login="RISK-A",
+                         venue_server="S", owner_user_id="risk-owner")
+    second = repo.register(venue="mt5", venue_login="RISK-B",
+                           venue_server="S", owner_user_id="risk-owner")
+    owner_policy = RiskPolicy(
+        max_risk_per_trade=0.008,
+        max_daily_loss=0.02,
+        max_drawdown=0.08,
+        max_open_positions=4,
+        max_leverage=5.0,
+    )
+    service = AccountRiskProfileService(
+        repo, owner_policy_for=lambda _: owner_policy)
+    return service, first["account_id"], second["account_id"], owner_policy
+
+
+def test_account_overrides_are_isolated_and_inherit_the_owner(risk_profiles):
+    service, first, second, owner_policy = risk_profiles
+
+    updated = service.update(first, {
+        "max_risk_per_trade": 0.004,
+        "max_daily_loss": 0.01,
+    })
+
+    assert updated["source"] == "account"
+    assert updated["override"] == {
+        "max_daily_loss": 0.01,
+        "max_risk_per_trade": 0.004,
+    }
+    assert updated["policy"]["max_risk_per_trade"] == 0.004
+    assert service.get(second)["source"] == "owner"
+    assert service.get(second)["policy"] == owner_policy.as_dict()
+
+    reset = service.reset(first)
+    assert reset["source"] == "owner"
+    assert reset["override"] == {}
+    assert reset["policy"] == owner_policy.as_dict()
+
+
+@pytest.mark.parametrize(
+    "owner_limit, requested",
+    [(0.008, 0.009), (0.02, 0.015)],
+)
+def test_account_policy_cannot_loosen_owner_or_institutional_limit(
+        owner_limit, requested, risk_profiles):
+    service, first, _, owner_policy = risk_profiles
+    owner_policy.max_risk_per_trade = owner_limit
+
+    with pytest.raises(AccountRiskProfileError) as error:
+        service.update(first, {"max_risk_per_trade": requested})
+
+    assert error.value.code == "risk_limit_cannot_be_loosened"
+
+
+def test_tighter_owner_policy_clamps_an_existing_account_override(risk_profiles):
+    service, first, _, owner_policy = risk_profiles
+    service.update(first, {"max_risk_per_trade": 0.006})
+    owner_policy.max_risk_per_trade = 0.004
+
+    profile = service.get(first)
+
+    assert profile["override"]["max_risk_per_trade"] == 0.006
+    assert profile["policy"]["max_risk_per_trade"] == 0.004
+
+
+def test_invalid_stored_policy_is_not_silently_ignored(risk_profiles):
+    service, first, _, _ = risk_profiles
+    service._repo.set_risk_policy(first, {"max_risk_per_trade": "invalid"})
+
+    with pytest.raises(AccountRiskProfileError) as error:
+        service.get(first)
+
+    assert error.value.code == "invalid_stored_policy"

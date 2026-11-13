@@ -27,9 +27,7 @@ anyone has supplied provider terms.
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
-from datetime import datetime, time
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
@@ -298,49 +296,6 @@ class NewsPolicy:
         }
 
 
-@dataclass(frozen=True)
-class WeeklyWindow:
-    weekday: str
-    start_time: str
-    duration_hours: float
-    source: str
-
-    def __post_init__(self) -> None:
-        weekday = str(self.weekday).strip().lower()
-        if weekday not in {
-            "monday", "tuesday", "wednesday", "thursday",
-            "friday", "saturday", "sunday",
-        }:
-            raise ValueError("weekly window weekday must be a weekday name")
-        object.__setattr__(self, "weekday", weekday)
-
-        try:
-            start = time.fromisoformat(str(self.start_time).strip())
-        except ValueError as exc:
-            raise ValueError("weekly window start_time must be an ISO local time") from exc
-        if start.tzinfo is not None:
-            raise ValueError("weekly window start_time must be a local wall time")
-        object.__setattr__(self, "start_time", start.isoformat())
-
-        duration = float(self.duration_hours)
-        if not math.isfinite(duration) or not 0.0 < duration <= 168.0:
-            raise ValueError("weekly window duration_hours must be in (0, 168]")
-        object.__setattr__(self, "duration_hours", duration)
-
-        source = str(self.source or "").strip()
-        if not source:
-            raise ValueError("weekly window source is required")
-        object.__setattr__(self, "source", source)
-
-    def as_dict(self) -> Dict[str, Any]:
-        return {
-            "weekday": self.weekday,
-            "start_time": self.start_time,
-            "duration_hours": self.duration_hours,
-            "source": self.source,
-        }
-
-
 @dataclass
 class ChallengePolicy:
     """A versioned rule set for one provider/program/account-size combination.
@@ -367,10 +322,12 @@ class ChallengePolicy:
     # another broker's accounts. Matching is exact or case-insensitive; see
     # `matches_server` for why there is deliberately no wildcard.
     server: Optional[str] = None
+    server_source: Optional[str] = None
 
     effective_from: Optional[str] = None   # ISO date; policies are versioned in time
     effective_until: Optional[str] = None
-    weekly_window: Optional[WeeklyWindow] = None
+    effective_window_source: Optional[str] = None
+    account_size_source: Optional[str] = None
 
     profit_target: RuleValue = field(default_factory=RuleValue.unknown)
     daily_loss_limit: RuleValue = field(default_factory=RuleValue.unknown)
@@ -381,11 +338,13 @@ class ChallengePolicy:
     # None means the provider did not specify a drawdown basis. That is
     # different from specifying one, so it stays None rather than defaulting.
     drawdown_type: Optional[DrawdownType] = None
+    drawdown_type_source: Optional[str] = None
 
     # A consistency rule caps the share of total profit that may come from one
     # day. It is common in funded programs and absent in others; absent is not
     # the same as unlimited.
     consistency_rule: Optional[float] = None
+    consistency_rule_source: Optional[str] = None
 
     # Margin-level stop-out, as a percentage of used margin. Carried in
     # `custom_rules` rather than as a first-class field because it is specific
@@ -460,6 +419,7 @@ class ChallengePolicy:
     # A symbol whose close cannot be read is treated as already closed --
     # see `challenge/weekend.py` for why that is the fail-closed reading.
     weekend_close_lead_minutes: Optional[float] = None
+    weekend_close_lead_source: Optional[str] = None
 
     # The fraction of usual risk a weekend-risk class may carry. Less than 1.0
     # enables the rule; 1.0 or None means no reduction. Expressed as risk rather
@@ -467,6 +427,7 @@ class ChallengePolicy:
     # would be wrong for any symbol whose contract size differs from the
     # account's default.
     weekend_risk_multiplier: Optional[float] = None
+    weekend_risk_multiplier_source: Optional[str] = None
 
     # Per-symbol Friday closes as read from MT5: {"XAUUSD": {"observed_close":
     # epoch, "observed_at": epoch}}. Carried in the policy so a resolved verdict
@@ -477,43 +438,14 @@ class ChallengePolicy:
     instruments: InstrumentPolicy = field(default_factory=InstrumentPolicy)
     news: NewsPolicy = field(default_factory=NewsPolicy)
     overnight: Restriction = Restriction.UNKNOWN
+    overnight_source: Optional[str] = None
     weekend: Restriction = Restriction.UNKNOWN
+    weekend_source: Optional[str] = None
     max_lot: Optional[float] = None
+    max_lot_source: Optional[str] = None
 
     custom_rules: Dict[str, Any] = field(default_factory=dict)
     notes: Optional[str] = None
-
-    def __post_init__(self) -> None:
-        if self.weekly_window is None:
-            return
-        if not isinstance(self.weekly_window, WeeklyWindow):
-            raise ValueError("weekly_window must be a WeeklyWindow")
-        if not self.effective_from:
-            raise ValueError("weekly_window requires effective_from as its first occurrence")
-        try:
-            anchor = datetime.fromisoformat(
-                str(self.effective_from).strip().replace("Z", "+00:00"))
-        except ValueError as exc:
-            raise ValueError("weekly_window effective_from must be an ISO local datetime") from exc
-        if anchor.tzinfo is not None:
-            raise ValueError("weekly_window effective_from must use the registered local offset")
-        weekdays = (
-            "monday", "tuesday", "wednesday", "thursday",
-            "friday", "saturday", "sunday",
-        )
-        if (weekdays[anchor.weekday()] != self.weekly_window.weekday
-                or anchor.time() != time.fromisoformat(self.weekly_window.start_time)):
-            raise ValueError(
-                "weekly_window effective_from must match its first weekday and start_time")
-        if self.effective_until:
-            try:
-                end = datetime.fromisoformat(
-                    str(self.effective_until).strip().replace("Z", "+00:00"))
-            except ValueError as exc:
-                raise ValueError("weekly_window effective_until must be an ISO local datetime") from exc
-            if end.tzinfo is not None or end <= anchor:
-                raise ValueError(
-                    "weekly_window effective_until must be a later local datetime")
 
     @property
     def is_fully_specified(self) -> bool:
@@ -689,24 +621,29 @@ which is the same question this boolean used to answer by accident.
             # drops a scope is worse than no persistence, because the operator
             # believes the scope is still in force.
             "server": self.server,
+            "server_source": self.server_source,
             "policy_version": self.policy_version,
             "effective_from": self.effective_from,
             "effective_until": self.effective_until,
-            "weekly_window": (
-                self.weekly_window.as_dict() if self.weekly_window else None),
+            "effective_window_source": self.effective_window_source,
+            "account_size_source": self.account_size_source,
             "profit_target": self.profit_target.as_dict(),
             "daily_loss_limit": self.daily_loss_limit.as_dict(),
             "max_drawdown": self.max_drawdown.as_dict(),
             "minimum_trading_days": self.minimum_trading_days.as_dict(),
             "max_leverage": self.max_leverage.as_dict(),
             "drawdown_type": self.drawdown_type.value if self.drawdown_type else None,
+            "drawdown_type_source": self.drawdown_type_source,
             "consistency_rule": self.consistency_rule,
+            "consistency_rule_source": self.consistency_rule_source,
             "server_utc_offset_hours": self.server_utc_offset_hours,
             "server_utc_offset_source": self.server_utc_offset_source,
             "window_utc_offset_hours": self.window_utc_offset_hours,
             "window_utc_offset_source": self.window_utc_offset_source,
             "weekend_close_lead_minutes": self.weekend_close_lead_minutes,
+            "weekend_close_lead_source": self.weekend_close_lead_source,
             "weekend_risk_multiplier": self.weekend_risk_multiplier,
+            "weekend_risk_multiplier_source": self.weekend_risk_multiplier_source,
             # These four were absent here, so a restored policy came back with no
             # margin floor at all: the operator's floor stopped being enforced and
             # the dimension dropped out of the report entirely, which is the
@@ -720,8 +657,11 @@ which is the same question this boolean used to answer by accident.
             "instruments": self.instruments.as_dict(),
             "news": self.news.as_dict(),
             "overnight": self.overnight.value,
+            "overnight_source": self.overnight_source,
             "weekend": self.weekend.value,
+            "weekend_source": self.weekend_source,
             "max_lot": self.max_lot,
+            "max_lot_source": self.max_lot_source,
             "custom_rules": dict(self.custom_rules),
             "notes": self.notes,
             # Both booleans travel together on purpose. Reporting one without
@@ -824,21 +764,6 @@ def policy_from_dict(payload: Dict[str, Any]) -> ChallengePolicy:
         except ValueError as exc:
             raise ValueError("drawdown_type is not a basis: %r" % drawdown_raw) from exc
 
-    weekly_raw = payload.get("weekly_window")
-    weekly_window = None
-    if weekly_raw is not None:
-        if not isinstance(weekly_raw, dict):
-            raise ValueError("weekly_window is not an object")
-        try:
-            weekly_window = WeeklyWindow(
-                weekday=str(weekly_raw["weekday"]),
-                start_time=str(weekly_raw["start_time"]),
-                duration_hours=float(weekly_raw["duration_hours"]),
-                source=str(weekly_raw["source"]),
-            )
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ValueError("weekly_window is invalid: %s" % exc) from exc
-
     def opt_float(name: str) -> Optional[float]:
         raw = payload.get(name)
         return None if raw is None else float(raw)
@@ -848,29 +773,38 @@ def policy_from_dict(payload: Dict[str, Any]) -> ChallengePolicy:
         program=str(payload.get("program") or ""),
         account_size=opt_float("account_size"),
         server=payload.get("server"),
+        server_source=payload.get("server_source"),
         policy_version=str(payload.get("policy_version") or ""),
         effective_from=payload.get("effective_from"),
         effective_until=payload.get("effective_until"),
-        weekly_window=weekly_window,
+        effective_window_source=payload.get("effective_window_source"),
+        account_size_source=payload.get("account_size_source"),
         profit_target=rule("profit_target"),
         daily_loss_limit=rule("daily_loss_limit"),
         max_drawdown=rule("max_drawdown"),
         minimum_trading_days=rule("minimum_trading_days"),
         max_leverage=rule("max_leverage"),
         drawdown_type=drawdown,
+        drawdown_type_source=payload.get("drawdown_type_source"),
         consistency_rule=payload.get("consistency_rule"),
+        consistency_rule_source=payload.get("consistency_rule_source"),
         server_utc_offset_hours=opt_float("server_utc_offset_hours"),
         server_utc_offset_source=payload.get("server_utc_offset_source"),
         window_utc_offset_hours=opt_float("window_utc_offset_hours"),
         window_utc_offset_source=payload.get("window_utc_offset_source"),
         weekend_close_lead_minutes=payload.get("weekend_close_lead_minutes"),
+        weekend_close_lead_source=payload.get("weekend_close_lead_source"),
         weekend_risk_multiplier=payload.get("weekend_risk_multiplier"),
+        weekend_risk_multiplier_source=payload.get("weekend_risk_multiplier_source"),
         symbol_schedules=dict(payload.get("symbol_schedules") or {}),
         instruments=instruments,
         news=news,
         overnight=restriction(payload.get("overnight"), "overnight"),
+        overnight_source=payload.get("overnight_source"),
         weekend=restriction(payload.get("weekend"), "weekend"),
+        weekend_source=payload.get("weekend_source"),
         max_lot=opt_float("max_lot"),
+        max_lot_source=payload.get("max_lot_source"),
         margin_level_stop_out=opt_float("margin_level_stop_out"),
         margin_level_stop_out_source=payload.get("margin_level_stop_out_source"),
         internal_margin_floor=opt_float("internal_margin_floor"),

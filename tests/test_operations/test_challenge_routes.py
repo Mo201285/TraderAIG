@@ -105,15 +105,20 @@ def _full_policy_payload(**overrides) -> dict:
     payload = {
         "provider": "DemoProp", "program": "Classic 2-Step",
         "policy_version": "2026.09", "account_size": 100_000,
+        "account_size_source": SOURCE,
         "effective_from": "2026-09-01",
+        "effective_window_source": SOURCE,
         "profit_target": {"value": 0.08, "source": SOURCE},
         "daily_loss_limit": {"value": 0.05, "source": SOURCE},
         "max_drawdown": {"value": 0.04, "source": SOURCE},
         "minimum_trading_days": {"value": 10, "source": SOURCE},
         "max_leverage": {"value": 100, "source": SOURCE},
         "drawdown_type": "static",
-        "instruments_default": "allowed", "overnight": "allowed",
-        "weekend": "denied",
+        "drawdown_type_source": SOURCE,
+        "instruments_default": "allowed",
+        "instruments": {"source": SOURCE},
+        "overnight": "allowed", "overnight_source": SOURCE,
+        "weekend": "denied", "weekend_source": SOURCE,
     }
     payload.update(overrides)
     return payload
@@ -627,6 +632,39 @@ def test_a_rule_with_a_value_but_no_source_is_refused(client, monkeypatch):
     payload = _full_policy_payload(max_drawdown={"value": 0.04})
 
     assert client.post("/challenge/policies", json=payload).status_code == 400
+
+
+def test_a_sourced_not_applicable_rule_round_trips(client, monkeypatch):
+    from challenge.service import challenge_service as svc
+
+    _operator(client, monkeypatch)
+    payload = _full_policy_payload(
+        profit_target={
+            "status": "not_applicable",
+            "source": SOURCE,
+            "note": "The tournament ranks by balance, not a target.",
+        },
+    )
+
+    response = client.post("/challenge/policies", json=payload)
+
+    assert response.status_code == 200
+    stored = svc._registry.all_policies()[-1].profit_target
+    assert stored.is_not_applicable
+    assert stored.source == SOURCE
+    assert stored.as_dict()["status"] == "not_applicable"
+
+
+def test_not_applicable_rule_without_source_is_refused(client, monkeypatch):
+    _operator(client, monkeypatch)
+    payload = _full_policy_payload(
+        minimum_trading_days={"status": "not_applicable"},
+    )
+
+    response = client.post("/challenge/policies", json=payload)
+
+    assert response.status_code == 400
+    assert "source" in response.json()["detail"]
 
 
 def test_a_policy_registered_without_a_version_is_refused(client, monkeypatch):

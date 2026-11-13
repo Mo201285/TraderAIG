@@ -39,11 +39,11 @@ def client():
 
 
 @pytest.fixture()
-def temp_vault(tmp_path):
-    old = sv.vault
-    sv.vault = sv.SecretsVault(data_dir=tmp_path / "secrets")
-    yield sv.vault
-    sv.vault = old
+def temp_vault(tmp_path, monkeypatch):
+    test_vault = sv.SecretsVault(data_dir=tmp_path / "secrets")
+    monkeypatch.setattr(sv, "vault", test_vault)
+    monkeypatch.setattr("accounts.registry.vault", test_vault)
+    return test_vault
 
 
 @pytest.fixture
@@ -218,3 +218,25 @@ def test_start_refuses_when_no_launcher_is_configured(
     r = client.post(f"/accounts/{acct['account_id']}/runtime/start", json={})
     assert r.status_code == 409
     assert "no process launcher" in r.json()["detail"]
+
+
+def test_default_runtime_route_uses_the_configured_launcher(
+        client, registry, temp_vault, acting_as_operator, monkeypatch):
+    """The API factory must wire the standard launcher, without spawning here."""
+    import accounts.supervisor as sup
+
+    spawned = []
+    monkeypatch.setattr(
+        sup, "default_spawn",
+        lambda plan: (spawned.append(plan) or 4242),
+    )
+    acct = _register_mt5(client).json()["account"]
+    _enroll(client, acct["account_id"])
+
+    response = client.post(f"/accounts/{acct['account_id']}/runtime/start",
+                           json={})
+
+    assert response.status_code == 200
+    assert response.json()["started"] is True
+    assert response.json()["pid"] == 4242
+    assert len(spawned) == 1

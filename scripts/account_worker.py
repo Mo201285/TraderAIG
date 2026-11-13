@@ -211,6 +211,7 @@ class WorkerState:
         self.last_error: Optional[str] = None
         self._adapter: Any = None
         self._stop = threading.Event()
+        self._sync_lock = threading.Lock()
         # Idempotency book: candidate_id -> the successful result. A duplicate
         # request returns the same ticket instead of sending a second order.
         # Failures are NOT recorded, so a genuine retry after a rejected send is
@@ -223,6 +224,8 @@ class WorkerState:
     def attach(self, adapter: Any) -> bool:
         """Record the adapter and connect it. False on an attach failure."""
         self._adapter = adapter
+        if hasattr(adapter, "_account_scope_id"):
+            adapter._account_scope_id = self.account_id
         ok = bool(adapter.connect())
         if not ok:
             self.last_error = getattr(adapter, "_last_error", None) or \
@@ -234,7 +237,8 @@ class WorkerState:
         if self._adapter is None:
             return {"ok": False, "error": "no terminal attached"}
         try:
-            stats = self._adapter.run_sync_cycle(symbols)
+            with self._sync_lock:
+                stats = self._adapter.run_sync_cycle(symbols)
         except Exception as exc:  # noqa: BLE001 - reported, not swallowed
             self.last_error = str(exc)
             return {"ok": False, "error": str(exc)}
@@ -284,6 +288,142 @@ class WorkerState:
             "account_id": self.account_id,
             "positions": [p.as_dict() for p in rows],
         }
+
+    def history(self, days: Any = 7) -> Dict[str, Any]:
+        if self._adapter is None or not getattr(self._adapter, "connected", False):
+            return {"ok": False, "status": 503, "error": "no terminal attached"}
+        try:
+            days = int(days)
+        except (TypeError, ValueError):
+            return {"ok": False, "status": 400, "error": "days must be an integer"}
+        if not 1 <= days <= 10000:
+            return {"ok": False, "status": 400,
+                    "error": "days must be between 1 and 10000"}
+        try:
+            with self._sync_lock:
+                self._adapter.sync_history(days=days)
+                error = getattr(self._adapter, "_last_error", None)
+                if error:
+                    raise RuntimeError(str(error))
+                from learning.experience import ledger
+
+                cutoff = time.time() - days * 86400 - 4 * 3600
+                records = [
+                    {**record.as_dict(), "metadata": dict(record.metadata)}
+                    for record in ledger.all()
+                    if record.timestamp >= cutoff
+                    and record.metadata.get("account_id") == self.account_id
+                ]
+        except Exception as exc:  # noqa: BLE001 - reported to the requesting desk
+            self.last_error = str(exc)
+            return {"ok": False, "status": 503, "error": str(exc)}
+        records.sort(key=lambda row: row["timestamp"])
+        self.last_error = None
+        return {
+            "ok": True,
+            "account_id": self.account_id,
+            "days": days,
+            "count": len(records),
+            "records": records,
+            "is_authorisation": False,
+        }
+
+    def account(self) -> Dict[str, Any]:
+        if self._adapter is None or not getattr(self._adapter, "connected", False):
+            return {"ok": False, "error": "no terminal attached"}
+        try:
+            account = self._adapter.sync_account()
+            status = self._adapter.status()
+        except Exception as exc:  # noqa: BLE001 - reported, not swallowed
+            self.last_error = str(exc)
+            return {"ok": False, "error": str(exc)}
+        if account is None:
+            detail = str(status.get("last_error") or "account sync failed")
+            self.last_error = detail
+            return {"ok": False, "error": detail}
+        return {
+            "ok": True,
+            "account_id": self.account_id,
+            "account": account.as_dict(),
+            "trade_allowed": status.get("trade_allowed"),
+        }
+
+    def modify_position(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        adapter = self._adapter
+        if adapter is None or not getattr(adapter, "connected", False):
+            return {"ok": False, "status": 503, "error": "no terminal attached"}
+        position_id = str(payload.get("position_id") or "").strip()
+        if not position_id:
+            return {"ok": False, "status": 400, "error": "position_id is required"}
+        if payload.get("new_sl") is None and payload.get("new_tp") is None:
+            return {"ok": False, "status": 400,
+                    "error": "new_sl or new_tp is required"}
+        try:
+            new_sl = (_number(payload["new_sl"], "new_sl")
+                      if payload.get("new_sl") is not None else None)
+            new_tp = (_number(payload["new_tp"], "new_tp")
+                      if payload.get("new_tp") is not None else None)
+            adapter.sync_positions()
+            ok = bool(adapter.modify_position(position_id, new_sl, new_tp))
+        except Exception as exc:  # noqa: BLE001 - reported, not swallowed
+            self.last_error = str(exc)
+            return {"ok": False, "status": 502, "error": str(exc)}
+        if not ok:
+            detail = str((adapter.status() or {}).get("last_error")
+                         or "position modification was refused")
+            self.last_error = detail
+            return {"ok": False, "status": 502, "error": detail}
+        self.last_error = None
+        return {"ok": True, "account_id": self.account_id,
+                "position_id": position_id}
+
+    def close_position(self, position_id: str) -> Dict[str, Any]:
+        adapter = self._adapter
+        if adapter is None or not getattr(adapter, "connected", False):
+            return {"ok": False, "status": 503, "error": "no terminal attached"}
+        position_id = str(position_id or "").strip()
+        if not position_id:
+            return {"ok": False, "status": 400, "error": "position_id is required"}
+        try:
+            adapter.sync_positions()
+            ok = bool(adapter.close_position(position_id))
+        except Exception as exc:  # noqa: BLE001 - reported, not swallowed
+            self.last_error = str(exc)
+            return {"ok": False, "status": 502, "error": str(exc)}
+        if not ok:
+            detail = str((adapter.status() or {}).get("last_error")
+                         or "position close was refused")
+            self.last_error = detail
+            return {"ok": False, "status": 502, "error": detail}
+        self.last_error = None
+        return {"ok": True, "account_id": self.account_id,
+                "position_id": position_id}
+
+    def close_partial(self, position_id: str, volume: Any) -> Dict[str, Any]:
+        adapter = self._adapter
+        if adapter is None or not getattr(adapter, "connected", False):
+            return {"ok": False, "status": 503, "error": "no terminal attached"}
+        position_id = str(position_id or "").strip()
+        if not position_id:
+            return {"ok": False, "status": 400, "error": "position_id is required"}
+        try:
+            volume = _number(volume, "volume", required=True,
+                             minimum=0.0, exclusive=True)
+            adapter.sync_positions()
+            ok = bool(adapter.close_partial(position_id, volume))
+        except (TypeError, ValueError) as exc:
+            return {"ok": False, "status": 400, "error": str(exc)}
+        except Exception as exc:  # noqa: BLE001 - reported, not swallowed
+            self.last_error = str(exc)
+            return {"ok": False, "status": 502, "error": str(exc)}
+        if not ok:
+            detail = str((adapter.status() or {}).get("last_error")
+                         or "partial close was refused")
+            self.last_error = detail
+            return {"ok": False, "status": 502, "error": detail}
+        self.last_error = None
+        return {"ok": True, "account_id": self.account_id,
+                "position_id": position_id, "volume": volume}
 
     def candles(self, symbol: str, timeframe: str = "M15",
                 count: int = 300) -> Dict[str, Any]:
@@ -468,6 +608,13 @@ def build_handler(state: WorkerState, *, token: str = "") -> type:
             if path in ("/worker/positions", "/positions"):
                 result = state.positions()
                 return self._send(200 if result.get("ok") else 503, result)
+            if path in ("/worker/history", "/history"):
+                result = state.history((query.get("days") or [7])[0])
+                return self._send(int(result.get("status") or
+                                      (200 if result.get("ok") else 503)), result)
+            if path in ("/worker/account", "/account"):
+                result = state.account()
+                return self._send(200 if result.get("ok") else 503, result)
             if path in ("/worker/candles", "/candles"):
                 result = state.candles(
                     (query.get("symbol") or [""])[0],
@@ -482,7 +629,9 @@ def build_handler(state: WorkerState, *, token: str = "") -> type:
                                       (200 if result.get("ok") else 503)), result)
             return self._send(404, {"ok": False, "error": "unknown route",
                                     "routes": ["/worker/health",
+                                    "/worker/account",
                                                "/worker/positions",
+                                               "/worker/history",
                                                "/worker/candles",
                                                "/worker/quotes",
                                                "/worker/order",
@@ -497,6 +646,25 @@ def build_handler(state: WorkerState, *, token: str = "") -> type:
                 if body is None:
                     return
                 result = state.place(body)
+                return self._send(int(result.get("status") or 200), result)
+            if path in ("/worker/position/modify", "/position/modify"):
+                body = self._read_json()
+                if body is None:
+                    return
+                result = state.modify_position(body)
+                return self._send(int(result.get("status") or 200), result)
+            if path in ("/worker/position/close", "/position/close"):
+                body = self._read_json()
+                if body is None:
+                    return
+                result = state.close_position(body.get("position_id"))
+                return self._send(int(result.get("status") or 200), result)
+            if path in ("/worker/position/partial", "/position/partial"):
+                body = self._read_json()
+                if body is None:
+                    return
+                result = state.close_partial(
+                    body.get("position_id"), body.get("volume"))
                 return self._send(int(result.get("status") or 200), result)
             if path in ("/worker/sync", "/sync"):
                 body = self._read_json() or {}

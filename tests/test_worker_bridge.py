@@ -268,6 +268,37 @@ def test_http_positions_route_returns_the_terminal_rows(worker_server):
     assert [p["position_id"] for p in payload["positions"]] == ["777"]
 
 
+def test_worker_client_allows_time_for_historical_sync():
+    captured = {}
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return b'{"ok": true, "records": []}'
+
+    def opener(request, *, timeout):
+        captured["url"] = request.full_url
+        captured["timeout"] = timeout
+        return Response()
+
+    client = WorkerClient(
+        WorkerEndpoint(ACCOUNT_A, 12345, "tok"),
+        timeout=5,
+        opener=opener,
+    )
+
+    result = client.history(days=10000)
+
+    assert result["ok"] is True
+    assert "days=10000" in captured["url"]
+    assert captured["timeout"] == 60.0
+
+
 def test_http_candles_route_returns_the_workers_own_window(worker_server):
     adapter = FakeAdapter()
     state = WorkerState(ACCOUNT_A)

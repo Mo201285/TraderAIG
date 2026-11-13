@@ -214,6 +214,9 @@ def test_flat_account_still_records_a_real_reconciliation(monkeypatch):
     engine = object.__new__(le.LiveEngine)
     engine._account_id = "account-id"
     engine._adapter = _Adapter()
+    engine._state = le.state
+    engine._reconciliation = le.recon_engine
+    engine._reconciled_once = False
     monkeypatch.setattr(le.state, "open_positions", lambda: [])
     recorded = {}
     monkeypatch.setattr(
@@ -235,6 +238,7 @@ def test_running_live_engine_does_not_bypass_a_failed_gate(monkeypatch):
     engine._thread = _Thread()
     engine._paper = False
     engine._errors = []
+    engine._launch_checks_provider = None
     stopped = []
     monkeypatch.setattr(le, "mt5_live_armed", lambda: True)
     monkeypatch.setattr(

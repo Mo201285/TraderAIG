@@ -106,7 +106,8 @@ class WorkerClient:
         self._opener = opener or urllib.request.urlopen
 
     def _request(self, method: str, path: str,
-                 body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                 body: Optional[Dict[str, Any]] = None, *,
+                 timeout: Optional[float] = None) -> Dict[str, Any]:
         data = None
         headers = {"Accept": "application/json"}
         if body is not None:
@@ -117,7 +118,8 @@ class WorkerClient:
         req = urllib.request.Request(self.endpoint.url + path, data=data,
                                      headers=headers, method=method)
         try:
-            with self._opener(req, timeout=self.timeout) as resp:
+            request_timeout = self.timeout if timeout is None else timeout
+            with self._opener(req, timeout=request_timeout) as resp:
                 raw = resp.read()
         except urllib.error.HTTPError as exc:
             detail = ""
@@ -158,6 +160,15 @@ class WorkerClient:
     def positions(self) -> Dict[str, Any]:
         return self._request("GET", "/worker/positions")
 
+    def history(self, days: int = 7) -> Dict[str, Any]:
+        query = urlencode({"days": int(days)})
+        return self._request(
+            "GET", f"/worker/history?{query}",
+            timeout=max(self.timeout, 60.0))
+
+    def account(self) -> Dict[str, Any]:
+        return self._request("GET", "/worker/account")
+
     def candles(self, symbol: str, timeframe: str = "M15",
                 count: int = 300) -> Dict[str, Any]:
         query = urlencode({"symbol": symbol, "timeframe": timeframe,
@@ -170,3 +181,24 @@ class WorkerClient:
 
     def place_order(self, frame: Dict[str, Any]) -> Dict[str, Any]:
         return self._request("POST", "/worker/order", frame)
+
+    def modify_position(self, position_id: str, *,
+                        new_sl: Optional[float] = None,
+                        new_tp: Optional[float] = None) -> Dict[str, Any]:
+        return self._request("POST", "/worker/position/modify", {
+            "position_id": str(position_id),
+            "new_sl": new_sl,
+            "new_tp": new_tp,
+        })
+
+    def close_position(self, position_id: str) -> Dict[str, Any]:
+        return self._request("POST", "/worker/position/close", {
+            "position_id": str(position_id),
+        })
+
+    def close_partial(self, position_id: str,
+                      volume: float) -> Dict[str, Any]:
+        return self._request("POST", "/worker/position/partial", {
+            "position_id": str(position_id),
+            "volume": float(volume),
+        })

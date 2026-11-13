@@ -20,7 +20,7 @@ from typing import Any, Dict, Optional
 
 from core.contracts import TradeDirection
 from core.logging import get_logger
-from core.state import PositionState, state
+from core.state import CanonicalState, PositionState, state
 from execution.mt5_adapter import MT5Adapter
 
 log = get_logger("position_manager")
@@ -31,8 +31,10 @@ class PositionManager:
 
     def __init__(self, adapter: Optional[MT5Adapter] = None,
                  paper: bool = False,
-                 ledger_path: Optional[str] = None) -> None:
+                 ledger_path: Optional[str] = None,
+                 state_ref: Optional[CanonicalState] = None) -> None:
         self._adapter = adapter
+        self._state = state_ref if state_ref is not None else state
         self._paper = paper
         self._ledger_path = ledger_path
         self._managed: Dict[str, Dict[str, Any]] = {}
@@ -49,7 +51,7 @@ class PositionManager:
             candle_by_sym: {symbol: Candle} latest bar per symbol.
             attribution:   board provider with `attribution_for(ticket)`.
         """
-        for pos in state.open_positions():
+        for pos in self._state.open_positions():
             if pos.symbol not in candle_by_sym:
                 continue
             candle = candle_by_sym[pos.symbol]
@@ -125,7 +127,7 @@ class PositionManager:
         """Persist management state when it changed; drop closed positions."""
         if not self._dirty or not self._ledger_path:
             return
-        open_ids = {p.position_id for p in state.open_positions()}
+        open_ids = {p.position_id for p in self._state.open_positions()}
         self._managed = {k: v for k, v in self._managed.items() if k in open_ids}
         try:
             tmp = f"{self._ledger_path}.tmp"
@@ -180,7 +182,7 @@ class PositionManager:
         new_sl = round(pos.entry_price, 5)
         pos.sl = new_sl
         if self._paper:
-            state.update_position(pos)
+            self._state.update_position(pos)
             log.info(f"Paper {pos.symbol}: stop moved to breakeven ({new_sl})")
         else:
             ok = self._modify_position(pos.position_id, new_sl=new_sl)
@@ -219,11 +221,11 @@ class PositionManager:
             pos.volume = remaining
             # Book the partial into the daily guard (E4) just like the live
             # adapter path, so paper and live economics match.
-            state.settle_realized(pos.position_id, realized)
+            self._state.settle_realized(pos.position_id, realized)
             if remaining < 1e-6:
-                state.close_position(pos.position_id, tp2_price)
+                self._state.close_position(pos.position_id, tp2_price)
             else:
-                state.update_position(pos)
+                self._state.update_position(pos)
             log.info(f"Paper {pos.symbol}: partial TP2 close {half_vol} @ {tp2_price}")
         else:
             ok = self._close_partial(pos.position_id, half_vol)

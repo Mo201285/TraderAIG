@@ -121,6 +121,7 @@ class MT5Adapter:
         # deal we ingest so the truth plane can tell this account's fills from
         # rows written by a different account or terminal session.
         self._account_ref: str = ""
+        self._account_scope_id: str = ""
         # position ticket -> strategy_id: closes/deals replayed from history
         # have no candidate attached, so this bridge stamps provenance onto
         # the real mt5:* experience records (E1 appendix B).
@@ -810,6 +811,8 @@ class MT5Adapter:
             "magic": _SYSTEM_MAGIC,
             "comment": f"{_SYSTEM_COMMENT_PREFIX}{candidate.thesis_id[:8]}",
         }
+        if self._account_scope_id:
+            metadata["account_id"] = self._account_scope_id
         sid = getattr(candidate, "strategy_id", None)
         if sid:
             metadata["strategy_id"] = str(sid)
@@ -865,8 +868,11 @@ class MT5Adapter:
         account_ref = self._account_ref or self._session_login() or ""
         if account_ref:
             metadata["account"] = str(account_ref)
+        if self._account_scope_id:
+            metadata["account_id"] = self._account_scope_id
         record = ExperienceRecord(
-            record_id=f"mt5:{deal_id}",
+            record_id=(f"mt5:{self._account_scope_id}:{deal_id}"
+                       if self._account_scope_id else f"mt5:{deal_id}"),
             decision_id=f"mt5-deal:{deal_id}",
             timestamp=d.time,
             actual_result={
@@ -910,8 +916,11 @@ class MT5Adapter:
         account_ref = self._account_ref or self._session_login() or ""
         if account_ref:
             metadata["account"] = str(account_ref)
+        if self._account_scope_id:
+            metadata["account_id"] = self._account_scope_id
         record = ExperienceRecord(
-            record_id=f"mt5o:{o.ticket}",
+            record_id=(f"mt5o:{self._account_scope_id}:{o.ticket}"
+                       if self._account_scope_id else f"mt5o:{o.ticket}"),
             decision_id=f"mt5-order:{o.ticket}",
             timestamp=getattr(o, "time_done", 0) or getattr(o, "time_setup", 0),
             actual_result={
@@ -1103,8 +1112,11 @@ class LiveMT5Executor:
 
     def __init__(self, adapter: Optional[MT5Adapter] = None,
                  account_id: Optional[str] = None,
-                 endpoint_resolver: Optional[Any] = None) -> None:
+                 endpoint_resolver: Optional[Any] = None,
+                 state_ref: Optional[Any] = None,
+                 require_worker: bool = False) -> None:
         self._adapter = adapter or mt5_adapter
+        self._state = state_ref if state_ref is not None else state
         self._tickets: Dict[str, Any] = {}
         # The account this executor trades. When it has a recorded worker, orders
         # go over that worker's loopback rail instead of this process's terminal,
@@ -1113,6 +1125,7 @@ class LiveMT5Executor:
         # for tests; the default is `execution.worker_client.endpoint_for`.
         self._account_id = account_id
         self._endpoint_resolver = endpoint_resolver
+        self._require_worker = bool(require_worker)
         # account_id -> endpoint that last accepted an order, so their positions
         # can be mirrored back into canonical state each cycle.
         self._workers: Dict[str, Any] = {}
@@ -1158,7 +1171,7 @@ class LiveMT5Executor:
             venue="mt5",  # the broker rail (see execution/venue_score.MT5_VENUE)
             status=OrderStatus.SUBMITTED,
         )
-        state.add_order(order)
+        self._state.add_order(order)
         bus.emit(Event(
             type=EventType.ORDER_SUBMITTED,
             source="execution.mt5",
@@ -1178,6 +1191,14 @@ class LiveMT5Executor:
             return ticket
         if endpoint is not None:
             return self._execute_via_worker(endpoint, order, candidate)
+        if self._require_worker:
+            note = f"no worker is recorded for account {self.account_id()}"
+            ticket = OrderTicket(str(uuid.uuid4()), order.order_id,
+                                 ExecutionStatus.ERROR, note=note)
+            self._finish(order, ticket, filled=False,
+                         rejection=RejectionReason.transport(
+                             note, code="worker_missing"))
+            return ticket
 
         if not self._adapter._lazy_connect_if_possible():
             ticket = OrderTicket(str(uuid.uuid4()), order.order_id,
@@ -1213,7 +1234,7 @@ class LiveMT5Executor:
         self._adapter.sync_positions()
         order.status = OrderStatus.FILLED
         order.filled_price = pos.entry_price
-        state.update_order(order)
+        self._state.update_order(order)
         bus.emit(Event(
             type=EventType.POSITION_OPENED,
             source="execution.mt5",
@@ -1271,18 +1292,18 @@ class LiveMT5Executor:
                              code="worker_inconsistent_reply"))
             return ticket
 
-        existing = state.get_position(pos.position_id)
+        existing = self._state.get_position(pos.position_id)
         if existing is None:
-            state.add_position(pos)
+            self._state.add_position(pos)
         else:
             pos.realized_pnl = existing.realized_pnl
             pos.swap = existing.swap
-            state.update_position(pos)
+            self._state.update_position(pos)
         self._workers[endpoint.account_id] = endpoint
 
         order.status = OrderStatus.FILLED
         order.filled_price = pos.entry_price
-        state.update_order(order)
+        self._state.update_order(order)
         bus.emit(Event(
             type=EventType.POSITION_OPENED,
             source="execution.mt5.worker",
@@ -1370,18 +1391,19 @@ class LiveMT5Executor:
                 if not pos.position_id:
                     continue
                 seen.add(pos.position_id)
-                existing = state.get_position(pos.position_id)
+                existing = self._state.get_position(pos.position_id)
                 if existing is None:
-                    state.add_position(pos)
+                    self._state.add_position(pos)
                 else:
                     pos.realized_pnl = existing.realized_pnl
                     pos.swap = existing.swap
-                    state.update_position(pos)
-            for local in state.open_positions():
+                    self._state.update_position(pos)
+            for local in self._state.open_positions():
                 if local.account_id != account_id:
                     continue
                 if local.position_id not in seen:
-                    state.close_position(local.position_id, local.current_price)
+                    self._state.close_position(local.position_id,
+                                               local.current_price)
             mirrored.append({"account_id": account_id, "positions": len(seen)})
         return mirrored
 
@@ -1397,7 +1419,7 @@ class LiveMT5Executor:
                 ticket.rejection_code = rejection.code
             except AttributeError:  # pragma: no cover - exotic ticket types
                 pass
-        state.update_order(order)
+        self._state.update_order(order)
         self._tickets[order.order_id] = ticket
 
     def last(self, order_id: str) -> Optional[Any]:

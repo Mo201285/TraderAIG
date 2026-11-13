@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass, field
-from datetime import datetime, time, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from .policy import ChallengePolicy
@@ -81,10 +81,6 @@ def _window_open(policy: Any, moment: Optional[datetime],
     window offset is registered. Callers must treat that as not-open, never as
     open-by-default.
     """
-    if getattr(policy, "weekly_window", None) is not None:
-        status = _weekly_window_status(policy, moment, offset_hours)
-        return status["window_open"], status["clock_known"]
-
     start = _parse_iso(getattr(policy, "effective_from", None))
     end = _parse_iso(getattr(policy, "effective_until", None))
     bounded = start is not None or end is not None
@@ -97,64 +93,6 @@ def _window_open(policy: Any, moment: Optional[datetime],
     if end is not None and moment >= end:
         return False, True
     return True, True
-
-
-def _weekly_window_status(policy: Any, moment: Optional[datetime],
-                          offset_hours: Optional[float]) -> Dict[str, Any]:
-    schedule = policy.weekly_window
-    if moment is None:
-        if offset_hours is None:
-            return {"status": "clock_unknown", "clock_known": False,
-                    "window_open": False, "opens_at": None, "closes_at": None}
-        moment = broker_local_now(offset_hours)
-    elif moment.tzinfo is not None:
-        if offset_hours is None:
-            return {"status": "clock_unknown", "clock_known": False,
-                    "window_open": False, "opens_at": None, "closes_at": None}
-        moment = (moment.astimezone(timezone.utc)
-                  + timedelta(hours=float(offset_hours))).replace(tzinfo=None)
-
-    anchor = _parse_iso(policy.effective_from)
-    if anchor is None or anchor.tzinfo is not None:
-        return {"status": "clock_unknown", "clock_known": False,
-                "window_open": False, "opens_at": None, "closes_at": None}
-    weekdays = (
-        "monday", "tuesday", "wednesday", "thursday",
-        "friday", "saturday", "sunday",
-    )
-    weekday = weekdays.index(schedule.weekday)
-    first_start = datetime.combine(
-        anchor.date(), time.fromisoformat(schedule.start_time))
-    if first_start.weekday() != weekday or first_start < anchor:
-        first_start += timedelta(days=(weekday - first_start.weekday()) % 7 or 7)
-
-    until = _parse_iso(policy.effective_until)
-    if until is not None and (until.tzinfo is not None or moment >= until):
-        return {"status": "closed", "clock_known": True,
-                "window_open": False, "opens_at": None, "closes_at": None}
-
-    duration = timedelta(hours=schedule.duration_hours)
-    if moment < first_start:
-        next_start = first_start
-        state = "upcoming"
-    else:
-        weeks = (moment - first_start).days // 7
-        current_start = first_start + timedelta(days=weeks * 7)
-        current_end = current_start + duration
-        if current_start <= moment < current_end:
-            close = min(current_end, until) if until is not None else current_end
-            return {"status": "open", "clock_known": True,
-                    "window_open": True, "opens_at": current_start.isoformat(),
-                    "closes_at": close.isoformat()}
-        next_start = current_start + timedelta(days=7)
-        state = "between_windows"
-
-    if until is not None and next_start >= until:
-        return {"status": "closed", "clock_known": True,
-                "window_open": False, "opens_at": None, "closes_at": None}
-    return {"status": state, "clock_known": True, "window_open": False,
-            "opens_at": next_start.isoformat(),
-            "closes_at": (next_start + duration).isoformat()}
 
 
 @dataclass(frozen=True)
@@ -451,42 +389,6 @@ class PolicyRegistry:
     def all_policies(self) -> List[ChallengePolicy]:
         with self._lock:
             return [p for slot in self._policies.values() for p in slot]
-
-    def window_status(self, policy: ChallengePolicy, *,
-                      on: Optional[str] = None,
-                      now_offset_hours: Optional[float] = None) -> Dict[str, Any]:
-        """Return the server-computed current or next policy window."""
-        offset = now_offset_hours
-        if offset is None:
-            offset = policy.window_utc_offset_hours
-        if offset is None:
-            offset = policy.server_utc_offset_hours
-        moment = _parse_iso(on)
-        if policy.weekly_window is not None:
-            return _weekly_window_status(policy, moment, offset)
-
-        start = _parse_iso(policy.effective_from)
-        end = _parse_iso(policy.effective_until)
-        bounded = start is not None or end is not None
-        if moment is None and bounded and offset is None:
-            return {"status": "clock_unknown", "clock_known": False,
-                    "window_open": False, "opens_at": policy.effective_from,
-                    "closes_at": policy.effective_until}
-        if moment is None:
-            moment = broker_local_now(0.0 if offset is None else offset)
-        is_open, known = _window_open(policy, moment, offset)
-        if not known:
-            status = "clock_unknown"
-        elif start is not None and moment < start:
-            status = "upcoming"
-        elif end is not None and moment >= end:
-            status = "closed"
-        else:
-            status = "open" if bounded else "unbounded"
-        return {"status": status, "clock_known": known,
-                "window_open": is_open,
-                "opens_at": policy.effective_from,
-                "closes_at": policy.effective_until}
 
     def as_dict(self) -> Dict[str, Any]:
         with self._lock:

@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -18,6 +21,7 @@ from core.state import CanonicalState, MarketState  # noqa: E402
 from decision.candidate import CandidateBoard  # noqa: E402
 from decision.opportunity import OpportunityBoard, OpportunityEngine  # noqa: E402
 from decision.thesis import TradeCandidate  # noqa: E402
+from governance.identity import RiskPolicy  # noqa: E402
 from learning.experience import ExperienceLedger  # noqa: E402
 from risk.governor import RiskDecision, RiskDecisionKind, RiskGovernor  # noqa: E402
 from schools.board import SchoolBoard  # noqa: E402
@@ -84,3 +88,176 @@ def test_records_are_read_from_the_desks_own_market(tmp_path):
     assert record_b.market_snapshot.bid == 200.0
     assert record_a.metadata["account_id"] == ACCOUNT_A
     assert record_b.metadata["account_id"] == ACCOUNT_B
+
+
+def test_each_desk_resolves_its_account_policy_instead_of_owner_context():
+    policies = {
+        ACCOUNT_A: RiskPolicy(max_risk_per_trade=0.004),
+        ACCOUNT_B: RiskPolicy(max_risk_per_trade=0.002),
+    }
+    calls = []
+
+    def resolve(account_id):
+        calls.append(account_id)
+        return policies[account_id]
+
+    loop_a = TradingLoop("BTCUSD", account_id=ACCOUNT_A,
+                         risk_policy_resolver=resolve)
+    loop_b = TradingLoop("BTCUSD", account_id=ACCOUNT_B,
+                         risk_policy_resolver=resolve)
+    context = SimpleNamespace(user_policy=RiskPolicy(max_risk_per_trade=0.01))
+
+    assert loop_a._policy_for(context) is policies[ACCOUNT_A]
+    assert loop_b._policy_for(context) is policies[ACCOUNT_B]
+    assert calls == [ACCOUNT_A, ACCOUNT_B]
+
+    policies[ACCOUNT_A] = RiskPolicy(max_risk_per_trade=0.003)
+    assert loop_a._policy_for(context) is policies[ACCOUNT_A]
+
+
+def test_account_policy_resolution_fails_closed_without_account_identity():
+    loop = TradingLoop(
+        "BTCUSD",
+        risk_policy_resolver=lambda _: RiskPolicy(),
+    )
+
+    with pytest.raises(RuntimeError, match="without account_id"):
+        loop._policy_for(SimpleNamespace(user_policy=RiskPolicy()))
+
+
+def test_account_learning_read_filters_the_owner_ledger_by_account(
+        monkeypatch):
+    from accounts.desk import AccountDecisionDeskManager
+    from learning.experience import ExperienceRecord
+
+    account = {
+        "account_id": ACCOUNT_A,
+        "owner_user_id": "owner-a",
+        "status": "active",
+        "venue": "mt5",
+        "venue_login": "71001",
+        "venue_server": "S",
+    }
+
+    class AccountRepo:
+        def get(self, account_id):
+            return account if account_id == ACCOUNT_A else None
+
+    class Adapter:
+        def sync_history(self, *, days):
+            assert days == 10000
+            return []
+
+    ledger = ExperienceLedger()
+    ledger.record(ExperienceRecord(
+        record_id="account-a-deal",
+        decision_id="deal-a",
+        timestamp=1000,
+        metadata={"account_id": ACCOUNT_A},
+        owner_user_id="owner-a",
+    ))
+    ledger.record(ExperienceRecord(
+        record_id="account-b-deal",
+        decision_id="deal-b",
+        timestamp=1000,
+        metadata={"account_id": ACCOUNT_B},
+        owner_user_id="owner-a",
+    ))
+    manager = AccountDecisionDeskManager(account_repo=AccountRepo())
+    manager._desks[ACCOUNT_A] = {"ledger": ledger, "adapter": Adapter()}
+
+    def fail_owner_wide_load(**_kwargs):
+        raise AssertionError(
+            "an account desk must not hydrate the owner-wide ledger")
+
+    monkeypatch.setattr(
+        ledger, "load_from_db", fail_owner_wide_load)
+    monkeypatch.setattr("persistence.db.persistence_enabled", lambda: False)
+
+    result = manager.learning(
+        ACCOUNT_A, owner_user_id="owner-a", limit=50)
+
+    assert result["count"] == 1
+    assert result["records"][0]["record_id"] == "account-a-deal"
+    assert result["records"][0]["metadata"]["account_id"] == ACCOUNT_A
+
+
+def test_account_desk_manager_injects_distinct_runtime_state(
+        tmp_path, monkeypatch):
+    import accounts.desk as desk_module
+    from accounts.desk import AccountDecisionDeskManager
+    from accounts.strategy_bindings import AccountStrategyBindings
+
+    accounts = {
+        "A": {"account_id": "A", "owner_user_id": "owner",
+              "status": "active", "venue": "mt5", "venue_login": "71001",
+              "venue_server": "S"},
+        "B": {"account_id": "B", "owner_user_id": "owner",
+              "status": "active", "venue": "mt5", "venue_login": "71002",
+              "venue_server": "S"},
+    }
+
+    class AccountRepo:
+        def get(self, account_id):
+            return accounts.get(account_id)
+
+    class Adapter:
+        def __init__(self, account_id, **kwargs):
+            self.account_id = account_id
+            self.kwargs = kwargs
+
+        def status(self):
+            return {"account_id": self.account_id, "connected": True}
+
+    engines = []
+
+    class Engine:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.running = False
+
+        def start(self, interval):
+            self.running = True
+            self.interval = interval
+            return True
+
+        def status(self):
+            return {"running": self.running, "symbols": ["EURUSD"],
+                    "timeframe": "M15", "cycles": 0, "errors": []}
+
+        def stop(self):
+            self.running = False
+
+    def engine_factory(**kwargs):
+        engine = Engine(**kwargs)
+        engines.append(engine)
+        return engine
+
+    monkeypatch.setattr(desk_module, "RemoteAccountAdapter", Adapter)
+    monkeypatch.setattr(
+        AccountStrategyBindings, "summary",
+        staticmethod(lambda account_id: {"account_id": account_id,
+                                         "count": 0, "bindings": []}))
+    manager = AccountDecisionDeskManager(
+        account_repo=AccountRepo(), engine_factory=engine_factory,
+        data_dir=tmp_path)
+    manager.eligible_strategies = lambda account_id: ["strategy-v1"]
+    monkeypatch.setenv("TRADERAIG_MT5_HISTORY_SYNC_ENABLED", "0")
+    monkeypatch.setenv("TRADERAIG_MT5_HISTORY_SYNC_INTERVAL", "60")
+    monkeypatch.setenv("TRADERAIG_MT5_HISTORY_INITIAL_DAYS", "10000")
+
+    manager.start("A", symbols=["EURUSD"])
+    manager.start("B", symbols=["EURUSD"])
+
+    first, second = (engine.kwargs for engine in engines)
+    assert first["state_ref"] is not second["state_ref"]
+    assert first["plane"].account_scope == "A"
+    assert second["plane"].account_scope == "B"
+    assert first["candidate_board_ref"] is not second["candidate_board_ref"]
+    assert first["opportunity_board_ref"] is not second["opportunity_board_ref"]
+    assert first["governor_ref"] is not second["governor_ref"]
+    assert first["ledger_ref"] is not second["ledger_ref"]
+    assert first["require_worker"] is True
+    assert first["history_sync_enabled"] is False
+    assert first["history_sync_interval"] == 60
+    assert first["history_initial_days"] == 10000

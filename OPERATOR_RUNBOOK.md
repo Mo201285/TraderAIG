@@ -874,34 +874,115 @@ Safe shutdown:
 Notes: The engine re-checks gates internally; the route is convenience. The adapter enforces
 `require_strategy_linkage=True` at execution time (fail-closed before `order_send`).
 
-## Account ↔ Strategy bindings (P1 — records + one read-only surface)
+## Account strategy bindings and decision desk
 
-The Research↔Account seam (`account_strategy_bindings`, row 741) exists as a
-**record layer**: one research strategy can run on N accounts without forking,
-keyed `(account_id, strategy_id, variant_hash)`. It has no console command, no
-write route and no engine hook yet, and nothing in it can authorise a trade
-(the Risk Governor remains the only trade authority).
+One research strategy may be selected for multiple accounts without forking,
+keyed by `(account_id, strategy_id, variant_hash)`. A binding is not
+authorisation; the running account desk rechecks that it is enabled and still
+matches the current research-registry variant. The Risk Governor remains the
+only trade authority.
 
-Status for an operator today:
-- `dashboard /system/health` isolation report now includes `orphaned_strategy_bindings`
-  (bindings whose account no longer exists — investigation wins, not silent rows).
-- Live smoke path: `accounts/strategy_bindings.py` binds only strategies the real
-  `registry.json` produced at/above `validated`, and stores the registry's own
-  variant digest by default.
-- **Read-only surface (landed):** `GET /accounts/{account_id}/bindings` is
-  ownership-guarded via `own_record_access()`, not `guard_account()` (D5 — the
-  latter stays unwired while `TRADERAIG_AUTH=0`). Returns `AccountStrategyBindings.summary()`
-  for the owner; `403 no_principal` in a bare uvicorn, `404` for an unknown
-  account. Covered by `tests/test_operations/test_account_binding_routes.py` (9).
+For an owned account:
 
-Not exposed by design: any write surface and multi-account *execution* — these
-stay explicitly out of P1. The post-P1 direction (row 742) adds an External Provider
-Registry + a read-only ForTraders adapter (verification/referral sits on the
-`Referral → Provider → Account → Policy → Binding → Entitlement` chain) before any
-entitlement wiring, and never introduces a `grants_trade_permission`.
+1. Read its bindings: `GET /accounts/{account_id}/bindings`.
+2. Enable a registry-known strategy version:
+   `PUT /accounts/{account_id}/bindings/{strategy_id}` with
+   `{"variant_hash":"<current registry digest>"}`. Omitting the digest stores
+   the registry's current digest. Writes require account ownership,
+   `MULTI_ACCOUNT`, and `CAN_TRADE`; every write is audited.
+3. Remove a binding with
+   `DELETE /accounts/{account_id}/bindings/{strategy_id}?variant_hash=<digest>`.
+4. Inspect the in-process desk with
+   `GET /accounts/{account_id}/decision-desk`; inspect its positions and
+   opportunities with `GET /accounts/{account_id}/positions` and
+   `GET /accounts/{account_id}/opportunities`.
+5. Explicitly start it with
+   `POST /accounts/{account_id}/decision-desk/start`, for example
+   `{"symbols":["EURUSD"],"timeframe":"M15","interval":30}`. Start requires
+   `MULTI_ACCOUNT` and `CAN_TRADE`, plus all internal arming, worker, binding,
+   account-policy, challenge and risk launch checks. If every gate passes and
+   live trading is armed, the loop can reach governed execution; do not use
+   this route as a preview or test it against a real account without approval.
+6. In operator-confirmation mode (`TRADERAIG_OPPORTUNITY_GATE=1`), approve a
+   qualified opportunity through its account-scoped `/approve` route or reject
+   it through `/reject`. Approval queues the pipeline for its next-bar,
+   fresh-governor check; it does not send an order directly. Stop the desk with
+   `POST /accounts/{account_id}/decision-desk/stop`.
+7. Read that account's own learning records from
+   `GET /accounts/{account_id}/learning`; the Accounts page exposes the same
+   feed through each account's **Learning history** control. The API requests
+   history from that account's worker, imports it under the registered account
+   and owner, and returns `history_sync_error` explicitly if the worker cannot
+   provide a fresh read. `count` and `storage_enabled` distinguish available
+   records from durable storage; the route never combines another account's
+   records. An initial sync uses `TRADERAIG_MT5_HISTORY_INITIAL_DAYS` (default
+   10000); the in-process desk then refreshes the last 7 days at
+   `TRADERAIG_MT5_HISTORY_SYNC_INTERVAL` (default 60 seconds) when
+   `TRADERAIG_MT5_HISTORY_SYNC_ENABLED=1`. MT5 history remains bounded by what
+   the broker and terminal expose.
 
-No operator workflow changes until those land; this section exists so the
-runbook's map matches the code.
+`/accounts/{account_id}/runtime/start` is a separate machine rail: it starts
+the account worker, not the in-process decision loop. Worker startup alone does
+not mean a desk is running. The Accounts page exposes a confirmed **Start
+account worker** action only when the live desk status shows no recorded
+process (including a disconnected row with no PID) or a dead worker process.
+The owner-scoped route still enforces
+`MULTI_ACCOUNT`, account ownership, and complete server-stored MT5 credentials;
+never enter broker secrets in the browser. After launch, verify the worker is
+connected before starting the decision desk: a live process alone does not prove
+terminal attachment. A refusal such as HTTP 409 must be shown and resolved
+(credentials, an existing worker, or launcher configuration), not bypassed.
+
+There is deliberately no **Stop account worker** button: the current
+`/accounts/{account_id}/runtime/stop` route only forgets the recorded PID and
+does not terminate the OS process. Do not use it as a process stop or start a
+replacement worker while the old process may still be alive. Starting a worker
+does not start the decision loop or submit an order; the decision desk remains
+a separate confirmed action behind the server's entitlement, binding, policy,
+challenge, and Risk Governor gates.
+
+## Per-account risk profile
+
+Each registered account inherits its owner's risk policy unless an account
+override is stored. Read it with `GET /accounts/{account_id}/risk-policy`, set
+one or more tighter execution limits with `PUT` (for example
+`{"max_risk_per_trade": 0.004}` means a 0.4% per-trade ceiling), and use
+`DELETE` to return to owner-policy inheritance. The write and reset routes require
+account ownership plus `CAN_MANAGE_RISK`; every mutation is audit-recorded.
+Overrides cannot loosen owner or institutional caps, and challenge-specific
+limits remain independently enforced by the Risk Governor.
+
+These settings do not arm trading. The live MT5 singleton and each account desk
+resolve the account's registered effective policy before starting and again at
+each risk decision.
+
+The Accounts page's **Strategy & desk** panel reads the owner's decision-desk
+status and the live strategy registry. It offers only `validated`, `paper`, and
+`production` registry entries; binding/removal uses the owner-scoped API and is
+not trade authorisation. Before starting a desk, confirm the account worker is
+alive through the separate runtime rail, bind the current strategy version, and
+enter the account's symbols, timeframe, and cycle interval. Starting is an
+operational action: the UI requires confirmation, and the server still checks
+entitlements, worker, strategy, account policy, challenge terms, and Risk
+Governor gates. If every gate passes and the live rail is armed, execution may
+follow. Stopping the decision desk stops its loop; it does **not** close open
+positions or stop the separate worker process.
+
+If the panel reports HTTP 404, the API process serving the dashboard has not
+loaded the account decision-desk route from this workspace. Do not start a
+second API process; coordinate a safe restart of the existing API from the
+intended workspace, then recheck the owner-scoped route. The dashboard controls
+were source/build tested, but an operator-approved live readiness check remains
+separate and has not been performed.
+
+The 2026-11-13 approved restart used `scripts\ensure_backend.py` from this
+workspace; `/system/health` returned 200 with `Degraded` status (no market feed,
+optional DSPy dependency absent, and no venue reconciliation pass), while the
+OpenAPI catalogue registered the decision-desk routes. After login, the
+authenticated panel read for one account showed the desk stopped, no worker
+runtime recorded, zero cycles, and no positions displayed; bind/start were
+disabled. This is not a fleet-wide check, and live runtime readiness has not
+been verified.
 
 ## معاينة OKX X-stock في منشئ الاستراتيجيات
 

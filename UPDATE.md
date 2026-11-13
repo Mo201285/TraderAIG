@@ -1444,7 +1444,98 @@ The D1–D5 multi-account foundation already existed in `persistence/models_acco
 | Fail-closed reads | Implemented | Unreadable registry → `[]` → bind refused; store failure raises (never "nothing allowed") |
 | Tests | Implemented | 33 tests in `tests/test_account_strategy_bindings.py`; regression 102 passed (persistence + schema + registry + trade); ruff clean |
 
-Known limits, stated rather than hidden: bindings are **records, not execution** — no *engine* consults them yet, and the only exposed surface is **read-only**: `GET /accounts/{account_id}/bindings` (ownership-guarded via `own_record_access()`, the D5 pattern — 403 for `no_principal`/non-owner, 404 for an unknown account; returns `AccountStrategyBindings.summary()`). `guard_account()` route wiring (D4/D6) stays unwired (authentication enforcement is ON by default as of 28.19, see Appendix D); no mutation or execution path exists. P1 explicitly excludes opening multi-account execution; row 742 ratifies the post-P1 direction (External Provider Registry + ForTraders read-only adapter → P2) without ever adding a `grants_trade_permission`.
+Bindings remain **records, not authorisation**. The owner-scoped `GET`,
+`PUT` and `DELETE /accounts/{account_id}/bindings/{strategy_id}` surfaces
+preserve the current research-registry variant and require `MULTI_ACCOUNT` plus
+`CAN_TRADE` for writes. F5d.2b's in-process account desk now consumes only
+enabled bindings whose variant still matches the registry, and rechecks them in
+the Risk Governor path. The Risk Governor remains the sole trade authority;
+`guard_account()` route wiring remains deliberately separate from
+`own_record_access()` and the D5 auth-off posture.
+
+### Per-account risk profile (row 864)
+`accounts.risk_profiles.AccountRiskProfileService` stores an optional risk override
+on the owned `accounts` row (`risk_policy_json`); `{}` means inherit the owner's
+`User.risk_policy`. `GET /accounts/{id}/risk-policy` returns the effective policy
+and its source. `PUT` updates only the six execution limits the Risk Governor
+consumes, and refuses any value that loosens either the owner's effective policy
+or the institutional defaults. `DELETE` clears the override and restores owner
+inheritance. All three routes are account-owner scoped; writes require
+`CAN_MANAGE_RISK` and append an account-scoped audit event. The live MT5 singleton
+requires a registered account policy at start and resolves it again at each risk
+decision; challenge-specific terms remain an additional account-bound gate.
+
+This is policy configuration, not trade authorisation. The Accounts dashboard
+does not yet expose a risk-profile editor.
+
+### Per-account decision desk (F5d.2b, row 866)
+`accounts.desk.AccountDecisionDeskManager` creates an in-process decision loop
+per active registered MT5 account. Desks share the one process-wide
+`MarketPlane`, partitioned by account id; each has its own canonical state,
+candidate/opportunity boards, school board, governor, ledger and reconciliation.
+`RemoteAccountAdapter` pins every worker response to the registered account and
+routes that account's market reads and position management through its worker.
+The executor refuses local-terminal fallback when a desk requires a worker.
+Enabled strategy bindings are checked against the exact current registry
+variant during selection and again by the account-scoped governor.
+
+Owner-scoped API surfaces:
+
+| Route | Purpose | Gate |
+|---|---|---|
+| `PUT/DELETE /accounts/{id}/bindings/{strategy_id}` | Enable the current validated/paper/production strategy version, or remove that binding | Owner + `MULTI_ACCOUNT` + `CAN_TRADE`; audited |
+| `GET/POST /accounts/{id}/decision-desk[/start|stop]` | Status and in-process lifecycle | Owner; start also requires `MULTI_ACCOUNT` + `CAN_TRADE`; stop remains available to the owner |
+| `GET /accounts/{id}/positions` | Read the account worker or the running desk's isolated positions | Owner; worker identity is verified |
+| `GET /accounts/{id}/learning` | Read this account's owner-scoped MT5 history; return refresh errors and storage status explicitly | Owner; records are filtered by registered `account_id` |
+| `GET /accounts/{id}/opportunities` | Read that account's opportunity board | Owner |
+| `POST /accounts/{id}/opportunities/{opportunity_id}/approve|reject` | Record an account-scoped operator decision | Owner + `CAN_TRADE` to approve; owner + `CAN_MANAGE_RISK` to reject |
+
+Starting a decision desk is operational, not a harmless preview: if the live
+arming flag, worker, binding, account policy, challenge/risk checks and all
+other launch gates pass, the loop can reach the governed execution rail. The
+route never bypasses the Risk Governor and an approval is not a direct order.
+The implementation was validated with fake engines/workers only; no worker was
+started, no live order was sent, and no deployment was changed.
+
+Account history is transferred through the registered account worker using
+account-qualified MT5 record IDs and `metadata.account_id`, then imported into
+the owner's learning ledger and the desk's own ledger. The owner-scoped
+`GET /accounts/{id}/learning` route rechecks ownership, returns only that
+account's rows, and exposes worker-sync errors plus whether persistence is
+enabled. The Accounts page adds a bilingual per-account learning-history panel with explicit
+loading, unavailable, empty, and storage-warning states. The existing
+`TRADERAIG_MT5_HISTORY_*` settings control the desk's initial and periodic
+history reads; the account route can also request a refresh on demand.
+
+The Accounts page exposes the current live registry's bindable strategy
+versions, disambiguated by strategy id and variant hash, plus owner-scoped
+worker start and decision-desk status/start/stop actions. Worker start requires
+confirmation and a live status that reports no worker, a disconnected row with
+no PID, or a dead process; the server enforces ownership, `MULTI_ACCOUNT`, and
+stored credentials. It launches
+the account worker only, not the decision loop or an order, and the operator
+must verify terminal connection before proceeding. There is intentionally no
+worker-stop UI because the current runtime stop route only forgets the PID and
+does not terminate the process. Binding is not authorisation; desk start
+requires an explicit confirmation and the server repeats every account, worker,
+entitlement, challenge, policy, and Risk Governor check. Desk stop does not
+close positions; the account worker remains a separate runtime rail. No worker
+or desk was started and no live order was sent. The shared dashboard initially
+received 404 for
+`GET /accounts/{account_id}/decision-desk`. After the operator confirmed a safe
+maintenance state, the existing listener was restarted from this workspace
+with `scripts\ensure_backend.py` (without starting any trading rails).
+`/system/health` returned HTTP 200 with overall `Degraded`: no market feed has
+published, optional DSPy is not installed, and no reconciliation pass has been
+recorded for the attached venue. `/openapi.json` lists the desk status/start/
+stop routes. Unauthenticated runtime-status reads returned 401, so the
+operator's safe-state confirmation was not independently verified before the
+restart. After the user logged in, the dashboard panel for the inspected
+account rendered without 404: the desk showed `لم يبدأ`, no worker runtime was
+recorded, cycles were `0`, no positions were displayed, and bind/start remained
+disabled. This is a read of one account only, not a fleet-wide status check.
+No trading rails were started. Do not start a second API process.
+Operator-approved live readiness remains open.
 
 
 ### Evidence Plane / Research & Market Intelligence Factory (P1, row 746)
@@ -1813,6 +1904,13 @@ id yet) and are still encrypted at rest, so the at-rest posture is unchanged.
 | `GET /accounts/{id}/credentials` | Which credential fields are set (names, never values) | Owner-scoped. |
 | `DELETE /accounts/{id}` | Clear the vault slots first, then delete the row | Owner-scoped; `credentials_cleared` reported. Deleting the registration without clearing the vault is the residue this refuses to leave. |
 | `GET /accounts/{id}` / `GET /accounts/{id}/bindings` | One account / its strategy bindings | 403 (not a lying 404) when the account belongs to somebody else, because on this single-operator deployment "this is not yours" is the useful answer. |
+| `PUT|DELETE /accounts/{id}/bindings/{strategy_id}` | Enable the current research variant for this account, or remove its binding | Owner-scoped, `MULTI_ACCOUNT` + `CAN_TRADE`; refuses unknown, unvalidated, or stale variants; audited. Binding is not trade permission. |
+| `GET /accounts/{id}/risk-policy` | Effective account limits and whether they are inherited from the owner | Owner-scoped; `is_authorisation: false`; names `risk/governor.py` as the trade authority. |
+| `PUT /accounts/{id}/risk-policy` | Set account-specific execution limits | Owner-scoped and `CAN_MANAGE_RISK`-gated; only tighter limits are accepted; every write is audited with the account id. |
+| `DELETE /accounts/{id}/risk-policy` | Clear the account override | Owner-scoped and `CAN_MANAGE_RISK`-gated; returns the effective inherited owner policy. |
+| `GET/POST /accounts/{id}/decision-desk[/start|stop]` | Status and lifecycle of this account's in-process decision loop | Owner-scoped; start requires `MULTI_ACCOUNT` + `CAN_TRADE`; internal live gates still apply. |
+| `GET /accounts/{id}/positions` / `GET /accounts/{id}/opportunities` | Read only this account's positions and opportunity board | Owner-scoped; position reads verify the worker account id. |
+| `POST /accounts/{id}/opportunities/{opportunity_id}/approve|reject` | Record an account-scoped operator decision | Owner-scoped; approve requires `CAN_TRADE`, reject requires `CAN_MANAGE_RISK`; neither calls the executor directly. |
 
 The onboarding **face** (row 808) is `AccountsPage.tsx` (nav id `accounts`): it
 asks only for the fields the backend will require for the chosen venue, sends the
@@ -2495,30 +2593,71 @@ with different spreads/prices and different boards, then asserts:
 The default path is covered by the existing pipeline/opportunity/live-engine
 suites; they pass unchanged.
 
-### 3. Deliberately not wired
+### 3. F5d.2b decision desk delivered
 
-`LiveEngine` still creates its loops with defaults. Injecting a live second desk
-requires more than the constructor: a remote market feed (the worker's
-candles/quotes), an executor bound to that worker, an account-scoped
-`PositionManager`/reconciliation, a read surface that merges desks without
-claiming one canonical store, and a lifecycle that starts/stops one thread per
-desk. Shipping the constructor first keeps the running engine byte-for-byte on
-its old path while making the next slice a composition change rather than a
-rewrite of the decision pipeline.
+The worker-backed account adapter, one in-process desk per account, partitioned
+market plane, isolated positions/reconciliation, exact-version binding
+consumption, and owner-scoped lifecycle/position/opportunity routes are
+implemented. The current global singleton remains the primary deployment path;
+these new routes do not automatically start any desk.
 
-### 4. Next (F5d.2b)
+Gate: 41 focused account binding/desk/route tests, 91 worker/executor/position/
+live-engine tests, 279 market-plane/arming/account-policy tests; Ruff clean for
+changed code. The repository gate `scripts\verify_all.ps1 -SkipSmoke` also
+passed all five gates, including **2878 passed / 0 failed**, `py_compile`,
+dashboard TypeScript and Vite build. Live smoke was deliberately skipped. No
+worker was started and no live order was sent.
 
-1. `RemoteMarketData` over `WorkerClient.candles()/quotes()` implementing the
-   adapter surface `TradingLoop` needs (`fetch_candles`, `sync_market`).
-2. Construct a desk with its own `CanonicalState`, boards, governor
-   (`RiskGovernor(state)`), `PositionManager` and a worker-bound executor.
-3. One thread per desk in a supervisor, with the same start/stop semantics and
-   an explicit account id in every log line and record.
-4. Read surface: account-scoped positions/opportunities; the current global
-   state remains the primary desk, not a merged lie.
+### 4. Remaining lifecycle work
 
-Gate: ruff clean; desk isolation 2, pipeline + desk 8, opportunity engine 29,
-live engine included in the 48-test adapter/live-engine run. Commit `07f1564`.
+1. **Complete (row 868):** the Accounts page now has binding and decision-desk
+   controls with explicit confirmation and visible error/absent states. The
+   source and production build are verified; the shared dashboard's API still
+   returns 404 for the new route, so the existing API must be safely restarted
+   from this workspace before end-to-end UI/API integration can be claimed.
+2. **Open:** perform an operator-approved, separately gated worker attachment
+   and live readiness check before any real-account operation; do not infer
+   deployment readiness from fake-worker tests.
+
+### 5. Account-scoped learning transfer
+
+The worker exposes `GET /worker/history?days=...` over its account-bound
+loopback rail. It syncs MT5 history, then returns only records carrying that
+worker's `account_id`. The main process validates the response identity and
+record metadata, prefixes record IDs with the account, stamps the registered
+owner, and writes the records to both the account desk ledger and the shared
+owner learning ledger. Reads use `GET /accounts/{account_id}/learning`, with
+ownership checked before the record filter; storage and sync errors are
+explicit. The account card's Learning history panel displays those records
+without presenting the owner-wide feed as account-specific.
+
+Focused validation: 154 account-worker, remote-adapter, MT5-adapter, live
+engine, desk-isolation, account-route and dashboard-honesty tests passed;
+Ruff, dashboard TypeScript and Vite build passed. Live smoke and any real
+worker/terminal path were not run.
+
+### 5. Account-owned risk profile (2026-11-13)
+
+`accounts.risk_profiles.AccountRiskProfileService` adds a durable optional
+override to each registered account. An account inherits its owner's `RiskPolicy`
+until an override is set. Per-account limits can only tighten the owner policy
+and institutional defaults; challenge policy remains a separate account-bound
+governance gate. Owner-checked `GET`, `PUT`, and `DELETE
+/accounts/{account_id}/risk-policy` routes expose/read/reset the profile;
+mutations require `CAN_MANAGE_RISK` and write an account-scoped audit event.
+
+The MT5 live singleton resolves the registered account's effective policy before
+it starts and on every governor decision. Missing identity/profile refuses start
+or the decision; the resolver never falls back to another account's policy.
+Paper behavior is unchanged. This does not yet create a second live desk: the
+current singleton still has shared decision state, and strategy bindings remain
+unwired. The Accounts dashboard editor, concurrent per-account loop lifecycle,
+position/reconciliation isolation, and account-filtered learning remain open.
+
+Verification: 9 new account-policy/desk-isolation tests; 80 passed across the
+focused account-risk, runtime-route, desk-isolation, and MT5 live-engine suites;
+Ruff clean. No live account was started, no order was sent, and no deployed copy
+was updated.
 
 
 

@@ -1,0 +1,3 @@
+# Control Room snapshots are hashed byte-for-byte by scripts/control_room.py;
+# their bytes must be identical on every checkout, on every machine.
+docs/control-room/** text eol=lf

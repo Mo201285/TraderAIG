@@ -497,32 +497,110 @@ class LiveEngine:
         return collect_mt5_runtime_checks(
             engine=self, include_operational=include_operational)
 
+    def _worker_session_probe(self) -> Optional[Dict[str, Any]]:
+        """The recorded worker's session evidence for this engine's account.
+
+        None means the account has no recorded worker, so the backend
+        adapter is the session rail (single-process deployments). A dict is
+        a recorded worker's answer -- healthy or not, it is authoritative
+        for this account, and never a reason to grade the local adapter
+        instead.
+        """
+        if not self._account_id:
+            return None
+        from core.config import settings as _settings
+        from operations.worker_reconciliation import probe_worker_session
+
+        login = str(getattr(_settings.mt5, "login", 0) or "").strip()
+        server = str(getattr(_settings.mt5, "server", "") or "").strip()
+        return probe_worker_session(
+            self._account_id, login=login, server=server)
+
     def _require_live_authorization(self) -> None:
         from accounts.live_authorization import (
             LiveAuthorizationError,
             account_live_authorizations,
         )
 
+        # The worker owns the session when one is recorded for this
+        # account: consent is verified against the identity that will
+        # actually trade, not the backend adapter's own view of a terminal
+        # it does not hold.
+        probe = self._worker_session_probe()
+        if probe is not None:
+            identity = probe.get("identity")
+            if not probe.get("connected") or not isinstance(identity, dict):
+                raise LiveAuthorizationError(
+                    "mt5_session_identity_unavailable",
+                    str(probe.get("detail")
+                        or "the account worker could not report its "
+                           "session identity"),
+                    403,
+                )
+            self._verify_session_authorization(identity)
+            return
+
         live_identity = getattr(self._adapter, "live_identity", None)
         if callable(live_identity):
-            authorization = account_live_authorizations.session_status(
-                live_identity())
-            if not authorization.get("authorized"):
-                raise LiveAuthorizationError(
-                    "account_live_authorization_required",
-                    str(authorization.get("reason")
-                        or "account live authorization is required"),
-                    403,
-                )
-            authorized_account = str(authorization.get("account_id") or "")
-            if self._account_id and authorized_account != self._account_id:
-                raise LiveAuthorizationError(
-                    "mt5_session_account_mismatch",
-                    "connected MT5 account does not match the authorized account",
-                    403,
-                )
+            self._verify_session_authorization(live_identity())
             return
         account_live_authorizations.require_for_account_id(self._account_id)
+
+    def _verify_session_authorization(self, identity) -> None:
+        from accounts.live_authorization import (
+            LiveAuthorizationError,
+            account_live_authorizations,
+        )
+
+        authorization = account_live_authorizations.session_status(identity)
+        if not authorization.get("authorized"):
+            raise LiveAuthorizationError(
+                "account_live_authorization_required",
+                str(authorization.get("reason")
+                    or "account live authorization is required"),
+                403,
+            )
+        authorized_account = str(authorization.get("account_id") or "")
+        if self._account_id and authorized_account != self._account_id:
+            raise LiveAuthorizationError(
+                "mt5_session_account_mismatch",
+                "connected MT5 account does not match the authorized account",
+                403,
+            )
+
+    def _verify_account_for_start(self) -> None:
+        """Prove the venue account on the rail that owns the session.
+
+        With a recorded worker, the proof is the worker's own account read
+        (the probe already matched its login/server against the configured
+        identity) plus a reconciliation recorded through the worker into
+        this engine's reconciliation ledger. Without one, the backend
+        adapter's sync is the rail. A recorded worker that cannot prove
+        the account raises: verifying the local adapter instead would
+        prove a session that is not the one about to trade.
+        """
+        probe = self._worker_session_probe()
+        if probe is not None:
+            if not (probe.get("connected") and probe.get("account_matches")):
+                raise RuntimeError(
+                    str(probe.get("detail")
+                        or "worker session is not proven"))
+            from core.config import settings as _settings
+            from operations.worker_reconciliation import reconcile_once
+
+            result = reconcile_once(
+                self._account_id,
+                login=str(getattr(_settings.mt5, "login", 0) or "").strip(),
+                server=str(getattr(_settings.mt5, "server", "") or "").strip(),
+                engine=self._reconciliation, state=self._state)
+            if not result.get("recorded"):
+                raise RuntimeError(
+                    str(result.get("error")
+                        or "worker reconciliation could not be recorded"))
+            return
+        if self._adapter.sync_account() is None:
+            raise RuntimeError("MT5 account could not be verified")
+        self._reconcile()
 
     # -- Background loop ------------------------------------------------
     def start(self, interval: float = 30.0) -> bool:
@@ -653,9 +731,7 @@ class LiveEngine:
             # deliberately skips this -- it fills on paper and never reaches the
             # venue, so it must not depend on a live terminal being attached.
             try:
-                if self._adapter.sync_account() is None:
-                    raise RuntimeError("MT5 account could not be verified")
-                self._reconcile()
+                self._verify_account_for_start()
             except Exception as exc:  # noqa: BLE001 - unverifiable state refuses launch
                 log.error("LiveEngine live start refused: initial account verification "
                           f"failed ({type(exc).__name__})")

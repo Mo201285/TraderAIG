@@ -178,21 +178,33 @@ class _Baseline:
     def observe(self, equity: float, balance: float,
                 margin: float = 0.0, open_risk: float = 0.0,
                 day_epoch: Optional[int] = None,
-                server_utc_offset_hours: float = 0.0) -> None:
+                server_utc_offset_hours: Optional[float] = 0.0) -> None:
         """Fold one reading in, rolling the day when the epoch changes.
 
         The day roll is what returns a floating account's room. Doing it here
         rather than in the calculator is deliberate: the calculator must be a
         pure function of its inputs, or "what is my headroom" becomes a
         question with side effects.
+
+        `server_utc_offset_hours=None` means the day boundary could not be
+        established. In that case no new epoch is derived and no UTC default is
+        substituted: an already-known epoch is kept, and a never-established one
+        stays unset rather than becoming a phantom broker day that outlives the
+        process. Equity lows/peaks are still folded in, and the daily-loss rule
+        remains UNKNOWN upstream so no allowance is granted on that basis.
         """
         equity = float(equity or 0.0)
         # The provider's day, not UTC's. `+ offset` then `// 86400` rather than
         # the reverse, so a non-integer offset (India +5:30, which several
         # brokers run) truncates toward the day the broker would name instead of
         # rolling the day early or late by half an hour.
-        today = int(day_epoch if day_epoch is not None
-                    else (time.time() + float(server_utc_offset_hours) * 3600.0) // 86400)
+        if day_epoch is not None:
+            today: Optional[int] = int(day_epoch)  # explicit, so it is known
+        elif server_utc_offset_hours is None:
+            today = None  # keep the prior epoch; never invent a UTC midnight
+        else:
+            today = int((time.time()
+                         + float(server_utc_offset_hours) * 3600.0) // 86400)
         if self.start_equity is None:
             # Deliberately recorded as `observed`, not `declared`. This is the
             # current balance of an account that may have been trading for
@@ -204,7 +216,7 @@ class _Baseline:
             self.start_equity = float(balance or equity)
             self.origin = "observed"
             self.equity_low = equity
-        if self.day_epoch is None or today != self.day_epoch:
+        if today is not None and (self.day_epoch is None or today != self.day_epoch):
             self.day_epoch = today
             self.day_start_equity = equity
             self.day_low_equity = equity
@@ -213,7 +225,12 @@ class _Baseline:
             self.equity_low = equity
         if self.equity_peak is None or equity > self.equity_peak:
             self.equity_peak = equity
-        if self.day_low_equity is None or equity < self.day_low_equity:
+        # A low is only "today's low" when a day is actually established. With
+        # no epoch at all, attributing it to a day would be a guess wearing a
+        # number's clothes; with a retained known epoch it is a real reading
+        # for that day and must be folded in.
+        if self.day_epoch is not None and (
+                self.day_low_equity is None or equity < self.day_low_equity):
             self.day_low_equity = equity
         self.last_seen = time.time()
         self._margin = margin
@@ -392,6 +409,7 @@ class ChallengeService:
         self._store_ok = self._store is not None
         self._restored: List[str] = []
         self._restore_failures: List[str] = []
+        self._restore_migrations: List[str] = []
         self._program_bindings: List[Dict[str, Any]] = []
         if restore and self._store is not None:
             self._restore_from_store()
@@ -443,7 +461,7 @@ class ChallengeService:
         first set. Same rule as the baselines: a row that cannot be read back is
         skipped and named, never loaded optimistically.
         """
-        from .policy import policy_from_dict
+        from .policy import legacy_policy_keys, policy_from_dict
 
         for record in self._safe(lambda s: s.load_policies(), []):
             version = str(record.get("policy_version") or "")
@@ -453,6 +471,15 @@ class ChallengeService:
                 self._restore_failures.append(
                     "%s: stored policy is not readable JSON" % label)
                 continue
+            # A removed key is not a reason to drop the terms the account was
+            # verified against, but it must not disappear without a trace
+            # either: name it in `durability` and the log.
+            dropped = legacy_policy_keys(record)
+            if dropped:
+                note = "%s: dropped removed key(s) %s" % (
+                    label, ", ".join(dropped))
+                self._restore_migrations.append(note)
+                log.warning("challenge policy %s", note)
             try:
                 policy = policy_from_dict(record)
             except (TypeError, ValueError, KeyError) as exc:
@@ -519,7 +546,8 @@ class ChallengeService:
         return {"durable": bool(self._store is not None) and self._store_ok,
                 "store": type(self._store).__name__ if self._store else None,
                 "restored": list(self._restored),
-                "restore_failures": list(self._restore_failures)}
+                "restore_failures": list(self._restore_failures),
+                "restore_migrations": list(self._restore_migrations)}
 
     # -- account wiring -------------------------------------------------
 
@@ -534,7 +562,7 @@ class ChallengeService:
     def observe(self, account_id: str, *, equity: float, balance: float,
                 margin: float = 0.0, open_risk: float = 0.0,
                 day_epoch: Optional[int] = None,
-                server_utc_offset_hours: float = 0.0) -> AccountSnapshot:
+                server_utc_offset_hours: Optional[float] = 0.0) -> AccountSnapshot:
         """Record one reading of the real account and return the snapshot.
 
         `day_epoch` is injectable so a replay or a backfill can drive the day
@@ -552,6 +580,11 @@ class ChallengeService:
         direction, which is the only direction that gets a rule wrong fatally,
         so the offset is a required argument at every real call site rather than
         something a caller can inherit accidentally from a default of zero.
+
+        Passing `None` says the boundary is *unknown*, not "UTC". No epoch is
+        derived from it: a prior known epoch is retained and a never-established
+        one is left unset, so a restart cannot read a fabricated UTC day as a
+        provider fact. The daily-loss rule stays UNKNOWN upstream in that case.
         """
         with self._lock:
             if account_id == UNCONNECTED_ACCOUNT_ID:
@@ -840,6 +873,17 @@ class ChallengeService:
         from .programs import catalog
         return catalog(self._registry, provider)
 
+    def resolve_provider_policy(self, provider: str, program: str, *,
+                                server: Any = None,
+                                on: Optional[str] = None) -> Optional[Any]:
+        """Resolve the in-force policy without exposing the registry internals."""
+        return self._registry.resolve(
+            str(provider or "").strip(),
+            str(program or "").strip(),
+            server=str(server or "").strip() or None,
+            on=on,
+        )
+
     def _baseline_start(self, account_id: str) -> Optional[float]:
         """The declared opening balance, or None when there is not one."""
         base = self._baselines.get(account_id)
@@ -950,9 +994,15 @@ class ChallengeService:
                         account_size=self._baseline_start(account_id),
                         server=server or None),
                     sort_keys=True, default=str))
-        elif not policy.is_fully_specified:
-            reasons.append("policy unverified: "
-                           + ", ".join(policy.missing_rules()))
+        missing_rules = policy.missing_rules() if policy is not None else []
+        if missing_rules:
+            # Any unresolved rule -- numeric, restriction, or the broker clock
+            # behind the daily boundary -- must reach the headline decision.
+            # `is_fully_specified` covers only the numbers, so checking it alone
+            # let an UNKNOWN drawdown basis or missing day boundary produce an
+            # ALLOW verdict while the check list said UNKNOWN. The existing
+            # ALLOW->PROTECT downgrade below consumes this reason.
+            reasons.append("policy unverified: " + ", ".join(missing_rules))
         if not gradeable and status.get("has_baseline"):
             # An *inferred* baseline is HALT: the account has a number and every
             # dimension is measured against it, so a 4% drawdown silently reads

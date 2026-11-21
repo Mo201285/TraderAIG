@@ -396,7 +396,13 @@ class CanonicalState:
 
             if not persistence_enabled():
                 return
-            RiskVetoRepository(make_live_session()).save(veto)
+            session = make_live_session()
+            try:
+                RiskVetoRepository(session).save(veto)
+            finally:
+                # Each veto created a fresh session that was never closed; the
+                # pool exhausted and unrelated DB lookups timed out (§98).
+                session.close()
         except Exception:  # noqa: BLE001
             log.debug(f"Veto persistence skipped for {veto.get('decision_id', '?')}")
 
@@ -419,7 +425,11 @@ class CanonicalState:
 
             if not persistence_enabled():
                 return 0
-            rows = RiskVetoRepository(make_live_session()).list(limit)
+            session = make_live_session()
+            try:
+                rows = RiskVetoRepository(session).list(limit)
+            finally:
+                session.close()
             with self._lock:
                 self.risk.vetoes = rows
             return len(rows)

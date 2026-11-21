@@ -20,7 +20,7 @@ export interface BackendStatus {
  * its overall health, and when did we last hear from it. Polled so the UI can
  * never leave a stale green light on screen after the backend drops.
  */
-export function useBackendStatus(pollMs = 15000): BackendStatus {
+export function useBackendStatus(pollMs = 30000): BackendStatus {
   const [status, setStatus] = useState<BackendStatus>({
     reachable: false,
     loading: true,
@@ -29,6 +29,7 @@ export function useBackendStatus(pollMs = 15000): BackendStatus {
   });
   useEffect(() => {
     let alive = true;
+    let timer: number | undefined;
     const tick = async () => {
       const env = await api.getSystemHealth();
       if (!alive) return;
@@ -40,12 +41,14 @@ export function useBackendStatus(pollMs = 15000): BackendStatus {
         lastSync: ok ? Date.now() : prev.lastSync,
         error: env.error,
       }));
+      timer = window.setTimeout(() => {
+        void tick();
+      }, pollMs);
     };
-    tick();
-    const id = setInterval(tick, pollMs);
+    void tick();
     return () => {
       alive = false;
-      clearInterval(id);
+      if (timer !== undefined) window.clearTimeout(timer);
     };
   }, [pollMs]);
   return status;

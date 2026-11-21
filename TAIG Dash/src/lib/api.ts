@@ -6,23 +6,34 @@ import type {
   AuthSessionView,
   AccountRow,
   AccountRegistrationResult,
+  AccountLiveAuthorizationStatus,
   AccountLearningRecord,
   AccountLearningView,
   AccountDecisionDeskView,
   AccountRuntimeStartView,
+  AccountRuntimeStopView,
+  AccountRiskPolicyLimits,
+  AccountRiskProfileView,
   AccountStrategyBindingsView,
   AccountChallengeView,
+  AutonomousOpsStatusView,
   ChallengeProgramBinding,
   ChallengePolicyRecord,
   ChallengePolicyRegistration,
+  ForTradersPublicReference,
+  ForTradersAffiliateTrackingView,
+  ForTradersAccountCatalog,
   ChangeRequest,
   ChangeStatus,
   ChallengeStatusView,
+  ChallengeWindowView,
   OnboardingApproval,
   OnboardingDiscovery,
   OnboardingScanView,
+  OnboardingTournamentTemplate,
   OnboardingServerMemory,
   ChartContextResponse,
+  ChartExternalEvidenceResponse,
   ChartEventsResponse,
   ChartStrategy,
   ChartTimeframes,
@@ -56,9 +67,12 @@ import type {
   IntakeEntry,
   IntelligenceRouterView,
   OkxEquityInstrument,
+  OkxEquityDailyCapture,
   OkxEquityMarketWindow,
+  OkxEquityResearchPreview,
   KnowledgeView,
   LearningExperience,
+  LearningGenerationProposal,
   LearningSplitView,
   LearningStatsView,
   LaunchReadinessView,
@@ -80,6 +94,11 @@ import type {
   ResearchGateRow,
   EvidencePartnerRow,
   ResearchMissionRow,
+  ResearchMissionsListView,
+  ResearchMissionRunStatus,
+  ResearchMissionRunView,
+  ResearchMarketAnalysis,
+  ResearchMarketCandidateInput,
   ResearchPackageRow,
   ResearchPartnersSummary,
   ResearchPromotionsView,
@@ -109,11 +128,15 @@ import type {
   AvailableOffersView,
   RedemptionsView,
   RedeemResult,
+  ReaAutoStatusView,
   ReaHealthView,
   ReaCapabilitiesView,
   ReaJobsView,
   ReaSummaryView,
   ReaInvestigateResult,
+  ReaJobReadResult,
+  ReaQueueAdmissionResult,
+  ReaObservationReviewResult,
   ReaJobEvidenceView,
 } from "../types";
 import {
@@ -327,8 +350,12 @@ async function authorizedFetch(path: string, token?: string): Promise<Response> 
   return res;
 }
 
-export async function postJson<T>(path: string, body: unknown): Promise<Envelope<T>> {
-  return sendJson<T>("POST", path, body);
+export async function postJson<T>(
+  path: string,
+  body: unknown,
+  timeoutMs = 20000,
+): Promise<Envelope<T>> {
+  return sendJson<T>("POST", path, body, timeoutMs);
 }
 
 export async function putJson<T>(path: string, body: unknown): Promise<Envelope<T>> {
@@ -343,6 +370,7 @@ async function sendJson<T>(
   method: "POST" | "PUT" | "DELETE",
   path: string,
   body: unknown,
+  timeoutMs = 20000,
 ): Promise<Envelope<T>> {
   if (!health.live) {
     // A mutation that never left the browser is not a success. This branch used
@@ -365,7 +393,7 @@ async function sendJson<T>(
         ...bearerHeaders(),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (res.status === 401) {
       // Not just "not ok": 401 means our credential was refused, and returning
@@ -381,7 +409,7 @@ async function sendJson<T>(
       // as a bare HTTP code in the UI.
       const detail = await res
         .json()
-        .then((b) => (b && (b.detail || b.reason)) as string | undefined)
+        .then((b) => refusalText(b && (b.detail ?? b.reason ?? b)))
         .catch(() => undefined);
       throw new Error(detail ? `HTTP ${res.status} — ${detail}` : `HTTP ${res.status}`);
     }
@@ -389,6 +417,28 @@ async function sendJson<T>(
   } catch (e) {
     return { ok: false, data: {} as T, source: "mock", error: String(e) };
   }
+}
+
+// Backend refusals frequently carry a structured object ({code, message, fields,
+// detail}) rather than a plain string. Interpolating it directly produced
+// "HTTP 409 — [object Object]", which destroys the reason the operator needs to
+// tell "not configured" from "not permitted" from "blocked by policy/window".
+function refusalText(detail: unknown): string | undefined {
+  if (detail === undefined || detail === null || detail === "") return undefined;
+  if (typeof detail === "string") return detail;
+  if (typeof detail === "object") {
+    const obj = detail as Record<string, unknown>;
+    for (const key of ["message", "detail", "reason", "code"]) {
+      const value = obj[key];
+      if (typeof value === "string" && value.trim()) return value;
+    }
+    try {
+      return JSON.stringify(detail);
+    } catch {
+      return String(detail);
+    }
+  }
+  return String(detail);
 }
 
 const cache: Record<string, boolean> = {};
@@ -415,6 +465,8 @@ export const health = {
     cache["health"] = v;
   },
 };
+
+let systemHealthRequest: Promise<Envelope<SystemHealthReport>> | null = null;
 
 export function useLiveMode() {
   health.live = true;
@@ -444,6 +496,39 @@ export function probeBackend(timeoutMs = 2500): Promise<boolean> {
 // The Strategy-Lab-backed collections (strategies, validation, observations,
 // regime) map live payloads through ./adapters before returning.
 export const api = {
+  async buildLearningDraft(
+    spec: LearningGenerationProposal["spec"],
+  ): Promise<Envelope<{ ok: boolean; strategy_id: string; stage: string }>> {
+    return postJson("/strategy-factory/build", spec);
+  },
+  async validateLearningDraft(
+    strategyId: string,
+    input: { source: "mt5"; count: number; start_pos: number; cost_r: number },
+  ): Promise<Envelope<{
+    ok: boolean;
+    result: {
+      stage: string;
+      trades: number;
+      report: { passed: boolean; expected_value: number; oos_ev: number | null };
+    };
+  }>> {
+    return postJson(
+      `/strategy-factory/${encodeURIComponent(strategyId)}/validate`,
+      input,
+      240000,
+    );
+  },
+  async runStrategyLab(input: {
+    source: "mt5";
+    count: number;
+    cost_r: number;
+  }): Promise<Envelope<{
+    run_id: string;
+    ranking: Array<{ passed: boolean }>;
+    validation: Array<{ passed: boolean }>;
+  }>> {
+    return postJson("/research/run", input, 240000);
+  },
   async getStrategies(): Promise<Envelope<StrategyContract[]>> {
     if (!health.live) return { ok: true, data: mockStrategies, source: "mock" };
     try {
@@ -619,13 +704,66 @@ export const api = {
     }
   },
   async getChallengeStatus(): Promise<Envelope<ChallengeStatusView>> {
-    const empty: ChallengeStatusView = { ok: true, observed: false };
-    if (!health.live) return { ok: true, data: empty, source: "mock" };
+    const empty: ChallengeStatusView = { ok: false, observed: false };
+    if (!health.live) {
+      return {
+        ok: false,
+        data: empty,
+        source: "mock",
+        error: "API is not live — challenge status was not observed",
+      };
+    }
     try {
       const res = await authorizedFetch("/challenge/status");
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const raw = (await res.json()) as Record<string, any>;
       return { ok: true, data: adaptChallengeStatus(raw), source: "live" };
+    } catch (e) {
+      return { ok: false, data: empty, source: "mock", error: String(e) };
+    }
+  },
+  async getChallengeWindow(): Promise<Envelope<ChallengeWindowView>> {
+    const empty: ChallengeWindowView = {
+      window_open: false,
+      clock_known: false,
+      can_open_new_position: false,
+    };
+    if (!health.live) {
+      return {
+        ok: false,
+        data: empty,
+        source: "mock",
+        error: "API is not live — challenge window is unknown (fail-closed)",
+      };
+    }
+    try {
+      const res = await authorizedFetch("/challenge/window");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const raw = (await res.json()) as Record<string, any>;
+      const bool = (v: unknown): boolean | undefined =>
+        v === undefined || v === null ? undefined : Boolean(v);
+      const data: ChallengeWindowView = {
+        applies: bool(raw.applies),
+        managed: bool(raw.managed),
+        program: raw.program == null ? undefined : String(raw.program),
+        window_open: bool(raw.window_open) ?? false,
+        clock_known: bool(raw.clock_known) ?? false,
+        opens_at: raw.opens_at == null ? undefined : String(raw.opens_at),
+        closes_at: raw.closes_at == null ? undefined : String(raw.closes_at),
+        can_open_new_position: bool(raw.can_open_new_position) ?? false,
+        refusal_reason: raw.refusal_reason == null ? undefined : String(raw.refusal_reason),
+        reason: raw.reason == null ? undefined : String(raw.reason),
+        detail: raw.detail == null ? undefined : String(raw.detail),
+        server_utc_offset_hours: raw.server_utc_offset_hours == null
+          ? undefined : Number(raw.server_utc_offset_hours),
+        server_utc_offset_source: raw.server_utc_offset_source == null
+          ? undefined : String(raw.server_utc_offset_source),
+        window_utc_offset_hours: raw.window_utc_offset_hours == null
+          ? undefined : Number(raw.window_utc_offset_hours),
+        window_utc_offset_source: raw.window_utc_offset_source == null
+          ? undefined : String(raw.window_utc_offset_source),
+      };
+      return { ok: true, data, source: "live" };
     } catch (e) {
       return { ok: false, data: empty, source: "mock", error: String(e) };
     }
@@ -925,6 +1063,13 @@ export const api = {
         is_authorisation: false,
         authoritative_body: "risk/governor.py",
       },
+      execution_readiness: {
+        ready: false,
+        status: "BLOCKED",
+        blockers: [],
+        eligible_strategies: [],
+        is_authorisation: false,
+      },
       positions_open: null,
       last_error: null,
       is_authorisation: false,
@@ -946,6 +1091,28 @@ export const api = {
       const body = (await res.json()) as Record<string, any>;
       const bindings = body.bindings as Record<string, any> | undefined;
       const worker = body.worker as Record<string, unknown> | undefined;
+      const executionReadiness = body.execution_readiness as
+        | Record<string, any>
+        | undefined;
+      const validExecutionReadiness =
+        executionReadiness !== undefined &&
+        typeof executionReadiness.ready === "boolean" &&
+        ["LIVE", "BLOCKED"].includes(executionReadiness.status) &&
+        Array.isArray(executionReadiness.blockers) &&
+        executionReadiness.blockers.every(
+          (blocker: unknown) =>
+            blocker !== null &&
+            typeof blocker === "object" &&
+            !Array.isArray(blocker) &&
+            typeof (blocker as Record<string, unknown>).code === "string" &&
+            (blocker as Record<string, unknown>).status === "blocked" &&
+            typeof (blocker as Record<string, unknown>).detail === "string",
+        ) &&
+        Array.isArray(executionReadiness.eligible_strategies) &&
+        executionReadiness.eligible_strategies.every(
+          (strategyId: unknown) => typeof strategyId === "string",
+        ) &&
+        executionReadiness.is_authorisation === false;
       const validBindings =
         bindings !== undefined &&
         bindings.account_id === accountId &&
@@ -982,6 +1149,7 @@ export const api = {
         body.cycles < 0 ||
         worker === undefined ||
         !validBindings ||
+        !validExecutionReadiness ||
         (body.positions_open !== null &&
           (!Number.isInteger(body.positions_open) || body.positions_open < 0)) ||
         (body.last_error !== null && typeof body.last_error !== "string") ||
@@ -1020,7 +1188,7 @@ export const api = {
   },
   async startAccountDecisionDesk(
     accountId: string,
-    payload: { symbols: string[]; timeframe: string; interval: number },
+    payload: { symbols: string[]; timeframe: string; interval: number; paper: boolean },
   ): Promise<Envelope<AccountDecisionDeskView>> {
     return postJson<AccountDecisionDeskView>(
       `/accounts/${encodeURIComponent(accountId)}/decision-desk/start`,
@@ -1042,6 +1210,51 @@ export const api = {
       `/accounts/${encodeURIComponent(accountId)}/runtime/start`,
       {},
     );
+  },
+  async getAccountRuntime(
+    accountId: string,
+  ): Promise<Envelope<Record<string, unknown>>> {
+    if (!health.live) {
+      return {
+        ok: false,
+        data: {},
+        source: "mock",
+        error: "API is not live — runtime state is unknown",
+      };
+    }
+    try {
+      const res = await authorizedFetch(
+        `/accounts/${encodeURIComponent(accountId)}/runtime`,
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: await res.json(), source: "live" };
+    } catch (e) {
+      return { ok: false, data: {}, source: "mock", error: String(e) };
+    }
+  },
+  async stopAccountRuntime(
+    accountId: string,
+  ): Promise<Envelope<AccountRuntimeStopView>> {
+    return postJson<AccountRuntimeStopView>(
+      `/accounts/${encodeURIComponent(accountId)}/runtime/stop`,
+      {},
+    );
+  },
+  async getAccountPositions(
+    accountId: string,
+  ): Promise<Envelope<Record<string, unknown>>> {
+    if (!health.live) {
+      return { ok: false, data: {}, source: "mock", error: "API is not live — positions are unknown" };
+    }
+    try {
+      const res = await authorizedFetch(
+        `/accounts/${encodeURIComponent(accountId)}/positions`,
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: await res.json(), source: "live" };
+    } catch (e) {
+      return { ok: false, data: {}, source: "mock", error: String(e) };
+    }
   },
   async getLearningStats(): Promise<Envelope<LearningStatsView>> {
     if (!health.live) return { ok: true, data: { counts: {}, total: 0, distinct: 0 }, source: "mock" };
@@ -1095,7 +1308,10 @@ export const api = {
   async getChartTimeframes(): Promise<Envelope<ChartTimeframes>> {
     return resolve(
       "chartTimeframes",
-      { symbols: ["XAUUSD", "BTCUSD"], timeframes: ["M5", "M15", "H1"] },
+      {
+        symbols: ["EURUSD", "GBPUSD", "ETHUSD", "BTCUSD", "XAUUSD"],
+        timeframes: ["M5", "M15", "H1"],
+      },
       "/chart/timeframes",
       { symbols: [], timeframes: [] },
     );
@@ -1128,6 +1344,38 @@ export const api = {
             engine_running: false, engine_cycles: 0, engine_venue_locked: false,
             engine_last_errors: [],
           },
+        },
+        error: String(e),
+        source: "mock",
+      };
+    }
+  },
+  async getChartExternalEvidence(
+    symbol: string,
+    limit = 5,
+  ): Promise<Envelope<ChartExternalEvidenceResponse>> {
+    try {
+      const res = await authorizedFetch(
+        `/chart/external-evidence?symbol=${encodeURIComponent(symbol)}&limit=${limit}`,
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return {
+        ok: true,
+        data: (await res.json()) as ChartExternalEvidenceResponse,
+        source: "live",
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        data: {
+          ok: false,
+          symbol,
+          macro_events: [],
+          sentiment_snapshots: [],
+          read_only: true,
+          is_authorisation: false,
+          trade_authority: "risk/governor.py",
+          reason: "unavailable",
         },
         error: String(e),
         source: "mock",
@@ -1186,12 +1434,26 @@ export const api = {
       components: {},
     };
     if (!health.live) return { ok: false, data: mockSystemHealth, source: "mock" };
+    if (systemHealthRequest) return systemHealthRequest;
+
+    const request = (async (): Promise<Envelope<SystemHealthReport>> => {
+      try {
+        const res = await authorizedFetch("/system/health");
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return {
+          ok: true,
+          data: (await res.json()) as SystemHealthReport,
+          source: "live",
+        };
+      } catch (e) {
+        return { ok: false, data: empty, source: "mock", error: String(e) };
+      }
+    })();
+    systemHealthRequest = request;
     try {
-      const res = await authorizedFetch("/system/health");
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return { ok: true, data: (await res.json()) as SystemHealthReport, source: "live" };
-    } catch (e) {
-      return { ok: false, data: empty, source: "mock", error: String(e) };
+      return await request;
+    } finally {
+      if (systemHealthRequest === request) systemHealthRequest = null;
     }
   },
   // -- Go-live readiness (S12 controlled launch): evidence-only gate ---------
@@ -1427,6 +1689,33 @@ export const api = {
       return { ok: false, data: [], source: "mock", error: String(e) };
     }
   },
+  async enqueueResearchFromMarketEvidence(
+    evidenceId: string,
+    payload: ResearchMarketCandidateInput,
+  ): Promise<Envelope<{ item: ResearchQueueItem; action: string }>> {
+    return postJson(
+      `/research/queue/from-market-evidence/${encodeURIComponent(evidenceId)}`,
+      payload,
+    );
+  },
+  async getResearchMarketAnalysis(
+    evidenceId: string,
+  ): Promise<Envelope<ResearchMarketAnalysis | null>> {
+    if (!health.live) return { ok: false, data: null, source: "mock" };
+    try {
+      const res = await authorizedFetch(
+        `/research/market-data/${encodeURIComponent(evidenceId)}/analysis`,
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const raw = (await res.json()) as {
+        analysis?: ResearchMarketAnalysis;
+      };
+      if (!raw.analysis) throw new Error("Market analysis payload was missing.");
+      return { ok: true, data: raw.analysis, source: "live" };
+    } catch (e) {
+      return { ok: false, data: null, source: "mock", error: String(e) };
+    }
+  },
   async getResearchQueueSummary(): Promise<Envelope<ResearchQueueSummary | null>> {
     if (!health.live) return { ok: true, data: null, source: "mock" };
     try {
@@ -1624,16 +1913,44 @@ export const api = {
       return { ok: false, data: null, source: "mock", error: String(e) };
     }
   },
+  async getAutonomousOpsStatus(): Promise<Envelope<AutonomousOpsStatusView | null>> {
+    if (!health.live) return { ok: false, data: null, source: "mock" };
+    try {
+      const res = await authorizedFetch("/ops/autonomous/status");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: (await res.json()) as AutonomousOpsStatusView, source: "live" };
+    } catch (e) {
+      return { ok: false, data: null, source: "mock", error: String(e) };
+    }
+  },
   // -- UX-06 Research Experience (row 760): missions + the intelligence router --
-  async getResearchMissions(): Promise<Envelope<ResearchMissionRow[]>> {
-    if (!health.live) return { ok: true, data: [], source: "mock" };
+  async getResearchMissions(): Promise<Envelope<ResearchMissionsListView>> {
+    if (!health.live) {
+      return {
+        ok: true,
+        data: { missions: [], runner: null },
+        source: "mock",
+      };
+    }
     try {
       const res = await authorizedFetch("/research/missions");
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const raw = (await res.json()) as { missions?: Record<string, any>[] };
-      return { ok: true, data: (raw.missions ?? []) as ResearchMissionRow[], source: "live" };
+      const raw = (await res.json()) as Partial<ResearchMissionsListView>;
+      return {
+        ok: true,
+        data: {
+          missions: raw.missions ?? [],
+          runner: raw.runner ?? null,
+        },
+        source: "live",
+      };
     } catch (e) {
-      return { ok: false, data: [], source: "mock", error: String(e) };
+      return {
+        ok: false,
+        data: { missions: [], runner: null },
+        source: "mock",
+        error: String(e),
+      };
     }
   },
   async getResearchMissionsSummary(): Promise<Envelope<MissionsSummaryView | null>> {
@@ -1646,6 +1963,37 @@ export const api = {
     } catch (e) {
       return { ok: false, data: null, source: "mock", error: String(e) };
     }
+  },
+  async getResearchMissionRun(
+    missionId: string,
+  ): Promise<Envelope<ResearchMissionRunStatus | null>> {
+    if (!health.live) return { ok: true, data: null, source: "mock" };
+    try {
+      const res = await authorizedFetch(
+        `/research/missions/${encodeURIComponent(missionId)}/run`,
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return {
+        ok: true,
+        data: (await res.json()) as ResearchMissionRunStatus,
+        source: "live",
+      };
+    } catch (e) {
+      return { ok: false, data: null, source: "mock", error: String(e) };
+    }
+  },
+  async runResearchMission(
+    missionId: string,
+  ): Promise<Envelope<ResearchMissionRunView | null>> {
+    const response = await postJson<{
+      run: ResearchMissionRunView;
+      created: boolean;
+      action: string;
+    }>(`/research/missions/${encodeURIComponent(missionId)}/run`, {
+      confirm_model_processing: true,
+    });
+    if (!response.ok) return { ...response, data: null };
+    return { ...response, data: response.data.run };
   },
   async getResearchIntelligence(): Promise<Envelope<IntelligenceRouterView | null>> {
     if (!health.live) return { ok: true, data: null, source: "mock" };
@@ -1735,6 +2083,49 @@ export const api = {
     } catch (e) {
       return { ok: false, data: null, source: "mock", error: String(e) };
     }
+  },
+  async getOkxEquityDailyValidation(
+    marketId: string,
+    limit = 60,
+  ): Promise<Envelope<OkxEquityResearchPreview | null>> {
+    if (!health.live) {
+      return {
+        ok: false,
+        data: null,
+        source: "mock",
+        error: "The API must be reachable to validate OKX daily bars.",
+      };
+    }
+    try {
+      const query = new URLSearchParams({
+        inst_id: marketId,
+        limit: String(limit),
+      });
+      const res = await authorizedFetch(
+        `/research/equities/okx/daily-validation?${query.toString()}`,
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return {
+        ok: true,
+        data: (await res.json()) as OkxEquityResearchPreview,
+        source: "live",
+      };
+    } catch (e) {
+      return { ok: false, data: null, source: "mock", error: String(e) };
+    }
+  },
+  async captureOkxEquityDaily(
+    marketId: string,
+    limit = 60,
+  ): Promise<Envelope<OkxEquityDailyCapture>> {
+    const query = new URLSearchParams({
+      inst_id: marketId,
+      limit: String(limit),
+    });
+    return postJson<OkxEquityDailyCapture>(
+      `/research/equities/okx/daily-capture?${query.toString()}`,
+      {},
+    );
   },
   // -- UX-08 Strategy Lab AI segment (row 762): DSPy + model registry --------
   async getDspyStatus(): Promise<Envelope<DspyStatusView | null>> {
@@ -1945,6 +2336,8 @@ export const api = {
     venue_server?: string;
     account_kind?: string;
     provider?: string;
+    provider_product_type?: string;
+    tournament_template_id?: string;
     display_name?: string;
     venue_currency?: string;
   }): Promise<Envelope<AccountRegistrationResult>> {
@@ -1983,7 +2376,7 @@ export const api = {
       if (!res.ok) {
         const detail = await res
           .json()
-          .then((b) => (b && (b.detail || b.reason)) as string | undefined)
+          .then((b) => refusalText(b && (b.detail ?? b.reason ?? b)))
           .catch(() => undefined);
         throw new Error(detail ? `HTTP ${res.status} — ${detail}` : `HTTP ${res.status}`);
       }
@@ -2014,6 +2407,97 @@ export const api = {
       return { ok: false, data: {} as CredentialStatus, source: "mock", error: String(e) };
     }
   },
+  async getAccountLiveAuthorization(
+    accountId: string,
+  ): Promise<Envelope<AccountLiveAuthorizationStatus>> {
+    if (!health.live) {
+      return {
+        ok: false,
+        data: { account_id: accountId, authorized: false },
+        source: "mock",
+        error: "API is not live — account authorization is unknown",
+      };
+    }
+    try {
+      const res = await authorizedFetch(
+        `/accounts/${encodeURIComponent(accountId)}/live-authorization`,
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return {
+        ok: true,
+        data: (await res.json()) as AccountLiveAuthorizationStatus,
+        source: "live",
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        data: { account_id: accountId, authorized: false },
+        source: "mock",
+        error: String(e),
+      };
+    }
+  },
+  async getAccountRiskPolicy(
+    accountId: string,
+  ): Promise<Envelope<AccountRiskProfileView>> {
+    if (!health.live) {
+      return {
+        ok: false,
+        data: {} as AccountRiskProfileView,
+        source: "mock",
+        error: "API is not live — account risk policy is unknown",
+      };
+    }
+    try {
+      const res = await authorizedFetch(
+        `/accounts/${encodeURIComponent(accountId)}/risk-policy`,
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return {
+        ok: true,
+        data: (await res.json()) as AccountRiskProfileView,
+        source: "live",
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        data: {} as AccountRiskProfileView,
+        source: "mock",
+        error: String(e),
+      };
+    }
+  },
+  async updateAccountRiskPolicy(
+    accountId: string,
+    changes: Partial<AccountRiskPolicyLimits>,
+  ): Promise<Envelope<AccountRiskProfileView>> {
+    return putJson<AccountRiskProfileView>(
+      `/accounts/${encodeURIComponent(accountId)}/risk-policy`,
+      changes,
+    );
+  },
+  async resetAccountRiskPolicy(
+    accountId: string,
+  ): Promise<Envelope<AccountRiskProfileView>> {
+    return deleteJson<AccountRiskProfileView>(
+      `/accounts/${encodeURIComponent(accountId)}/risk-policy`,
+    );
+  },
+  async grantAccountLiveAuthorization(
+    accountId: string,
+  ): Promise<Envelope<AccountLiveAuthorizationStatus>> {
+    return putJson<AccountLiveAuthorizationStatus>(
+      `/accounts/${encodeURIComponent(accountId)}/live-authorization`,
+      { consent: true },
+    );
+  },
+  async revokeAccountLiveAuthorization(
+    accountId: string,
+  ): Promise<Envelope<AccountLiveAuthorizationStatus>> {
+    return deleteJson<AccountLiveAuthorizationStatus>(
+      `/accounts/${encodeURIComponent(accountId)}/live-authorization`,
+    );
+  },
   async deleteAccount(accountId: string): Promise<Envelope<Record<string, unknown>>> {
     return deleteJson<Record<string, unknown>>(
       `/accounts/${encodeURIComponent(accountId)}`,
@@ -2030,6 +2514,7 @@ export const api = {
     Envelope<{
       ok: boolean;
       probe_environment: { mt5_enabled: boolean; cex_enabled: boolean };
+      tournament_templates: OnboardingTournamentTemplate[];
       scan_ttl_seconds: number;
       guarantees: Record<string, boolean>;
       is_authorisation: boolean;
@@ -2042,6 +2527,7 @@ export const api = {
         data: {
           ok: true,
           probe_environment: { mt5_enabled: false, cex_enabled: true },
+          tournament_templates: [],
           scan_ttl_seconds: 1800,
           guarantees: {},
           is_authorisation: false,
@@ -2060,6 +2546,7 @@ export const api = {
         data: {
           ok: false,
           probe_environment: { mt5_enabled: false, cex_enabled: false },
+          tournament_templates: [],
           scan_ttl_seconds: 0,
           guarantees: {},
           is_authorisation: false,
@@ -2083,6 +2570,8 @@ export const api = {
     account_kind: string;
     venue: string;
     provider?: string;
+    provider_product_type?: string;
+    tournament_template_id?: string;
     login: string;
     server?: string;
     display_name?: string;
@@ -2106,8 +2595,64 @@ export const api = {
       return { ok: false, data: empty, source: "mock", error: String(e) };
     }
   },
+  async getForTradersPublicReference(): Promise<Envelope<ForTradersPublicReference>> {
+    const empty = {} as ForTradersPublicReference;
+    if (!health.live) {
+      return { ok: false, data: empty, source: "mock", error: "API is not live" };
+    }
+    try {
+      const res = await authorizedFetch(
+        "/challenge/providers/fortraders/public-reference",
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: await res.json(), source: "live" };
+    } catch (e) {
+      return { ok: false, data: empty, source: "mock", error: String(e) };
+    }
+  },
+  async getForTradersAccountCatalog(): Promise<Envelope<ForTradersAccountCatalog>> {
+    const empty = {
+      ok: false,
+      provider: "For Traders",
+      reviewed_at: "",
+      reference_scope: "curated_public_product_catalog" as const,
+      account_types: [],
+      sources: [],
+      is_authorisation: false as const,
+      trade_authority: "risk/governor.py" as const,
+    };
+    if (!health.live) {
+      return { ok: false, data: empty, source: "mock", error: "API is not live" };
+    }
+    try {
+      const res = await authorizedFetch(
+        "/challenge/providers/fortraders/account-catalog",
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: await res.json(), source: "live" };
+    } catch (e) {
+      return { ok: false, data: empty, source: "mock", error: String(e) };
+    }
+  },
   async registerChallengePolicy(input: ChallengePolicyRegistration): Promise<Envelope<Record<string, unknown>>> {
     return postJson<Record<string, unknown>>("/challenge/policies", input);
+  },
+  async getChallengeOperatorDefaults(accountType = ""): Promise<Envelope<Record<string, unknown>>> {
+    const empty = { defaults: {} as Record<string, unknown> };
+    if (!health.live) {
+      return { ok: false, data: empty, source: "mock", error: "API is not live" };
+    }
+    try {
+      const qs = accountType ? `?account_type=${encodeURIComponent(accountType)}` : "";
+      const res = await authorizedFetch(`/challenge/operator-defaults${qs}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: await res.json(), source: "live" };
+    } catch (e) {
+      return { ok: false, data: empty, source: "mock", error: String(e) };
+    }
+  },
+  async updateChallengeOperatorDefaults(input: Record<string, unknown>): Promise<Envelope<Record<string, unknown>>> {
+    return postJson<Record<string, unknown>>("/challenge/operator-defaults", input);
   },
   async getChallengePrograms(): Promise<Envelope<{ bindings: ChallengeProgramBinding[] }>> {
     const empty = { bindings: [] as ChallengeProgramBinding[] };
@@ -2123,10 +2668,9 @@ export const api = {
     }
   },
   async bindChallengeProgram(input: {
-    account_login: string;
+    account_id: string;
     provider: string;
     program: string;
-    server: string;
     source: string;
   }): Promise<Envelope<Record<string, unknown>>> {
     return postJson<Record<string, unknown>>("/challenge/programs/bind", input);
@@ -2192,6 +2736,113 @@ export const api = {
         reason: input.reason,
       },
     );
+  },
+  // Governed challenge state controls. These are thin wrappers over guarded
+  // routes: the server remains the only authority, and every caller must
+  // re-read the authoritative status after a successful mutation.
+  async getChallengeBaseline(
+    accountId: string,
+  ): Promise<Envelope<Record<string, unknown>>> {
+    if (!health.live) {
+      return { ok: false, data: {}, source: "mock", error: "API is not live — baseline is unknown" };
+    }
+    try {
+      const res = await authorizedFetch(
+        `/challenge/accounts/${encodeURIComponent(accountId)}/baseline`,
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: await res.json(), source: "live" };
+    } catch (e) {
+      return { ok: false, data: {}, source: "mock", error: String(e) };
+    }
+  },
+  async withdrawChallengeBaseline(
+    accountId: string,
+    reason: string,
+  ): Promise<Envelope<Record<string, unknown>>> {
+    return postJson<Record<string, unknown>>(
+      `/challenge/accounts/${encodeURIComponent(accountId)}/baseline/withdraw`,
+      { reason },
+    );
+  },
+  async transitionChallengeState(input: {
+    account_id: string;
+    state: string;
+    reason: string;
+  }): Promise<Envelope<Record<string, unknown>>> {
+    return postJson<Record<string, unknown>>(
+      `/challenge/accounts/${encodeURIComponent(input.account_id)}/state`,
+      { state: input.state, reason: input.reason },
+    );
+  },
+  async recoverChallengeAccount(input: {
+    account_id: string;
+    reason: string;
+    authorized_by: string;
+    conditions_met?: Record<string, unknown>;
+  }): Promise<Envelope<Record<string, unknown>>> {
+    return postJson<Record<string, unknown>>(
+      `/challenge/accounts/${encodeURIComponent(input.account_id)}/recover`,
+      { reason: input.reason, authorized_by: input.authorized_by,
+        conditions_met: input.conditions_met },
+    );
+  },
+  // MT5 terminal / engine surface. Read helpers fail closed; mutations never
+  // flip local "connected/running" state — re-read the authoritative status.
+  async getMt5Status(): Promise<Envelope<Record<string, unknown>>> {
+    if (!health.live) {
+      return { ok: false, data: {}, source: "mock", error: "API is not live — MT5 status is unknown" };
+    }
+    try {
+      const res = await authorizedFetch("/mt5/status");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: await res.json(), source: "live" };
+    } catch (e) {
+      return { ok: false, data: {}, source: "mock", error: String(e) };
+    }
+  },
+  async getMt5Engine(): Promise<Envelope<Record<string, unknown>>> {
+    if (!health.live) {
+      return { ok: false, data: {}, source: "mock", error: "API is not live — engine status is unknown" };
+    }
+    try {
+      const res = await authorizedFetch("/mt5/engine");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: await res.json(), source: "live" };
+    } catch (e) {
+      return { ok: false, data: {}, source: "mock", error: String(e) };
+    }
+  },
+  async getMt5Positions(): Promise<Envelope<Record<string, unknown>>> {
+    if (!health.live) {
+      return { ok: false, data: {}, source: "mock", error: "API is not live — positions are unknown" };
+    }
+    try {
+      const res = await authorizedFetch("/mt5/positions");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: await res.json(), source: "live" };
+    } catch (e) {
+      return { ok: false, data: {}, source: "mock", error: String(e) };
+    }
+  },
+  async mt5Connect(): Promise<Envelope<Record<string, unknown>>> {
+    return postJson<Record<string, unknown>>("/mt5/connect", {});
+  },
+  async mt5Sync(): Promise<Envelope<Record<string, unknown>>> {
+    return postJson<Record<string, unknown>>("/mt5/sync", {});
+  },
+  async mt5Watcher(input: Record<string, unknown>): Promise<Envelope<Record<string, unknown>>> {
+    return postJson<Record<string, unknown>>("/mt5/watcher", input);
+  },
+  async mt5EngineStart(input: {
+    account_id: string;
+    interval?: number;
+    symbols?: string[];
+  }): Promise<Envelope<Record<string, unknown>>> {
+    return postJson<Record<string, unknown>>("/mt5/engine/start", input);
+  },
+  async mt5EngineStop(): Promise<Envelope<Record<string, unknown>>> {
+    return postJson<Record<string, unknown>>("/mt5/engine/stop", {});
   },
   async onboardingApprove(input: {
     scan_id: string;
@@ -2328,6 +2979,18 @@ export const api = {
       undefined,
     );
   },
+  async setOfferReminderConsent(
+    attributionId: string,
+    enabled: boolean,
+  ): Promise<Envelope<{
+    ok: boolean;
+    reminder: { enabled: boolean; status: string; send_after: number };
+  }>> {
+    return putJson(
+      `/offers/attributions/${encodeURIComponent(attributionId)}/reminder-consent`,
+      { enabled },
+    );
+  },
   async getOfferAttributionReviews(): Promise<
     Envelope<OfferAttributionReviewsView>
   > {
@@ -2359,8 +3022,16 @@ export const api = {
   async reviewOfferAttribution(
     attributionId: string,
     approved: boolean,
-  ): Promise<Envelope<{ ok: boolean; attribution: Record<string, unknown> }>> {
-    return postJson<{ ok: boolean; attribution: Record<string, unknown> }>(
+  ): Promise<Envelope<{
+    ok: boolean;
+    attribution: Record<string, unknown>;
+    notification?: { queued: boolean; reason?: string };
+  }>> {
+    return postJson<{
+      ok: boolean;
+      attribution: Record<string, unknown>;
+      notification?: { queued: boolean; reason?: string };
+    }>(
       `/offers/attributions/${encodeURIComponent(attributionId)}/review`,
       { approved },
     );
@@ -2388,13 +3059,91 @@ export const api = {
       };
     }
   },
+  async getForTradersAffiliateTracking(): Promise<
+    Envelope<ForTradersAffiliateTrackingView>
+  > {
+    if (!health.live) {
+      return {
+        ok: false,
+        data: null as unknown as ForTradersAffiliateTrackingView,
+        source: "mock",
+        error: "API is offline",
+      };
+    }
+    try {
+      const res = await authorizedFetch("/fortraders/affiliate-tracking");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const payload = (await res.json()) as Omit<
+        ForTradersAffiliateTrackingView,
+        "share_url" | "share_url_error"
+      >;
+      let shareUrl = "";
+      let shareUrlError = "";
+      try {
+        const base = new URL(getApiBaseUrl());
+        if (
+          base.protocol !== "https:" ||
+          ["localhost", "127.0.0.1", "::1"].includes(base.hostname)
+        ) {
+          shareUrlError = "public_https_api_required";
+        } else {
+          shareUrl = new URL(payload.redirect_path, base).toString();
+        }
+      } catch {
+        shareUrlError = "public_api_url_invalid";
+      }
+      return {
+        ok: true,
+        data: {
+          ...payload,
+          share_url: shareUrl,
+          ...(shareUrlError ? { share_url_error: shareUrlError } : {}),
+        },
+        source: "live",
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        data: null as unknown as ForTradersAffiliateTrackingView,
+        source: "mock",
+        error: String(e),
+      };
+    }
+  },
 
   // -- Reverse Engineering Agent (research/rea) ----------------------------
   // REA is an investigation seat. These reads/writes only ever touch the
-  // registered /rea/* routes; the one mutation (`investigateRea`) opens a job
-  // the backend records, and every payload says `is_authorisation: false`.
+  // registered /rea/* routes; investigations open jobs and observation reviews
+  // record operator dispositions. Every payload says `is_authorisation: false`.
   // Offline the ledger is EMPTY -- a mock never fabricates a completed
   // investigation.
+  async getReaAutoStatus(): Promise<Envelope<ReaAutoStatusView>> {
+    if (!health.live) {
+      return {
+        ok: false,
+        data: null as unknown as ReaAutoStatusView,
+        source: "mock",
+        error: "backend not reachable",
+      };
+    }
+    try {
+      const res = await authorizedFetch("/rea/auto/status");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const body = (await res.json()) as { rea?: ReaAutoStatusView };
+      if (!body.rea) throw new Error("malformed /rea/auto/status payload");
+      return { ok: true, data: body.rea, source: "live" };
+    } catch (e) {
+      return {
+        ok: false,
+        data: null as unknown as ReaAutoStatusView,
+        source: "mock",
+        error: String(e),
+      };
+    }
+  },
+  async runReaAutoCycle(): Promise<Envelope<Record<string, unknown>>> {
+    return postJson<Record<string, unknown>>("/rea/auto/cycle", {});
+  },
   async getReaHealth(): Promise<Envelope<ReaHealthView>> {
     if (!health.live) return { ok: true, data: mockReaHealth, source: "mock" };
     try {
@@ -2455,15 +3204,45 @@ export const api = {
       return { ok: false, data: mockReaSummary, source: "mock", error: String(e) };
     }
   },
-  async getReaJob(jobId: string): Promise<Envelope<unknown>> {
+  async getReaJob(jobId: string): Promise<Envelope<ReaJobReadResult | null>> {
     if (!health.live) return { ok: false, data: null, source: "mock", error: "backend not reachable" };
     try {
       const res = await authorizedFetch(`/rea/jobs/${encodeURIComponent(jobId)}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return { ok: true, data: await res.json(), source: "live" };
+      const body = (await res.json()) as ReaJobReadResult;
+      if (!body.job) throw new Error("malformed /rea/jobs/{id} payload");
+      return { ok: true, data: body, source: "live" };
     } catch (e) {
       return { ok: false, data: null, source: "mock", error: String(e) };
     }
+  },
+  async reviewReaObservation(
+    jobId: string,
+    observationId: string,
+    input: { disposition: string; rationale: string },
+  ): Promise<Envelope<ReaObservationReviewResult | null>> {
+    return postJson<ReaObservationReviewResult>(
+      `/rea/jobs/${encodeURIComponent(jobId)}/observations/${encodeURIComponent(observationId)}/review`,
+      input,
+    );
+  },
+  async enqueueReaObservation(
+    jobId: string,
+    observationId: string,
+    input: {
+      problem: string;
+      expected_value: number;
+      data_availability: number;
+      research_cost: number;
+      risk: number;
+      novelty: number;
+      reproducibility: number;
+    },
+  ): Promise<Envelope<ReaQueueAdmissionResult>> {
+    return postJson<ReaQueueAdmissionResult>(
+      `/research/queue/from-rea-observation/${encodeURIComponent(jobId)}/${encodeURIComponent(observationId)}`,
+      input,
+    );
   },
   async getReaJobEvidence(jobId: string): Promise<Envelope<ReaJobEvidenceView>> {
     if (!health.live)

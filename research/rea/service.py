@@ -44,6 +44,9 @@ REA_EVIDENCE_SOURCE_KIND = "internal"
 # Sentence-shaped ceilings so a huge graph never bloats a job row.
 _MAX_LIMITATIONS = 40
 _MAX_UNKNOWNS = 40
+_MAX_OBSERVATIONS = 40
+_MAX_INFERENCES = 40
+_MAX_NOTE_CHARS = 1200
 
 
 def _sha256_text(text: str) -> str:
@@ -56,11 +59,14 @@ def _collect_strings(value: Any, *, limit: int = 40) -> List[str]:
     if isinstance(value, list):
         for item in value:
             if isinstance(item, str):
-                out.append(item)
+                out.append(item[:_MAX_NOTE_CHARS])
             elif isinstance(item, dict):
-                for key in ("detail", "reason", "message", "label"):
+                for key in (
+                    "observation", "inference", "statement", "description", "text",
+                    "claim", "detail", "reason", "message", "label",
+                ):
                     if isinstance(item.get(key), str):
-                        out.append(item[key])
+                        out.append(item[key][:_MAX_NOTE_CHARS])
                         break
             if len(out) >= limit:
                 break
@@ -112,7 +118,8 @@ class ReaService:
 
     def get(self, job_id: str) -> Optional[Dict[str, Any]]:
         row = self._job_repo().get(job_id)
-        return self._enrich(row) if row is not None else None
+        return (self._enrich(self._with_observation_reviews(row))
+                if row is not None else None)
 
     def list_all(self, *, status: str = "", command: str = "",
                  outcome: str = "", limit: int = 10_000,
@@ -220,7 +227,7 @@ class ReaService:
         progress = result.get("progress") or []
 
         if outcome == "completed":
-            summary = self._summarise(result)
+            summary = self._summarise(result, job_id=job_id)
             evidence_id = ""
             if feed_evidence:
                 evidence_id = self._feed(result, summary, command, target,
@@ -242,7 +249,8 @@ class ReaService:
 
     # -- evidence feed -----------------------------------------------------
 
-    def _summarise(self, result: Dict[str, Any]) -> Dict[str, Any]:
+    def _summarise(self, result: Dict[str, Any], *,
+                   job_id: str) -> Dict[str, Any]:
         """A digest-sized, non-leaking summary of a completed run."""
         evidence = result.get("evidence")
         evidence_id = ""
@@ -263,12 +271,37 @@ class ReaService:
                               or subject_value.get("local_path") or "")
             limitations = _collect_strings(evidence.get("limitations"),
                                            limit=_MAX_LIMITATIONS)
-        if isinstance(evidence, dict):
-            unknowns = _collect_strings(
-                (evidence.get("normalized_result") or {}).get("unknowns")
-                if isinstance(evidence.get("normalized_result"), dict)
-                else evidence.get("unknowns"),
-                limit=_MAX_UNKNOWNS)
+        normalized = (
+            evidence.get("normalized_result")
+            if isinstance(evidence, dict)
+            and isinstance(evidence.get("normalized_result"), dict)
+            else evidence if isinstance(evidence, dict) else {}
+        )
+        observation_values = normalized.get("observations")
+        if observation_values is None and isinstance(evidence, dict):
+            observation_values = evidence.get("observations")
+        inference_values = normalized.get("inferences")
+        if inference_values is None and isinstance(evidence, dict):
+            inference_values = evidence.get("inferences")
+        unknown_values = normalized.get("unknowns")
+        if unknown_values is None and isinstance(evidence, dict):
+            unknown_values = evidence.get("unknowns")
+        raw_observations = _collect_strings(
+            observation_values, limit=_MAX_OBSERVATIONS)
+        observations = [
+            {
+                "observation_id": hashlib.sha256(
+                    f"{job_id}\0{index}\0{text}".encode("utf-8")
+                ).hexdigest(),
+                "text": text,
+                "disposition": "unreviewed",
+            }
+            for index, text in enumerate(raw_observations)
+        ]
+        inferences = _collect_strings(
+            inference_values, limit=_MAX_INFERENCES)
+        unknowns = _collect_strings(
+            unknown_values, limit=_MAX_UNKNOWNS)
         return {
             "evidence_id": evidence_id,
             "operation": operation,
@@ -276,8 +309,50 @@ class ReaService:
             "subject": subject,
             "stdout_bytes": int(result.get("stdout_bytes") or 0),
             "limitations": limitations,
+            "observations": observations,
+            "inferences": inferences,
             "unknowns": unknowns,
         }
+
+    def review_observation(self, *, job_id: str, observation_id: str,
+                           disposition: str, rationale: str,
+                           reviewed_by: str) -> Optional[Dict[str, Any]]:
+        review = self._job_repo().review_observation(
+            job_id=job_id,
+            observation_id=observation_id,
+            disposition=disposition,
+            rationale=rationale,
+            reviewed_by=reviewed_by,
+        )
+        if review is None:
+            return None
+        job = self.get(job_id)
+        return {"job": job, "review": review}
+
+    def _with_observation_reviews(self, job: Dict[str, Any]) -> Dict[str, Any]:
+        summary = dict(job.get("summary") or {})
+        observations = summary.get("observations")
+        if isinstance(observations, list):
+            reviews = self._job_repo().observation_reviews(job["job_id"])
+            by_observation: Dict[str, List[Dict[str, Any]]] = {}
+            for review in reviews:
+                by_observation.setdefault(
+                    review["observation_id"], []).append(review)
+            enriched = []
+            for item in observations:
+                if not isinstance(item, dict):
+                    continue
+                history = by_observation.get(item.get("observation_id", ""), [])
+                enriched.append({
+                    **item,
+                    "disposition": (
+                        history[-1]["disposition"] if history
+                        else item.get("disposition", "unreviewed")
+                    ),
+                    "review_history": history,
+                })
+            summary["observations"] = enriched
+        return {**job, "summary": summary}
 
     def _feed(self, result: Dict[str, Any], summary: Dict[str, Any],
               command: str, target: str, requested_by: str) -> str:

@@ -45,6 +45,27 @@ def _no_live_registry_leak(monkeypatch):
     """
     monkeypatch.setattr("operations.live_engine.quarantined_strategies", lambda: [])
 
+@pytest.fixture(autouse=True)
+def _authorized_test_account(monkeypatch):
+    """Keep these route tests independent of the persistent account registry."""
+    from accounts.live_authorization import account_live_authorizations
+
+    monkeypatch.setattr(
+        "operations.api._account_risk_policy_access",
+        lambda account_id: ("test-owner", {
+            "caller_authenticated": True, "ownership_verified": True,
+        }),
+    )
+    monkeypatch.setattr("operations.api._guard", lambda *args, **kwargs: {})
+    monkeypatch.setattr(
+        account_live_authorizations, "configured_status",
+        lambda **kwargs: {"authorized": True, "reason": ""},
+    )
+    monkeypatch.setattr(
+        account_live_authorizations, "require_for_start",
+        lambda *args, **kwargs: None,
+    )
+
 
 @pytest.fixture()
 def quarantined(monkeypatch):
@@ -103,6 +124,20 @@ def test_a_fresh_process_is_not_running_live_trading():
     """Constructing the singleton must not start it."""
     from operations.live_engine import live_engine
     assert live_engine.status()["running"] is False
+
+
+def test_live_engine_can_reconfigure_symbols_when_stopped():
+    from operations.live_engine import live_engine
+
+    original = list(live_engine._symbols)
+    try:
+        symbols = live_engine.configure_symbols(
+            ["EURUSD", "GBPUSD", "ETHUSD", "BTCUSD", "XAUUSD"])
+        assert symbols == ["EURUSD", "GBPUSD", "ETHUSD", "BTCUSD", "XAUUSD"]
+        assert set(live_engine._loops) == set(symbols)
+        assert live_engine.status()["symbols"] == symbols
+    finally:
+        live_engine.configure_symbols(original)
 
 
 def test_paper_and_live_desks_keep_separate_ledgers():
@@ -193,17 +228,56 @@ def test_the_status_names_the_quarantined_strategies_and_their_reason(
 
 def test_start_is_refused_while_the_flag_is_off(client, cleared, stub_live_start):
     cleared(["s1"])
-    resp = client.post("/mt5/engine/start", json={"interval": 30})
+    resp = client.post("/mt5/engine/start",
+                       json={"account_id": "test-account", "interval": 30})
     assert resp.status_code == 403
     assert "MT5_LIVE_TRADING" in resp.json()["detail"]
     assert "called" not in stub_live_start, "the engine must not be reached"
+
+
+def test_start_requires_an_account_id(client):
+    response = client.post("/mt5/engine/start", json={"interval": 30})
+    assert response.status_code == 400
+    assert response.json()["detail"] == "account_id is required"
+
+
+def test_start_refuses_without_saved_account_authorization(
+        client, cleared, stub_live_start, monkeypatch):
+    from accounts.live_authorization import (
+        LiveAuthorizationError,
+        account_live_authorizations,
+    )
+
+    monkeypatch.setenv("MT5_LIVE_TRADING", "1")
+    cleared(["s1"])
+
+    def refuse(*args, **kwargs):
+        raise LiveAuthorizationError(
+            "account_live_authorization_required",
+            "explicit live authorization is required", 403)
+
+    monkeypatch.setattr(
+        account_live_authorizations, "require_for_start",
+        refuse,
+    )
+
+    response = client.post(
+        "/mt5/engine/start",
+        json={"account_id": "test-account", "interval": 30},
+    )
+
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == (
+        "account_live_authorization_required")
+    assert "called" not in stub_live_start
 
 
 def test_start_is_refused_when_nothing_is_promotion_cleared(
         client, cleared, stub_live_start, monkeypatch):
     monkeypatch.setenv("MT5_LIVE_TRADING", "1")
     cleared([])
-    resp = client.post("/mt5/engine/start", json={"interval": 30})
+    resp = client.post("/mt5/engine/start",
+                       json={"account_id": "test-account", "interval": 30})
     assert resp.status_code == 403
     assert "paper/production" in resp.json()["detail"]
     assert "called" not in stub_live_start
@@ -214,7 +288,8 @@ def test_a_validated_but_unpromoted_strategy_still_cannot_trade(
     """Armed and tested is still not the same as promoted."""
     monkeypatch.setenv("MT5_LIVE_TRADING", "1")
     cleared([])
-    resp = client.post("/mt5/engine/start", json={"interval": 30})
+    resp = client.post("/mt5/engine/start",
+                       json={"account_id": "test-account", "interval": 30})
     assert resp.status_code == 403
     assert "called" not in stub_live_start
 
@@ -224,13 +299,39 @@ def test_start_proceeds_when_both_gates_are_open(client, cleared, stub_live_star
     monkeypatch.setenv("MT5_LIVE_TRADING", "1")
     cleared(["s1", "s2"])
     _pass_launch_evidence(monkeypatch)
-    resp = client.post("/mt5/engine/start", json={"interval": 45})
+    resp = client.post("/mt5/engine/start",
+                       json={"account_id": "test-account", "interval": 45})
     assert resp.status_code == 200
     body = resp.json()
     assert body["started"] is True
     assert body["live"] is True
     assert body["promotion_cleared"] == ["s1", "s2"]
     assert stub_live_start["interval"] == 45.0
+
+
+def test_live_start_accepts_explicit_symbol_list(client, cleared,
+                                                 stub_live_start,
+                                                 monkeypatch):
+    from operations.live_engine import live_engine
+
+    monkeypatch.setenv("MT5_LIVE_TRADING", "1")
+    cleared(["s1"])
+    _pass_launch_evidence(monkeypatch)
+    configured = {}
+    monkeypatch.setattr(
+        live_engine,
+        "configure_symbols",
+        lambda symbols: configured.update(symbols=list(symbols)) or list(symbols),
+    )
+
+    resp = client.post(
+        "/mt5/engine/start",
+        json={"account_id": "test-account", "interval": 30,
+              "symbols": ["EURUSD", "BTCUSD", "ETHUSD"]},
+    )
+
+    assert resp.status_code == 200
+    assert configured["symbols"] == ["EURUSD", "BTCUSD", "ETHUSD"]
 
 
 def test_a_refusal_from_the_engine_is_reported_not_swallowed(
@@ -244,7 +345,8 @@ def test_a_refusal_from_the_engine_is_reported_not_swallowed(
     monkeypatch.setattr(live_engine, "start", lambda interval=30.0: False)
     monkeypatch.setattr(live_engine, "status",
                         lambda: {"running": False, "errors": ["no promotion-cleared strategy"]})
-    resp = client.post("/mt5/engine/start", json={"interval": 30})
+    resp = client.post("/mt5/engine/start",
+                       json={"account_id": "test-account", "interval": 30})
     assert resp.status_code == 409
     assert "no promotion-cleared strategy" in resp.json()["detail"]
 
@@ -279,7 +381,8 @@ def test_starting_live_stops_a_running_paper_desk(client, cleared, stub_live_sta
     monkeypatch.setattr(paper_engine, "status", lambda: {"running": True, "paper": True})
     monkeypatch.setattr(paper_engine, "stop", lambda: stopped.update(paper=True))
 
-    resp = client.post("/mt5/engine/start", json={"interval": 30})
+    resp = client.post("/mt5/engine/start",
+                       json={"account_id": "test-account", "interval": 30})
     assert resp.status_code == 200
     assert stopped["paper"] is True, "paper desk was left running alongside live"
 
@@ -302,7 +405,8 @@ def test_static_launch_refusal_does_not_stop_the_paper_desk(
     monkeypatch.setattr(paper_engine, "status", lambda: {"running": True})
     monkeypatch.setattr(paper_engine, "stop", lambda: stopped.append(True))
 
-    resp = client.post("/mt5/engine/start", json={"interval": 30})
+    resp = client.post("/mt5/engine/start",
+                       json={"account_id": "test-account", "interval": 30})
 
     assert resp.status_code == 403
     assert "mt5_challenge_baseline" in resp.json()["detail"]

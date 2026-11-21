@@ -57,7 +57,8 @@ def real_registry(tmp_path):
     registry = StrategyRegistry(str(tmp_path / "registry.json"))
     registry.register("s0", "h",
                       StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL, "XAUUSD",
-                      initial=PromotionStage.PAPER, validation=_passing_report("s0"))
+                      initial=PromotionStage.PAPER, validation=_passing_report("s0"),
+                      instrument_type="commodity")
     return registry
 
 
@@ -84,7 +85,9 @@ def lab_env(tmp_path, monkeypatch):
     registry = StrategyRegistry(str(tmp_path / "registry.json"))
     registry.register(strategy_v0, "h",
                       StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL, "XAUUSD",
-                      initial=PromotionStage.PAPER, validation=_passing_report())
+                      initial=PromotionStage.PAPER,
+                      validation=_passing_report(),
+                      instrument_type="commodity")
     monkeypatch.setattr(api, "LAB_DATA_DIR", tmp_path)
     return tmp_path
 

@@ -27,6 +27,13 @@ const UI: Record<string, Record<string, string>> = {
     blockedAction: "Action",
     governorSource: "Risk Governor",
     noOverride: "No override available",
+    challengeClockUnknownVal: "CLOCK ?",
+    entryNotGradeable: "ENTRY NOT GRADEABLE",
+    challengeSource: "Challenge window / broker clock",
+    clockUnknownAction:
+      "Register the broker clock or policy source; no entry can be graded until it is known",
+    windowClosedAction: "Governed by the tournament window; no override here",
+    blockedDetail: "Detail",
     loadingRisk: "Reading the risk governor…",
     emptyTitle: "Nothing to report",
     emptyHint:
@@ -102,6 +109,13 @@ const UI: Record<string, Record<string, string>> = {
     blockedAction: "الإجراء",
     governorSource: "حاكم المخاطر",
     noOverride: "لا يوجد تجاوز متاح",
+    challengeClockUnknownVal: "الساعة؟",
+    entryNotGradeable: "لا يمكن تقييم الدخول",
+    challengeSource: "نافذة التحدّي / ساعة الوسيط",
+    clockUnknownAction:
+      "سجّل ساعة الوسيط أو مصدر السياسة؛ لا يمكن تقييم أي دخول قبل معرفتها",
+    windowClosedAction: "تخضع لنافذة البطولة؛ لا تجاوز هنا",
+    blockedDetail: "التفاصيل",
     loadingRisk: "جارٍ قراءة حاكم المخاطر…",
     emptyTitle: "لا شيء يُبلَّغ عنه",
     emptyHint:
@@ -306,11 +320,21 @@ export default function RiskCenterPage({ lang }: { lang: Language }) {
   const topSymbol = portfolio?.concentration?.top_symbol ?? "";
   const topShare = portfolio?.concentration?.top_share ?? 0;
   const challengeBlocked = challengeLive && challenge?.can_open_new_position === false;
+  // An unknowable clock/window or unregistered policy is a fail-closed refusal,
+  // NOT a governor veto: truth could not be established, so no rule was applied.
+  // Keep it distinct from a real veto or a knowable, closed tournament window.
+  const challengeClockUnknown = challengeLive &&
+    (challenge?.clock_known === false ||
+      challenge?.refusal_reason === "window_clock_unknown");
+  const challengePolicyUnknown = challengeLive &&
+    challenge?.refusal_reason === "policy_unknown";
+  const challengeUnverifiable = challengeClockUnknown || challengePolicyUnknown;
   const blockedVeto = [...liveVetoes].reverse().find((v) => v.blockedAction === "blocked") ?? null;
   const blockedNow = Boolean(blockedVeto) || challengeBlocked;
   const blockedReason = challengeBlocked
     ? (challenge?.refusal_reason ?? "")
     : (blockedVeto?.reason ?? "");
+  const blockedByGovernor = Boolean(blockedVeto) && !challengeBlocked;
   const band: { label: string; value: string; sub: string; color: string }[] = [
     {
       label: t.riskStatusLabel,
@@ -345,11 +369,16 @@ export default function RiskCenterPage({ lang }: { lang: Language }) {
     {
       label: t.challengeLabel,
       value: challengeLive
-        ? challenge?.managed === false ? t.notManaged
+        ? challengeClockUnknown ? t.challengeClockUnknownVal
+        : challenge?.managed === false ? t.notManaged
         : challengeBlocked ? t.challengeBlockedVal : t.challengeOpen
         : "—",
       sub: challenge?.program || challenge?.headroom?.policy_key || challenge?.decision?.permission || "/challenge/status",
-      color: challengeLive ? (challengeBlocked ? "#ef4444" : challenge?.managed === false ? "#6b7280" : "#22c55e") : "var(--muted-foreground)",
+      color: challengeLive
+        ? (challengeClockUnknown ? "#f59e0b"
+          : challengeBlocked ? "#ef4444"
+          : challenge?.managed === false ? "#6b7280" : "#22c55e")
+        : "var(--muted-foreground)",
     },
     {
       label: t.governorLabel,
@@ -401,8 +430,32 @@ export default function RiskCenterPage({ lang }: { lang: Language }) {
             </div>
           </Card>
 
-          {/* TRADE BLOCKED affordance (spec §7) */}
-          {blockedNow && (
+          {/* Unknown clock/window/policy: a fail-closed refusal, NOT a governor
+              veto. It must not be attributed to the Risk Governor or shown as a
+              rule that "cannot be overridden" — no rule could be evaluated. */}
+          {challengeUnverifiable && (
+            <Card style={{ border: "1px solid rgba(245,158,11,0.4)", background: "rgba(245,158,11,0.06)" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10 }}>
+                <span style={{ width: 8, height: 8, borderRadius: "50%", background: "#f59e0b", flexShrink: 0 }} />
+                <span style={{ fontFamily: "var(--font-mono)", fontSize: "0.9rem", fontWeight: 700, color: "#f59e0b", letterSpacing: "0.04em" }}>
+                  {t.entryNotGradeable}
+                </span>
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: "0.78rem", fontFamily: ff(lang) }}>
+                <div><strong>{t.blockedReason}:</strong> {blockedReason || "—"}</div>
+                <div><strong>{t.blockedSource}:</strong> {t.challengeSource}</div>
+                <div><strong>{t.blockedAction}:</strong> {t.clockUnknownAction}</div>
+                {(challenge?.detail || challenge?.reason) && (
+                  <div><strong>{t.blockedDetail}:</strong> {challenge?.detail || challenge?.reason}</div>
+                )}
+              </div>
+            </Card>
+          )}
+
+          {/* TRADE BLOCKED affordance (spec §7) — a real governor veto or a
+              knowable, closed tournament window. Source/action are attributed
+              to the authority that actually refused the entry. */}
+          {blockedNow && !challengeUnverifiable && (
             <Card style={{ border: "1px solid rgba(239,68,68,0.4)", background: "rgba(239,68,68,0.06)" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10 }}>
                 <span style={{ width: 8, height: 8, borderRadius: "50%", background: "#ef4444", flexShrink: 0 }} />
@@ -412,8 +465,8 @@ export default function RiskCenterPage({ lang }: { lang: Language }) {
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: "0.78rem", fontFamily: ff(lang) }}>
                 <div><strong>{t.blockedReason}:</strong> {blockedReason || "—"}</div>
-                <div><strong>{t.blockedSource}:</strong> {t.governorSource}</div>
-                <div><strong>{t.blockedAction}:</strong> {t.noOverride}</div>
+                <div><strong>{t.blockedSource}:</strong> {blockedByGovernor ? t.governorSource : t.challengeSource}</div>
+                <div><strong>{t.blockedAction}:</strong> {blockedByGovernor ? t.noOverride : t.windowClosedAction}</div>
               </div>
             </Card>
           )}

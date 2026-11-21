@@ -2,15 +2,20 @@
 
 The RMI Factory starts with a **source registry**: a durable, validated ledger
 of every source the factory may ingest from -- arXiv, SSRN, GitHub, macro
-calendars, central banks, news, sentiment, market feeds, the Experience Ledger.
+calendars, central banks, FX, crypto and tokenized-equity market feeds, news,
+sentiment, and the Experience Ledger. FX/crypto providers are registered with
+`source_type` `fx` or `crypto`; tokenized equities use
+`source_type=tokenized_equity`. All use the Evidence Plane family `market`.
 No agent invents a source on the fly; the queue, the missions and the dashboard
 read this registry to decide what may be studied (the operator's RMI phase 1).
 
 The service is a thin domain vocabulary over
 `SourceRegistryRepository`: registering, retiring, listing and marking a source
-as synced, plus the summary surfaces a command center needs. Every outgoing
-payload stays `is_authorisation: False` and names the Risk Governor -- a
-registered source is a knowledge feed, never a permission (rows 741/746/748).
+as synced, plus the summary surfaces a command center needs. FX, crypto, and
+tokenized-equity feeds use dedicated `source_type` values while retaining the
+Evidence Plane family `market`. Every outgoing payload stays
+`is_authorisation: False` and names the Risk Governor -- a registered source
+is a knowledge feed, never a permission (rows 741/746/748).
 """
 
 from typing import Any, Dict, List, Optional

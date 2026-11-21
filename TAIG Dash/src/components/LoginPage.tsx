@@ -30,24 +30,24 @@ const API_BASE = getApiBaseUrl();
 interface DeploymentIdentity {
   reachable: boolean;
   tenancyModel: string;
-  authenticated: boolean;
+  authenticated: boolean | null;
   principalId: string | null;
   principalEmail: string | null;
   principalSource: string;
   plan: string | null;
-  enforcementActive: boolean;
+  enforcementActive: boolean | null;
   entitlements: string[];
 }
 
 const UNREACHABLE: DeploymentIdentity = {
   reachable: false,
   tenancyModel: "unknown",
-  authenticated: false,
+  authenticated: null,
   principalId: null,
   principalEmail: null,
   principalSource: "unknown",
   plan: null,
-  enforcementActive: false,
+  enforcementActive: null,
   entitlements: [],
 };
 
@@ -253,7 +253,7 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
         if (cancelled) return;
         if (!healthRes.ok) {
           setApiConnectionIssue(`HTTP ${healthRes.status}`);
-          setIdent(UNREACHABLE);
+          setIdent((prev) => (prev?.reachable ? prev : UNREACHABLE));
           return;
         }
         setApiConnectionIssue(null);
@@ -263,12 +263,18 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
         setIdent({
           reachable: true,
           tenancyModel: tenancy.model ?? "unknown",
-          authenticated: tenancy.authenticated ?? false,
+          authenticated:
+            typeof tenancy.authenticated === "boolean"
+              ? tenancy.authenticated
+              : null,
           principalId: tenancy.acting_principal ?? null,
           principalEmail: tenancy.acting_principal_email ?? null,
           principalSource: tenancy.principal_source ?? "unknown",
           plan: null,
-          enforcementActive: Boolean(authPolicy.enforcement_enabled),
+          enforcementActive:
+            typeof authPolicy.enforcement_enabled === "boolean"
+              ? authPolicy.enforcement_enabled
+              : null,
           entitlements: [],
         });
       } catch {
@@ -730,6 +736,7 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
 
   return (
     <div
+      className="login-page"
       dir={t.dir}
       lang={lang}
       style={{
@@ -931,7 +938,15 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
                 ? isRtl
                   ? `تعذّر الاتصال بـAPI على ${API_BASE} (${apiConnectionIssue ?? "خطأ شبكة أو CORS"}). تحقّق من VITE_API_URL وCORS وحالة الخدمة. لن يُختلق أي معرّف.`
                   : `Cannot contact the API at ${API_BASE} (${apiConnectionIssue ?? "network or CORS error"}). Check VITE_API_URL, CORS, and service status. No identity is invented.`
-                : ident.enforcementActive
+                : ident.enforcementActive === null
+                  ? ident.authenticated
+                    ? isRtl
+                      ? "مُصادَق: قُبلت الجلسة، لكن تعذّر التحقق من سياسة فرض المصادقة."
+                      : "AUTHENTICATED — the session was accepted, but enforcement status is unknown."
+                    : isRtl
+                      ? "الـAPI يستجيب، لكن تقرير صحة النشر لم يؤكد حالة المصادقة أو فرض الجلسات."
+                      : "The API responds, but deployment health has not confirmed caller authentication or session enforcement."
+                  : ident.enforcementActive
                   ? ident.authenticated
                     ? isRtl
                       ? "مُصادَق: البوابة مُحكمة وكل قراءة وكل كتابة تحتاج جلسة."
@@ -939,9 +954,13 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
                     : isRtl
                       ? "غير مُصادَق: البوابة مُحكمة وكل قراءة وكل كتابة تحتاج جلسة. سجّل الدخول للمتابعة."
                       : "NOT AUTHENTICATED — the gate is enforced and every read and write needs a session. Sign in to continue."
-                  : isRtl
-                    ? "غير مُصادَق: البوابة غير مُحكمة (TRADERAIG_AUTH=0)، ومن يصل إلى المنفذ يتصرّف بهذه الهوية. الدخول يُصدَّق ولا يُطلب."
-                    : "NOT AUTHENTICATED — the gate is NOT enforced (TRADERAIG_AUTH=0), so whoever reaches the port acts as this identity. Signing in is honoured but not required."}
+                  : ident.authenticated
+                    ? isRtl
+                      ? "مُصادَق: قُبل تسجيل الدخول، لكن النشر لا يفرض الجلسات على القراءات والكتابات."
+                      : "AUTHENTICATED — signed in, but this deployment does not enforce sessions for reads and writes."
+                    : isRtl
+                      ? "غير مُصادَق: البوابة غير مُحكمة (TRADERAIG_AUTH=0)، ومن يصل إلى المنفذ يتصرّف بهذه الهوية. الدخول يُصدَّق ولا يُطلب."
+                      : "NOT AUTHENTICATED — the gate is NOT enforced (TRADERAIG_AUTH=0), so whoever reaches the port acts as this identity. Signing in is honoured but not required."}
           </div>
 
           {ident?.reachable && (
@@ -969,9 +988,17 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
               <Row
                 label={isRtl ? "بوابة التفرّد" : "Entitlement gate"}
                 value={
-                  ident.enforcementActive
-                    ? "enforced"
-                    : "bootstrap (no principal)"
+                  ident.enforcementActive === null
+                    ? isRtl
+                      ? "غير معروف"
+                      : "unknown"
+                    : ident.enforcementActive
+                      ? isRtl
+                        ? "مُفعّلة"
+                        : "enforced"
+                      : isRtl
+                        ? "غير مُفعّلة"
+                        : "not enforced"
                 }
               />
               <Row

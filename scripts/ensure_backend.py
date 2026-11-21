@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.error
@@ -85,6 +86,14 @@ def service_headers() -> Dict[str, str]:
             token = ""
     return {"X-Service-Token": token} if token else {}
 
+def mt5_boot_headers() -> Dict[str, str]:
+    """Return only the least-privilege credential for MT5 boot rails."""
+    token = os.environ.get("AUTH_MT5_BOOT_TOKEN", "").strip()
+    if not token:
+        from core.secrets_vault import vault
+        token = vault.resolve("auth.mt5_boot_token").strip()
+    return {"X-MT5-Boot-Token": token} if token else {}
+
 
 def http_get(url: str, timeout: float = 5.0) -> Optional[Dict[str, Any]]:
     """GET returning parsed JSON, or None for any transport/protocol failure.
@@ -104,11 +113,14 @@ def http_get(url: str, timeout: float = 5.0) -> Optional[Dict[str, Any]]:
 
 
 def http_post(url: str, payload: Optional[Dict[str, Any]] = None,
-              timeout: float = 30.0) -> Tuple[int, Any]:
+              timeout: float = 30.0, *,
+              credential_headers: Optional[Dict[str, str]] = None
+              ) -> Tuple[int, Any]:
     """POST returning (status, body). Status 0 means the request never landed."""
     data = json.dumps(payload or {}).encode("utf-8")
     headers = {"Content-Type": "application/json"}
-    headers.update(service_headers())
+    headers.update(service_headers() if credential_headers is None
+                   else credential_headers)
     request = urllib.request.Request(url, data=data, method="POST", headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -124,6 +136,7 @@ def http_post(url: str, payload: Optional[Dict[str, Any]] = None,
 
 
 HEALTH_TIMEOUT = 20.0
+MT5_CONNECT_TIMEOUT = 75.0
 
 
 def backend_healthy(port: int = 8000, timeout: float = HEALTH_TIMEOUT) -> bool:
@@ -146,6 +159,33 @@ def backend_healthy(port: int = 8000, timeout: float = HEALTH_TIMEOUT) -> bool:
 def port_listening(port: int = 8000) -> bool:
     from tools.tradraig import pid_on_port
     return pid_on_port(port) is not None
+
+
+def backend_process_running(marker: str = "main.py") -> bool:
+    """Return True when the API is still running without a listener.
+
+    This is a safety check for the stale-backend case: a stale ``python main.py``
+    process can continue to hold in-memory state after the listener has died, and
+    starting a second copy would duplicate that state. We intentionally do not kill
+    the old process here; that requires an operator action under maintenance, not an
+    automatic restart.
+    """
+    try:
+        cmd = [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            "Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'python' -and $_.CommandLine -match 'main\\.py' } | Select-Object -ExpandProperty CommandLine -ErrorAction SilentlyContinue",
+        ]
+        completed = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if completed.returncode != 0:
+        return False
+    text = (completed.stdout or "").lower()
+    return marker.lower() in text
 
 
 def wait_healthy(port: int = 8000, wait: float = DEFAULT_WAIT,
@@ -185,17 +225,42 @@ def start_mt5_rail(port: int = 8000, interval: float = DEFAULT_INTERVAL,
     (§28.17), not a bug: the fix is an identity with CAN_TRADE, never a bypass.
     """
     base = f"http://127.0.0.1:{port}"
-    status, body = http_post(f"{base}/mt5/connect")
+    boot_headers = mt5_boot_headers()
+    status, body = http_post(f"{base}/mt5/connect",
+                             timeout=MT5_CONNECT_TIMEOUT,
+                             credential_headers=boot_headers)
     if status not in (200, 201):
-        return False, f"connect rejected ({status}): {body}"
+        detail = body.get("detail") if isinstance(body, dict) else None
+        return False, f"connect rejected ({status}): {detail or 'no detail'}"
+    if not isinstance(body, dict) or body.get("connected") is not True:
+        return False, "connect response did not confirm a live MT5 session"
+    connected_status = body
+    configured_login = str(body.get("login") or "").strip()
+    session_login = str(body.get("session_login") or "").strip()
+    if not configured_login or session_login != configured_login:
+        return False, "MT5 terminal profile does not match the configured login"
+    if not body.get("server") or not body.get("account_id"):
+        return False, "connected MT5 login is not registered to an account"
     payload: Dict[str, Any] = {"interval_seconds": interval}
     if symbols:
         payload["symbols"] = symbols
-    status, body = http_post(f"{base}/mt5/watcher", payload)
+    status, body = http_post(f"{base}/mt5/watcher", payload,
+                             credential_headers=boot_headers)
     if status not in (200, 201):
-        return False, f"watcher rejected ({status}): {body}"
+        detail = body.get("detail") if isinstance(body, dict) else None
+        return False, f"watcher rejected ({status}): {detail or 'no detail'}"
     started = bool(isinstance(body, dict) and body.get("started"))
-    return started, "watcher running" if started else f"watcher not started: {body}"
+    watcher_status = body.get("status") if isinstance(body, dict) else None
+    if not isinstance(watcher_status, dict) or watcher_status.get("connected") is not True:
+        return False, "watcher response did not confirm a live MT5 session"
+    if (str(watcher_status.get("login") or "").strip() != configured_login
+            or str(watcher_status.get("session_login") or "").strip()
+            != configured_login
+            or watcher_status.get("server") != connected_status.get("server")
+            or watcher_status.get("account_id")
+            != connected_status.get("account_id")):
+        return False, "MT5 account identity changed while starting the watcher"
+    return started, "watcher running" if started else "watcher not started"
 
 
 def start_paper_watch(port: int = 8000, interval: float = DEFAULT_INTERVAL
@@ -277,6 +342,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if backend_healthy(port=args.port):
         _log(f"ensure_backend: already healthy on :{args.port}", log_path)
     else:
+        if backend_process_running():
+            _log(f"ensure_backend: a stale backend process is still running without a healthy listener on :{args.port} (refusing a second main.py)", log_path)
+            return 2
         if not port_listening(args.port):
             pid = start_backend(port=args.port)
             _log(f"ensure_backend: launched backend pid={pid}", log_path)

@@ -1,7 +1,8 @@
 """Source Registry domain (row 749, RMI-01 slice R1).
 
 The RMI Factory starts with a durable, validated ledger of sources: arXiv,
-SSRN, GitHub, macro, market, news, sentiment, internal. The tests pin the
+SSRN, GitHub, macro, FX/crypto/tokenized-equity market data, news, sentiment,
+internal. The tests pin the
 properties that keep it reference data and never a permission:
 
 - the `source_registry` table carries no `grants_trade_permission`/`may_trade`/
@@ -149,6 +150,24 @@ def test_register_then_get(repo):
     assert got["source_type"] == "academic"
     assert got["kind"] == "arxiv"
     assert row["provider"] == "arXiv"
+
+
+@pytest.mark.parametrize("market_type,symbol", [
+    ("fx", "EURUSD"),
+    ("crypto", "BTC/USDT"),
+    ("tokenized_equity", "XAAPL-USDT"),
+])
+def test_market_sources_register_with_asset_class(repo, market_type, symbol):
+    row = repo.register(**_valid_fields(
+        source_id=f"{market_type}-prices",
+        source_type=market_type,
+        provider="Example market-data provider",
+        kind="market",
+        markets=[symbol],
+    ))
+    assert row["source_type"] == market_type
+    assert row["kind"] == "market"
+    assert row["markets"] == [symbol]
 
 
 def test_get_unknown_returns_none(repo):

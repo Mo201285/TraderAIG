@@ -515,6 +515,26 @@ def test_endpoint_for_reads_the_recorded_runtime(monkeypatch):
         endpoint_for(ACCOUNT_A)
 
 
+def test_endpoint_for_preserves_original_exception(monkeypatch):
+    """The generic prefix survives, but the cause is no longer swallowed."""
+    from accounts import supervisor as supervisor_module
+
+    monkeypatch.setenv("TRADERAIG_WORKER_SECRET", "test-secret")
+
+    def broken_runtime(self, account_id):
+        raise OSError("runtime store unavailable")
+
+    monkeypatch.setattr(
+        supervisor_module.AccountSupervisor, "runtime", broken_runtime)
+    with pytest.raises(WorkerError) as caught:
+        endpoint_for(ACCOUNT_A)
+    message = str(caught.value)
+    assert message.startswith("worker lookup failed")
+    assert "OSError" in message
+    assert "runtime store unavailable" in message
+    assert isinstance(caught.value.__cause__, OSError)
+
+
 def test_stale_worker_never_falls_back_to_local_terminal(
         fresh_state, monkeypatch):
     from accounts import supervisor as supervisor_module

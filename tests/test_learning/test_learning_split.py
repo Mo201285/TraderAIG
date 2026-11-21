@@ -15,6 +15,9 @@ from learning.learning_split import (
     research_learning,
     split,
 )
+from research.strategy_lab.learning_proposals import (
+    build_learning_proposals,
+)
 from research.strategy_lab.contracts import (
     ExitReason,
     OosSplit,
@@ -156,3 +159,110 @@ def test_split_keeps_tracks_separate():
     assert rep["research"]["track"] == "research"
     assert rep["execution"]["track"] == "execution"
     assert rep["research"]["storage"] != rep["execution"]["storage"]
+
+
+def test_learning_proposal_is_draft_from_qualified_oos_bucket_only():
+    rows = _observations(n=8, strategy_id="sA", r=0.5)
+    result = build_learning_proposals(
+        rows,
+        source="mt5",
+        count=20000,
+        start_pos=120,
+        cost_r=0.1,
+        run_id="run-test",
+        validation_reports=[{
+            "strategy_id": "sA",
+            "asset": "XAUUSD",
+            "passed": True,
+            "oos_ev": 0.25,
+        }],
+    )
+
+    assert result["eligible"] is True
+    assert len(result["proposals"]) == 1
+    proposal = result["proposals"][0]
+    assert proposal["bucket_oos_samples"] == 8
+    assert proposal["bucket_oos_expected_value"] == pytest.approx(0.5)
+    assert proposal["source_start_pos"] == 120
+    assert proposal["validation_start_pos"] == 20120
+    assert proposal["definition"]["sessions"] == ["london"]
+    assert proposal["definition"]["regimes_allowed"] == ["bullish/normal"]
+    assert proposal["requires_fresh_validation"] is True
+    assert proposal["registered"] is False
+    assert proposal["trade_authority"] == "risk/governor.py"
+
+
+def test_learning_proposal_diagnostics_explain_unsupported_sessions():
+    rows = _observations(n=8, strategy_id="sA", r=0.5, session="off")
+    result = build_learning_proposals(
+        rows,
+        source="mt5",
+        count=25000,
+        start_pos=25000,
+        cost_r=0.1,
+        run_id="run-test",
+        validation_reports=[{
+            "strategy_id": "sA",
+            "asset": "XAUUSD",
+            "passed": True,
+            "oos_ev": 0.25,
+        }],
+    )
+
+    assert result["proposals"] == []
+    assert result["reason"] == "no_qualified_oos_buckets"
+    assert result["diagnostics"]["passing_source_reports"] == 1
+    assert result["diagnostics"]["oos_observations"] == 8
+    assert result["diagnostics"]["unsupported_session_observations"] == 8
+    assert result["diagnostics"]["unsupported_sessions"] == {"off": 8}
+    assert result["diagnostics"]["qualified_buckets"] == 0
+
+
+@pytest.mark.parametrize(
+    ("source", "cost_r", "reason"),
+    [
+        ("synthetic", 0.1, "mt5_validation_source_required"),
+        ("mt5", 0.0, "positive_modeled_cost_required"),
+    ],
+)
+def test_learning_proposals_fail_closed_without_real_costed_inputs(
+        source, cost_r, reason):
+    result = build_learning_proposals(
+        _observations(n=20),
+        source=source,
+        count=20000,
+        start_pos=0,
+        cost_r=cost_r,
+        run_id="run-test",
+        validation_reports=[{
+            "strategy_id": "s1",
+            "asset": "XAUUSD",
+            "passed": True,
+            "oos_ev": 0.25,
+        }],
+    )
+
+    assert result["eligible"] is False
+    assert result["reason"] == reason
+    assert result["proposals"] == []
+
+
+def test_learning_proposals_reject_negative_source_offset():
+    result = build_learning_proposals(
+        _observations(n=8),
+        source="mt5",
+        count=20000,
+        start_pos=-1,
+        cost_r=0.1,
+        run_id="run-test",
+        validation_reports=[{
+            "strategy_id": "s1",
+            "asset": "XAUUSD",
+            "passed": True,
+            "oos_ev": 0.25,
+        }],
+    )
+
+    assert result["eligible"] is False
+    assert result["reason"] == "non_negative_source_start_pos_required"
+    assert result["proposals"] == []

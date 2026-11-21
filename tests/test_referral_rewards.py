@@ -24,6 +24,9 @@ loop and never a permission:
   is marked failed, there is simply nothing to grant;
 - a grant goes through `products.grant` (the single authority) which refuses
   any product claiming trade permission, so a reward can never grant trading;
+- a referral can never reward its own sponsor: a console loop where one user
+  issues, registers, attributes and verifies their own code is a recorded
+  failure, not a product grant;
 - every outgoing row carries `is_authorisation: False` and names the Risk
   Governor;
 - a failed store lookup raises (fail-closed), and the consistency checker
@@ -348,6 +351,8 @@ def test_reward_grants_the_snapshotted_product_once(rewards, provider, account,
     assert result["referred_user_id"] == referred_user
     assert products.has(referred_user,
                         Entitlement.CHALLENGE_MANAGEMENT) is True
+    entitlement = products.get(referred_user, "challenge_basic")
+    assert entitlement.source_event_key == f"referral:{event['referral_id']}"
     second = rewards.issue_reward(event["referral_id"])
     assert second["granted"] is True
     assert second["reward_status"] == REWARD_ISSUED
@@ -355,6 +360,26 @@ def test_reward_grants_the_snapshotted_product_once(rewards, provider, account,
     entitlements = [e for e in products.entitlements_for(referred_user)
                     if e.entitlement == Entitlement.CHALLENGE_MANAGEMENT.value]
     assert len(entitlements) == 1
+
+
+def test_reward_refuses_to_reward_its_own_sponsor(rewards, provider, session):
+    # The console loop is self-serving unless the reward itself refuses a
+    # sponsor who names themselves as the referred person. A real event and a
+    # sponsor verification are not proof of another person's signup.
+    own_account = AccountRegistryRepository(session).register(
+        venue="mt5", venue_login="RWRD-SELF", venue_server="ICMarkets-Demo",
+        owner_user_id=SPONSOR, display_name="Sponsor's own account")
+    event = _attributed_event(rewards, provider, own_account)
+    rewards._referrals.verify(event["referral_id"])
+
+    result = rewards.issue_reward(event["referral_id"])
+
+    assert result["granted"] is False
+    assert result["reward_status"] == REWARD_FAILED
+    assert "own sponsor" in result["error_detail"]
+    assert rewards.list_events()[0]["reward_status"] == REWARD_FAILED
+    assert products.has(SPONSOR,
+                        Entitlement.CHALLENGE_MANAGEMENT) is False
 
 
 def test_reward_only_fires_after_verification(rewards, provider, account):

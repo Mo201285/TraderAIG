@@ -1514,9 +1514,13 @@ confirmation and a live status that reports no worker, a disconnected row with
 no PID, or a dead process; the server enforces ownership, `MULTI_ACCOUNT`, and
 stored credentials. It launches
 the account worker only, not the decision loop or an order, and the operator
-must verify terminal connection before proceeding. There is intentionally no
-worker-stop UI because the current runtime stop route only forgets the PID and
-does not terminate the process. Binding is not authorisation; desk start
+must verify terminal connection before proceeding. The Accounts page now has a
+confirmed worker-stop control; the server verifies worker identity and waits
+for process/port exit, retaining the runtime record on uncertainty. It refuses
+to stop a worker while its decision desk runs, and account deletion refuses
+while either process is active. The page also manages tighter account risk
+limits and explicit MT5 live authorization; neither action starts execution.
+Binding is not authorisation; desk start
 requires an explicit confirmation and the server repeats every account, worker,
 entitlement, challenge, policy, and Risk Governor check. Desk stop does not
 close positions; the account worker remains a separate runtime rail. No worker
@@ -1577,6 +1581,16 @@ A Research Package is the object a research mission (Paperclip -> Research Missi
 
 **RMI-01 (row 749): Source Registry + Research Queue.** The RMI Factory's phase-1 backend slice per the ratified Master Architecture (s9): the AI does not pick at random what to research. `source_registry` (25th table) and `research_queue_items` (26th table) are self-contained, carry no `grants_trade_permission` column, and are never a checker kind. Sources enter the registry with a canonical slug, one of seven `source_type` categories and a plane family; unknown type/kind/status/cost, an out-of-range reliability, an empty provider and a duplicate slug are all refused so no agent invents a source. Problems enter the queue scored deterministically by `research/queue/priority.py` (`ResearchPriorityScorer`: expected_value 0.30, data_availability 0.20, reproducibility 0.20, research_cost 0.15 inverted, novelty 0.10, risk 0.05 inverted), labelled high/medium/low, stored with the score, and read top-down. Grounding is provenance: an item MAY cite evidence, validated fail-closed, but an un-grounded problem is allowed (the queue holds matters still to be studied). Lifecycle `queued -> active -> completed | queued -> superseded`; terminal items stay as provenance. Bursts enqueue with per-candidate receipts (one bad candidate never kills the rest). Routes: `POST`/`GET /research/sources`, `GET /research/sources/{id}`, `POST /research/sources/{id}/sync`, `POST /research/queue` (dict or burst), `GET /research/queue`, `GET /research/queue/{id}`, `GET /research/queue/summary`, `POST /research/queue/{id}/start|complete|supersede`; every payload `is_authorisation: False` naming the Risk Governor; tenancy names `research_sources` + `research_queue`. 62 new tests in `tests/test_source_registry.py`, `tests/test_research_queue.py` and `tests/test_operations/test_research_queue_routes.py`; a 125-pass regression over the evidence plane/bus/packages/queue slices, ruff zero. Canonical full run measured **1879 passing / 1879 collected / 0 failed** in 5181.29s (1:26:21).
 
+**FX/Crypto research classification (2026-11-14, RMI-01 extension).** The source registry accepts `source_type=fx|crypto` with the existing `kind=market` Evidence Plane family. Market evidence is accepted under `source_kind=market`. Queue rows optionally persist a validated research context: `market_type`, `candidate_type` (`price_context`, `event_driven`, `volatility_shift`, `session_structure`), `symbol`, and `timeframe`; partial classifications are refused, while unclassified legacy research remains unchanged. The `/research/queue` single and burst contracts carry this metadata, and the bilingual Research Queue view renders it when present. SQLite adds these columns through the additive schema patch; PostgreSQL has an explicit migration. Raw market evidence is not an allowed mission-model input. **Verified (row 879):** 116 focused source/evidence/queue/schema/route tests and the 81-test dashboard honesty suite passed; `scripts\\verify_all.ps1 -SkipSmoke` passed all five gates, including the full suite (**2984 passed, 0 failed**), Ruff, `py_compile`, dashboard TypeScript and Vite build. Live smoke was skipped.
+
+**Bounded FX/Crypto bar intake and MarketPlane capture (2026-11-14, row 880).** `POST /research/market-data/intake` accepts already-fetched normalized OHLC windows; `POST /research/market-data/capture` captures the canonical `MarketPlane` cache with `allow_pull=False`, so it never starts a feed fetch. Both require an active source registered as `source_type=fx|crypto` with `kind=market`, and the requested symbol must be in its declared coverage. Provider, source URI and optional partner attribution come from the registry; the capture record additionally preserves the MarketPlane technical source, version, read time and freshness. The validator requires a supported timeframe, positive finite prices, strictly chronological unique timestamps, consistent OHLC, and at most 500 bars / 262,144 UTF-8 bytes; traded `volume` and `tick_volume` remain distinct optional fields. `market_data_json` retains actual normalized values in the existing Evidence Plane row; canonical SHA-256 makes repeated captures of the same bar version idempotent while excluding capture-time fields. Evidence list reads return an availability flag rather than the bar payload; one-row intake/detail reads preserve access to the data. This adds no feed process, MarketPlane write, candidate enqueue, model input, order, or trading authority. SQLite is additive and PostgreSQL has an explicit migration. **Verified:** 94 focused market/evidence/API/catalogue/schema regression tests passed; `scripts\\verify_all.ps1 -SkipSmoke` passed all five gates with **2999 passed, 0 failed**, plus Ruff, `py_compile`, dashboard TypeScript and Vite build. Live smoke was skipped.
+
+**Operator-scored market evidence to Research Queue (2026-11-14, row 881).** `POST /research/queue/from-market-evidence/{evidence_id}` explicitly connects an existing market-evidence item to the existing scored queue. The operator must supply the question, candidate type and all six 0..1 priority dimensions; the API refuses missing or invalid values rather than defaulting them. It derives market type, symbol and timeframe from the stored market payload and pins the one evidence citation, refusing non-market/missing-bar evidence, caller-supplied derived fields and timeframes unsupported by the queue. The queue computes its aggregate priority with `ResearchPriorityScorer`; this route does not auto-enqueue at intake/capture, invent research content or scores, or pass raw bars to the model. Queue score validation now also rejects booleans and non-finite values. **Verified:** 74 focused market-evidence/queue/route tests passed, with 77 passing when the route-catalogue tests are included; Ruff passed. `scripts\\verify_all.ps1 -SkipSmoke` passed **5/5 gates**, including **3006 passed, 0 failed**, `py_compile`, dashboard TypeScript and Vite build. Live smoke was skipped.
+
+**Evidence-to-queue operator workflow in TAIG Dash (2026-11-14, row 882).** The Evidence tab now shows a queue action only when `source_kind=market` and the API says `market_data_available=true`. Its bilingual form starts blank, requires the question, supported candidate type and all six bounded priority dimensions, and submits through the typed `lib/api.ts` service to row 881's API. It displays the server's item ID/priority and refreshes the queue after success; backend refusals remain visible as errors. No row, score, or question is fabricated, and there is no direct page-level fetch or queue write. **Verified:** 3 focused dashboard-honesty guards passed; `scripts\\verify_all.ps1 -SkipSmoke` passed **5/5 gates**, with **3008 passed, 0 failed**, plus Ruff, `py_compile`, dashboard TypeScript and Vite build. Live smoke was skipped.
+
+**Deterministic market-window analysis (2026-11-14, row 883).** `GET /research/market-data/{evidence_id}/analysis` revalidates the Evidence Plane's stored OHLCV and returns bounded descriptive statistics only: first-to-last close change, up/down/unchanged close steps, mean intrabar range divided by open, mean absolute simple close change, sample standard deviation of close changes, and maximum close drawdown. Close changes are unannualized; sample deviation is `null` when fewer than two close-to-close observations exist. Non-finite derived metrics are refused. The versioned response carries a normalized window fingerprint plus the evidence record's original content hash and never transports raw bars. A bilingual, lazy Evidence-tab panel displays the summary only when stored bars are confirmed; errors remain visible. This does not feed the mission model or create predictions, strategies, signals, orders, or promotions. **Verified:** 110 focused market-data/dashboard tests passed; `scripts\\verify_all.ps1 -SkipSmoke` passed **5/5 gates**, with **3016 passed**, Ruff, `py_compile`, dashboard TypeScript and Vite build. Live smoke was skipped.
+
 **RMI-02 (row 750): SSRN + News join the delivery seams (External Intelligence expansion).** The proven path `External Source -> n8n -> API -> Canonical State` now covers four families through the SAME normalisation, de-duplication, evidence and provenance as every shipped row -- new sources never create Strategies. `providers/sources.py` gains `normalize_ssrn_paper` (the abstract is the paper's claim and lands in `hypothesis`; keywords map to markets/regimes only on the known vocabulary, an unknown keyword stays in the note; provenance not reported is carried as "no provenance reported") and `normalize_news_article` (a story is NOT a hypothesis -- only the publisher's own summary becomes one, a body never is; markets come only from an explicit symbol list against `KNOWN_MARKET_SYMBOLS`, never from scanned prose), both pure and deterministic (`payload_hash` from `canonical_hash`, so re-delivery stores once). `KNOWN_SOURCE_KINDS` gains `news` (the plane could not receive news at all before) and `EXTERNAL_SOURCE_KINDS` follows; news rows are audited by the existing 7th-kind evidence drift like any other external family. `POST /webhooks/ssrn` + `POST /webhooks/news` reuse the `_deliver_webhook` / `EvidenceIntakeBus` receipt contract: the URL fixes the family (a payload claiming another `source_kind` is refused with `kind_mismatch` -- a news story cannot be delivered as an SSRN paper), dict = one raw item, list = a burst, 409 `no_principal` / 400 `invalid_delivery` / 503 `store_unavailable`; the tenancy report's `evidence_plane` block and `ownership_enforced_on` name all four seams. Every receipt and record carries `is_authorisation: False` and names the Risk Governor; external evidence starts at trust ladder 1, and the flow stays External Intelligence -> Evidence -> Research Queue. 14 new tests (`tests/test_evidence_sources.py` +9, `tests/test_operations/test_evidence_bus.py` +5); a 77-pass regression over the evidence plane/sources/routes/bus slices, ruff zero. Canonical full run measured **1890 passing / 1893 collected / 2 failed + 1 error in 4855.64s (1:20:55)**: all three non-passing markers are the documented load/infra markers -- the `test_system_health.py` market-feed pair (both sides failed this cycle through their shared feed state while the live host publishes a fresh feed) plus `test_challenge_durability.py::test_the_peak_is_written_and_reloaded_through_the_ordinary_paths` (uvicorn-subsystem HTTP under load) -- re-passed in isolation (3 passed in 116.02s).
 
 | Item | Status | Evidence |
@@ -1601,7 +1615,7 @@ A Research Package is the object a research mission (Paperclip -> Research Missi
 
 **Unified Interface System (row 753):** One system, three surfaces (User/Control/Developer), spec D:\Unified Interface System; no UI->DB; UI never source of truth (EmptyState/--); XTAIG utility never trade gate; recommendations -> RESEARCH->VALIDATION->GOVERNANCE. UX roadmap UX-01..UX-14; start UX-01 then UX-02/03.
 
-**RMI-03 (row 752):** research_missions (27th)+deterministic 4-role crew+report-only Ollama router+9th checker drift; deliver fail-closed via ResearchKnowledgeFactory. Canonical run: 1931 passing / 1932 collected / 0 failed + 1 error in 5939.85s (01:38:59) -- the error is the uvicorn-boot marker `test_a_trailing_peak_survives_a_restart`, re-passed in isolation.
+**RMI-03 (row 752):** research_missions (27th)+deterministic 4-role crew+report-only Ollama router+9th checker drift; deliver fail-closed via ResearchKnowledgeFactory. The bounded model-assisted runner is an opt-in extension recorded in row 779: it persists runs, requires explicit model-processing confirmation, uses only supported source-provided abstracts/summaries, and returns a draft without delivery or trade authority. Canonical run: 1931 passing / 1932 collected / 0 failed + 1 error in 5939.85s (01:38:59) -- the error is the uvicorn-boot marker `test_a_trailing_peak_survives_a_restart`, re-passed in isolation.
 
 **UX-02 + UX-03 (row 755): the public journey and the user home band.** The homepage journey is now the spec §6 eight-step core loop, walked interactively; the home page renders "Your Investment Intelligence" from six registered routes only.
 
@@ -1656,15 +1670,18 @@ A Research Package is the object a research mission (Paperclip -> Research Missi
 | Honesty guards | Implemented | +3 in `tests/test_operations/test_dashboard_honesty.py` — the four registered reads end to end; payload-field rows with four banned fabricated literals, route hints and the §7 strip; 18 UI keys present in both EN and AR catalogues and referenced from the render, loading card + EmptyState present |
 | Gates | Implemented | `tsc --noEmit` 0, `vite build` 0, `ruff check .` zero; honesty 27 + design 6 + route-catalogue 3 + evidence-routes 18 = 54 passed; 6/6 mutations caught; expected **1957 passing / 1958 collected** pending the next canonical full run |
 
-**Research Experience surface (row 760, UX-06): the RMI-03 mission widget joins the research page.**
+**Research Experience surface (row 760, UX-06): the RMI-03 mission widget joins the research page; row 779 adds opt-in draft execution.**
 
 | Item | Status | Evidence |
 |---|---|---|
 | Research Missions tab | Implemented | `TAIG Dash/src/components/pages/IntelligencePage.tsx` — sixth tab over `getResearchMissions` / `getResearchMissionsSummary` / `getResearchIntelligence`; summary strip renders total / open / per-status chips from `/research/missions/summary` |
+| Bounded mission runner | Implemented | `research/missions/runner.py` + `ResearchMissionRunRepository` — opt-in `TRADERAIG_RESEARCH_MISSION_RUNNER=1`, API-process worker, atomic/idempotent enqueue and persisted steps/results; each API run requires `confirm_model_processing: true`, exact configured-model match, source-content and size bounds; read-only status exposes input readiness and unsupported input is refused before enqueue; no automatic package delivery or trade authority |
+| Run API + dashboard | Implemented | `POST`/`GET /research/missions/{mission_id}/run`; bilingual dashboard action uses explicit browser confirmation, shows persisted status/errors/draft, and remains disabled when the runner/model is unavailable |
+| Content boundary | Implemented | Only source-provided arXiv/SSRN abstracts and news summaries are available as `research_content`; market-only or other unsupported evidence is marked ineligible and refused before enqueue; no full-text fetch or transmission |
 | §6 mission widget | Implemented | `MissionCard` — Question from `brief`, queue problem, Data-required checklist from the four crew seats, AI Workforce chips (`role · task_class · model`), Evidence count from the delivered package's `evidence_ids`, Experiments as the honest em dash, next step from the lifecycle status, failed note + delivered package line from the payload |
 | Ollama intelligence router | Implemented | `RouterCard` — probe reachable chip, local model count, configured model, tiers, task routes with their model/source, cloud-fallback wired state + note; absent → EmptyState hint `/research/intelligence` |
-| Honesty guards | Implemented | +3 in `tests/test_operations/test_dashboard_honesty.py` — the three registered reads end to end; every widget step payload-derived with four fabricated mission literals banned and both route hints kept; 25 UI keys present in EN and AR and referenced from the render, loading + EmptyState present |
-| Gates | Implemented | `tsc --noEmit` 0, `vite build` 0, `ruff check .` zero; honesty 30 + design 6 + route-catalogue 3 + evidence-routes 18 = 57 passed; 6/6 mutations caught; expected **1960 passing / 1961 collected** pending the next canonical full run |
+| Honesty guards | Implemented | +4 in `tests/test_operations/test_dashboard_honesty.py` — the three original registered reads plus the GET/POST run routes; widget fields remain payload-derived, and the runner action requires explicit bilingual confirmation; 35 UI keys present in EN and AR and referenced from the render, loading + EmptyState present |
+| Gates | Implemented | Focused mission/domain/API/evidence regression: 62 passed; dashboard honesty slice: 4 passed; targeted Ruff + py_compile pass; dashboard `tsc --noEmit` + `vite build` pass; live smoke 7/7. The canonical `verify_all.ps1` run now measures 2969 passed / 0 failed, with all 6 gates green; the challenge-registry isolation test now injects its own registry instead of seeding the process-wide singleton |
 
 **Strategy Builder surface (row 761, UX-07): the §6 word → Specification → Ambiguities path is live over the vetted intake.**
 
@@ -1781,6 +1798,15 @@ A Research Package is the object a research mission (Paperclip -> Research Missi
 | Types + live reads | New | `LearningSplitView` / `DriftSignalView` / `StrategyLearnRow` / `ResearchLearnView` / `ExecutionLearnView` in `src/types/index.ts` (payloads already match the types -- no adapters); `getLearningSplit` + `getMonitoringDrift` in `src/lib/api.ts`; AppShell nav (Learning Center / \u0645\u0631\u0643\u0632 \u0627\u0644\u062a\u0639\u0644\u0651\u0645) |
 | Tests | Implemented | +3 source guards in `test_dashboard_honesty.py` (now 63: the four reads end to end; word-boundary-pinned split/drift/recommendation fields with fabricated literals, protected-key loss and inline mocks banned; EN/AR keys + states) and +3 behavioural tests in `test_learning_center.py` (registered read-only stable reads; split == fresh ledger + corpus derivation, drift == fresh DriftMonitor, recommendations == live board + staged + vetoes; empty ledger -> execution 0 / drift 0 while research mirrors the real corpus) |
 | Gates | Implemented | `tsc --noEmit` 0, `vite build` 0, `ruff check .` zero; slice 98 passed (incl. `tests/test_drift.py` + the new file); 6/6 mutations caught; expected **2007 passing / 2008 collected** pending the next canonical full run |
+
+**The Learning Center exposes the opt-in autonomous loop status (row 884).**
+
+| Item | Status | Evidence |
+|---|---|---|
+| Autonomous status | Implemented | A bilingual, read-only tab loads the registered `GET /ops/autonomous/status` through `lib/api.ts`. It reports the live opt-in/running state, interval, cycle/applied totals, last-cycle outcomes and errors, recent loop errors, and the ReviewLoop contract; it adds no start/stop/cycle action. |
+| Authority copy | Corrected | The banner and review-queue hint now state that an opted-in Autonomous Operations loop can apply eligible transitions through ReviewLoop. The page itself remains read-only and claims no trading authority. |
+| Tests | Verified | The dashboard route/service/loader, payload-field and bilingual-state guards were extended; the existing autonomous-status route test pins all displayed contract fields. **96** focused dashboard/autonomous tests passed. |
+| Gates | Verified | `scripts\\verify_all.ps1 -SkipSmoke` passed **5/5 gates**: Ruff, `py_compile`, full suite (**3016 passed**), dashboard `tsc --noEmit`, and Vite build. Live smoke was not run. A temporary Vite preview served the public page, but the API on `127.0.0.1:8000` refused connections, so the authenticated Learning Center visual check remains pending. |
 
 **The User Services Center ships as a read-only live view (row 832, UX-18).**
 
@@ -1902,12 +1928,13 @@ id yet) and are still encrypted at rest, so the at-rest posture is unchanged.
 | `POST /accounts/onboarding/approve` | Create the account from a scan report | Same primary-owner exception and `CAN_TRADE` gate; ownership, report TTL, classification refusal, and unverified acknowledgement checks remain in force. |
 | `PUT /accounts/{id}/credentials` | Enroll an account's credentials into the vault | Full set required; a **partial submission is refused whole** (nothing is written). Secrets never reach a database row. |
 | `GET /accounts/{id}/credentials` | Which credential fields are set (names, never values) | Owner-scoped. |
-| `DELETE /accounts/{id}` | Clear the vault slots first, then delete the row | Owner-scoped; `credentials_cleared` reported. Deleting the registration without clearing the vault is the residue this refuses to leave. |
+| `DELETE /accounts/{id}` | Clear the vault slots first, then delete the row | Owner-scoped; refuses while the account worker or decision desk is running. Removes operational connections and strategy bindings; trading and challenge history are retained. `credentials_cleared` is reported. |
 | `GET /accounts/{id}` / `GET /accounts/{id}/bindings` | One account / its strategy bindings | 403 (not a lying 404) when the account belongs to somebody else, because on this single-operator deployment "this is not yours" is the useful answer. |
 | `PUT|DELETE /accounts/{id}/bindings/{strategy_id}` | Enable the current research variant for this account, or remove its binding | Owner-scoped, `MULTI_ACCOUNT` + `CAN_TRADE`; refuses unknown, unvalidated, or stale variants; audited. Binding is not trade permission. |
 | `GET /accounts/{id}/risk-policy` | Effective account limits and whether they are inherited from the owner | Owner-scoped; `is_authorisation: false`; names `risk/governor.py` as the trade authority. |
 | `PUT /accounts/{id}/risk-policy` | Set account-specific execution limits | Owner-scoped and `CAN_MANAGE_RISK`-gated; only tighter limits are accepted; every write is audited with the account id. |
 | `DELETE /accounts/{id}/risk-policy` | Clear the account override | Owner-scoped and `CAN_MANAGE_RISK`-gated; returns the effective inherited owner policy. |
+| `GET/PUT/DELETE /accounts/{id}/live-authorization` | Read, explicitly grant, or revoke account-scoped MT5 live authorization | Owner-scoped; grant requires explicit consent and a fresh server-side MT5 identity check. It never starts a worker/desk or submits an order. |
 | `GET/POST /accounts/{id}/decision-desk[/start|stop]` | Status and lifecycle of this account's in-process decision loop | Owner-scoped; start requires `MULTI_ACCOUNT` + `CAN_TRADE`; internal live gates still apply. |
 | `GET /accounts/{id}/positions` / `GET /accounts/{id}/opportunities` | Read only this account's positions and opportunity board | Owner-scoped; position reads verify the worker account id. |
 | `POST /accounts/{id}/opportunities/{opportunity_id}/approve|reject` | Record an account-scoped operator decision | Owner-scoped; approve requires `CAN_TRADE`, reject requires `CAN_MANAGE_RISK`; neither calls the executor directly. |
@@ -1929,7 +1956,7 @@ is the process; the routes expose both.
 |---|---|---|
 | `GET /accounts/{id}/runtime` | The durable runtime: `pid`, `port`, `instance`, `status`, `process_alive` | Not entitlement-gated (like `/mt5/engine`): an operator must see an engine is **not** running without holding a trade entitlement. A `null` pid is "no engine recorded", a different fact from "stopped". Unknown account is 404. |
 | `POST /accounts/{id}/runtime/start` | Plan, launch and record the engine | `_guard(MULTI_ACCOUNT)`. Refuses (409) when a live worker is already recorded -- a second worker on the same logins is two engines trading one account, not idempotent -- and (409) when no launcher is configured, because recording a "starting" runtime with no process is the exact lie the supervisor exists to prevent. |
-| `POST /accounts/{id}/runtime/stop` | Clear the durable runtime, report `forgot_pid` | `_guard(MULTI_ACCOUNT)`. Signalling the OS process is the launcher's job; the route forgets the record and hands the pid back so a caller *can* terminate it. |
+| `POST /accounts/{id}/runtime/stop` | Gracefully stop a verified worker, then clear the durable runtime | Owner-scoped; refuses while the decision desk is running. Verifies worker account identity, requests shutdown with its account-scoped bearer, and waits for process exit and port release; on any ambiguity it retains the runtime record. |
 
 Semantics that define the posture:
 
@@ -1950,6 +1977,19 @@ Semantics that define the posture:
   invalidate the operator's firewall rule) and otherwise draws from
   `TRADERAIG_ACCOUNT_PORT_BASE`..`+COUNT`, refusing loudly when the range is
   exhausted rather than colliding.
+- **Shutdown is verified, not forgotten.** The worker exposes an authenticated
+  `POST /worker/shutdown`; `AccountSupervisor.stop()` first checks the health
+  identity, requests graceful shutdown, and waits for both the PID and port to
+  become inactive. A mismatched/unreachable worker, missing PID with an
+  occupied port, or timeout leaves the durable runtime intact. The UI warns that
+  stopping a worker does not close broker positions.
+- **Account controls remain distinct.** The Accounts page exposes account risk
+  overrides, explicit live authorization, worker lifecycle, and decision-desk
+  lifecycle separately. Risk overrides can only tighten inherited limits;
+  granting authorization repeats server-side MT5 identity checks and never
+  starts execution. Account deletion is blocked while a desk or worker remains
+  active and removes operational connections and current strategy bindings,
+  while trade/challenge history is retained.
 - **The machine rail is fenced by segment.** The runtime routes are
   service-token eligible, but a `/accounts` prefix would swallow `POST /accounts`,
   `PUT /accounts/{id}/credentials` and `DELETE /accounts/{id}` -- every
@@ -1970,6 +2010,21 @@ are gated on the acting principal; the client routes (`GET /offers/available`,
 acting principal and take no user id at all. `/offers/{id}/redeem` is
 service-token-**ineligible** so a leaked machine credential cannot redeem as a
 user.
+
+Referral email lifecycle (row 878) is owner-scoped through
+`PUT /offers/attributions/{attribution_id}/reminder-consent`. Consent starts
+off; opt-in is accepted only for an unexpired pending attribution, a verified
+Firebase email, and a referral window with at least 24 hours left. One bilingual
+reminder is queued 24 hours after opt-in. Revoking consent cancels a queued
+reminder; approving the purchase cancels it and queues a bilingual
+congratulation. The ForTraders commission receiver queues the same congratulation
+only after its catalogued first-commission grant. `referral_email_consents` and
+`referral_email_outbox` are SQL tables in the existing store; the recipient is
+resolved server-side from the verified identity, never accepted from the request.
+No email provider or sender is configured: `queued` is not `sent` or `delivered`.
+There is no click measurement for generic provider links; the reminder clock
+starts at opt-in. Any future sender must recheck consent and attribution state /
+expiry immediately before delivery.
 
 ## Appendix F - Inbound partner webhooks (G4, 2026-10-21)
 
@@ -2157,6 +2212,35 @@ loop: `GET /rea/jobs/{id}/evidence` resolves the linked plane item.
 * The dashboard (`ReaPage`) shows a "view" affordance on a linked row and the
   linked item -- evidence id, source kind, topic, trust ladder, headline -- or
   the honest not-fed reason, in a panel.
+
+### Operator triage for structured observations (2026-11-18)
+
+Completed jobs now retain bounded `observations`, `inferences`, and `unknowns`
+as separate fields in their digest-sized summary. Observations begin as
+`unreviewed`; the REA page reads the full job on demand and records an operator
+disposition with a required rationale through
+`POST /rea/jobs/{job_id}/observations/{observation_id}/review`. The review events
+are append-only rows in `rea_observation_reviews`, separate from the terminal
+REA job, so triage cannot rewrite the engine outcome. The only dispositions are
+`needs_verification`, `needs_external_research`, and `dismissed`; none means
+verified or fixed. This is a human routing decision only: it does not create a
+research queue item automatically, external evidence, an OmniRoute request, or
+trade authority.
+
+### Explicit REA-to-queue admission (RMI-06, row 908)
+
+The operator can now admit one reviewed observation to the existing Research
+Queue without creating a parallel research ledger. The bilingual REA page shows
+the form only when the latest saved disposition is `needs_external_research`;
+the investigation must already have been explicitly fed into Evidence at
+internal trust 0. The operator writes the question and enters all six bounded
+priority dimensions; no model fills or scores them. The API derives the sole
+evidence citation from the stored job, records a stable `origin_ref`, and
+rejects duplicate admission for that observation. The queue item retains the
+REA job/observation and review ID as provenance. A Research Mission is still
+created only through the existing queue-item workflow; this handoff never
+verifies the observation, raises evidence trust, calls OmniRoute, or grants
+trade authority.
 
 
 ## Appendix H - Secrets vault: the plaintext check (28.18, 2026-10-21)
@@ -3085,6 +3169,18 @@ unavailable/unmatched; real accounts do not inherit a challenge duration. A
 displayed program expiry is not subscription or product expiry and grants no
 service or trading permission.
 
+The ForTraders · MT5 product channel exposes a curated, bilingual catalog for
+Forex plans, event-specific free/one-time-paid tournament entry, and the other
+public product families. Non-MT5 or unconfirmed options remain visible but
+disabled. The catalog is not a live offer or price feed; each row links its
+public source and carries a review date. The selected `provider_product_type`
+is persisted as an unverified user assertion only. It neither changes the
+account-kind classification nor proves purchase, event enrollment, payment,
+policy, eligibility, or trade permission. Challenge registration still uses
+its existing binding and in-force policy gates. Existing PostgreSQL databases
+must apply the explicit additive migration before running this code; SQLite
+uses the normal additive schema patch.
+
 ### S8. Referral links grant nothing on a click
 
 `OffersPage.tsx` grew the client half of the attribution loop: a "Referral link"
@@ -3131,6 +3227,98 @@ undo those durable registrations. This records existing policy/binding facts;
 it does not create a tournament-cycle model, account row, baseline, credential,
 or trading authorization. Unknown tournament rules remain restrictive, and
 each monthly event requires its own version and sourced terms.
+
+### Competition Management center (row 870, 2026-11-13)
+
+The Accounts page now opens a bilingual `ChallengeManager` for sourced policy
+versions, owned MT5 enrollments, and opening baselines. This is a separate
+management operation from account registration and onboarding: direct
+registration still reads the existing matching binding/policy and never writes
+either. Unknown rules remain unknown; each known term requires provenance, and
+timed policy windows require a sourced event-clock offset distinct from the
+broker/server offset.
+
+The owner-scoped account routes read the account's binding/baseline state and
+manage binding, unbinding, and baseline declarations. Replacements (including changes to the enrollment-source claim) require
+explicit confirmation and a reason; binding writes refuse multiple matching
+legacy rows, which the operator can clear with an audited unbind, while baseline
+writes refuse an MT5 login registered on multiple servers because the existing
+baseline store is keyed by login. These operations
+do not verify provider enrollment independently, create a tournament-cycle
+model, start a worker/decision desk, or grant trading authority. Focused
+verification: 56 account/challenge route tests, 2 persisted case-insensitive
+binding tests, all 74 dashboard honesty tests, dashboard `tsc --noEmit` and Vite
+build, and Ruff on changed Python files passed. Full-suite and live-smoke gates
+were not run.
+
+### MT5 Contest auto-selection + ForTraders public reference (row 871)
+
+In the read-only onboarding scan, an MT5 probe result with
+`kind_basis=probe:trade_mode=1` now switches the wizard's selected kind to
+`challenge` and returns to the details step. It does not create a binding,
+policy, account, or enrollment claim: the operator must add the exact provider,
+program, sourced rules, and enrollment source, then scan again. The Competition
+Manager links the public ForTraders rules as a generic reference and explicitly
+warns that customizable challenge terms are not imported as a specific account
+policy. No authenticated ForTraders account data is read; the shared page had no
+active challenges, and the app route redirects to sign-in without the user's
+session. No public API documentation was established. Validation: 35 onboarding
+tests, all 75 dashboard-honesty tests, `tsc --noEmit`, Vite build and
+`git diff --check` passed; the full repository suite and live smoke were not run.
+
+### MT5 challenge policy options in onboarding (row 873)
+
+The MT5 challenge step offers options sourced only from the live challenge
+policy registry, grouped by provider/program/MT5 server, in both verification
+and direct registration. Each option shows every registered version's size,
+drawdown, effective window, source references, and unresolved terms. In the
+verification path, selection fills provider/program, while enrollment source
+and confirmation remain required. In direct registration, selection is
+reference-only and supplies the provider hint; the backend still requires an
+existing matching binding and in-force policy and creates or changes neither.
+The selector does not prove enrollment or grant trade authority. If an option
+is absent, register a sourced policy in Competition Management first. Validation:
+2 focused direct-registration guards passed; Ruff, dashboard `tsc --noEmit`,
+Vite build, and `git diff --check` passed. Full suite and live smoke were not
+run.
+
+### ForTraders public tournament guide reader (row 872)
+
+The Competition Manager now fetches the public ForTraders tournament guide
+through `GET /challenge/providers/fortraders/public-reference` when opened with
+a live API and supports an explicit refresh. It displays the fetched text,
+fixed source URL, and fetch timestamp in both locales. The reader uses no
+ForTraders credentials or browser cookies, caps the response at 512 KB, times
+out after 8 seconds, and refuses redirects outside the trusted HTTPS help
+host. It returns 503 explicitly when the source is unavailable. The content is
+tagged as generic guidance, is not imported into a policy, and grants no
+enrollment or trade authority. ForTraders' article says event-specific settings
+are shown in its dashboard; those personalized details still require an
+official export/API or operator review after sign-in. Validation: 5 route and
+fetcher tests plus 2 dashboard source guards, Ruff on changed Python files,
+dashboard `tsc --noEmit`, and Vite build passed. Full suite and live smoke were
+not run. The fixed public URL was fetched successfully with no credentials.
+
+### ForTraders product-type channel (row 874)
+
+The MT5 onboarding wizard now reads a curated ForTraders catalog through
+`GET /challenge/providers/fortraders/account-catalog`, groups options by
+product family, disables products not confirmed as MT5-selectable, and shows
+the fee model, source, and catalog review date. Event entry categories are
+explicitly free or one-time-paid only when the selected event says so; the
+catalog is not a live offer or price feed. `provider_product_type` is carried
+through direct registration and scan approval into the account row as an
+unverified user-selected label. Server validation rejects unknown/disabled
+IDs, non-MT5 paths, and non-ForTraders providers; a product label does not
+change account kind or bypass the existing challenge binding/policy gate.
+Existing PostgreSQL databases need the explicit additive migration
+`migrations/postgresql/2026_11_13_fortraders_product_type.sql`; SQLite receives
+the column through `ensure_schema`. Validation: 46 focused onboarding/catalog
+tests and 2 dashboard honesty guards passed; changed Python Ruff, dashboard
+`tsc --noEmit`, Vite build, and `git diff --check` passed.
+`scripts\verify_all.ps1 -SkipSmoke` passed 5/5 gates, including the full suite
+(**2919 passed, 0 failed**). Live smoke was skipped.
+No server deployment/restart, policy write, or trading action was performed.
 
 ### S9. Verification
 
@@ -3360,10 +3548,11 @@ unknown delay/corporate-action adjustment. Traded volume remains `volume`; it
 is never converted to MT5 tick volume. The research contract accepts ISO
 three-letter currencies and the OKX quote currencies USDT/USDC.
 
-The authenticated, read-only API is:
+The authenticated read routes are:
 
 * `GET /research/equities/okx/instruments`
 * `GET /research/equities/okx/candles?inst_id=XAAPL-USDT&timeframe=D1&limit=60`
+* `GET /research/equities/okx/daily-validation?inst_id=XAAPL-USDT&limit=60`
 
 The Strategy Lab and Strategy Builder bilingual **OKX data** tabs show the
 public instrument catalogue and the latest closed daily bars. Provider failures remain explicit;
@@ -3375,13 +3564,317 @@ The existing runner analyzes M1 bars and derives intraday sessions; the OKX
 preview provides UTC daily bars. Row 835 also hardens
 `scripts/strategy_lab_run.py::load_candles`: unsupported sources (including
 `"okx"`) and a CSV request without a path now fail explicitly instead of
-silently substituting synthetic candles. A correct daily-bar validation
-pipeline, reproducibility record, and production asset-type gate remain open
-in `PROJECT_MAP.md` ORPHANS & PENDING. The public listing does not prove
+silently substituting synthetic candles. A daily-frequency strategy-validation
+pipeline and an enforced production asset-type gate remain open in
+`PROJECT_MAP.md` ORPHANS & PENDING. The public listing does not prove
 ownership, regional availability, redemption rights, or trading eligibility.
+
+The read-only `GET /research/equities/okx/daily-validation?inst_id=XAAPL-USDT`
+now returns a versioned content fingerprint and checks that confirmed D1 bars
+are unique UTC-midnight observations with matching OKX instrument provenance.
+Missing calendar dates are reported without assuming an X-stock trading
+calendar. The report is structural only (not a strategy test), returns a
+per-preview assessment that tokenized-equity data is production-ineligible, and
+does not feed the M1 runner, MarketPlane, or execution path. This assessment is not an
+enforced system-wide promotion gate. Row 889 adds enforcement for registry
+entries explicitly classified as `tokenized_equity`; legacy rows that omit the
+field remain `unknown` and are not retroactively classified. The full
+daily-frequency strategy-validation pipeline and a complete, registry-wide
+production asset gate remain open.
+
+**2026-11-16 extension:** the preview now displays that structural report and
+its content fingerprint in EN/AR. The focused OKX/equity/dashboard-honesty
+regression passed 115 tests; `verify_all.ps1 -SkipSmoke -SkipRecord` passed all
+five selected gates, including the full suite (**3045 passed**), Ruff,
+`py_compile`, dashboard `tsc --noEmit`, and Vite build. Live smoke was skipped
+and no live market fetch was performed for this extension.
+
+**2026-11-16 evidence-capture extension:** `POST
+/research/equities/okx/daily-capture` now requires an active `market` source
+registered as `tokenized_equity` with the requested OKX market ID in its
+coverage. It fetches a fresh confirmed D1 window, reruns the structural
+validator, and stores the bars plus validation report in the existing Evidence
+Plane. The validation fingerprint is the evidence content hash, so repeat
+captures of identical content are idempotent. This is a persistent research
+capture, not a read-only request; it does not publish to MarketPlane, enqueue
+research automatically, feed the M1 runner, test strategy performance, or
+authorize production or execution. The focused route, source-registry, and
+dashboard-honesty regression passed (123); `verify_all.ps1 -SkipSmoke
+-SkipRecord` passed all five gates, including **3048 tests**, Ruff,
+`py_compile`, dashboard TypeScript, and Vite build. Control Room validation
+passed. Live smoke and live data capture were not run; see PROJECT_MAP row 886.
+
+**2026-11-16 saved-window analysis extension:** the existing read-only
+`GET /research/market-data/{evidence_id}/analysis` now also recognizes the
+stored OKX daily-evidence shape. It normalizes and structurally revalidates the
+window, compares its recomputed fingerprint with both the stored validation and
+Evidence Plane content hash, and returns only deterministic close/range/drawdown
+descriptives. A mismatch fails with `409 market_data_invalid`. The Evidence tab
+uses the existing summary surface; its bilingual note explicitly says this is
+not a strategy-performance test. It remains separate from the M1 runner,
+predictions, production eligibility, and execution. Focused equity and market
+analysis tests passed (**34**); Ruff passed for the changed Python files. No
+live data was fetched; the daily strategy runner and enforced production asset
+gate remain open (PROJECT_MAP row 887).
+
+**2026-11-16 M1-bridge exclusion:** the research strategy compiler now refuses
+packages whose resolved evidence lineage includes the canonical OKX
+tokenized-equity D1 evidence topic. The current bridge defaults to an
+intraday H1/M15/M1 definition and validation still loads M1 candles, so
+refusing at compilation is safer than silently adapting daily observations.
+The decision is preserved in PROJECT_MAP row 888; this is not a daily strategy
+validator.
+The focused bridge and OKX route tests passed (**25**), and Ruff passed for
+the changed Python files.
+
+**2026-11-16 typed-equity eligibility boundary:** `StrategyRegistry` refuses
+typed `tokenized_equity` entries at or above `VALIDATED`, blocks transitions
+into those stages and blocks reinstatement to them. ReviewLoop reports the
+specific veto, `/research/promote` returns it as HTTP 409, `PriorProvider`
+preserves the registry type and excludes typed entries, and account binding
+and desk eligibility reject/exclude them. This is deliberately type-specific:
+legacy entries with no type remain `unknown`, so this does not establish a
+complete asset-classification or daily-validation system. Focused regression
+tests cover registration, promotion, reinstatement, API reason, prior loading,
+and binding/desk consumption. No live market fetch, deployment, promotion, or
+trade was performed.
+
+**2026-11-16 unknown-type eligibility boundary:** legacy or newly registered
+strategies whose `instrument_type` is absent or `unknown` cannot register
+directly at `PAPER`/`PRODUCTION`, promote from `VALIDATED` into those stages,
+or reinstate into those stages. The explicit veto is
+`instrument_type_unknown_research_only`; unknown entries are also excluded
+from priors, account bindings, account-desk eligibility, and live-engine
+promotion eligibility. Their type is not inferred from a symbol, and existing
+registry rows were not changed or reclassified. A documented, reviewable
+classification and requalification workflow remains open; this boundary is
+not the daily-frequency strategy-validation pipeline or a complete asset gate.
 
 **Verified:** 25 targeted tests passed across the lab source guard, equity
 contract, OKX adapter, API routes, and dashboard source guards, plus 3 dynamic
 route-catalogue tests; Ruff and dashboard `tsc --noEmit` and Vite build passed.
 A live read-only check returned 207 eligible instruments and 59 confirmed UTC
 daily bars for `XAAPL-USDT`; the current unclosed bar was excluded.
+
+## Appendix V - ForTraders affiliate click-only tracking (2026-11-14)
+
+The operator's ForTraders partner link can be shared through `GET
+/r/fortraders`. TraderAIG validates the registry destination against the fixed
+HTTPS `app.fortraders.com/trading/new-challenge` affiliate URL, records one
+daily aggregate redirect request, and returns a no-store redirect. Its counter
+table stores no IP address, user-agent, cookie, referrer, or visitor identity.
+Link previews and automated requests can affect the count; it is not a
+unique-visitor, signup, purchase, or commission measure.
+
+`GET /fortraders/affiliate-tracking` exposes the aggregate only to the
+configured primary owner with `API_ACCESS`. The Offers page builds the share URL from its configured API
+origin and requires public HTTPS; set `VITE_API_URL` or `VITE_API_BASE_URL` for
+that origin. PostgreSQL requires
+`migrations/postgresql/2026_11_14_fortraders_affiliate_clicks.sql`; SQLite
+creates the table through the normal metadata initialization.
+
+**Verified:** 94 focused policy, affiliate, existing attribution, and
+dashboard-honesty tests passed. `scripts\verify_all.ps1 -SkipSmoke` passed all
+five gates: Ruff, `py_compile`, the full pytest suite (**2923 passed**),
+dashboard `tsc --noEmit`, and Vite build. Live smoke was skipped; no deployment
+or service restart was performed.
+
+## Appendix W - Unverified equity, partition-aware snapshots and policy migration (row 876, 2026-11-14)
+
+`RiskGovernor._check_daily_loss` divided by `peak_equity` without asking whether
+it had ever been set. Before the first account sync it is `0`, so the absolute
+limit was `0` and `daily_pnl > -0` was false for a flat account: every candidate
+was vetoed with "daily loss limit reached" -- a statement about a loss that had
+not happened. On the live site this rejected 247 of 250 opportunities.
+
+The check now distinguishes the two situations. `peak_equity <= 0` is reported
+as `status: uninitialized` with `limit: null`. A governor constructed for a live
+execution path (`live_execution=True`: `LiveMT5Executor`'s gate and each account
+desk's governor) vetoes with `daily loss limit unverified: account equity is
+uninitialized`. A paper or backtest governor passes, because its fills cannot
+reach a broker and hiding every setup behind a missing baseline teaches the
+operator nothing. The ordinary path (`peak_equity > 0`) is unchanged.
+
+`MarketPlane.snapshot()` now scopes its window/quote gauges to the partition it
+describes; previously the shared snapshot listed no account windows but counted
+them. `snapshot(include_account_scopes=True)` merges every partition, which
+`/system/health` uses so a running account desk is not reported as "no market
+feed". Merged quotes are keyed `scope/symbol` (the shared partition keeps the
+bare symbol): two accounts can hold the same symbol at different prices, and
+collapsing them would invent a quote no feed published. `GET /market/feeds`
+exposes both `account_scope` and `include_account_scopes`.
+
+Two smaller honesty repairs travel with it. A stored policy that still carries
+the removed `weekly_window` key loads its remaining terms and reports
+`dropped removed key(s) weekly_window` in `durability.restore_migrations` and
+the log, instead of forgetting it silently. And `accounts/isolation.py` now
+lists the four owner-scoped challenge routes (`GET /accounts/{id}/challenge`,
+`POST .../challenge-binding`, `POST .../challenge-binding/unbind`,
+`POST .../challenge-baseline`) that were already wired but missing from the
+inventory.
+
+**Verified:** focused tests passed for the governor paths
+(`tests/test_risk/test_policy.py`), partition snapshots
+(`tests/test_core/test_market_plane.py`), policy restore
+(`tests/test_operations/test_challenge_durability.py`), and the affected
+registry, isolation, MT5-adapter and HTTP surfaces (236 passed). The full
+six-gate run is recorded with the commit. No live order was placed.
+
+## Appendix X - ForTraders commission-driven promotions (row 877, 2026-11-14)
+
+The local `ft_affiliate` tool reads the visible "Your Commissions" rows from an
+operator's already-open ForTraders Chrome tab. It does not read cookies,
+localStorage, hidden RSC data, or network APIs and does not persist page HTML.
+It is a local operator attestation, not a ForTraders API/webhook or independent
+proof from the provider. A customer qualifies only when a positive `first`
+commission row matches the registered affiliate code and an operator has
+explicitly mapped its Customer ID to an existing TraderAIG user.
+
+Rules in a private TOML config select the offer and `product_id`; only products
+already present in the server catalog are accepted, and the server ignores any
+client-supplied duration or price. The `challenge_basic` promotion records a
+zero-price grant for the catalogued 30 days from grant time, does not create a
+charge, and does not grant trading authority. Collection/provisioning starts
+disabled and in dry-run; `provision --apply` is an explicit operator action.
+The seeded fixed ForTraders referral reward is disabled so registration events
+cannot duplicate this promotion.
+
+The API receiver is `POST /webhooks/fortraders/affiliate-entitlement`, signed
+with `X-FT-Signature`, `X-FT-Timestamp`, and `X-FT-Event`; the provider key is
+stored in `webhook.fortraders.signing_secret`. The idempotency ledger records
+commission facts and Customer ID -> user ID mapping, never page HTML. PostgreSQL
+requires
+`migrations/postgresql/2026_11_14_fortraders_affiliate_entitlements.sql`;
+SQLite creates the table through metadata initialization.
+
+**Verified:** the collector/server contract was aligned; focused affiliate,
+webhook, and vault tests and Ruff passed. Live Chrome selector behavior has not
+been validated against a populated commission page. The full repository gate,
+deployment, service restart, and scheduled `--apply` were not run.
+
+## Appendix Y - Referral consent and email outbox (row 878, 2026-11-14)
+
+Referral email state stays in the existing SQL source of truth. The two tables
+are `referral_email_consents` (one consent/revocation state per attribution) and
+`referral_email_outbox` (idempotent by `(event_key, message_type)`). The additive
+PostgreSQL DDL is
+`migrations/postgresql/2026_11_14_referral_email_outbox.sql`; SQLite and fresh
+databases create the tables from the registered SQLAlchemy models, and the
+PostgreSQL DDL is available for an explicit managed rollout.
+
+`PUT /offers/attributions/{attribution_id}/reminder-consent` resolves the user
+from `owner_scope()` and accepts only a boolean `enabled`. Enabling requires the
+caller's own pending, unexpired attribution, a verified Firebase identity email,
+and at least 24 hours before the attribution expires. The server looks up the
+recipient; no client-supplied address is accepted or returned. One bilingual
+reminder is queued 24 hours after opt-in. Consent is off by default, is audited,
+and can be revoked; revocation changes a queued reminder to `cancelled`.
+Approval cancels a queued reminder before queuing the bilingual congratulations.
+ForTraders first-commission grants queue that same congratulations with a
+commission-keyed idempotency key. A missing verified email skips the message and
+returns an explicit reason without undoing an otherwise successful reward.
+
+This is deliberately an **outbox only**. No SMTP/API sender, scheduled worker,
+or delivery claim is included, so `queued` means only that the database accepted
+the message. Generic provider links do not expose a click event to this system;
+the timer starts when the user opts in, not when a click is inferred. Any future
+sender must recheck the consent row, attribution state, and expiry immediately
+before delivery. ForTraders' commission confirmation remains the local operator
+attestation documented in Appendix X, not a provider-issued webhook.
+
+**Verified:** 22 focused referral-attribution and ForTraders tests passed; the
+dashboard-honesty suite passed (79); changed Python files passed Ruff; dashboard
+`tsc --noEmit` and Vite production build passed. Full repository verification,
+live smoke, deployment, and actual email delivery were not run.
+
+## Appendix Z - ForTraders verified account onboarding (row 890, 2026-11-17)
+
+The curated MT5 product catalog now includes a `program_type` label
+(`tournament`, `challenge`, or `funded`) derived from its documented product
+family. It remains catalog metadata, not proof of purchase, enrollment, event
+fees, account stage, or trading eligibility. Provider identity can be matched
+against the observed MT5 company names `For Traders`, `ForTraders`, `FT Trading`,
+and `FT Trading Ltd.`.
+
+In the Accounts wizard, selecting a supported product type changes the scan
+action to **Verify & add automatically**. The API records provider provenance
+(`probe` versus `user_asserted`) and refuses a selected ForTraders label when a
+successful probe reports another company. The UI automatically calls the
+existing idempotent approval endpoint only when the scan has a verified
+ForTraders provider identity, verified credentials, a confirmed account kind,
+and no classification refusal or acknowledgement requirement. Other results
+remain in the review step. Registration itself still does not store credentials
+or arm trading.
+
+After verified registration, the operator may explicitly select **Save
+credentials & start monitor**. This stores the submitted MT5 credentials in the
+existing vault and calls the existing per-account runtime start route. The UI
+reports whether the worker process is alive, not alive, or unknown; a failed
+start after a successful vault write is shown as a partial completion. This
+worker attaches/monitors the account but does not start the decision desk or
+send trades. Live launch remains subject to the existing exact account/program
+binding, sourced resolved policy, trusted baseline, account ownership,
+entitlements, risk policy, strategy eligibility, reconciliation, and
+Risk Governor checks. No policy, binding, baseline, or provider enrollment is
+fabricated from a catalog selection.
+
+There is no supported ForTraders API/webhook for importing account credentials
+or discovering newly issued accounts. This flow therefore automates the
+TraderAIG onboarding path after the user supplies MT5 account details; it is not
+provider-side account synchronization.
+
+**Verified:** 127 focused onboarding, catalog, and dashboard-honesty tests
+passed; changed Python files passed Ruff; dashboard `tsc --noEmit` and Vite
+production build passed. Full repository verification, live smoke, deployment,
+provider-side discovery, and any trade were not run.
+
+## Technical-indicator chart read (row 909, 2026-11-18)
+
+The existing read-only `GET /chart/context` now includes
+`context.technical_indicators`, calculated from the same MarketPlane candle
+window as the chart. `technical_indicators_v1` reports Wilder RSI (14), SMA-
+seeded EMA MACD (12, 26, 9), population-standard-deviation Bollinger bands
+(20, 2), and Stochastic (14, 3) with a three-value simple `%D`. Periods and
+last-bar timestamp accompany the values; indicators with insufficient history
+and undefined ratios are explicitly `null`.
+
+The Chart / Market Read page renders those payload-backed values in EN/AR and
+identifies them as descriptive context, not a trade signal. They do not alter
+the context score, strategy selection, evidence trust, risk, or execution.
+Sentiment snapshots and macro-event webhooks remain external-source ingestion;
+this change adds no fear/greed calculator, automatic feed connector, or
+comprehensive macro-impact model.
+
+**Verification:** `scripts\verify_all.ps1 -SkipSmoke` passed all five gates:
+3121 passed / 3121 collected / 0 failed (one AnyIO deprecation warning), Ruff,
+`py_compile`, dashboard `tsc --noEmit`, and Vite build. Live smoke and
+deployment were not run.
+
+## Read-only macro and sentiment evidence on Chart (row 910, 2026-11-18)
+
+`GET /chart/external-evidence?symbol=...` is a principal-gated, read-only view
+over the Evidence Plane. It returns the latest bounded macro-event records and
+sentiment snapshots whose explicitly reported market tags match the selected
+chart symbol (known BTC/ETH/XAU aliases only). The query orders by evidence
+ingestion time descending and does not synthesize missing components. The
+bilingual Chart page renders the source headline, note, URI, market tags,
+`evidence_id`, and `created_at` (labelled as ingestion time), with independent
+loading, empty, error, and data states. Macro and sentiment remain separated;
+this view does not calculate fear/greed, interpret macro impact, feed
+`MacroSchool`, change context scores, or authorize execution.
+
+**Verification:** `scripts\verify_all.ps1 -SkipSmoke` passed all five gates:
+3127 passed / 3127 collected / 0 failed (one AnyIO deprecation warning), Ruff,
+`py_compile`, dashboard `tsc --noEmit`, and Vite build. Vite emitted a
+large-chunk advisory. Manual browser review confirmed the card renders and
+displays localized API-version guidance when its request returns HTTP 404. The
+active API's `/openapi.json` omits this route,
+and its process predates the current `operations/api.py`; the running service
+has not loaded this change. No restart or deployment was performed because the
+API is a 24/7 service. The isolated `scripts\smoke_live.ps1` passed 8/8 on
+`:8010`, including the OpenAPI route-registration check, while leaving the
+active service untouched. Runtime activation still needs a controlled
+maintenance window; deployment was not run.
+The later localized 404-guidance refinement passed Ruff, all 97 tests in
+`tests/test_operations/test_dashboard_honesty.py`, dashboard `tsc --noEmit`,
+and Vite build.

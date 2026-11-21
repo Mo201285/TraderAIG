@@ -18,6 +18,11 @@ from typing import Dict, List, Optional, Sequence
 
 from core.contracts import Candle, TrendDirection
 from intelligence.smc import BreakType, _find_swings, analyze
+from intelligence.technical_indicators import (
+    TechnicalIndicators,
+    compute_technical_indicators,
+    empty_technical_indicators,
+)
 
 
 # ===========================================================================
@@ -97,6 +102,9 @@ class MarketContext:
     market_story: List[Dict] = field(default_factory=list)
     context_score: int = 0
     score_breakdown: Dict = field(default_factory=dict)
+    technical_indicators: TechnicalIndicators = field(
+        default_factory=empty_technical_indicators
+    )
 
     def as_dict(self) -> Dict:
         return {
@@ -124,6 +132,7 @@ class MarketContext:
             "market_story": self.market_story,
             "context_score": self.context_score,
             "score_breakdown": self.score_breakdown,
+            "technical_indicators": self.technical_indicators.as_dict(),
         }
 
 
@@ -332,6 +341,7 @@ def build_market_context(candles: Sequence[Candle], symbol: str = "XAUUSD",
         buy_side_liquidity=buy_liq, sell_side_liquidity=sell_liq,
         htf_poi=_point_of_interest(ev),
         volatility=volatility, compression=comp, premium_discount=pd,
+        technical_indicators=compute_technical_indicators(candles),
     )
     ctx.score_breakdown = _score(ctx)
     ctx.context_score = int(round(ctx.score_breakdown["total"]))

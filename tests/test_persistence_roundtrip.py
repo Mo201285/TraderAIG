@@ -178,19 +178,26 @@ def test_experience_ledger_load_from_db_populates_once(monkeypatch):
         def list(self, limit=500, owner_user_id=None):
             return fake_rows
 
+    class FakeSession:
+        closed = 0
+
+        def close(self):
+            FakeSession.closed += 1
+
     import persistence.db
     import persistence.repositories
     monkeypatch.setattr(persistence.db, "persistence_enabled", lambda: True)
     monkeypatch.setattr(
         persistence.repositories, "ExperienceRepository",
         lambda session: FakeRepo())
-    monkeypatch.setattr(persistence.db, "make_live_session", lambda: None)
+    monkeypatch.setattr(persistence.db, "make_live_session", FakeSession)
 
     ledger = ExperienceLedger()
     assert ledger.load_from_db(limit=50) == 3
     assert len(ledger.all()) == 3
     # Second call is a no-op (already populated).
     assert ledger.load_from_db(limit=50) == 0
+    assert FakeSession.closed == 1
 
 
 def test_state_hydrate_risk_vetoes_populates_once(monkeypatch):
@@ -206,18 +213,57 @@ def test_state_hydrate_risk_vetoes_populates_once(monkeypatch):
         def list(self, limit=300):
             return fake_rows
 
+    class FakeSession:
+        closed = 0
+
+        def close(self):
+            FakeSession.closed += 1
+
     import persistence.db
     import persistence.repositories
     monkeypatch.setattr(persistence.db, "persistence_enabled", lambda: True)
     monkeypatch.setattr(
         persistence.repositories, "RiskVetoRepository",
         lambda session: FakeRepo())
-    monkeypatch.setattr(persistence.db, "make_live_session", lambda: None)
+    monkeypatch.setattr(persistence.db, "make_live_session", FakeSession)
 
     st = CanonicalState()
     assert st.hydrate_risk_vetoes(limit=10) == 2
     assert len(st.risk.vetoes) == 2
     assert st.hydrate_risk_vetoes(limit=10) == 0
+    assert FakeSession.closed == 1
+
+
+def test_state_persist_veto_closes_each_session(monkeypatch):
+    """Every veto must return its pooled connection, even if the save fails."""
+    from core.state import CanonicalState
+
+    closed = []
+    fail = {"value": False}
+
+    class FakeSession:
+        def close(self):
+            closed.append(True)
+
+    class FakeRepo:
+        def save(self, veto):
+            if fail["value"]:
+                raise RuntimeError("store unavailable")
+
+    import persistence.db
+    import persistence.repositories
+    monkeypatch.setattr(persistence.db, "persistence_enabled", lambda: True)
+    monkeypatch.setattr(persistence.db, "make_live_session", FakeSession)
+    monkeypatch.setattr(persistence.repositories, "RiskVetoRepository",
+                        lambda session: FakeRepo())
+
+    for i in range(5):
+        CanonicalState._persist_veto({"decision_id": f"d-{i}", "checks": []})
+    assert len(closed) == 5
+
+    fail["value"] = True
+    CanonicalState._persist_veto({"decision_id": "d-fail", "checks": []})
+    assert len(closed) == 6
 
 
 def test_ops_run_repository_round_trip_and_overwrite():

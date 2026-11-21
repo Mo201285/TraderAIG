@@ -500,6 +500,7 @@ def build_spec(spec: StrategySpec, registry: StrategyRegistry,
 
 def run_spec(build: FactoryBuild, *, source: str, count: int, cost_r: float,
              data_dir: Path, registry_path: Optional[Path] = None,
+             start_pos: int = 0,
              factory: Optional[StrategyFactory] = None,
              obs_prefix: str = "factory_obs") -> Dict:
     """Run a compiled build through the real lab pipeline (RMI-04 machinery).
@@ -513,4 +514,5 @@ def run_spec(build: FactoryBuild, *, source: str, count: int, cost_r: float,
     proposal = factory.to_proposal(build)
     return run_research_validation(
         proposal, source=source, count=count, cost_r=cost_r,
-        data_dir=data_dir, registry_path=registry_path, obs_prefix=obs_prefix)
+        data_dir=data_dir, registry_path=registry_path,
+        start_pos=start_pos, obs_prefix=obs_prefix)

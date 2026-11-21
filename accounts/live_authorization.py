@@ -1,0 +1,277 @@
+"""Account-scoped, persisted authorization for live MT5 order execution."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+from typing import Any, Dict, Optional
+
+from persistence.repositories_accounts import AccountRegistryRepository
+
+
+class LiveAuthorizationError(RuntimeError):
+    def __init__(self, code: str, message: str, status_code: int = 409) -> None:
+        super().__init__(message)
+        self.code = code
+        self.status_code = status_code
+
+
+def _environment(trade_mode: Any) -> Optional[str]:
+    try:
+        mode = int(trade_mode)
+    except (TypeError, ValueError):
+        return None
+    return {0: "demo", 1: "contest", 2: "real"}.get(mode)
+
+
+def _terminal_fingerprint(login: str, server: str, environment: str) -> str:
+    identity = {
+        "venue": "mt5",
+        "login": str(login).strip(),
+        "server": str(server).strip().casefold(),
+        "environment": str(environment).strip().lower(),
+    }
+    encoded = json.dumps(identity, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def verify_mt5_credentials(account: Dict[str, Any],
+                           credentials: Dict[str, Any], *,
+                           require_environment: bool = False) -> Dict[str, Any]:
+    """Verify that credentials resolve to the exact registered MT5 identity."""
+    from accounts.onboarding import MT5Probe
+
+    probe = MT5Probe().verify(
+        venue="mt5",
+        credentials=credentials,
+        server=str(account.get("venue_server") or ""),
+    )
+    if not probe.ok:
+        unavailable = (
+            probe.probe_available is False
+            or str(probe.reason or "").startswith("mt5_probe_")
+        )
+        raise LiveAuthorizationError(
+            "mt5_identity_probe_unavailable" if unavailable
+            else "mt5_identity_verification_failed",
+            "MT5 credentials were not stored because the account identity "
+            "could not be independently verified",
+            503 if unavailable else 409,
+        )
+
+    expected_login = str(account.get("venue_login") or "").strip()
+    expected_server = str(account.get("venue_server") or "").strip()
+    actual_login = str(probe.login or "").strip()
+    actual_server = str(probe.server or "").strip()
+    if actual_login != expected_login or \
+            actual_server.casefold() != expected_server.casefold():
+        raise LiveAuthorizationError(
+            "mt5_identity_mismatch",
+            "verified MT5 login and server do not match the registered account",
+            409,
+        )
+
+    environment = _environment(probe.trade_mode)
+    if require_environment and environment is None:
+        raise LiveAuthorizationError(
+            "mt5_environment_unknown",
+            "MT5 account environment could not be verified",
+            409,
+        )
+    return {
+        "venue_login": actual_login,
+        "venue_server": actual_server,
+        "account_environment": environment,
+        "terminal_identity": (
+            _terminal_fingerprint(actual_login, actual_server, environment)
+            if environment else ""
+        ),
+    }
+
+
+class AccountLiveAuthorizationService:
+    """Grant, revoke, and verify persisted live consent for one account."""
+
+    def __init__(self, accounts=None, credentials=None) -> None:
+        self._accounts = accounts or AccountRegistryRepository()
+        if credentials is None:
+            from accounts.registry import CredentialService
+
+            credentials = CredentialService()
+        self._credentials = credentials
+
+    @staticmethod
+    def _checked_account(account: Dict[str, Any], account_id: str,
+                         owner_user_id: str) -> None:
+        if str(account.get("owner_user_id") or "") != str(owner_user_id or ""):
+            raise LiveAuthorizationError(
+                "account_owner_mismatch", "account owner does not match", 403)
+        if str(account.get("venue") or "").lower() != "mt5":
+            raise LiveAuthorizationError(
+                "unsupported_venue", "live authorization currently supports MT5 only",
+                400)
+        if str(account.get("status") or "").lower() != "active":
+            raise LiveAuthorizationError(
+                "account_not_active", "only an active account can be authorized",
+                409)
+        if not account_id:
+            raise LiveAuthorizationError(
+                "account_id_required", "account_id is required", 400)
+
+    def grant(self, account_id: str, owner_user_id: str) -> Dict[str, Any]:
+        account = self._accounts.get(account_id)
+        if account is None:
+            raise LiveAuthorizationError("unknown_account", "unknown account", 404)
+        self._checked_account(account, account_id, owner_user_id)
+        try:
+            credentials = self._credentials.resolve_for_account("mt5", account_id)
+        except (RuntimeError, ValueError) as exc:
+            raise LiveAuthorizationError(
+                "mt5_credentials_unavailable",
+                "complete MT5 credentials are required before live consent",
+                409,
+            ) from exc
+        verified = verify_mt5_credentials(
+            account, credentials, require_environment=True)
+        record = {
+            "schema": 1,
+            "consent": True,
+            "account_id": account_id,
+            "owner_user_id": owner_user_id,
+            **verified,
+            "consented_by": owner_user_id,
+            "consented_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if not self._accounts.set_live_authorization(account_id, record):
+            raise LiveAuthorizationError("unknown_account", "unknown account", 404)
+        return self.status(account_id, owner_user_id=owner_user_id)
+
+    def revoke(self, account_id: str, owner_user_id: str) -> Dict[str, Any]:
+        account = self._accounts.get(account_id)
+        if account is None:
+            raise LiveAuthorizationError("unknown_account", "unknown account", 404)
+        self._checked_account(account, account_id, owner_user_id)
+        if not self._accounts.set_live_authorization(account_id, {}):
+            raise LiveAuthorizationError("unknown_account", "unknown account", 404)
+        return self.status(account_id, owner_user_id=owner_user_id)
+
+    def status(self, account_id: str, *,
+               owner_user_id: Optional[str] = None) -> Dict[str, Any]:
+        account = self._accounts.get(account_id)
+        if account is None:
+            raise LiveAuthorizationError("unknown_account", "unknown account", 404)
+        if owner_user_id is not None and \
+                str(account.get("owner_user_id") or "") != str(owner_user_id):
+            raise LiveAuthorizationError(
+                "account_owner_mismatch", "account owner does not match", 403)
+        record = self._accounts.get_live_authorization(account_id) or {}
+        authorized = self._record_matches_account(record, account)
+        return {
+            "ok": True,
+            "account_id": account_id,
+            "authorized": authorized,
+            "account_environment": (
+                record.get("account_environment") if authorized else None),
+            "consented_at": record.get("consented_at") if authorized else None,
+            "is_authorisation": False,
+            "trade_authority": "risk/governor.py",
+        }
+
+    def require_for_start(self, account_id: str, owner_user_id: str, *,
+                          login: Any, server: Any) -> None:
+        self.require_for_account(account_id, owner_user_id)
+        account = self._accounts.get(account_id)
+        if account is None:
+            raise LiveAuthorizationError("unknown_account", "unknown account", 404)
+        if str(login or "").strip() != str(account.get("venue_login") or "").strip() \
+                or str(server or "").strip().casefold() != \
+                str(account.get("venue_server") or "").strip().casefold():
+            raise LiveAuthorizationError(
+                "mt5_session_account_mismatch",
+                "configured MT5 login/server do not match the selected account",
+                409,
+            )
+
+    def require_for_account(self, account_id: str,
+                            owner_user_id: str) -> None:
+        account = self._accounts.get(account_id)
+        if account is None:
+            raise LiveAuthorizationError("unknown_account", "unknown account", 404)
+        self._checked_account(account, account_id, owner_user_id)
+        self._require_record(account_id, account)
+
+    def require_for_account_id(self, account_id: str) -> None:
+        account = self._accounts.get(account_id)
+        if account is None:
+            raise LiveAuthorizationError("unknown_account", "unknown account", 404)
+        self._checked_account(
+            account, account_id, str(account.get("owner_user_id") or ""))
+        self._require_record(account_id, account)
+
+    def _require_record(self, account_id: str,
+                        account: Dict[str, Any]) -> None:
+        record = self._accounts.get_live_authorization(account_id) or {}
+        if not self._record_matches_account(record, account):
+            raise LiveAuthorizationError(
+                "account_live_authorization_required",
+                "explicit live authorization is required for this account",
+                403,
+            )
+
+    def configured_status(self, *, login: Any, server: Any) -> Dict[str, Any]:
+        account = self._accounts.get_by_identity(
+            "mt5", str(login or "").strip(), str(server or "").strip())
+        if account is None:
+            return {"authorized": False,
+                    "reason": "configured MT5 identity is not a registered account"}
+        record = self._accounts.get_live_authorization(account["account_id"]) or {}
+        if not self._record_matches_account(record, account):
+            return {"authorized": False,
+                    "reason": "explicit per-account live authorization is required"}
+        return {"authorized": True, "reason": ""}
+
+    def session_status(self, session_identity: Optional[Dict[str, Any]]) \
+            -> Dict[str, Any]:
+        if not isinstance(session_identity, dict):
+            return {"authorized": False,
+                    "reason": "current MT5 account identity is unavailable"}
+        login = str(session_identity.get("venue_login") or "").strip()
+        server = str(session_identity.get("venue_server") or "").strip()
+        environment = _environment(session_identity.get("trade_mode"))
+        if not login or not server or not environment:
+            return {"authorized": False,
+                    "reason": "current MT5 account identity is incomplete"}
+        account = self._accounts.get_by_identity("mt5", login, server)
+        if account is None or str(account.get("status") or "").lower() != "active":
+            return {"authorized": False,
+                    "reason": "current MT5 identity is not an active registered account"}
+        record = self._accounts.get_live_authorization(account["account_id"]) or {}
+        if not self._record_matches_account(record, account):
+            return {"authorized": False,
+                    "reason": "explicit per-account live authorization is required"}
+        actual_terminal = _terminal_fingerprint(login, server, environment)
+        if record.get("account_environment") != environment \
+                or record.get("terminal_identity") != actual_terminal:
+            return {"authorized": False,
+                    "reason": "current MT5 environment does not match account consent"}
+        return {"authorized": True, "reason": "",
+                "account_id": account["account_id"]}
+
+    @staticmethod
+    def _record_matches_account(record: Dict[str, Any],
+                                account: Dict[str, Any]) -> bool:
+        return (
+            record.get("consent") is True
+            and record.get("account_id") == account.get("account_id")
+            and record.get("owner_user_id") == account.get("owner_user_id")
+            and record.get("consented_by") == account.get("owner_user_id")
+            and str(record.get("venue_login") or "").strip()
+            == str(account.get("venue_login") or "").strip()
+            and str(record.get("venue_server") or "").strip().casefold()
+            == str(account.get("venue_server") or "").strip().casefold()
+            and record.get("account_environment") in ("demo", "contest", "real")
+            and bool(record.get("terminal_identity"))
+        )
+
+
+account_live_authorizations = AccountLiveAuthorizationService()

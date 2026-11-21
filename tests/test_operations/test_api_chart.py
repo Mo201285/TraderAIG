@@ -46,6 +46,9 @@ def test_chart_timeframes_lists_symbols_and_tfs(monkeypatch):
     body = api.chart_timeframes()
     assert "XAUUSD" in body["symbols"]
     assert "BTCUSD" in body["symbols"]
+    assert "EURUSD" in body["symbols"]
+    assert "GBPUSD" in body["symbols"]
+    assert "ETHUSD" in body["symbols"]
     assert {"M1", "M5", "M15", "H1", "D1"} <= set(body["timeframes"])
 
 
@@ -63,6 +66,8 @@ def test_chart_context_returns_candles_and_context(monkeypatch):
     assert isinstance(ctx["resistance_zones"], list)
     assert ctx["context_score"] >= 0
     assert "market_story" in ctx
+    assert ctx["technical_indicators"]["method"] == "technical_indicators_v1"
+    assert ctx["technical_indicators"]["as_of"] == body["candles"][-1]["time"]
     assert body["mt5_status"]["connected"] is True
 
 
@@ -99,8 +104,55 @@ def test_chart_context_no_candles_reports_error(monkeypatch):
 def test_chart_context_rejects_unsupported_symbol(monkeypatch):
     monkeypatch.setattr(api, "mt5_adapter", _fake_adapter())
     with pytest.raises(HTTPException) as exc:
-        api.chart_context(symbol="ETHUSD", timeframe="M5", bars=100)
+        api.chart_context(symbol="SOLUSD", timeframe="M5", bars=100)
     assert exc.value.status_code == 400
+
+
+def test_chart_external_evidence_reads_recent_source_rows(monkeypatch):
+    calls = []
+
+    class Evidence:
+        def list_recent(self, **kwargs):
+            calls.append(kwargs)
+            return [{"source_kind": kwargs["source_kind"],
+                     "headline": "reported evidence"}]
+
+    monkeypatch.setattr(api, "_acting_actor", lambda: "operator")
+    monkeypatch.setattr("research.evidence_plane.EvidencePlaneService",
+                        Evidence)
+    body = api.chart_external_evidence("btcusd", limit=3)
+
+    assert body["ok"] is True
+    assert body["symbol"] == "BTCUSD"
+    assert body["macro_events"][0]["source_kind"] == "macro"
+    assert body["sentiment_snapshots"][0]["source_kind"] == "sentiment"
+    assert calls == [
+        {"source_kind": "macro", "limit": 3},
+        {"source_kind": "sentiment",
+         "markets": ["BTC", "BTCUSD"], "limit": 3},
+    ]
+    assert body["is_authorisation"] is False
+    assert body["read_only"] is True
+
+
+def test_chart_external_evidence_requires_principal(monkeypatch):
+    monkeypatch.setattr(api, "_acting_actor", lambda: None)
+    body = api.chart_external_evidence("XAUUSD", limit=5)
+    assert body.status_code == 409
+    assert body.body
+
+
+def test_chart_external_evidence_reports_store_failure(monkeypatch):
+    class Evidence:
+        def list_recent(self, **kwargs):
+            raise RuntimeError("evidence store unavailable")
+
+    monkeypatch.setattr(api, "_acting_actor", lambda: "operator")
+    monkeypatch.setattr("research.evidence_plane.EvidencePlaneService",
+                        Evidence)
+    body = api.chart_external_evidence("XAUUSD", limit=5)
+    assert body.status_code == 503
+    assert b"store_unavailable" in body.body
 
 
 def test_chart_context_reconnects_if_disconnected(monkeypatch):
@@ -127,7 +179,8 @@ def _seed_registry(tmp_path) -> None:
     rep.regime_concentration = {"sideways/high": 0.03}
     reg.register("xauusd:ob_mitigation:v3", "h",
                  StrategyFamily.OB_MITIGATION, "XAUUSD",
-                 initial=PromotionStage.VALIDATED, validation=rep)
+                 initial=PromotionStage.VALIDATED, validation=rep,
+                 instrument_type="commodity")
     rep2 = ValidationReport(strategy_id="btcusd:ict_fvg_continuation:v0",
                             asset="BTCUSD", samples=100, passed=False)
     reg.register("btcusd:ict_fvg_continuation:v0", "h",
@@ -333,7 +386,7 @@ def test_chart_events_returns_timeline_and_provenance(monkeypatch):
 def test_chart_events_rejects_unsupported_symbol(monkeypatch):
     monkeypatch.setattr(api, "mt5_adapter", _fake_adapter())
     with pytest.raises(HTTPException) as exc:
-        api.chart_events(symbol="ETHUSD", timeframe="M5", bars=100)
+        api.chart_events(symbol="SOLUSD", timeframe="M5", bars=100)
     assert exc.value.status_code == 400
 
 

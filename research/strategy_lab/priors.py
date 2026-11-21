@@ -29,6 +29,8 @@ from .contracts import (
     PromotionStage,
     StrategyFamily,
     StrategyRegistryEntry,
+    TOKENIZED_EQUITY_INSTRUMENT_TYPE,
+    UNKNOWN_INSTRUMENT_TYPE,
     ValidationReport,
 )
 
@@ -110,6 +112,10 @@ class PriorEdge:
 
 def registry_entry_to_prior(entry: StrategyRegistryEntry) -> Optional[PriorEdge]:
     """Project one registry entry into a prior, or None when not eligible."""
+    instrument_type = str(entry.instrument_type or "").strip().lower()
+    if instrument_type in ("", UNKNOWN_INSTRUMENT_TYPE,
+                           TOKENIZED_EQUITY_INSTRUMENT_TYPE):
+        return None
     if entry.stage not in ELIGIBLE_STAGES:
         return None
     v = entry.validation
@@ -195,6 +201,8 @@ class PriorProvider:
                     stage=PromotionStage(d["stage"]),
                     validation=validation,
                     history=list(d.get("history", [])),
+                    instrument_type=str(
+                        d.get("instrument_type") or "unknown").strip().lower(),
                 )
             except (KeyError, ValueError, TypeError):
                 continue
@@ -286,8 +294,16 @@ class _RegistryStageLens:
                 data = json.load(fh)
             for d in data:
                 try:
-                    self._stages[str(d["strategy_id"])] = \
-                        PromotionStage(d["stage"]).value
+                    stage = PromotionStage(d["stage"]).value
+                    instrument_type = str(
+                        d.get("instrument_type") or UNKNOWN_INSTRUMENT_TYPE
+                    ).strip().lower()
+                    if (stage in LIVE_STAGES
+                            and instrument_type in (
+                                "", UNKNOWN_INSTRUMENT_TYPE,
+                                TOKENIZED_EQUITY_INSTRUMENT_TYPE)):
+                        stage = "research_only"
+                    self._stages[str(d["strategy_id"])] = stage
                 except (KeyError, ValueError, TypeError):
                     continue
         except (OSError, ValueError):

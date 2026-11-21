@@ -34,8 +34,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -177,6 +179,33 @@ class ReaAdapter:
     def _resolve_node(self) -> Optional[str]:
         return _resolve_node(self._node_bin)
 
+    def _resolve_node_for_command(self, command: str) -> Optional[str]:
+        """Select a runtime whose capabilities satisfy the requested command."""
+        resolved = self._resolve_node()
+        if command != "inspect-sqlite-database":
+            return resolved
+
+        candidates: List[str] = []
+        if resolved:
+            candidates.append(resolved)
+        on_path = shutil.which("node")
+        if on_path:
+            candidates.append(on_path)
+        for candidate in dict.fromkeys(candidates):
+            try:
+                version = subprocess.check_output(
+                    [candidate, "--version"], text=True,
+                    stderr=subprocess.DEVNULL, timeout=5).strip()
+            except (OSError, subprocess.SubprocessError):
+                continue
+            match = re.match(r"^v(\d+)\.(\d+)", version)
+            if not match:
+                continue
+            major, minor = int(match.group(1)), int(match.group(2))
+            if major >= 24 and (major >= 26 or minor >= 15):
+                return candidate
+        return None
+
     def status(self) -> Dict[str, Any]:
         """A non-leaking readiness report (paths, never secrets)."""
         node = self._resolve_node()
@@ -188,6 +217,35 @@ class ReaAdapter:
             known_commands=list(KNOWN_COMMANDS),
             timeout_seconds=self._timeout,
         )
+
+    @staticmethod
+    def _validate_target(command: str, target: str) -> Optional[str]:
+        """Reject target shapes the selected REA command cannot accept."""
+        path = Path(target)
+        if command == "analyze-javascript-application":
+            if not (path.is_dir() or path.suffix.lower() == ".asar"):
+                return ("JavaScript application analysis requires an extracted "
+                        "application directory or a .asar file")
+        elif command == "analyze-web-bundle":
+            if not path.is_dir():
+                return "Web bundle analysis requires a directory target"
+        elif command == "inspect-sqlite-database":
+            if not path.is_file():
+                return "SQLite snapshot inspection requires an existing database file"
+        elif command in {
+            "inspect-go-binary",
+            "inspect-rust-binary",
+            "inspect-pe-resources",
+            "inspect-wasm-artifact",
+            "inspect-binary-layout",
+            "inspect-evm-interface",
+        }:
+            if not path.is_file():
+                return f"{command} requires an existing artifact file"
+        elif command in {"inspect-analysis-view", "inspect-evidence-bundle"}:
+            if not (path.is_file() or path.is_dir()):
+                return f"{command} requires an existing local Evidence path"
+        return None
 
     # -- the run -----------------------------------------------------------
 
@@ -214,8 +272,13 @@ class ReaAdapter:
             return _enrich(outcome="invalid_request", ok=False,
                            command=wanted, target="",
                            detail="a REA run needs a target path")
+        target_error = self._validate_target(wanted, clean_target)
+        if target_error:
+            return _enrich(outcome="invalid_request", ok=False,
+                           command=wanted, target=clean_target,
+                           detail=target_error)
 
-        node = self._resolve_node()
+        node = self._resolve_node_for_command(wanted)
         package = self._package_dir()
         if node is None or package is None:
             message = ("the REA engine is not installed on this deployment "
@@ -239,9 +302,37 @@ class ReaAdapter:
 
         effective_timeout = int(timeout_seconds or self._timeout)
         try:
-            proc = subprocess.run(  # noqa: S603 - argv list, never a shell
-                argv, capture_output=True, timeout=effective_timeout,
-                env=env, shell=False, check=False)
+            with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
+                proc = subprocess.Popen(  # noqa: S603 - argv list, never a shell
+                    argv, stdout=stdout_file, stderr=stderr_file,
+                    env=env, shell=False)
+                try:
+                    returncode = proc.wait(timeout=effective_timeout)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                    return _enrich(outcome="timeout", ok=False, command=wanted,
+                                   target=clean_target,
+                                   detail=(f"the engine exceeded {effective_timeout}s "
+                                           "and was killed"))
+                stdout_file.seek(0, os.SEEK_END)
+                stdout_size = stdout_file.tell()
+                stderr_file.seek(0, os.SEEK_END)
+                stderr_size = stderr_file.tell()
+
+                if stdout_size > self._max_output:
+                    stderr_file.seek(max(0, stderr_size - 2000), os.SEEK_SET)
+                    progress = self._parse_progress(stderr_file.read())
+                    return _enrich(outcome="invalid_output", ok=False,
+                                   command=wanted, target=clean_target,
+                                   progress=progress, stdout_bytes=stdout_size,
+                                   detail=(f"engine stdout exceeded the "
+                                           f"{self._max_output}-byte ceiling"))
+
+                stdout_file.seek(0, os.SEEK_SET)
+                stdout = stdout_file.read()
+                stderr_file.seek(max(0, stderr_size - 2_000_000), os.SEEK_SET)
+                stderr = stderr_file.read()
         except subprocess.TimeoutExpired:
             return _enrich(outcome="timeout", ok=False, command=wanted,
                            target=clean_target,
@@ -252,25 +343,16 @@ class ReaAdapter:
                            target=clean_target,
                            detail=f"the engine could not be launched: {exc}")
 
-        stdout = proc.stdout or b""
-        stderr = proc.stderr or b""
         progress = self._parse_progress(stderr)
 
-        if len(stdout) > self._max_output:
-            return _enrich(outcome="invalid_output", ok=False, command=wanted,
-                           target=clean_target, progress=progress,
-                           stdout_bytes=len(stdout),
-                           detail=(f"engine stdout exceeded the "
-                                   f"{self._max_output}-byte ceiling"))
-
-        if proc.returncode != 0:
+        if returncode != 0:
             return _enrich(outcome="engine_failed", ok=False, command=wanted,
                            target=clean_target, progress=progress,
-                           returncode=proc.returncode,
+                           returncode=returncode,
                            stderr_tail=self._tail(stderr),
                            stdout_bytes=len(stdout),
                            detail=(f"the engine exited with code "
-                                   f"{proc.returncode}"))
+                                   f"{returncode}"))
 
         evidence = self._parse_evidence(stdout)
         if evidence is None:

@@ -28,9 +28,11 @@ SQLite and Postgres alike, which is the behaviour the uniqueness is for.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from typing import Optional
 
 from sqlalchemy import (
     Float,
+    Index,
     Integer,
     String,
     Text,
@@ -97,8 +99,13 @@ class AccountRecord(Base):
     status: Mapped[str] = mapped_column(String(32), default="active", index=True)
     provider: Mapped[str] = mapped_column(String(128), default="", index=True)
     program: Mapped[str] = mapped_column(String(128), default="", index=True)
+    provider_product_type: Mapped[str] = mapped_column(
+        String(64), default="", nullable=False)
+    tournament_template_id: Mapped[str] = mapped_column(
+        String(96), default="", nullable=False)
     binding_source: Mapped[str] = mapped_column(Text, default="")
     risk_policy_json: Mapped[str] = mapped_column(Text, default="{}")
+    live_authorization_json: Mapped[str] = mapped_column(Text, default="{}")
     created_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
     updated_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
 
@@ -447,12 +454,63 @@ class ProviderWebhookDelivery(Base):
     updated_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
 
 
+class PaymentWebhookEventRecord(Base):
+    """One provider event id accepted at the payment webhook, durably.
+
+    The payment replay guard used to be a process-local ``set``. That is enough
+    for one worker but not for the real seam: a provider retries a webhook to a
+    *different* worker, or the same worker restarts, and an in-memory set forgets
+    the id -- so a signed redelivery can re-apply an entitlement grant or a
+    refund. The event id is the primary key, so the atomic insert in the
+    repository is the claim: one worker wins, every other worker is told
+    ``duplicate``.
+
+    This row records *that an event id was claimed*, not that it did useful
+    work: the claim happens before side effects, on purpose, so an event that
+    later turns out to cite an unknown charge is still consumed once. A refund
+    or grant is decided by the payment ledger, never by this row. No money, no
+    entitlement and no trade permission is stored here.
+    """
+
+    __tablename__ = "payment_webhook_events"
+
+    event_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(64), default="", index=True)
+    received_at: Mapped[float] = mapped_column(Float, default=_now_ts)
+    created_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
+
+
+class EvidenceWebhookEventRecord(Base):
+    """One provider event id accepted at an evidence webhook, durably.
+
+    The intake bus dedupes *items* by content hash. That does not cover the
+    delivery itself: a provider can re-send the same logical event with a benign
+    body change (a new fetch timestamp, a re-ordered field) that hashes
+    differently and lands as a second evidence row. When a provider supplies an
+    event id for an authenticated delivery, this row claims it before the bus
+    runs, so the whole redelivery is recognised once across workers and restarts.
+
+    The id is authenticated by the signed body it arrives with, not trusted on
+    its own: a caller without the seam's signing secret cannot reach this write.
+    No evidence, permission or entitlement is stored here -- only the fact that
+    one delivery id was claimed.
+    """
+
+    __tablename__ = "evidence_webhook_events"
+
+    event_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32), default="", index=True)
+    received_at: Mapped[float] = mapped_column(Float, default=_now_ts)
+    created_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
+
+
 class EvidenceRecord(Base):
     """A durable Evidence Plane row (the P1 slice of row 746).
 
-    Everything the external world delivers -- arXiv/SSRN papers, GitHub
-    events, macro prints, sentiment snapshots -- enters TrederAIG through the
-    API as ONE institutional object: `evidence`. This table is that object's
+    everything the external world delivers -- arXiv/SSRN papers, GitHub
+    events, macro prints, sentiment snapshots, and bounded normalized market
+    windows -- enters TrederAIG through the API as ONE institutional object:
+    `evidence`. This table is that object's
     store. It exists so a research claim is a *durable fact with a provenance
     trail*, not a string the UI repeats: `content_hash` de-duplicates the same
     inbound payload, `source_kind` says which family delivered it,
@@ -460,7 +518,9 @@ class EvidenceRecord(Base):
     and the sibling fields carry what the source actually reported
     (`relevance`/`confidence`/`source_quality` are NULLABLE on purpose --
     "not reported" and "zero" are different facts, and the domain must not be
-    able to confuse them).
+    able to confuse them). `market_data_json` retains validated OHLC bars
+    (including separate traded-volume and tick-volume fields) so a market
+    evidence hash never stands in for unrecoverable values.
 
     `trust_ladder` is the 0..9 maturity ladder of row 746
     (0 = AI idea, 1 = external evidence, 2 = reproducible research, 3 =
@@ -494,6 +554,7 @@ class EvidenceRecord(Base):
     markets_json: Mapped[str] = mapped_column(Text, default="[]")
     timeframes_json: Mapped[str] = mapped_column(Text, default="[]")
     regimes_json: Mapped[str] = mapped_column(Text, default="[]")
+    market_data_json: Mapped[str] = mapped_column(Text, default="{}")
     hypothesis: Mapped[str] = mapped_column(Text, default="")
     trust_ladder: Mapped[int] = mapped_column(Integer, default=0, index=True)
     note: Mapped[str] = mapped_column(Text, default="")
@@ -593,11 +654,16 @@ class ResearchQueueItemRecord(Base):
     is allowed -- the queue holds matters still to be studied, so grounding is
     never invented) so the score and the problem can be grounded in what the
     plane already knows.
+    ``origin_ref`` is an optional unique source reference that prevents an
+    explicitly admitted observation from being enqueued twice.
 
     Self-contained and **no trade-permission column** (rows 741/746/748).
     '''
 
     __tablename__ = "research_queue_items"
+    __table_args__ = (
+        Index("uq_research_queue_origin_ref", "origin_ref", unique=True),
+    )
 
     item_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     problem: Mapped[str] = mapped_column(Text, default="")
@@ -609,7 +675,12 @@ class ResearchQueueItemRecord(Base):
     reproducibility: Mapped[float] = mapped_column(Float, default=0.0)
     priority_score: Mapped[float] = mapped_column(Float, default=0.0, index=True)
     priority_label: Mapped[str] = mapped_column(String(16), default="medium", index=True)
+    market_type: Mapped[str] = mapped_column(String(16), default="")
+    candidate_type: Mapped[str] = mapped_column(String(32), default="")
+    symbol: Mapped[str] = mapped_column(String(32), default="")
+    timeframe: Mapped[str] = mapped_column(String(8), default="")
     evidence_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    origin_ref: Mapped[Optional[str]] = mapped_column(String(256), default=None)
     status: Mapped[str] = mapped_column(String(32), default="queued", index=True)
     note: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
@@ -654,6 +725,34 @@ class ResearchMissionRecord(Base):
     status: Mapped[str] = mapped_column(String(32), default="assigned", index=True)
     output_package_id: Mapped[str] = mapped_column(String(64), default="")
     note: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
+    updated_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
+    started_at: Mapped[str] = mapped_column(String(64), default="")
+    finished_at: Mapped[str] = mapped_column(String(64), default="")
+
+
+class ResearchMissionRunRecord(Base):
+    """One bounded execution attempt for a Research Mission.
+
+    The mission remains the institutional assignment; this record tracks only
+    its model-assisted draft run. No foreign key or trade authority is added.
+    """
+
+    __tablename__ = "research_mission_runs"
+    __table_args__ = (
+        UniqueConstraint("mission_id", name="uq_research_mission_run_mission"),
+    )
+
+    run_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    mission_id: Mapped[str] = mapped_column(String(64), index=True)
+    requested_by: Mapped[str] = mapped_column(String(128), default="")
+    status: Mapped[str] = mapped_column(String(32), default="queued", index=True)
+    provider: Mapped[str] = mapped_column(String(32), default="")
+    model: Mapped[str] = mapped_column(String(128), default="")
+    steps_json: Mapped[str] = mapped_column(Text, default="[]")
+    result_json: Mapped[str] = mapped_column(Text, default="{}")
+    error_code: Mapped[str] = mapped_column(String(64), default="")
+    error_detail: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
     updated_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
     started_at: Mapped[str] = mapped_column(String(64), default="")
@@ -795,3 +894,17 @@ class ReaJobRecord(Base):
     updated_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
     started_at: Mapped[str] = mapped_column(String(64), default="")
     finished_at: Mapped[str] = mapped_column(String(64), default="")
+
+
+class ReaObservationReviewRecord(Base):
+    """Append-only operator triage for one observation from a completed REA job."""
+
+    __tablename__ = "rea_observation_reviews"
+
+    review_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    job_id: Mapped[str] = mapped_column(String(64), index=True)
+    observation_id: Mapped[str] = mapped_column(String(64), index=True)
+    disposition: Mapped[str] = mapped_column(String(40), index=True)
+    rationale: Mapped[str] = mapped_column(Text, default="")
+    reviewed_by: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[str] = mapped_column(String(64), default=_now_iso, index=True)

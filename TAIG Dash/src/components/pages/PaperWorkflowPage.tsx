@@ -1,4 +1,4 @@
-﻿import { useState } from "react";
+﻿import { useEffect, useState } from "react";
 import type { Language, PaperRequest, PaperRequestState, LearningExperience, OpportunityRow } from "../../types";
 import OpportunityDossier from "../OpportunityDossier";
 import {
@@ -200,6 +200,17 @@ export default function PaperWorkflowPage({ lang }: { lang: Language }) {
   const exps = useData(() => api.getExperiences(), version);
   const engine = useData(() => api.getPaperEngine(), version);
 
+  useEffect(() => {
+    if (
+      engine.source === "live"
+      && engine.data
+      && !engine.data.running
+      && notice?.text === t.engineStarted
+    ) {
+      setNotice(null);
+    }
+  }, [engine.source, engine.data?.running, notice?.text, t.engineStarted]);
+
   const actEngine = async (action: "start" | "stop") => {
     setActing(true);
     setNotice(null);
@@ -285,6 +296,18 @@ export default function PaperWorkflowPage({ lang }: { lang: Language }) {
           />
         }
       />
+
+      <Card style={{ marginBottom: "1rem", background: "rgba(59,130,246,0.04)", borderColor: "rgba(59,130,246,0.22)" }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+          <SectionLabel lang={lang}>{rtl ? "وضع المحاكاة" : "Simulation Envelope"}</SectionLabel>
+          <StateChip label={rtl ? "ورقي فقط" : "paper-only"} color="#3b82f6" />
+        </div>
+        <p style={{ fontSize: "0.75rem", color: "var(--muted-foreground)", lineHeight: 1.6, margin: "8px 0 0", fontFamily: ff(lang) }}>
+          {rtl
+            ? "هذه الواجهة محاكاة ورقية فقط: تُسجل الطلبات والنتائج في سجل مُراقب، دون منح أي صلاحية تنفيذ حية أو تغيير في السلطة التشغيلية."
+            : "This surface is paper-only: it records requests and outcomes in the monitored ledger, without granting any live execution authority or changing operational control."}
+        </p>
+      </Card>
 
       {loading ? (
         <LoadingState lang={lang} />

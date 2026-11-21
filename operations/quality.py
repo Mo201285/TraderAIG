@@ -242,16 +242,21 @@ class ReviewLoop:
             nxt = _NEXT_STAGE.get(entry.stage.value)
             if nxt is None:
                 continue
-            eligible = True if nxt != "validated" else bool(
-                entry.validation and entry.validation.passed)
+            promotion_block = self._registry.promotion_block_reason(
+                entry.strategy_id)
+            eligible = not promotion_block and (
+                True if nxt != "validated" else bool(
+                    entry.validation and entry.validation.passed))
+            reasons = ([promotion_block] if promotion_block else
+                       [] if eligible else
+                       ["promotion to validated requires a passing validation report"])
             items.append({
                 "kind": "promote",
                 "strategy_id": entry.strategy_id,
                 "asset": entry.asset or "",
                 "from_stage": entry.stage.value,
                 "to_stage": nxt,
-                "reasons": [] if eligible else
-                    ["promotion to validated requires a passing validation report"],
+                "reasons": reasons,
                 "engine_running": self._engine_guard(entry.asset or ""),
                 "eligible": eligible,
             })
@@ -294,9 +299,15 @@ class ReviewLoop:
             return {"applied": False, "reason": "unknown_action",
                     "strategy_id": strategy_id, "kind": kind}
         if not ok:
-            return {"applied": False, "reason": "registry_refused",
+            block_reason = (
+                self._registry.promotion_block_reason(strategy_id)
+                if kind in ("promote", "reinstate") else None)
+            return {"applied": False,
+                    "reason": block_reason or "registry_refused",
                     "strategy_id": strategy_id, "kind": kind,
-                    "detail": "registry state machine rejected the transition"}
+                    "detail": (
+                        block_reason
+                        or "registry state machine rejected the transition")}
         self._log.append({
             "kind": kind, "strategy_id": strategy_id, "asset": asset,
             "from_stage": before, "to_stage": entry.stage.value,

@@ -295,7 +295,30 @@ def test_redeem_grants_a_product_and_records_granted(offers, referral_code):
     assert result["is_authorisation"] is False
     # The product entitlement is really on the user.
     assert products.has(user.user_id, Entitlement.CHALLENGE_MANAGEMENT)
+    entitlement = products.get(user.user_id, "challenge_basic")
+    assert entitlement.source_event_key == (
+        f"offer:{result['redemption']['redemption_id']}")
     assert get_product("challenge_basic") is not None
+
+
+def test_same_offer_uses_a_distinct_event_key_per_redemption(
+        offers, referral_code):
+    offer = _plain_offer(offers)
+    first_user = _user()
+    second_user = _user()
+
+    first = offers.redeem(first_user.user_id, offer["offer_id"])
+    second = offers.redeem(second_user.user_id, offer["offer_id"])
+
+    assert first["status"] == second["status"] == "granted"
+    first_entitlement = products.get(first_user.user_id, "challenge_basic")
+    second_entitlement = products.get(second_user.user_id, "challenge_basic")
+    assert first_entitlement.user_id == first_user.user_id
+    assert second_entitlement.user_id == second_user.user_id
+    assert first_entitlement.source_event_key == (
+        f"offer:{first['redemption']['redemption_id']}")
+    assert second_entitlement.source_event_key == (
+        f"offer:{second['redemption']['redemption_id']}")
 
 
 def test_redeem_without_verification_requires_verification(offers, referral_code):

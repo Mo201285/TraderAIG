@@ -131,17 +131,21 @@ export default function NotificationCenter({
   const badgeColor = worst ? SEV_COLOR[worst] : "#64748b";
 
   return (
-    <div style={{ position: "relative" }}>
+    <div className="notification-center" style={{ position: "relative" }}>
       <button
+        className="notification-center__toggle"
+        type="button"
         onClick={() => {
           setOpen((o) => !o);
           setVersion((v) => v + 1);
         }}
+        aria-label={t.title}
+        aria-expanded={open}
+        aria-controls={open ? "notification-center-panel" : undefined}
+        aria-haspopup="true"
         title={t.title}
         style={{
           position: "relative",
-          width: 32,
-          height: 32,
           borderRadius: 6,
           background: "var(--muted)",
           border: "1px solid var(--border)",
@@ -189,11 +193,13 @@ export default function NotificationCenter({
 
       {open && (
         <div
+          className="notification-center__panel"
+          id="notification-center-panel"
+          role="region"
+          aria-label={t.title}
           style={{
             position: "absolute",
             top: 40,
-            [rtl ? "left" : "right"]: 0,
-            width: 330,
             zIndex: 60,
             textAlign: rtl ? "right" : "left",
           }}
@@ -204,6 +210,7 @@ export default function NotificationCenter({
                 {t.title} {count > 0 ? `· ${count}` : ""}
               </span>
               <button
+                type="button"
                 onClick={() => setVersion((v) => v + 1)}
                 style={{ background: "none", border: "none", cursor: "pointer", color: "var(--muted-foreground)", fontFamily: "var(--font-mono)", fontSize: "0.68rem" }}
               >
@@ -222,6 +229,7 @@ export default function NotificationCenter({
                 {alerts.slice(0, 8).map((a) => (
                   <button
                     key={a.id}
+                    type="button"
                     onClick={() => {
                       onNavigate(a.page);
                       setOpen(false);

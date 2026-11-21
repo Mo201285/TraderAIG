@@ -42,7 +42,7 @@ If any two conflict: STOP, surface the conflict, never silently pick one.
 - **User strategy lifecycle**: a natural-language description is captured verbatim â†’ canonical Strategy Specification â†’ ambiguity detection â†’ user confirmation â†’ vetting â†’ research â†’ validation â†’ paper â†’ governance â†’ production; failure yields explicit REJECTED/QUARANTINED/NEEDS_REVISION, never silent deletion (Â§27.3â€“27.4, Â§28.5â€“28.8).
 - **Docs discipline**: completing any milestone/orphan flips `[ ]`â†’`[x]` in PROJECT_MAP, adds a dated DECISION_LOG row (Accepted/Rationale/Rejected), and keeps README/RUNBOOK/UPDATE-annex in sync.
 - **Dashboard honesty**: no fabricated numbers; absent sources render `EmptyState`/`â€”` with the live/mock banner; mocks in `lib/mocks.ts`, APIâ†’UI adapters in `lib/adapters.ts`.
-- **One process, one canonical state**: an engine runs *inside* the API process (`/mt5/watcher`, `/paper/engine/start`, `/cex/engine/start`), never as its own scheduled process. A second process owns a second `MarketPlane`, a second `core.state` and a second opportunity board, and the failure is silent rather than loud. `scripts/paper_engine.py` was deleted for exactly this reason â€” do not bring it back.
+- **One process, one canonical state**: an engine runs *inside* the API process (`/mt5/watcher`, `/paper/engine/start`, `/cex/engine/start`), never as its own scheduled process. A second process owns a second `MarketPlane`, a second `core.state` and a second opportunity board, and the failure is silent rather than loud. `scripts/paper_engine.py` was deleted for exactly this reason â€” do not bring it back. This rule is about **decision engines**, not the per-account terminal host: `scripts/account_worker.py` deliberately builds no `MarketPlane`, `core.state` or opportunity board. It only holds one process-bound MT5 session as the account's data/execution rail (ratified `PROJECT_MAP.md` row 866).
 - **Documented â‰  implemented**: `New Expind dev.md` and the [TECH_STACK] table describe RabbitMQ; there is no `pika`/`amqp` dependency or code path, and the runtime database is SQLite unless `POSTGRES_HOST` is set. Verify a claim against the running system before repeating it (Â§28.4).
 
 ## Environment notes
@@ -51,7 +51,7 @@ If any two conflict: STOP, surface the conflict, never silently pick one.
 - Stdlib-first: never add a dependency when the stdlib solves it.
 - pytest tests prepend root via `sys.path.insert(0, str(Path(__file__).resolve().parents[2]))`.
 - Optional externals must degrade to zero-infra defaults: Redis `TRADERAIG_STATE_REDIS=0`, persistence `TRADERAIG_PERSIST=0`, Postgres (`POSTGRES_HOST` empty â†’ SQLite), DSPy gate `TRADERAIG_DSPY_ENABLED`.
-- 24/7 services on this host: `scripts/mt5_host_watchdog.py` (terminal, report-only), `scripts/ensure_backend.py` (backend + tier-100 rail + paper desk), `scripts/ensure_dashboard.py` (verified `dist/` on :8443 via `vite preview`). Each resolves its root from `__file__` and `.resolve()` â€” a relative root makes every log path depend on the scheduled task's working directory. Scheduled tasks: `TAIG-Backend-Start`, `TAIG-Backend-Watchdog`, `TAIG-MT5-Terminal-Start`, `TAIG-MT5-Watchdog`, `TAIG-Dashboard-Watchdog`.
+- 24/7 services on this host: `scripts/mt5_host_watchdog.py` (terminal, report-only), `scripts/ensure_backend.py` (backend + tier-100 rail + paper desk), `scripts/ensure_dashboard.py` (verified `dist/` on :8443 via `vite preview`). Each resolves its root from `__file__` and `.resolve()` â€” a relative root makes every log path depend on the scheduled task's working directory. Scheduled tasks on the current host (per `OPERATOR_RUNBOOK.md`): `TAIG-Backend-API-Start`, `TAIG-Backend-API-Watchdog`, `TAIG-Dashboard-Start`, `TAIG-Dashboard-Watchdog`. The older names `TAIG-Backend-Start`, `TAIG-MT5-Terminal-Start`, `TAIG-MT5-Watchdog` and `TAIG-Dashboard-Watchdog` are historical; the runbook states there are no separate MT5 terminal-start/watchdog tasks on this host.
 
 ## Blocked (external services only â€” do not fake/implement around)
 
@@ -147,7 +147,12 @@ The project-specific VS Code adapters are a separate experimental path. Their
 host-selected model and upstream must be confirmed, and reviewer starts,
 required reads, completions, and artifacts recorded before an EGM workflow is
 reported as verified. OmniRoute is a development-agent provider here, not a
-trading runtime or execution authority.
+trading runtime or execution authority. Since 2026-11-20 it also serves the
+`agent_runtime/` coordination layer as an **opt-in advisory drafter only**: model
+text may be appended to a proposal note, but it never grants an entitlement,
+trades, promotes, changes risk, or bypasses `research/workforce/gateway.py`.
+Suparagent remains a documented chat-only alternative on the same upstream, not
+a runtime authority.
 
 ## Control Room
 

@@ -25,7 +25,9 @@ URL fixes the source family. The tests pin:
 """
 
 from pathlib import Path
+import json
 import sys
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -38,9 +40,56 @@ from operations.api import app  # noqa: E402
 from persistence.db import bind_test_session  # noqa: E402
 from persistence.models_accounts import EvidenceRecord  # noqa: E402
 from persistence.repositories_accounts import EvidenceRepository  # noqa: E402
+from providers.webhooks import sign_payload  # noqa: E402
 from research.evidence_plane import EvidencePlaneService  # noqa: E402
 
 OPERATOR = "evidence-bus-principal"
+WEBHOOK_SECRET = "evidence-webhook-test-secret"
+EVIDENCE_PATHS = frozenset({
+    "/webhooks/macro", "/webhooks/sentiment", "/webhooks/ssrn",
+    "/webhooks/news",
+})
+EVIDENCE_SLOTS = frozenset(
+    f"webhook.evidence-{kind}.signing_secret"
+    for kind in ("macro", "sentiment", "ssrn", "news"))
+
+
+class _SignedWebhookClient:
+    """TestClient that signs evidence deliveries without changing each call.
+
+    The route now authenticates the raw body, so a plain ``json=`` post is no
+    longer a valid delivery. Wrapping the client keeps the existing bus tests
+    focused on bus behaviour while adding one place that proves the signature
+    contract. ``raw_post`` is the deliberate escape hatch for refusal tests.
+    """
+
+    def __init__(self, client: TestClient) -> None:
+        self._client = client
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    def signed_post(self, url, payload, *, timestamp=None, secret=WEBHOOK_SECRET,
+                    event_id=None, headers=None, **kwargs):
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        ts = int(time.time()) if timestamp is None else int(timestamp)
+        signed_headers = dict(headers or {})
+        signed_headers.setdefault("Content-Type", "application/json")
+        signed_headers["X-TAIG-Timestamp"] = str(ts)
+        signed_headers["X-TAIG-Signature"] = sign_payload(
+            secret, timestamp=ts, body=body)
+        if event_id is not None:
+            signed_headers["X-TAIG-Event"] = str(event_id)
+        return self._client.post(url, content=body, headers=signed_headers,
+                                 **kwargs)
+
+    def post(self, url, *, json=None, **kwargs):
+        if str(url).split("?", 1)[0] in EVIDENCE_PATHS and json is not None:
+            return self.signed_post(url, json, **kwargs)
+        return self._client.post(url, json=json, **kwargs)
+
+    def raw_post(self, url, **kwargs):
+        return self._client.post(url, **kwargs)
 
 
 def _macro_raw(code="CPI", region="US", currency="USD", actual=6.1,
@@ -234,9 +283,17 @@ def test_deliver_requires_a_list(bus):
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def evidence_webhook_secret(monkeypatch):
+    """Enrol a test signing secret for the four reserved evidence slots."""
+    monkeypatch.setattr(
+        "core.secrets_vault.vault.resolve",
+        lambda slot: WEBHOOK_SECRET if slot in EVIDENCE_SLOTS else None)
+
+
 @pytest.fixture()
 def client():
-    return TestClient(app)
+    return _SignedWebhookClient(TestClient(app))
 
 
 @pytest.fixture(autouse=True)
@@ -253,6 +310,52 @@ def evidence_db(monkeypatch):
 def _principal(monkeypatch):
     monkeypatch.setattr("operations.api.identity.principal_user_id",
                         lambda: OPERATOR)
+
+
+def test_evidence_webhook_refuses_an_unsigned_delivery(client):
+    r = client.raw_post("/webhooks/macro", json=_macro_raw())
+    assert r.status_code == 401
+    assert r.json()["reason"] == "missing_signature"
+    assert client.get("/research/trust").json()["trust"]["total"] == 0
+
+
+def test_evidence_webhook_refuses_a_stale_signature(client):
+    r = client.signed_post("/webhooks/macro", _macro_raw(), timestamp=1)
+    assert r.status_code == 401
+    assert r.json()["reason"] == "stale_timestamp"
+    assert client.get("/research/trust").json()["trust"]["total"] == 0
+
+
+def test_evidence_webhook_refuses_a_forged_signature(client):
+    r = client.signed_post("/webhooks/macro", _macro_raw(), secret="forged")
+    assert r.status_code == 401
+    assert r.json()["reason"] == "bad_signature"
+    assert client.get("/research/trust").json()["trust"]["total"] == 0
+
+
+def test_evidence_webhook_fails_closed_without_an_enrolled_secret(
+        client, monkeypatch):
+    monkeypatch.setattr("core.secrets_vault.vault.resolve", lambda slot: None)
+    r = client.post("/webhooks/macro", json=_macro_raw())
+    assert r.status_code == 503
+    assert r.json()["reason"] == "webhook_secret_missing"
+    assert client.get("/research/trust").json()["trust"]["total"] == 0
+
+
+def test_webhook_policy_advertises_the_evidence_signing_contract(client):
+    body = client.get("/webhooks").json()
+    assert set(body["evidence_webhook_paths"]) == EVIDENCE_PATHS
+    assert body["evidence_webhook_signature_header"] == "X-TAIG-Signature"
+    assert "HMAC_SHA256" in body["evidence_webhook_signature_scheme"]
+    assert body["evidence_webhook_slots"]["macro"] in EVIDENCE_SLOTS
+    assert WEBHOOK_SECRET not in json.dumps(body)
+
+
+def test_webhook_policy_advertises_the_optional_event_id_guard(client):
+    body = client.get("/webhooks").json()
+    assert body["evidence_webhook_event_header"] == "X-TAIG-Event"
+    assert "durable" in body["evidence_webhook_replay_guard"]
+    assert "content-hash" in body["evidence_webhook_event_header_contract"]
 
 
 def test_macro_webhook_single_raw_item(client):
@@ -274,6 +377,57 @@ def test_webhook_redelivery_is_a_duplicate(client):
     assert second["accepted"] == 0 and second["duplicates"] == 1
     assert second["items"][0]["is_new"] is False
     assert client.get("/research/trust").json()["trust"]["total"] == 1
+
+
+def test_evidence_webhook_event_id_guard_survives_a_body_change(client):
+    """A signed redelivery with the same event id is one logical delivery.
+
+    The body changes benignly (a revised forecast), so the bus content hash
+    would differ and store a second row. The authenticated event id claims the
+    delivery durably before the bus runs, and the receipt stays a duplicate.
+    """
+    event_id = f"evt-macro-{time.time_ns()}"
+    first = client.signed_post("/webhooks/macro", _macro_raw(),
+                               event_id=event_id)
+    assert first.status_code == 200
+    assert first.json()["accepted"] == 1
+
+    revised = _macro_raw()
+    revised["forecast"] = 6.1
+    second = client.signed_post("/webhooks/macro", revised, event_id=event_id)
+    assert second.status_code == 200
+    body = second.json()
+    assert body["ok"] is True and body["duplicate"] is True
+    assert body["reason"] == "duplicate event (already processed)"
+    assert body["event_id"] == event_id
+    assert body["accepted"] == 0 and body["duplicates"] == 1
+    assert body["is_authorisation"] is False
+    assert client.get("/research/trust").json()["trust"]["total"] == 1
+
+
+def test_evidence_webhook_event_id_claim_is_atomic():
+    from persistence.repositories_accounts import (
+        EvidenceWebhookEventRepository,
+    )
+
+    event_id = f"evt-evidence-claim-{time.time_ns()}"
+    assert EvidenceWebhookEventRepository().claim(event_id, "news") is True
+    assert EvidenceWebhookEventRepository().claim(event_id, "news") is False
+
+
+def test_evidence_webhook_fails_closed_when_replay_store_unavailable(
+        client, monkeypatch):
+    def boom(self, event_id, kind=""):
+        raise RuntimeError("replay store is down")
+
+    monkeypatch.setattr(
+        "persistence.repositories_accounts.EvidenceWebhookEventRepository.claim",
+        boom)
+    r = client.signed_post("/webhooks/macro", _macro_raw(),
+                           event_id="evt-store-down")
+    assert r.status_code == 503
+    assert r.json()["reason"] == "replay_store_unavailable"
+    assert client.get("/research/trust").json()["trust"]["total"] == 0
 
 
 def test_sentiment_webhook_burst(client):

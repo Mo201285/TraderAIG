@@ -166,7 +166,28 @@ def test_ignoring_the_window_still_returns_the_governing_terms():
 
     assert closed.resolved is True
     assert closed.window_open is False
+    # The terms are still binding, but a bounded window with no registered
+    # offset is not knowable. `ignore_window` must not turn "cannot tell" into
+    # a claimed-known clock just because enforcement isn't asking the question.
+    assert closed.clock_known is False
     assert closed.policy.policy_version == "test-v1"
+
+
+def test_ignoring_an_answerable_window_keeps_its_clock_known():
+    """The fix is symmetry, not blanket pessimism about ignored windows."""
+    reg = PolicyRegistry()
+    now = broker_local_now(0.0)
+    reg.register(_policy(
+        effective_from=(now - timedelta(hours=1)).isoformat(),
+        effective_until=(now + timedelta(hours=1)).isoformat(),
+        server_utc_offset_hours=0.0))
+
+    got = reg.resolve_ex(PROVIDER, PROGRAM, server=SERVER,
+                         ignore_window=True)
+
+    assert got.resolved is True
+    assert got.window_open is True
+    assert got.clock_known is True
 
 
 def test_a_closed_window_says_so_rather_than_saying_nothing():

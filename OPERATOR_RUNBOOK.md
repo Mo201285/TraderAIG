@@ -96,6 +96,26 @@ python tools\tradraig.py gate off                   # (افتراضياً: مغ�
 قاعدة ذاكرة هذا الجهاز (مُقاسة): 1b يعمل، 3b هو السقف، **7b مرفوض** (تبديل-طفح،
 0 tok/s). لاحظ أن الواجهة القائمة تحتفظ ببيئتها حتى تُعاد تشغيلها بعد `gate on`.
 
+## تشغيل مسودة مهمة بحثية (اختياري)
+
+العامل معطّل افتراضياً. فعّله في `.env` ثم أعد تشغيل الـ API:
+
+```dotenv
+TRADERAIG_RESEARCH_MISSION_RUNNER=1
+```
+
+لا يُشغّل العامل عمليةً ثانية؛ يعمل داخل عملية API الحالية. من تبويب «مهام البحث»
+اختر «تشغيل مسودة بحثية» واقبل نافذة الموافقة لإرسال المادة إلى النموذج. يجب أن
+يطابق نموذج المهمة `TRADERAIG_GATEWAY_MODEL` وأن تكون المهمة مرتبطة بأدلة قابلة
+للبحث. ما يُرسل هو ملخص/مستخلص مصدر مدعوم فقط من arXiv أو SSRN أو الأخبار — لا
+النص الكامل — وبحد أقصى 8 أدلة و16,000 حرف. الناتج مسودة بحثية غير مسلّمة تلقائياً؛
+لا ينفّذ تداولاً ولا يغيّر المخاطر ولا يرقّي استراتيجية.
+
+تُحفظ الحالة والخطوات في سجل التشغيل الدائم، ويمكن قراءتها عبر
+`GET /research/missions/{mission_id}/run`. فشل المزود أو غياب المحتوى يظهر كتشغيل
+فاشل ولا يُستبدل بمخرجات وهمية. أعد القيمة إلى `0` وأعد تشغيل الـ API لإيقاف
+العامل؛ لا تحذف سجلات التشغيل.
+
 ## لوحة التغيير والحوكمة (Change Governance)
 
 أي تغيير مُسجَّل (ترقية/عزل استراتيجية، تعديل إعداد) يجب أن يُقدَّم *طلب تغيير* ثم يُقرَّر — لا يمسّ
@@ -145,6 +165,7 @@ python tools\tradraig.py restore D:\backups\tradraig-backup-….zip --force     
 
 تحقق لمرة واحدة أنّ الخادم الحقيقي يقلع وأنّ الكونسول يتحدث معه عبر HTTP الفعلي (غير مدمر:
 `TRADERAIG_PERSIST=0` + `TRADERAIG_STATE_REDIS=0`):
+خطوة النسخ الاحتياطي تستخدم جذرًا تجريبيًا مؤقتًا ولا تلمس قاعدة `.data` الفعلية.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\smoke_live.ps1
@@ -184,12 +205,15 @@ Experience Ledger. حدّ التاريخ المتاح يظل تابعًا لما
 
 ```powershell
 python scripts\mt5_host_watchdog.py                       # فحص واحد، بلا أي إعادة تشغيل
-python scripts\mt5_host_watchdog.py --restart            # إعادة تشغيل الطرفية عند التقادم (مقيّدة: 3/ساعة + تهدئة 120s)
-python scripts\mt5_host_watchdog.py --ensure-terminal     # تشغيل الطرفية إن كانت down (مهمة الإقلاع)
+python scripts\mt5_host_watchdog.py --restart            # يدوي فقط؛ بعد التحقق من الحساب والملف الصحيحين
 ```
 
-الطبقة الثانية: `scripts\ensure_backend.py` — بقاء **الخادم** حيًّا، وإعادة تأكيد كل حالة
-تعيش **داخل العملية** وتموت معها. لماذا سكربت لا مجرّد مهمة `python main.py`: **ثلاث**
+على هذا المضيف، لا تستخدم `--ensure-terminal` ولا تنشئ مهمة إقلاع منفصلة للطرفية:
+مسار الإقلاع المسجّل يربط `MT5Adapter` من جلسة المستخدم التفاعلية، مع فحص الحساب
+والاعتماد المحدود، بدل فتح `common.ini` غير المطابق.
+
+الطبقة الثانية: `scripts\ensure_backend.py` — بقاء **الخادم** حيًّا، وإعادة تأكيد الحالة
+التي تعيش **داخل العملية** وتموت معها. لماذا سكربت لا مجرّد مهمة `python main.py`: **ثلاث**
 حالات من هذا النوع — الـpoller يعيده إقلاع الـAPI، لكن **مراقب `mt5` خيطٌ يبدأه فقط
 `POST /mt5/watcher`**، و**مكتب paper يبدأه فقط `POST /paper/engine/start`**، و**حلقة CEX
 تبدأه فقط `POST /cex/engine/start`**. فبعد كل إقلاع يبقى المصدر الأعلى صامتًا وتسقط
@@ -295,25 +319,29 @@ firebase deploy --only hosting
 طرفية Windows/MT5؛ مزامنة صفقات MT5 يجب أن تعمل على مضيف Windows أو عبر جسر
 منفصل ومصادق عليه، ولا تُشغّل `main.py --mt5` لهذا الغرض.
 
-المهمّات المسجّلة على هذا الجهاز (تعملان بلا تدخل، ومجلد العمل `D:\TraderAIG`):
+المهمّات المسجّلة على هذا الجهاز (تعملان بلا تدخل، ومجلد العمل `C:\projac\TraderAIG`):
 
 | المهمّة | التوقيت | ما تفعله |
 | --- | --- | --- |
-| `TAIG-MT5-Terminal-Start` | عند تسجيل الدخول | تشغّل الطرفية إن كانت down (idempotent، لا تشغيل مزدوج) |
-| `TAIG-Backend-Start` | عند تسجيل الدخول | تتأكّد أن :8000 سليم + تعيد تأكيد **السكك الأساسي ومكتب paper وحلقة CEX** |
-| `TAIG-MT5-Watchdog` | كل 5 دقائق | تقرير حيّية السوق إلى `logs\watchdog.log` — **تقرير فقط**، لا تعيد التشغيل |
-| `TAIG-Backend-Watchdog` | كل 5 دقائق | **تعيد تشغيل خادم ساقط** وتعيد تأكيد السكك الأساسي ومكتب paper وحلقة CEX |
+| `TAIG-Backend-API-Start` | عند تسجيل الدخول | تشغّل الخادم وتعيد تأكيد اتصال MT5 ومراقب البيانات عبر `--start-mt5-sync`؛ مهلة المهمة 4 دقائق |
+| `TAIG-Backend-API-Watchdog` | كل 5 دقائق | تستعيد خادمًا ساقطًا وتعيد تأكيد اتصال MT5 والمراقب؛ لا تبدأ محرك تداول؛ مهلة المهمة 4 دقائق |
+| `TAIG-Dashboard-Start` | عند تسجيل الدخول | تضمن تقديم `:8443` عبر `ensure_dashboard.py` |
 | `TAIG-Dashboard-Watchdog` | كل 5 دقائق | تعيد تقديم `:8443` فقط إذا توقّف عن الإجابة (idempotent؛ لا تلمس خادمًا حيًّا) |
 
-**إقلاع اللوحة عند تسجيل الدخول**: لم يُسجَّل `TAIG-Dashboard-Start` كمهمّة لأن إنشاء مهمّة
-بـ`ONLOGON` يتطلب **ترقية (elevated)**، وهذا الطرفية غير مرقّاة. البديل المُثبت هو ملف
-`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\TAIG-Dashboard-Start.cmd`
-(إقلاع لكل مستخدم، بلا ترقية) — ومهمّة `TAIG-Dashboard-Watchdog` تبقَ مسار تعافٍ مستقل.
-لمن يريد المهمّة بدل الملف، في **موجّه أوامر مرقّى**:
+المهمات الأربع مضبوطة لتعمل على طاقة التيار المتردد فقط، وتتوقف إذا انتقل الجهاز
+إلى البطارية؛ هذا يحافظ على إعداد التشغيل المستمر المقصود للمضيف.
 
-```powershell
-schtasks /Create /TN "TAIG-Dashboard-Start" /SC ONLOGON /TR "C:\Python314\python.exe D:\TraderAIG\scripts\ensure_dashboard.py --port 8443 --wait 40 --log D:\TraderAIG\logs\dashboard_boot.log" /RL HIGHEST /F
-```
+لا توجد مهمتا `TAIG-MT5-Terminal-Start` أو `TAIG-MT5-Watchdog` منفصلتان على هذا
+المضيف. اتصال `MT5Adapter` داخل عملية الخادم يستخدم بيانات الاعتماد المضبوطة ويُشغّل
+المراقب من جلسة المستخدم التفاعلية؛ اعتماد الإقلاع المنفصل محدود بـ
+`POST /mt5/connect` و`POST /mt5/watcher`، ويتحقق من تطابق ملف الطرفية والحساب المسجل.
+لا تستخدم `--ensure-terminal` كبديل، لأنه قد يفتح ملف `common.ini` غير المطابق.
+مسار الطرفية المضبوط هو `C:\projac\TraderAIG\mt5-portable\terminal64.exe`، وهو موجود؛
+مسار الاتصال يمرّره إلى `MetaTrader5.initialize()` مع بيانات الاعتماد المحفوظة.
+طلب الاتصال من `ensure_backend.py` ينتظر حتى 75 ثانية حتى لا تنتهي مهلة HTTP قبل اكتمال
+تهيئة الطرفية؛ ومهمتا Backend لديهما مهلة 4 دقائق لاستيعاب إعادة تشغيل الخادم ثم الاتصال.
+نجاح المهمة وفحص الصحة تحققا والطرفية كانت تعمل بالفعل؛ الإقلاع البارد والطرفية مغلقة
+لم يُختبرا، لذلك لا تعتبر فتح الطرفية تلقائيًا مثبتًا قبل اختبار صيانة آمن.
 
 **إثبات التعافي (2026-09-29)**: قُتل `:8000` **و** `:8443` معًا (محاكاة إقلاع نظيف) ثم
 أُطلق المراقبان: عادتا **خلال 20 ثانية**، وأعد الإقلاع إنشاء **حلقة paper** (3 دورات بعد
@@ -325,7 +353,6 @@ Get-Content logs\watchdog.log -Tail 20          # آخر تقارير الطرف
 Get-Content logs\backend_boot.log -Tail 10      # آخر تقارير الخادم/السكك/paper/cex
 Get-Content logs\dashboard_boot.log -Tail 10    # آخر تقارير اللوحة
 Get-ScheduledTask -TaskName 'TAIG-*'            # حالة المهمّات
-Unregister-ScheduledTask -TaskName 'TAIG-MT5-Watchdog' -Confirm:$false   # إزالة
 ```
 
 `TRADERAIG_MARKET_BRIDGE=1` و`MT5_WATCHDOG_MAX_AGE=90` مضبوطان في `.env` على هذا المضيف،
@@ -356,6 +383,96 @@ python tools\tradraig.py portfolio clear --strategy s1             # حذف سق
 
 السقوف دائمة في `portfolio/data/allocation.json` (حالة تشغيل، مستبعدة من git)؛
 وضع سقف/إزالته يُسجَّل في سجل التدقيق (`allocation.set` / `allocation.clear`).
+
+## ربط دليل السوق بقائمة البحث (row 881)
+
+الإدخال إلى Evidence Plane لا ينشئ مهمة بحث تلقائيًا. بعد تسجيل مصدر FX/Crypto
+واستقبال/التقاط نافذة OHLCV، افتح تبويب «الأدلة» في ذكاء البحث؛ يظهر زر
+«أضف إلى قائمة البحث» فقط للصف الذي يؤكد الخادم أن شموعه محفوظة. يمكن أيضًا
+استدعاء المسار يدويًا:
+`POST /research/queue/from-market-evidence/{evidence_id}`. جسم الطلب يتطلب
+سؤال البحث و`candidate_type` وأبعاد التقييم الستة (`expected_value`,
+`data_availability`, `research_cost`, `risk`, `novelty`, `reproducibility`)
+كلها أرقام محدودة بين 0 و1؛ لا تتركها للنموذج ولا تستخدم قيمًا افتراضية.
+الخادم يستخرج السوق والرمز والإطار الزمني والاستشهاد من الدليل نفسه، ويرفض
+التناقض أو الدليل غير السوقي/الخالي من الشموع. الإطارات التي يدعمها طابور البحث
+هي `1m`, `5m`, `15m`, `30m`, `1h`, `4h`, `1d`, `1w`؛ قد يقبل إدخال السوق أطرًا
+أخرى لكن لا يمكن تحويلها إلى بند مصنّف في هذا الطابور. بعد القبول، راجع البند
+من `GET /research/queue`; الأولوية الإجمالية محسوبة حتميًا من الأبعاد المقدمة.
+هذا المسار بحثي فقط، ولا ينتج إشارة أو أمرًا أو ترقية.
+
+## فرز ملاحظات REA
+
+من صفحة «الهندسة العكسية»، افتح «راجع الملاحظات» في تحقيق مكتمل. تُعرض
+ملاحظات المحرك منفصلة عن استنتاجاته ومجهولاته؛ القراءة لا تعني التحقق. سجّل
+لكل ملاحظة قرارًا ومبررًا: `needs_verification` لإعادة إنتاجها باختبار،
+`needs_external_research` لطلب سند من مصدر خارجي، أو `dismissed` مع سبب.
+يحفظ `POST /rea/jobs/{job_id}/observations/{observation_id}/review` مراجعة
+المشغّل كسجل إضافي؛ لا يغيّر نتيجة التحقيق ولا يرسل المحتوى إلى OmniRoute.
+قرار «يحتاج إلى بحث خارجي» لا ينشئ عملاً تلقائيًا. لبدء إدخال يدوي إلى الطابور:
+
+1. فعّل `feed_evidence` قبل تشغيل التحقيق؛ لا يمكن ربط دليل بعد اكتماله، وتُحفظ
+   نتيجة REA الناجحة كدليل داخلي بدرجة ثقة 0 فقط.
+2. سجّل أحدث مراجعة للملاحظة بالقرار `needs_external_research` ومبرر إلزامي.
+3. من صفحة «الهندسة العكسية»، اكتب سؤال البحث وأدخل الأبعاد الستة صراحةً:
+   `expected_value`, `data_availability`, `research_cost`, `risk`, `novelty`,
+   `reproducibility`. يجب أن تكون كل قيمة رقمًا بين 0 و1؛ لا تُملأ تلقائيًا.
+4. بعد نجاح الإدراج، راجع إيصال عنصر الطابور. يمنع النظام إدراج الملاحظة نفسها
+   أكثر من مرة. إنشاء المهمة البحثية منفصل ويبدأ من عنصر الطابور؛ لا ينشئ REA
+   مهمة مباشرة.
+
+لا توجد حالة «تم التحقق» قبل إثبات مستقل، ولا يصل هذا المسار إلى التداول أو
+تعديل المخاطر أو إرسال محتوى REA إلى OmniRoute.
+
+## تحليل دليل السوق وصفيًا فقط (row 883)
+
+في تبويب «الأدلة»، افتح «عرض التحليل الوصفي» لصف سوقي يؤكد الخادم أن شموعه
+محفوظة. تقرأ اللوحة `GET /research/market-data/{evidence_id}/analysis` عند
+الطلب؛ يعيد الخادم مقاييس مشتقة وبصمة الطريقة والنافذة والدليل، لا الشموع
+نفسها. تشمل المقاييس تغير الإغلاق من أول النافذة إلى آخرها، وعدد خطوات
+الإغلاق الصاعدة/الهابطة/الثابتة، ومتوسط النطاق داخل الشمعة إلى سعر الافتتاح،
+ومتوسط التغير المطلق، والانحراف المعياري للعينة، وأقصى تراجع للإغلاق.
+التغيرات بسيطة وغير مُسنَّنة؛ يظهر الانحراف `—` عندما لا توجد عينتان
+على الأقل لتغير الإغلاق. هذا وصف للبيانات المسجلة فقط، وليس توقعًا أو اختبار
+استراتيجية أو مدخلًا لمشغل النموذج، ولا ينتج إشارة أو أمرًا أو ترقية. إذا
+أظهر الخادم خطأ تحقق أو تخزين، راجع سجل الدليل ولا تستبدل القيم يدويًا.
+
+## المؤشرات الفنية على الشارت (row 909)
+
+من صفحة «الشارت / قراءة السوق»، اختر الرمز والإطار الزمني؛ المؤشرات تظهر في
+بطاقة مستقلة وتُحسب من نافذة الشموع المعروضة ووقتها الأخير، لا من مصدر إضافي.
+تشمل RSI (14)، وMACD (12, 26, 9)، وBollinger (20, 2)، وStochastic (14, 3).
+`null` تعني أن سجل الشموع غير كافٍ أو أن النسبة غير معرفة (مثل `%B` عند عرض
+نطاق صفري)، ولا تُستبدل بصفر. راجع ختم وقت آخر شمعة وحداثة مصدر الشارت قبل
+تفسير القراءة.
+
+الصيغ والفترات ثابتة ومعلنة في `technical_indicators_v1`. المؤشرات لا تدخل
+في درجة السياق، ولا تُقرأ كإشارة شراء/بيع أو توصية تداول. لا توجد هنا موصلات
+تغذية تلقائية للخوف والطمع أو نموذج أثر اقتصادي؛ لقطات المشاعر وأحداث الاقتصاد
+الكلي المستلمة خارجيًا تبقى أدلة مصدرية منفصلة.
+
+### الأدلة الاقتصادية ومشاعر السوق على الشارت (row 910)
+
+بطاقة «أدلة السوق الخارجية» تقرأ `GET /chart/external-evidence` للرمز المختار:
+أحدث خمس سجلات من فئة `macro` وأحدث خمس لقطات `sentiment` ذات وسم سوق مطابق.
+تعرض الطابع `created_at` كوقت إدخال إلى Evidence Plane، لا كوقت حدوث الحدث؛
+ويظل تاريخ المصدر الأصلي داخل بياناته إن ورد. سجّل مصدر خارجي عبر `/webhooks/macro`
+أو `/webhooks/sentiment` قبل توقع ظهور أي قراءة. غياب السجل المطابق حالة فارغة،
+أما تعذّر المستودع أو غياب هوية القراءة فيظهر كخطأ صريح.
+
+المركب الذي يرسله المصدر يظهر بوصفه قيمة مصدرية فقط؛ لا يُحسب مركب خوف/طمع،
+ولا تُفسّر صدمة اقتصادية أو تُحوّل إلى اتجاه أو فيتو. هذه البطاقة لا تغيّر
+`MacroSchool` أو السياق أو المخاطر أو التنفيذ. راجع `evidence_id` وملاحظة
+المصدر للتحقق من المنشأ، ولا تتعامل مع هذا العرض كإشارة تداول.
+
+إذا ظهر HTTP 404 بدل حالة الفراغ، فتحقق من وجود المسار في `/openapi.json`؛
+غيابه يعني أن نسخة API النشطة لا تتضمن التحديث. لا تُعد تشغيل API أثناء تشغيل
+المحرك؛ خطط لتحديث الخدمة في نافذة صيانة مضبوطة ثم أعد فحص الشارت.
+بعد 404، توقف اللوحة الاستطلاع الدوري لهذا المسار لتجنب طلبات غير مجدية؛
+استخدم زر «تحديث» بعد نشر نسخة API التي تسجل المسار.
+تنبيه: أمر `tradraig stop backend` الحالي ينهي العملية بالقوة، و`ensure_backend.py`
+يرفض تشغيل نسخة ثانية عند بقاء العملية القديمة. لا تستخدمهما كتحديث حي سريع؛
+حدّد أولًا إجراء إيقاف واستعادة آمنًا للمحركات والتغذيات ضمن نافذة الصيانة.
 
 ## الصلاحيات جهة الخادم (Entitlements، 28.17)
 
@@ -390,7 +507,7 @@ python tools\tradraig.py user list                        # من الهوية ا
 `{}` يعني «خفّض الخطة إلى free». ولأن `grant_plan_entitlements()` تستبدل مجموعة
 الصلاحيات بالكامل، كانت POST واحدة بلا نية تُسقط `can_trade` عن المشغّل — وكذلك
 `/mt5/connect` وكل مسارات القرارات مُقفَلة بهذه الصلاحية، تبدأ
-`TAIG-Backend-Watchdog` فيتبدأف بملف 403 في очередتها التالية. **نظام يُخرج نفسه
+`TAIG-Backend-API-Watchdog` فيتبدأف بملف 403 في очередتها التالية. **نظام يُخرج نفسه
 عن الخدمة استجابةً لطلب مشوّه.** الآن: `plan` إلزامي يُذكر صراحةً (وإلا 400)، وإن
 كانت الخطة تُفقد صلاحيات، يلزم `confirm_downgrade: true` (وإلا 409 يخبرك **أي**
 الصلاحيات ستضيع بالاسم):
@@ -528,14 +645,20 @@ $env:AUTH_SERVICE_TOKEN = "<generated>"   # أو: secrets set --slot auth.servic
 # فيعرف الـAPI سبب الرفض بدل أن يبدو محاولة اختراق.
 # scripts/smoke_live.ps1 لا يحتاج رمزًا: يقرأ /health فقط وهي قراءة مفتوحة عمدًا.
 
+# للإقلاع الآلي لطرفية MT5، استخدم اعتمادًا منفصلًا: خزّن
+# `auth.mt5_boot_token` (أو اضبط `AUTH_MT5_BOOT_TOKEN`). يرسل
+# `ensure_backend.py --start-mt5-sync` هذا الاعتماد فقط إلى
+# `POST /mt5/connect` و`POST /mt5/watcher`؛ ولا يستعمل رمز الخدمة العام كبديل.
+# لا تفعّل الإقلاع الآلي قبل التأكد من بيانات `MT5_LOGIN` و`MT5_SERVER`.
+
 # 4) تحقق أن الباب حقيقي قبل أن تعتمد عليه
 Invoke-RestMethod http://127.0.0.1:8000/system/health | Select-Object -ExpandProperty auth
 ```
 
-`/system/health.auth` يعرض `enforcement_enabled`, `reads_gated` (يجب أن يبقى
-`false`), `service_token_configured`, `token_ttl_seconds`. قبل رفع `TRADERAIG_AUTH=1`
-تأكّد أن `service_token_configured: true` — وإلا فقدت المراقب حيّة السوق عند أول
-POST.
+`/system/health.auth` يعرض `enforcement_enabled`, `reads_gated`,
+`service_token_configured`, `mt5_boot_token_configured` و`token_ttl_seconds`.
+قبل رفع `TRADERAIG_AUTH=1` تأكّد من ضبط اعتماد كل مسار آلي مستخدم؛ إقلاع MT5
+يتطلب `mt5_boot_token_configured: true` ولا يعتمد على صلاحيات رمز الخدمة العام.
 
 ### مسار الاستعادة (مهم)
 
@@ -659,24 +782,73 @@ python tools\tradraig.py challenge buy --user <user_id>        # شراء 34.19 
 نافذة سارية، وإلا يُرفض التسجيل. بيانات الاعتماد خطوة مستقلة
 وتبقى بوابات الخزنة وحاكم المخاطر منفصلة.
 
-### تجهيز سياسة بطولة MT5 شهرية
+في التحقق MT5 للقراءة فقط، يُختار نوع `challenge` تلقائيًا إذا كشف الفحص
+`trade_mode=Contest`. هذا تصنيف لوضع الحساب فقط؛ لا يحدد برنامج ForTraders أو
+يثبت الالتحاق ولا يملأ شروطه. أكمل المصدر والسياسة الدقيقة قبل إعادة الفحص.
+شروط ForTraders العامة المنشورة رابط مرجعي فقط، لأن الشركة تسمح بتخصيص التحدي؛
+لا تستخدمها كبديل عن إيصال/شروط الحساب المحدد.
+يعرض المركز أيضًا قراءةً تلقائية لمقال البطولات العام عبر
+`GET /challenge/providers/fortraders/public-reference` عند وجود API حي، مع
+المصدر ووقت الجلب. القراءة بلا بيانات اعتماد، محدودة بمهلة وحجم استجابة،
+وتُرفض التحويلات إلى نطاق آخر؛ عند تعذّر المصدر يظهر خطأ صريح. لا يُحفظ النص
+في سجل السياسة ولا يثبت الاشتراك. استخدم رابط لوحة ForTraders بعد تسجيل الدخول
+لرؤية تفاصيل الفعالية؛ لا تُدخل كلمة المرور أو Cookies في TraderAIG.
+في تسجيل MT5، اختر من قائمة السياسات المسجلة؛ تُصفّى السياسات بحسب خادم MT5
+عند إدخاله، وتعرض القائمة الإصدار والحجم والتراجع والفترة والمصادر والبنود غير
+المحسومة. في مسار الفحص، أدخل مصدر التحاق الحساب وأكّد التسجيل؛ فالاختيار لا
+يثبت الالتحاق ولا يخفف الشروط الناقصة. في التسجيل المباشر، الخيارات للمرجعية
+فقط، ويظل الخادم يشترط وجود ربط وسياسة مطابقين مسبقًا؛ لا ينشئ التسجيل المباشر
+ربطًا أو سياسة ولا يغيرهما. إذا لم تظهر الفعالية، سجّل إصدارها الموثق أولاً من
+**إدارة المسابقات**.
 
-في صفحة **الحسابات**، اختر MT5 ثم نوع الحساب `challenge`. أدخل المزوّد والخادم
-والدخول، ثم بيانات الفعالية ومراجع الشروط ومصادر الساعة. نافذة الفعالية لها
-إزاحة UTC مستقلة عن إزاحة ساعة خادم MT5؛ السياسة ذات الأوقات الدقيقة تحتاج
-إزاحة نافذة موثّقة. قيمة «November Clash» المعبأة مسبقًا تخص نوفمبر فقط؛ لا
-تستخدمها لفعالية شهر لاحق. لكل فعالية شهرية إصدار جديد وشروطها ومصادرها؛ لا
-تستنتج قواعد الشهر الجديد من الشهر السابق.
+تظهر قناة **ForTraders · MT5** كتالوجًا عامًا منظمًا لمنتجات Forex والبطولات
+المجانية أو ذات رسم الدخول لمرة واحدة، وتعرض بقية العائلات مع تعطيل ما ليس
+MT5 مؤكدًا. راجع المصدر وتاريخ المراجعة؛ الأسعار والعروض ليست مباشرة، ورسوم
+البطولة مرتبطة بالفعالية نفسها. اختيار المنتج يُحفظ كتصنيف `provider_product_type`
+غير متحقق فقط؛ لا يثبت الشراء أو الالتحاق أو الدفع ولا يغيّر نوع الحساب أو
+سياسة المخاطر أو صلاحية التداول. حساب التحدي ما زال يحتاج ربطًا وسياسة ساريين.
+للقواعد الموجودة على PostgreSQL، طبّق ملف
+`migrations/postgresql/2026_11_13_fortraders_product_type.sql` عبر إجراء تغيير
+معتمد قبل تشغيل الإصدار الجديد؛ لا يطبقه بدء التشغيل تلقائيًا.
 
-تُقرأ السياسة والروابط الموجودة أولًا؛ الإصدار الموجود بشروط مختلفة أو ربط
-الحساب ببرنامج آخر يُرفض ولا يُستبدل. بعد الإقرار بأن الحساب مسجل في البرنامج،
-يحفظ المسار السياسة والربط ثم يبدأ فحص MT5 للقراءة فقط. مصدر الربط وصفٌ لإقرار
-المشغّل وليس تحققًا مستقلًا من الموقع. فشل الفحص لا يتراجع عن السياسة/الربط
-المسجلين، ولا يعني اعتماد الحساب. الفحص لا ينشئ سجل الحساب أو خط أساس، ولا
-يخزن بيانات اعتماد أو يشغّل التداول؛ مراجعة التقرير ثم اعتماد الحساب والتداول
-خطوات منفصلة. يمكن بدلاً من الفحص اختيار التسجيل المباشر، لكن تظل متطلبات
-`CAN_TRADE` والربط والسياسة كما هي؛ ويلزم غير المالك باشتراك نشط غير منتهٍ.
-يظل الحساب معلّماً غير متحقق.
+تُظهر القائمة تصنيف الدليل `tournament` أو `challenge` أو `funded/instant`؛
+وهذا تصنيف للمنتج المعلن لا إثبات لحالة التمويل أو التسجيل. عند اختيار نوع
+ForTraders، زر **Verify & add automatically** يفحص MT5 للقراءة فقط. لا يسجّل
+الحساب تلقائيًا إلا إذا أكد الفحص شركة For Traders ونوع الحساب ونجح التصنيف؛
+وإلا يعرض مراجعة واعتمادًا صريحًا. بعد التسجيل، زر
+**Save credentials & start monitor** يحفظ بيانات الاعتماد المشفرة ويبدأ عامل
+مراقبة الحساب بعد موافقتك. راجع حالة العامل في **إدارة** وتأكد من اتصاله بالحساب
+المقصود قبل أي مكتب قرارات. فشل بدء العامل بعد الحفظ يظهر كحالة جزئية ولا يعني
+أن الاتصال نجح.
+
+هذا المسار لا يستورد الحسابات أو بيانات الاعتماد من موقع ForTraders؛ لا يوجد
+تكامل API/webhook موثق لذلك هنا. تشغيل العامل للمراقبة لا يشغّل مكتب القرارات
+ولا يرسل أوامر. التداول الحي يظل ممنوعًا حتى وجود ربط الحساب والبرنامج بمصدر
+محدد، وسياسة مخاطر سارية ومحسومة، وخط أساس موثوق، واستيفاء كل بوابات
+`Risk Governor`. لا تستنتج هذه البيانات من نوع المنتج ولا تنشئها تلقائيًا.
+
+### مركز إدارة المسابقات
+
+في صفحة **الحسابات** افتح **إدارة المسابقات**. المركز يعرض إصدارات السياسة
+ومصادر الشروط، وروابط حسابات MT5 المملوكة وخطوط أساسها. لا يحمل شروطًا مسبقة
+ولا يستنتج القواعد من اسم الفعالية؛ سجّل كل مسابقة وإصدارها ومصادرها مستقلًا.
+الحالة `unknown` لا تعني السماح، و`not_applicable` لا تُقبل إلا مع مصدر. التواريخ
+الموقّتة تحتاج مصدر فترة وإزاحة ساعة فعالية موثقة، وإزاحة خادم MT5 حقل منفصل.
+
+اربط الحساب بالمزوّد والفعالية ومصدر إثبات/إقرار التسجيل. المصدر يصف دليل
+المشغّل ولا يثبت التسجيل لدى الموقع. تغيير البرنامج أو مصدر ربط قائم يحتاج تحديد الاستبدال وسببًا، وإزالته تحتاج
+سببًا؛ تعارض الروابط القديمة يمنع الربط الجديد، ويمكن حلّه بإزالة الادعاءات
+المتضاربة صراحةً قبل إنشاء ربط جديد.
+خط الأساس يُسجّل يدويًا من دليل رصيد البداية مع مصدره؛ خانة «تم التحقق» إقرار
+المشغّل وليست تحققًا آليًا، وتظل القيمة غير الموثقة غير قابلة للتقييم. الاستبدال
+يحتاج تأكيدًا وسببًا. إذا ظهر رقم دخول واحد على عدة خوادم، تُمنع كتابة خط الأساس
+لأن مخزن الأساس مفهرس برقم الدخول وحده.
+
+المركز منفصل عن التسجيل والتحقق: لا يضيف الحساب ولا يخزن بيانات اعتماد ولا يبدأ
+فحصًا أو عامل MT5 أو مكتب قرار، ولا يسلّح التداول. التسجيل المباشر يعتمد على
+الربط والسياسة الموجودين ولا يغيّرهما. فحص onboarding للقراءة فقط منفصل أيضًا؛
+فشل الفحص لا يمحو سياسة أو ربطًا سبق حفظهما. يظل `Risk Governor` والحوكمة
+السلطة الوحيدة للتداول.
 
 - السعر والمدة والصلاحية تُقرأ من `governance/products.py` على الخادم؛ لا يمكن للعميل أن
   يشتري بسعر يختاره أو صلاحية يختارها.
@@ -714,16 +886,74 @@ python tools\tradraig.py challenge buy --user <user_id>        # شراء 34.19 
 3. يعتمد الطلب فقط عند ظهور شراء التحدي المؤهل في سجل المزوّد؛ الاعتماد يمنح
    المنتج المرتبط بالعرض من الكتالوج. رفض الطلب لا يمنح استحقاقاً.
 
-الرابط أو النقرة أو التسجيل أو webhook موقّع **ليست وحدها إثبات شراء**. لا
-تعتمد بناءً على قول المستخدم. حالياً يمر ForTraders عبر هذه المراجعة اليدوية؛
-يمكن إضافة مزوّد آخر بتسجيله نشطاً مع رابط تتبع موثوق وقالب `{affiliate_code}`
-إن كان يستخدم رمز إحالة، ثم إنشاء عرض يربطه به. لا تغيّر المزوّد من الواجهة
-ولا تفترض أن لديه API للتحقق.
+الرابط أو النقرة أو التسجيل أو webhook الإحالة العام **ليست وحدها إثبات شراء**.
+لا تعتمد بناءً على قول المستخدم. لمسار ForTraders المحدد أدناه، المصدر هو صف
+عمولة ظاهر في حساب الشراكة الرسمي ومطابق لكودك، مع ربط Customer ID بحساب
+TraderAIG بواسطة المشغّل؛ هذا إقرار محلي من المشغّل وليس API أو webhook صادرًا
+عن ForTraders. تبقى المراجعة اليدوية العامة للمزوّدين الآخرين كما هي. لا تغيّر
+المزوّد من الواجهة ولا تفترض أن لديه API للتحقق.
 
 عرض `challenge_basic` صالح **30 يوماً بالضبط**، بلا مهلة سماح أو تجديد تلقائي؛
 يُقرأ السعر والمدة من كتالوج الخادم. الاستحقاق لا يمنح إذن التداول، وتظل
 بوابات الحساب والمخاطر مستقلة. قائمة المراجعة والاعتماد/الرفض تتطلبان
 `API_ACCESS` (المشغّل المؤسسي)، وتُسجل القرارات في التدقيق.
+
+المستخدم وحده يفعّل أو يلغي تذكير الإحالة من صفحة العروض؛ لا يُفعّل افتراضياً،
+ويتطلب بريداً موثقاً عبر Firebase. يُجدول تذكير واحد بعد 24 ساعة من الموافقة
+إذا بقيت نافذة الإحالة مفتوحة. اعتماد الشراء يلغي التذكير المعلّق، ثم يضع
+تهنئة في طابور SQL إذا كان البريد موثقاً. طابور `referral_email_outbox` ليس
+مرسلاً: لا يوجد مزود بريد مهيأ، ولذلك لا تعتبر `queued` دليلاً على التسليم.
+إذا لم يظهر التذكير، افحص سبب الرفض (`verified_email_required` أو
+`reminder_window_too_short`) وحالة الموافقة؛ وإذا سُحبت الموافقة تصبح الرسالة
+المعلّقة `cancelled`. لا تُرسل رسائل يدوياً من عنوان غير موثق.
+إذا تغير سجل العرض أو المزوّد بعد إنشاء الرابط، أصلح السجل أولاً ثم أعد
+المحاولة عند ظهور `offer_unavailable` أو `provider_unavailable` أو
+`grant_target_missing`؛ لا يستبدل ذلك مراجعة الشراء.
+
+يحوّل `/r/fortraders` رابط الشراكة عبر TraderAIG ويسجّل عدد طلبات التحويل
+المخدومة، لا عدد الأشخاص. قد ترفع معاينات الروابط الآلية العداد؛ لا تستخدمه
+لإثبات تسجيل أو شراء أو عمولة. جدول العدّاد اليومي لا يحفظ IP أو User-Agent أو
+Cookie.
+قراءة الإحصاء خاصة بالمالك الأساسي المهيأ ذي `API_ACCESS`.
+للمشاركة خارج الجهاز، اضبط `VITE_API_URL` أو `VITE_API_BASE_URL` على عنوان API
+عام عبر HTTPS. في PostgreSQL طبّق ترحيل
+`migrations/postgresql/2026_11_14_fortraders_affiliate_clicks.sql` قبل الإصدار.
+لطابور إحالات البريد على PostgreSQL طبّق أيضاً
+`migrations/postgresql/2026_11_14_referral_email_outbox.sql`.
+الاختبارات المركّزة: `python -m pytest -q tests/test_governance/test_offer_attribution.py tests/test_operations/test_fortraders_affiliate_entitlements.py`.
+
+### عروض عمولة ForTraders (إقرار محلي)
+
+هذا المسار لا يقرأ نقرات الرابط. يستورد أداة `ft_affiliate` الصفوف المرئية في
+تبويب العمولة المفتوح في Chrome؛ لا تقرأ Cookies أو localStorage أو RSC ولا
+تحفظ HTML. راجع [`ft_affiliate/README.md`](./ft_affiliate/README.md) لإعداد
+Chrome/DevTools وحدود محددات الصفحة. لم تُتحقق المحددات على سجل عمولة حي بعد؛
+استخدم dry-run أولاً وتأكد من كل صف ومبلغ وكود إحالة وCustomer ID.
+
+1. انسخ `ft_affiliate\config.example.toml` إلى ملف خاص خارج المستودع، واضبط
+   قواعد العرض والـ `product_id` فيها. وجّه `TRADERAIG_API_URL` أو عنوان API
+   في TOML إلى الخادم الصحيح. ابدأ مع `enabled=false` و`dry_run=true`.
+2. سجّل السر نفسه في خزنة API عبر
+   `PUT /secrets/webhook.fortraders.signing_secret` بحساب `API_ACCESS`، ومرّره
+   للأداة في متغير العملية `FT_AFFILIATE_WEBHOOK_SECRET`. لا تضع السر في Git أو
+   ملف TOML.
+3. من جذر المستودع، اجمع الصفوف الظاهرة ثم أنشئ الربط اليدوي بعد التحقق من أن
+   TraderAIG user هو صاحب Customer ID:
+   ```powershell
+   python -m ft_affiliate --config "$HOME\ft-affiliate.toml" collect
+   python -m ft_affiliate --config "$HOME\ft-affiliate.toml" claim --customer-id <ID> --ref <TraderAIG-user-id>
+   python -m ft_affiliate --config "$HOME\ft-affiliate.toml" provision --dry-run
+   ```
+4. بعد مراجعة النتائج صراحةً، فعّل القاعدة المطلوبة وشغّل
+   `provision --apply`. المستقبِل يقبل فقط عمولة `first` موجبة مع كود الشراكة
+   المسجّل وربط مستخدم موجود؛ HMAC يثبت الأداة لا مزوّد الدفع. المنح idempotent،
+   وسعر/مدة المنتج يأتيان من كتالوج الخادم (`challenge_basic`: صفر دولار،
+   30 يوماً)، ولا يمنح إذن تداول.
+
+العروض متعددة بالقواعد، لكن كل `product_id` يجب أن يكون موجوداً في كتالوج
+TraderAIG؛ لا تُقبل مدة أو قيمة من الصفحة. قاعدة الأداة محلية في
+`.data\ft_affiliate.sqlite3`. لم يُنشر هذا المسار إلى نسخة خادم أخرى ولم تُجدول
+عملية `--apply`.
 
 ## عرَض → إجراء (Symptom → Action)
 
@@ -766,7 +996,7 @@ python tools\tradraig.py challenge buy --user <user_id>        # شراء 34.19 
 | `watchdog: STALE` في `logs\watchdog.log` والطرفية `terminal=up` | العملية حيّة لكن البيانات ميتة — هذا بالضبط ما لا تكشفه معاينة العملية | `python scripts\mt5_host_watchdog.py` لفحص يدوي، ثم راجع `Experts` log في الطرفية (رمز الـchart / مسار `FILE_COMMON`) — لا تُعِد التشغيل قبل معرفة السبب |
 | `watchdog: MISSING no frames yet` | لا إطار في `market\` إطلاقًا: EA غير مرفق، أو `MT5_COMMON_DATA` يشير إلى مجلد غير `%APPDATA%\...\Terminal\Common\Files` | تحقق من المسار الفعلي للإطار؛ المراقب يقرأ `MT5_COMMON_DATA` أولًا ثم المسار الحقيقي للطرفية، ولا يكتب ولا يفتح حسابًا |
 | `restart suppressed by rate limit` | الطرفية لا تبقى مسجَّلة الدخول، فأُوقف تجنّبًا لحلقة إعادة تشغيل | عالج تسجيل دخول الطرفية يدويًا؛ الحد 3 مرات/ساعة وتهدئة 120 ثانية **مقصودة** |
-| `GET /paper/engine` يعرض `running: false` | مكتب paper داخل العملية؛ لا يبدأ إلا بـ`POST /paper/engine/start`، ويموت مع الخادم | `python scripts\ensure_backend.py --start-mt5-sync --start-paper-sync` — أو شغّل `TAIG-Backend-Watchdog` (كل 5 دقائق يعيد التأكيد) |
+| `GET /paper/engine` يعرض `running: false` | مهمة backend المسجلة لا تبدأ paper؛ لا يبدأ إلا عبر المسار الصريح داخل العملية | لا تشغّل paper تلقائيًا كحلٍّ لمشكلة MT5؛ عند طلب تشغيله صراحةً استخدم مسار governance الموثق، ومهمة `TAIG-Backend-API-Watchdog` لا تبدأه |
 | `/paper/engine/start` رجع 403 | يبدأه `CAN_TRADE` فقط | `python tools\tradraig.py user list` ثم فعّل الاشتراك من الهوية الأساسية؛ الرفض موثّق في `/audit` |
 | تعبئات paper لا تظهر في `/opportunities` | هذا بالضبط ما يستبعده التصميم: مكتب paper **عملية ثانية** تعطي حالة قانونية ثانية صامتة | لا تُشغّل `scripts\paper_engine.py` — حُذف لسببه؛ كل دورة paper يجب أن تمرّ عبر `/paper/engine/start` داخل العملية |
 | `:8443` لا يستجيب | اللوحة خدمة مُشرَف عليها | `python scripts\ensure_dashboard.py`، ثم اقرأ `logs\dash.err.log` |
@@ -774,8 +1004,8 @@ python tools\tradraig.py challenge buy --user <user_id>        # شراء 34.19 
 | `TAIG-Dashboard-Watchdog` يعرض `already serving` | السلوك الصحيح: خادم حيّ لا يُلمس | لا إجراء |
 | `/system/health` يعرض `database: SQLite persistence active` | هذا هو الافتراضي المقصود على هذا المضيف؛ PostgreSQL مُثبَت على خادم حقيقي لكنه غير مفعّل هنا | `POSTGRES_HOST` فارغ = SQLite؛ لا تُبلّغ عن PostgreSQL كأنه يعمل على هذا المضيف |
 | أي تقرير يذكر RabbitMQ كطبقة عاملة | **غير منفَّذ**: لا تبعية `pika`/`amqp` ولا مسار كود؛ ناقل الأحداث هو الحلقة داخل العملية + مرآة Redis | لا إجراء — التصحيح موثَّق في `PROJECT_MAP.md` [TECH_STACK]؛ إضافة RabbitMQ قرار بنية مستقبل، لا وصف قائم |
-| الطرفية لا تعمل بعد إقلاع الجهاز | `TAIG-MT5-Terminal-Start` تعمل **عند تسجيل الدخول** لا قبله | `Start-ScheduledTask -TaskName 'TAIG-MT5-Terminal-Start'` — وتحقّق من بدء تسجيل الدخول التلقائي إن أردت إقلاعًا بلا حضور |
-| `Log directory not writable` في سجلات الخادم عند تشغيل مهمة مجدولة | مجلد عمل المهمة `System32` فتعذّر logging | أعد تسجيل المهمة بـ `-WorkingDirectory 'D:\TraderAIG'` |
+| الطرفية أو مصدر MT5 لا يعمل بعد تسجيل الدخول | اتصال MT5 يبدأ من مهمة الخادم في جلسة المستخدم؛ فشل تطابق الملف أو الحساب يوقف المراقب | `Start-ScheduledTask -TaskName 'TAIG-Backend-API-Start'` ثم اقرأ `logs\backend_boot.log` و`/system/health`; لا تتجاوز فشل تطابق الحساب بفتح طرفية ثانية |
+| `Log directory not writable` في سجلات الخادم عند تشغيل مهمة مجدولة | مجلد عمل المهمة `System32` فتعذّر logging | أعد تسجيل المهمة بمجلد العمل `C:\projac\TraderAIG` |
 | `ensure_backend` يخرج 2 | الخادم لم يصبح سليمًا خلال `--wait` | `logs\backend.err.log`؛ لا تُعِد التشغيل يدويًا قبل قراءة الخطأ |
 | `ensure_backend` يقول «listener that is not answering» بينما `/system/health` يردّ فعلًا | `/system/health` يعيد حساب كل المكوّنات، فقد يتأخّر خادم سليم تحت الحِمل فتُفهم إجابة غير 2xx أو مهلة قصيرة كموت | الخادم حيّ: تحقّق بنفسك بـ`Invoke-RestMethod localhost:8000/system/health`. المسبار الآن يقبل **أي** إجابة HTTP بمهلة 20 ثانية (أُصلح 2026-09-29)؛ فإن عاد التنبيه فراجع `logs\backend_boot.log` بساعة الحدوث |
 | `smoke_live.ps1` يكتب `note: :8000 is owned by the live 24/7 backend` | الخادم الدائم يحتل المنفذ | سلوك صحيح: الـsmoke ينتقل لمنفذ حر. لا تهمله |
@@ -805,19 +1035,28 @@ python scripts\mt5_live_session.py --no-trade   # إثبات التغذية ال
 
 ## Live MT5 execution (production entry)
 
-**Current launch contract (2026-11-03; supersedes the older readiness bullets
+**Current launch contract (2026-11-21; supersedes the older readiness bullets
 below):** `GET /system/launch-readiness` is the authoritative read-only evidence
 report. MT5 is armed only when terminal path/login/server are configured and
 `MT5_LIVE_TRADING` is explicitly affirmative. With that flag on, the gate also
 requires authentication, an active owned account matching the configured
-`(login, server)`, its owner's `CAN_TRADE` entitlement, a valid risk policy
-with mandatory stop loss, and a paper- or production-stage strategy. A
+`(login, server)`, that account's explicit live-consent record, its owner's
+`CAN_TRADE` entitlement, a valid risk policy with mandatory stop loss, and a
+paper- or production-stage strategy. MT5 credentials are stored only after the
+independent probe verifies the registered login and server; enabling that
+verification requires `TRADERAIG_MT5_PROBE=1`. Grant consent with
+`PUT /accounts/{account_id}/live-authorization` and `{"consent": true}` after
+the probe and credentials are ready; revoke it with `DELETE` on the same path.
+Consent is bound to the account owner, verified login/server and MT5 environment,
+and is rechecked at live-engine startup and immediately before every MT5 order.
+Existing account records do not imply consent. A
 challenge-classified account additionally needs the exact sourced
 `(login, server)` binding, a fully resolved provider/program/server policy, and
 a gradeable declared baseline. The terminal must be connected to the matching
 canonical account, permit trading, and have a successful reconciliation from
 the last 120 seconds. Reconciliation must actually run even when the account is
-flat.
+flat; positions already at the broker are reported as reconciliation mismatches
+and are not silently adopted as the local baseline.
 
 The start route and `LiveEngine.start()` repeat the checks. The engine performs
 an account read and fresh reconciliation before starting its background loop;
@@ -860,13 +1099,15 @@ are the launch contract above:
 
 Endpoints:
 - GET /mt5/engine (read-only): returns {armed, arm_flag, promotion_cleared, promotion_cleared_count, eligible_stages, would_start, refusals[], status{...}} — no PII/credentials. Use to verify arming/status only; use `/system/launch-readiness` for full preconditions.
-- POST /mt5/engine/start (requires CAN_TRADE): starts live loop. Refuses (403) if not armed or nothing promotion-cleared; returns 409 if engine refuses internally.
+- POST /mt5/engine/start (requires CAN_TRADE and `account_id`): starts the
+  selected account's live loop. Refuses (403) if consent, arming, or strategy
+  eligibility is missing; returns 409 if runtime evidence or the engine refuses.
 - POST /mt5/engine/stop (requires CAN_TRADE): stops live loop.
 
 Verification:
 - GET /mt5/engine → would_start=true, rmed=true, promotion_cleared_count>=1, status.running reflects thread state.
 - GET /mt5/status shows MT5 connection/trade_allowed; last_error may appear transiently but is not a hard gate by itself.
-- One desk: after starting live, GET /paper/engine should show unning=false (and vice versa).
+- One desk: after starting live, GET /paper/engine should show running=false (and vice versa).
 
 Safe shutdown:
 - Stop live via POST /mt5/engine/stop before starting paper, or rely on mutual exclusion. Never run both simultaneously.
@@ -930,16 +1171,33 @@ The owner-scoped route still enforces
 `MULTI_ACCOUNT`, account ownership, and complete server-stored MT5 credentials;
 never enter broker secrets in the browser. After launch, verify the worker is
 connected before starting the decision desk: a live process alone does not prove
-terminal attachment. A refusal such as HTTP 409 must be shown and resolved
+terminal attachment. With the desk stopped, `GET /accounts/{account_id}/decision-desk`
+also performs a bounded local worker-health probe, using the per-account bearer
+when configured; `worker.connected` confirms attachment, while
+`worker.health_error` and `last_error` report probe failures. A refusal such as
+HTTP 409 must be shown and resolved
 (credentials, an existing worker, or launcher configuration), not bypassed.
 
-There is deliberately no **Stop account worker** button: the current
-`/accounts/{account_id}/runtime/stop` route only forgets the recorded PID and
-does not terminate the OS process. Do not use it as a process stop or start a
-replacement worker while the old process may still be alive. Starting a worker
-does not start the decision loop or submit an order; the decision desk remains
-a separate confirmed action behind the server's entitlement, binding, policy,
-challenge, and Risk Governor gates.
+The **Stop account worker** control requires confirmation and is enabled only
+after the decision desk is stopped. The owner-scoped
+`/accounts/{account_id}/runtime/stop` route verifies the worker's account
+identity, requests shutdown using that account's worker bearer, and waits for
+both the process and its port to exit before clearing the runtime record. If
+identity cannot be verified, shutdown fails, or the worker/port remains active,
+the request fails and retains the record; do not start a replacement worker
+until runtime status is clear. Stopping the worker does **not** close open
+broker positions. Deleting an account is refused while its worker or desk is
+running; account deletion removes operational connection and strategy-binding
+records but preserves trading and challenge history.
+
+The **Strategy & desk** panel also exposes effective account risk limits and
+MT5 live-authorization status. Account overrides can only tighten inherited
+owner/institutional limits; reset restores owner inheritance. Granting live
+authorization requires a separate explicit confirmation and a fresh server-side
+MT5 identity check. Granting or revoking authorization does not start a worker
+or desk and does not submit an order. Worker startup, desk startup, risk policy,
+and live authorization remain separate controls behind the server's
+entitlement, binding, policy, challenge, and Risk Governor gates.
 
 ## Per-account risk profile
 
@@ -993,8 +1251,46 @@ been verified.
 للقراءة فقط ويتطلبان هوية تشغيل، ويعيدان `502 provider_unavailable` عند تعذّر
 المصدر بدل إظهار بيانات بديلة.
 
+المسار
+`GET /research/equities/okx/daily-validation?inst_id=XAAPL-USDT&limit=60`
+يعرض فحصاً بنيوياً قابلاً لإعادة الإنتاج: شموع D1 عند منتصف الليل UTC،
+وبصمة محتوى، وعدد تواريخ UTC غير الممثلة كملاحظة فقط. لا يثبت تقويم جلسات
+الأصل ولا أداء استراتيجية. يبيّن التقرير أن هذا الأصل غير مؤهل للإنتاج في
+المعاينة، لكنه ليس بوابة إنفاذ شاملة لمسار الترقية؛ يظل هذا المسار بحاجة إلى
+بوابة حوكمة مستقلة.
+
 هذه معاينة بحثية فقط: لا تُنشر إلى `MarketPlane` ولا تدخل `load_candles` أو
 محرك التحقق الحالي، ولا تتيح أوامر أو تثبت الملكية القانونية/التوافر الإقليمي.
 إذا ظهرت `409 no_principal` فأنشئ/فعّل هوية مشغّل؛ وإذا ظهرت `502` افحص اتصال
 خادم API بـOKX ووجود `curl` على الخادم. لا تستخدم الرمز كأصل قابل للتداول أو
 كمصدر اختبار قبل إضافة مسار تحقق مستقل موثّق له.
+
+لحفظ نافذة يومية كمصدر بحث دائم، سجّل أولاً المصدر `okx-xstocks-public` في
+`POST /research/sources` بالنوع `tokenized_equity` والعائلة `market` والحالة
+`active`، والمزوّد `OKX public market API`، والرابط
+`https://www.okx.com/api/v5/market/candles`، والتواتر `D1`، وأضف معرّف السوق
+المطلوب إلى `markets`. بعدها نفّذ
+`POST /research/equities/okx/daily-capture?inst_id=XAAPL-USDT&limit=60`.
+المسار يتطلب هوية تشغيل، يجلب نافذة D1 مؤكدة حديثاً من OKX، يعيد فحص البنية
+والبصمة، ثم يحفظ القيم الفعلية مع تقرير التحقق في Evidence Plane. إعادة الالتقاط
+للمحتوى نفسه تُزال تكراريًا عبر البصمة. لا يُدخل الالتقاط البيانات إلى MarketPlane
+أو محرك M1، ولا يضيف تلقائيًا عنصرًا إلى قائمة البحث أو يمنح صلاحية تداول؛
+الأداء الاستراتيجي وأهلية الإنتاج يظلان غير مثبتين.
+
+من تبويب **الأدلة** يمكن فتح التحليل الوصفي للدليل المحفوظ (المسار
+`GET /research/market-data/{evidence_id}/analysis`). يعيد الخادم التحقق من
+نافذة D1 وبصمة دليلها قبل عرض التغيرات والنطاق والتراجع؛ تعارض البصمة يعيد
+`409 market_data_invalid`. هذا ملخص وصفي غير مُسنَّن، وليس اختبار أداء أو
+تنبؤاً ولا يفتح مسار الترقية أو التنفيذ. كما يرفض جسر الاستراتيجيات الحالي
+ترجمة حزمة تستشهد بهذا الدليل إلى مسار M1 (`400 not_compilable` في معاينة
+التركيب)، حتى يتوفر مشغّل تحقق يومي مستقل.
+
+تُمنع السجلات المصنفة صراحةً `tokenized_equity` من الانتقال إلى
+`VALIDATED`/`PAPER`/`PRODUCTION`، ومن الظهور كـprior أو الربط بحساب؛ ويُعاد
+سبب `tokenized_equity_research_only` عند رفض الترقية. السجلات ذات النوع
+`unknown` لا تُصنّف تلقائياً، وتُمنع من دخول `PAPER`/`PRODUCTION` ومن prior أو
+ربط الحساب، كما تُستبعد من أهلية مكتب الحساب؛ ويُعاد
+`instrument_type_unknown_research_only` عند منع الترقية. لا تغيّر هذه الحواجز
+السجلات القديمة ولا تعيد تأهيلها، ولا تثبت أهلية تداول لأي أصل. لا تستخدم
+سجلاً قديماً غير مصنف كدليل على سلامة الأصل؛ مسار التحقق اليومي وأهلية الأصول
+الشاملة ما زالا غير منفذين.

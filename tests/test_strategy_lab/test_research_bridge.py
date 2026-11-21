@@ -107,6 +107,21 @@ def test_compile_fails_closed_without_evidence():
                                                     evidence_lineage=[]))
 
 
+def test_compile_refuses_okx_daily_evidence_from_intraday_bridge():
+    package = _package(evidence_lineage=[
+        {
+            "evidence_id": "ev-okx-daily",
+            "markets": ["XAAPL-USDT"],
+            "source_kind": "market",
+            "topic": "tokenized_equity_daily_window",
+            "timeframes": ["D1"],
+        },
+    ])
+
+    with pytest.raises(ResearchBridgeError, match="dedicated daily-frequency"):
+        ResearchStrategyCompiler().compile(package)
+
+
 def test_compile_rejects_unmappable_prose():
     with pytest.raises(ResearchBridgeError):
         ResearchStrategyCompiler().compile(_package(

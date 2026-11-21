@@ -77,7 +77,8 @@ def test_evidence_table_grants_no_trade_permission(session):
     for expected in ("evidence_id", "source_kind", "external_id", "source_uri",
                      "topic", "headline", "content_hash", "relevance",
                      "confidence", "source_quality", "markets_json",
-                     "timeframes_json", "regimes_json", "hypothesis",
+                     "timeframes_json", "regimes_json", "market_data_json",
+                     "hypothesis",
                      "trust_ladder", "note", "created_at"):
         assert expected in cols, f"evidence_items missing column {expected}"
 
@@ -99,6 +100,38 @@ def test_ingest_stores_external_at_level_one(plane, session):
     got = session.get(EvidenceRecord, row["evidence_id"])
     assert got is not None
     assert got.markets_json == "[]"
+
+
+def test_research_content_is_only_source_reported_abstract_or_summary(plane):
+    paper = plane.ingest(
+        source_kind="arxiv", external_id="2401.00001",
+        source_uri="https://arxiv.org/abs/2401.00001",
+        hypothesis="Publisher-provided abstract.",
+        content_hash="arxiv-content", payload={"abstract": "x"})
+    assert paper["research_content"] == {
+        "kind": "abstract",
+        "text": "Publisher-provided abstract.",
+        "truncated": False,
+        "source_kind": "arxiv",
+        "source_uri": "https://arxiv.org/abs/2401.00001",
+        "external_id": "2401.00001",
+        "content_hash": paper["content_hash"],
+    }
+
+    metadata_only = plane.ingest(
+        source_kind="macro", external_id="CPI", headline="CPI",
+        hypothesis="not an approved source summary",
+        content_hash="macro-content", payload={"value": 1})
+    assert metadata_only["research_content"] is None
+
+
+def test_research_content_marks_truncated_source_summary(plane):
+    row = plane.ingest(
+        source_kind="news", external_id="story-1",
+        hypothesis="x" * 5000, content_hash="news-content",
+        payload={"summary": "x" * 5000})
+    assert len(row["research_content"]["text"]) == 4000
+    assert row["research_content"]["truncated"] is True
 
 
 def test_internal_idea_starts_at_level_zero(plane):
@@ -140,6 +173,17 @@ def test_unknown_source_kind_refused(plane):
     with pytest.raises(ValueError):
         plane.ingest(source_kind="youtube", external_id="x", headline="nope",
                      payload="x")
+
+
+def test_market_is_a_supported_evidence_family(plane):
+    row = plane.ingest(
+        source_kind="market", external_id="EURUSD:1h:2026-11-14T10",
+        headline="EUR/USD hourly bar", payload={"close": 1.05},
+        markets=["EURUSD"], timeframes=["1h"])
+    assert row["source_kind"] == "market"
+    assert row["markets"] == ["EURUSD"]
+    assert row["timeframes"] == ["1h"]
+    assert row["is_authorisation"] is False
 
 
 def test_out_of_ladder_default_refused(session):
@@ -236,6 +280,34 @@ def test_list_all_filters(plane, session):
     assert len(plane.list_all(regime="high_volatility")) == 1
     assert len(plane.list_all(min_trust=1)) == 2
     assert len(plane.list_all(min_trust=5)) == 0
+
+
+def test_list_recent_is_newest_first_and_filters_exact_market(plane, session):
+    rows = [
+        plane.ingest(source_kind="sentiment", external_id=f"sent-{market}",
+                     headline=market, markets=[market],
+                     payload={"sentiment": market})
+        for market in ("BTC", "BTCUSD", "ETH")
+    ]
+    for row, stamp in zip(rows, ("2026-11-18T10:00:00+00:00",
+                                 "2026-11-18T11:00:00+00:00",
+                                 "2026-11-18T12:00:00+00:00")):
+        session.get(EvidenceRecord, row["evidence_id"]).created_at = stamp
+    session.commit()
+
+    recent = plane.list_recent(source_kind="sentiment",
+                               markets=["BTC", "BTCUSD"], limit=2)
+    assert [row["headline"] for row in recent] == ["BTCUSD", "BTC"]
+    assert plane.list_recent(source_kind="sentiment", markets=["BTC"],
+                             limit=2)[0]["headline"] == "BTC"
+    assert recent[0]["trust_label"] == "external_evidence"
+
+
+def test_list_recent_rejects_invalid_limit(plane):
+    with pytest.raises(ValueError, match="limit"):
+        plane.list_recent(source_kind="macro", limit=0)
+    with pytest.raises(ValueError, match="limit"):
+        plane.list_recent(source_kind="macro", limit=True)
 
 
 def test_summary_buckets(plane):

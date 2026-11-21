@@ -15,8 +15,16 @@ from .contracts import (
     PromotionStage,
     StrategyFamily,
     StrategyRegistryEntry,
+    TOKENIZED_EQUITY_INSTRUMENT_TYPE,
+    UNKNOWN_INSTRUMENT_TYPE,
     ValidationReport,
 )
+
+_NON_BINDABLE_TOKENIZED_STAGES = {
+    PromotionStage.VALIDATED,
+    PromotionStage.PAPER,
+    PromotionStage.PRODUCTION,
+}
 
 
 class StrategyRegistry:
@@ -28,15 +36,58 @@ class StrategyRegistry:
     def register(self, strategy_id: str, variant_hash: str,
                  family: StrategyFamily, asset: str,
                  initial: PromotionStage = PromotionStage.RESEARCH,
-                 validation: Optional[ValidationReport] = None
+                 validation: Optional[ValidationReport] = None,
+                 instrument_type: str = "unknown",
                  ) -> StrategyRegistryEntry:
+        requested_type = str(instrument_type or "unknown").strip().lower()
         if strategy_id in self._entries:
             entry = self._entries[strategy_id]
+            current_type = str(
+                entry.instrument_type or UNKNOWN_INSTRUMENT_TYPE
+            ).strip().lower()
+            effective_type = (
+                requested_type if requested_type != UNKNOWN_INSTRUMENT_TYPE
+                else current_type)
+            if requested_type != "unknown":
+                if (current_type not in ("", UNKNOWN_INSTRUMENT_TYPE)
+                        and current_type != requested_type):
+                    raise ValueError(
+                        f"strategy {strategy_id} already has instrument_type "
+                        f"{entry.instrument_type!r}; refusing to replace it "
+                        f"with {requested_type!r}")
+                if (requested_type == TOKENIZED_EQUITY_INSTRUMENT_TYPE
+                        and entry.stage in _NON_BINDABLE_TOKENIZED_STAGES):
+                    raise ValueError(
+                        "cannot classify an already validated or live-stage "
+                        "strategy as tokenized_equity; quarantine it first")
             if entry.stage is PromotionStage.RESEARCH and initial is not PromotionStage.RESEARCH:
+                if (effective_type == TOKENIZED_EQUITY_INSTRUMENT_TYPE
+                        and initial in _NON_BINDABLE_TOKENIZED_STAGES):
+                    raise ValueError(
+                        "tokenized_equity strategies cannot register at a "
+                        "validated or live-eligible stage")
+                if (effective_type == UNKNOWN_INSTRUMENT_TYPE
+                        and initial in (PromotionStage.PAPER,
+                                        PromotionStage.PRODUCTION)):
+                    raise ValueError(
+                        "strategies with unknown instrument_type cannot "
+                        "register at a live-eligible stage")
                 entry.stage = initial
+            if requested_type != UNKNOWN_INSTRUMENT_TYPE:
+                entry.instrument_type = requested_type
             entry.history.append(f"registered#{initial.value}")
             self._save()
             return entry
+        if (requested_type == TOKENIZED_EQUITY_INSTRUMENT_TYPE
+                and initial in _NON_BINDABLE_TOKENIZED_STAGES):
+            raise ValueError(
+                "tokenized_equity strategies cannot register at a validated "
+                "or live-eligible stage")
+        if (requested_type == UNKNOWN_INSTRUMENT_TYPE
+                and initial in (PromotionStage.PAPER, PromotionStage.PRODUCTION)):
+            raise ValueError(
+                "strategies with unknown instrument_type cannot register at a "
+                "live-eligible stage")
         entry = StrategyRegistryEntry(
             strategy_id=strategy_id,
             variant_hash=variant_hash,
@@ -45,6 +96,7 @@ class StrategyRegistry:
             stage=initial,
             validation=validation,
             history=[f"registered#{initial.value}"],
+            instrument_type=requested_type,
         )
         self._entries[strategy_id] = entry
         self._save()
@@ -76,6 +128,8 @@ class StrategyRegistry:
         }.get(entry.stage)
         if nxt is None:
             return False
+        if self.promotion_block_reason(strategy_id):
+            return False
         if nxt is PromotionStage.VALIDATED and (validation is None or not validation.passed):
             return False
         entry.stage = nxt
@@ -84,6 +138,29 @@ class StrategyRegistry:
         entry.history.append(f"promote#{nxt.value}")
         self._save()
         return True
+
+    def promotion_block_reason(self, strategy_id: str) -> Optional[str]:
+        """Return the registry's explicit veto for the next stage, if any."""
+        entry = self._entries.get(strategy_id)
+        if entry is None:
+            return None
+        if entry.stage is PromotionStage.QUARANTINED:
+            target = self._last_promoted_stage(entry)
+        else:
+            target = {
+                PromotionStage.RESEARCH: PromotionStage.CANDIDATE,
+                PromotionStage.CANDIDATE: PromotionStage.VALIDATED,
+                PromotionStage.VALIDATED: PromotionStage.PAPER,
+                PromotionStage.PAPER: PromotionStage.PRODUCTION,
+            }.get(entry.stage)
+        instrument_type = str(entry.instrument_type or "").strip().lower()
+        if (instrument_type == TOKENIZED_EQUITY_INSTRUMENT_TYPE
+                and target in _NON_BINDABLE_TOKENIZED_STAGES):
+            return "tokenized_equity_research_only"
+        if (instrument_type in ("", UNKNOWN_INSTRUMENT_TYPE)
+                and target in (PromotionStage.PAPER, PromotionStage.PRODUCTION)):
+            return "instrument_type_unknown_research_only"
+        return None
 
     def demote(self, strategy_id: str, reason: str) -> bool:
         """Demote any stage straight into QUARANTINED (governed sink)."""
@@ -117,6 +194,8 @@ class StrategyRegistry:
             return False
         target = self._last_promoted_stage(entry)
         if target is None:
+            return False
+        if self.promotion_block_reason(strategy_id):
             return False
         entry.stage = target
         entry.validation = validation
@@ -199,6 +278,8 @@ class StrategyRegistry:
                 if d.get("validation") else None,
                 history=list(d.get("history", [])),
                 live_performance=d.get("live_performance") or {},
+                instrument_type=str(
+                    d.get("instrument_type") or "unknown").strip().lower(),
             )
             self._entries[entry.strategy_id] = entry
         return len(data)

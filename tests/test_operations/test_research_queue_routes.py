@@ -24,6 +24,7 @@ route-specific failures guarded here:
 
 from pathlib import Path
 import sys
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -62,8 +63,65 @@ def rmi_db(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _principal(monkeypatch):
+    """A real ACTIVE institutional principal, not just a principal string.
+
+    `_guard_factory` only requires a principal, but the mutation routes in this
+    suite also use `_guard(CAN_MANAGE_RISK)`, which resolves that string through
+    the identity service. A bare monkeypatched id produced 404 "user not found"
+    before any route domain logic could run, so the operator has to exist in the
+    identity map as well as being named as the acting principal.
+    """
+    import governance.identity as gov
+    from governance.identity import (
+        Subscription,
+        SubscriptionPlan,
+        SubscriptionStatus,
+        User,
+    )
+
+    idents = gov.identity
+    saved = (idents._users, idents._subscriptions, idents._audit)
+    idents._users = {}
+    idents._subscriptions = {}
+    idents._audit = []
+
+    user = User(user_id=OPERATOR, email=f"{OPERATOR}@x.co",
+                display_name="RMI route operator",
+                plan=SubscriptionPlan.INSTITUTIONAL,
+                subscription_status=SubscriptionStatus.ACTIVE)
+    user.grant_plan_entitlements()
+    idents._users[OPERATOR] = user
+    idents._subscriptions[OPERATOR] = Subscription(
+        subscription_id=f"test-sub-{OPERATOR}",
+        user_id=OPERATOR,
+        plan=SubscriptionPlan.INSTITUTIONAL,
+        status=SubscriptionStatus.ACTIVE,
+        started_at=time.time(),
+        expires_at=time.time() + 3600,
+    )
+
     monkeypatch.setattr("operations.api.identity.principal_user_id",
                         lambda: OPERATOR)
+    yield OPERATOR
+    idents._users, idents._subscriptions, idents._audit = saved
+
+
+def _act_as_free_principal(monkeypatch):
+    """Downgrade the sole operator to FREE so `_guard` must refuse.
+
+    A second identity would flip the deployment into multi-tenant mode and turn
+    session enforcement back on, producing a 401 before the entitlement gate.
+    """
+    import governance.identity as gov
+    from governance.identity import SubscriptionPlan, SubscriptionStatus
+
+    user = gov.identity._users[OPERATOR]
+    user.plan = SubscriptionPlan.FREE
+    user.subscription_status = SubscriptionStatus.ACTIVE
+    user.grant_plan_entitlements()
+    gov.identity._subscriptions[OPERATOR].plan = SubscriptionPlan.FREE
+    monkeypatch.setattr("operations.api._acting_actor", lambda: OPERATOR)
+    return OPERATOR
 
 
 def _seed_evidence(source_kind: str, external_id: str) -> str:
@@ -113,6 +171,7 @@ def test_all_rmi_routes_need_a_principal(client, rmi_db, monkeypatch):
         ("get", "/research/sources/arxiv-ml"),
         ("get", "/research/sources/nope"),
         ("post", "/research/queue"),
+        ("post", "/research/queue/from-market-evidence/evidence-1"),
         ("get", "/research/queue"),
         ("get", "/research/queue/any"),
         ("post", "/research/queue/any/start"),
@@ -132,6 +191,31 @@ def test_all_rmi_routes_need_a_principal(client, rmi_db, monkeypatch):
         assert r.json()["reason"] == "no_principal"
 
 
+def test_grounded_enqueue_requires_the_risk_capability(
+        client, rmi_db, monkeypatch):
+    """A principal is not enough to enqueue from stored market evidence.
+
+    The sibling `/research/queue` route already requires CAN_MANAGE_RISK; the
+    grounded variant writes the same durable queue and must not be a weaker
+    side door for a free principal.
+    """
+    _act_as_free_principal(monkeypatch)
+    r = client.post(
+        "/research/queue/from-market-evidence/ghost-evidence",
+        json={**_problem_payload(), "candidate_type": "price_context"})
+    assert r.status_code == 403, r.text
+    assert "entitlement 'can_manage_risk' required" in r.json()["detail"]
+
+
+def test_source_sync_requires_the_risk_capability(
+        client, rmi_db, monkeypatch):
+    """Reporting an ingestion run updates the durable source registry."""
+    _act_as_free_principal(monkeypatch)
+    r = client.post("/research/sources/arxiv-ml/sync")
+    assert r.status_code == 403, r.text
+    assert "entitlement 'can_manage_risk' required" in r.json()["detail"]
+
+
 # -- the source ledger ---------------------------------------------------------
 
 
@@ -146,6 +230,33 @@ def test_register_source_and_read_it_back(client):
     assert got.status_code == 200
     assert got.json()["source"]["kind"] == "arxiv"
     assert got.json()["read_only"] is True
+
+
+@pytest.mark.parametrize("market_type,symbol", [
+    ("fx", "EURUSD"),
+    ("crypto", "BTC/USDT"),
+])
+def test_market_source_and_candidate_are_research_only(
+        client, market_type, symbol):
+    source = client.post("/research/sources", json=_source_payload(
+        source_id=f"{market_type}-prices", source_type=market_type,
+        provider="Example market-data provider", kind="market",
+        markets=[symbol]))
+    assert source.status_code == 200
+    assert source.json()["source"]["source_type"] == market_type
+
+    item = client.post("/research/queue", json=_problem_payload(
+        market_type=market_type, candidate_type="event_driven",
+        symbol=symbol, timeframe="4h",
+        evidence_ids=[_seed_evidence("market", f"{market_type}-{symbol}")]))
+    assert item.status_code == 200
+    payload = item.json()["item"]
+    assert payload["market_type"] == market_type
+    assert payload["candidate_type"] == "event_driven"
+    assert payload["symbol"] == symbol
+    assert payload["timeframe"] == "4h"
+    assert payload["is_authorisation"] is False
+    assert payload["trade_authority"] == "risk/governor.py"
 
 
 def test_list_sources_filters_and_is_never_a_permission(client):
@@ -325,9 +436,17 @@ def test_unreachable_store_is_503(client, rmi_db, monkeypatch):
     for method, route in (("get", "/research/sources"),
                           ("get", "/research/sources/any"),
                           ("post", "/research/queue"),
+                          ("post", "/research/queue/from-market-evidence/evidence-1"),
                           ("get", "/research/queue"),
                           ("get", "/research/queue/summary")):
-        body = _problem_payload() if method == "post" else None
+        if method != "post":
+            body = None
+        elif route == "/research/queue":
+            body = _problem_payload()
+        elif route.startswith("/research/queue/from-market-evidence/"):
+            body = {**_problem_payload(), "candidate_type": "price_context"}
+        else:
+            body = None
         r = getattr(client, method)(route, json=body) if body is not None \
             else getattr(client, method)(route)
         assert r.status_code == 503, route

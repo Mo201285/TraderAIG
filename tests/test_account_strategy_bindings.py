@@ -54,11 +54,11 @@ OWNER_B = "op-2"
 # `registry.json`, which is live data that changes as strategies are promoted.
 REGISTRY = [
     {"strategy_id": "btcusd:ob_mitigation:v3", "stage": "paper",
-     "variant_hash": "hash-v3"},
+     "variant_hash": "hash-v3", "instrument_type": "crypto"},
     {"strategy_id": "xauusd:ict_sweep:v2", "stage": "candidate",
-     "variant_hash": "hash-cand"},
+     "variant_hash": "hash-cand", "instrument_type": "commodity"},
     {"strategy_id": "eurusd:breakout:v0", "stage": "research",
-     "variant_hash": "hash-r0"},
+     "variant_hash": "hash-r0", "instrument_type": "fx"},
 ]
 
 
@@ -162,12 +162,84 @@ def test_bind_refuses_a_strategy_below_the_bindable_floor(bindings):
             bindings.bind(account_id=ACCOUNT_A, strategy_id=strategy_id)
 
 
+def test_bind_refuses_tokenized_equity_even_at_a_bindable_stage(bindings, registry):
+    registry.append({
+        "strategy_id": "okx:aapl:daily",
+        "stage": "paper",
+        "variant_hash": "h-daily",
+        "instrument_type": "tokenized_equity",
+    })
+
+    with pytest.raises(StrategyBindingError, match="tokenized_equity_research_only"):
+        bindings.bind(account_id=ACCOUNT_A, strategy_id="okx:aapl:daily")
+    assert bindings.for_account(ACCOUNT_A) == []
+
+
+def test_bind_refuses_unknown_instrument_even_at_a_bindable_stage(
+        bindings, registry):
+    registry.append({
+        "strategy_id": "legacy:unknown",
+        "stage": "paper",
+        "variant_hash": "h-legacy",
+    })
+
+    with pytest.raises(
+            StrategyBindingError,
+            match="instrument_type_unknown_research_only"):
+        bindings.bind(account_id=ACCOUNT_A, strategy_id="legacy:unknown")
+    assert bindings.for_account(ACCOUNT_A) == []
+
+
+def test_desk_excludes_already_bound_tokenized_equity(monkeypatch):
+    import accounts.desk as desk_module
+
+    class _Bindings:
+        def for_account(self, _account_id, *, status):
+            assert status == BINDING_ENABLED
+            return [{"strategy_id": "okx:aapl:daily",
+                     "variant_hash": "h-daily"}]
+
+    monkeypatch.setattr(
+        desk_module, "AccountStrategyBindings", lambda: _Bindings())
+    monkeypatch.setattr(desk_module, "registry_variant", lambda _sid: {
+        "strategy_id": "okx:aapl:daily",
+        "stage": "production",
+        "variant_hash": "h-daily",
+        "instrument_type": "tokenized_equity",
+    })
+
+    assert desk_module.AccountDecisionDeskManager.eligible_strategies(
+        None, ACCOUNT_A) == []
+
+
+def test_desk_excludes_already_bound_unknown_instrument(monkeypatch):
+    import accounts.desk as desk_module
+
+    class _Bindings:
+        def for_account(self, _account_id, *, status):
+            assert status == BINDING_ENABLED
+            return [{"strategy_id": "legacy:unknown",
+                     "variant_hash": "h-legacy"}]
+
+    monkeypatch.setattr(
+        desk_module, "AccountStrategyBindings", lambda: _Bindings())
+    monkeypatch.setattr(desk_module, "registry_variant", lambda _sid: {
+        "strategy_id": "legacy:unknown",
+        "stage": "paper",
+        "variant_hash": "h-legacy",
+    })
+
+    assert desk_module.AccountDecisionDeskManager.eligible_strategies(
+        None, ACCOUNT_A) == []
+
+
 def test_every_stage_above_the_floor_is_bindable(bindings, registry):
     """The floor is a floor, not a whitelist of exactly the paper strategies."""
     for stage in BINDABLE_STAGES:
         sid = f"btcusd:probe:{stage}"
         registry.append({"strategy_id": sid, "stage": stage,
-                         "variant_hash": f"h-{stage}"})
+                         "variant_hash": f"h-{stage}",
+                         "instrument_type": "crypto"})
         bindings.bind(account_id=ACCOUNT_A, strategy_id=sid)
     assert len(bindings.for_account(ACCOUNT_A)) == len(BINDABLE_STAGES)
 
@@ -239,7 +311,8 @@ def test_different_variants_of_one_strategy_coexist(bindings, registry):
     for suffix, digest in (("v3", "hash-v3"), ("v7", "hash-v7")):
         registry.append({
             "strategy_id": f"btcusd:ob_mitigation:{suffix}",
-            "stage": "paper", "variant_hash": digest})
+            "stage": "paper", "variant_hash": digest,
+            "instrument_type": "crypto"})
         bindings.bind(account_id=ACCOUNT_A,
                       strategy_id=f"btcusd:ob_mitigation:{suffix}",
                       variant_hash=digest)

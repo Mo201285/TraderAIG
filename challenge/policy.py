@@ -307,6 +307,11 @@ class ChallengePolicy:
 
     provider: str = ""
     program: str = ""
+    # Operator/program classification for the governed path (e.g. challenge,
+    # tournament, funded). Metadata only; not a provider rule and not part of
+    # policy identity. Manual choices by account type must not be treated as
+    # provider-verified terms without sourced evidence.
+    account_type: Optional[str] = None
     account_size: float = 0.0
     policy_version: str = ""
 
@@ -560,6 +565,14 @@ which is the same question this boolean used to answer by accident.
         missing = [name for name, rule in pairs if rule.is_unresolved]
         if self.drawdown_type is None:
             missing.append("drawdown_type")
+        if (self.daily_loss_limit.is_known
+                and self.server_utc_offset_hours is None):
+            # A daily-loss limit with no broker day boundary cannot be scored:
+            # "which midnight" is the difference between a real breach and a
+            # quiet one. The headroom layer already reports that dimension as
+            # UNKNOWN; naming it here also stops the headline decision from
+            # reading ALLOW when the basis for the cap is unverified.
+            missing.append("server_utc_offset_hours")
         if (self.instruments.default == Restriction.UNKNOWN
                 and not self.instruments.allowed_symbols):
             # Only unresolved when the provider published no list. A policy that
@@ -612,6 +625,7 @@ which is the same question this boolean used to answer by accident.
         return {
             "provider": self.provider,
             "program": self.program,
+            "account_type": self.account_type,
             "account_size": self.account_size,
             # The broker scope travels with the policy. It was missing here, so
             # a restored policy came back broker-neutral and resolved for an
@@ -673,6 +687,17 @@ which is the same question this boolean used to answer by accident.
             "is_fully_resolved": self.is_fully_resolved,
             "missing_rules": self.missing_rules(),
         }
+
+
+#: Keys a previous policy shape carried that no longer describe anything.
+#: They are named so a restore can report what it dropped instead of forgetting
+#: it silently: a policy's terms are what an account was verified against.
+LEGACY_POLICY_KEYS = ("weekly_window",)
+
+
+def legacy_policy_keys(payload: Dict[str, Any]) -> List[str]:
+    """Removed policy keys still present in a stored payload."""
+    return [key for key in LEGACY_POLICY_KEYS if key in payload]
 
 
 def policy_from_dict(payload: Dict[str, Any]) -> ChallengePolicy:
@@ -768,9 +793,12 @@ def policy_from_dict(payload: Dict[str, Any]) -> ChallengePolicy:
         raw = payload.get(name)
         return None if raw is None else float(raw)
 
+    raw_account_type = payload.get("account_type")
+    account_type = str(raw_account_type).strip().lower() if raw_account_type not in (None, "") else None
     return ChallengePolicy(
         provider=str(payload.get("provider") or ""),
         program=str(payload.get("program") or ""),
+        account_type=account_type,
         account_size=opt_float("account_size"),
         server=payload.get("server"),
         server_source=payload.get("server_source"),

@@ -43,6 +43,10 @@ from .state_machine import (  # noqa: F401
     StateTransition,
     TransitionRefused,
 )
+from .operator_defaults import (  # noqa: F401
+    OperatorDefaultsStore,
+    operator_mt5_defaults,
+)
 
 __all__ = [
     "AccountSnapshot",
@@ -53,8 +57,10 @@ __all__ = [
     "Headroom",
     "InstrumentPolicy",
     "NewsPolicy",
+    "operator_mt5_defaults",
     "Permission",
     "PolicyRegistry",
+    "OperatorDefaultsStore",
     "Restriction",
     "RuleStatus",
     "RuleValue",
@@ -74,5 +80,3 @@ __all__ = [
 # from .mt5_sessions import *  # noqa: F401,F403
 # from .weekend import *  # noqa: F401,F403
 # from .live import *  # noqa: F401,F403
-
-

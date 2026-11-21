@@ -237,6 +237,72 @@ def test_direct_registration_is_unverified_and_uses_the_session_owner(
     assert body["arms_trading"] is False
 
 
+def test_direct_registration_persists_fortraders_product_type(
+        client, acting_user):
+    response = client.post("/accounts", json={
+        "venue": "mt5",
+        "venue_login": "DIRECT-ROUTE-FORTRADERS-1",
+        "venue_server": "ForTraders-Direct-Server",
+        "account_kind": "real",
+        "provider": "ForTraders",
+        "provider_product_type": "forex_fast_1_step",
+    })
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["account_kind"] == "real"
+    assert body["account"]["provider_product_type"] == "forex_fast_1_step"
+    assert body["arms_trading"] is False
+
+
+def test_direct_registration_persists_monthly_tournament_template(
+        client, acting_user):
+    response = client.post("/accounts", json={
+        "venue": "mt5",
+        "venue_login": "DIRECT-ROUTE-MONTHLY-TEMPLATE",
+        "venue_server": "FTTrading-Direct-Server",
+        "account_kind": "demo",
+        "provider": "For Traders",
+        "tournament_template_id": "fortraders.monthly-tournament.v1",
+    })
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["account"]["tournament_template_id"] == \
+        "fortraders.monthly-tournament.v1"
+    assert body["account"]["program"] == ""
+    assert body["baseline_created"] is False
+    assert body["arms_trading"] is False
+
+
+def test_scan_approval_persists_fortraders_product_type(
+        client, acting_user, verified_mt5):
+    scan = client.post("/accounts/onboarding/scan", json={
+        "source": "mt5",
+        "account_kind": "real",
+        "venue": "mt5",
+        "login": "910021",
+        "password": "not-a-real-password",
+        "server": "ForTraders-Scan-Server",
+        "provider_product_type": "tournament_paid_entry",
+    })
+
+    assert scan.status_code == 200
+    body = scan.json()
+    assert body["report"]["account_kind"] == "real"
+    assert (body["report"]["identity"]["provider_product_type"]
+            == "tournament_paid_entry")
+    approved = client.post("/accounts/onboarding/approve", json={
+        "scan_id": body["scan_id"],
+    })
+
+    assert approved.status_code == 200
+    result = approved.json()
+    assert result["account"]["provider_product_type"] == "tournament_paid_entry"
+    assert result["account_kind"] == "real"
+    assert result["arms_trading"] is False
+
+
 def test_direct_registration_rejects_credentials(client, acting_user):
     response = client.post("/accounts", json={
         "venue": "mt5",

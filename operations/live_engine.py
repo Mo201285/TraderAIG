@@ -70,7 +70,11 @@ def promotion_cleared_strategies() -> List[str]:
         for entry in entries if isinstance(entries, list) else []:
             sid = str(entry.get("strategy_id") or "").strip()
             stage = str(entry.get("stage") or "").strip().lower()
-            if sid and stage in ORDER_ELIGIBLE_STAGES:
+            instrument_type = str(
+                entry.get("instrument_type") or "unknown").strip().lower()
+            if (sid and stage in ORDER_ELIGIBLE_STAGES
+                    and instrument_type not in ("", "unknown",
+                                                "tokenized_equity")):
                 out.append(sid)
         return out
     except Exception:  # noqa: BLE001
@@ -239,6 +243,57 @@ class LiveEngine:
         raw = getattr(settings.mt5, "symbols", "XAUUSD") or "XAUUSD"
         return [s.strip().upper() for s in raw.split(",") if s.strip()]
 
+    def configure_symbols(self, symbols: Sequence[str]) -> List[str]:
+        """Replace the live loop symbol set while stopped.
+
+        The route uses this only after the engine is stopped, and it validates
+        every symbol before rebuilding a loop. It never substitutes a symbol
+        from the strategy catalog or a provider policy.
+        """
+        if self._thread and self._thread.is_alive():
+            raise RuntimeError("stop the live engine before changing symbols")
+        normalized = []
+        for value in symbols or []:
+            sym = str(value or "").strip().upper()
+            if not sym:
+                continue
+            if not sym.replace(".", "").replace("_", "").replace("-", "").isalnum():
+                raise ValueError(f"invalid symbol {value!r}")
+            if sym not in normalized:
+                normalized.append(sym)
+        if not normalized:
+            raise ValueError("at least one symbol is required")
+        if len(normalized) > 50:
+            raise ValueError("at most 50 symbols may be configured")
+        self._symbols = normalized
+        self._loops = {}
+        for sym in normalized:
+            desk = PaperExecutor() if self._paper else None
+            if desk is not None:
+                self._paper_desks[sym] = desk
+            self._loops[sym] = TradingLoop(
+                sym,
+                self._timeframe,
+                enable_execution=True,
+                executor=desk if self._paper else self._executor,
+                use_school_board=self._use_school_board,
+                htf_timeframe=self._htf_timeframe or "H1",
+                account_id=self._account_id,
+                state_ref=self._state,
+                candidate_board_ref=self._candidate_board,
+                opportunity_board_ref=self._opportunity_board,
+                opportunity_engine_ref=self._opportunity_engine,
+                school_board_ref=self._school_board,
+                governor_ref=self._governor,
+                ledger_ref=self._ledger,
+                risk_policy_resolver=(None if self._paper
+                                      else self._risk_policy_resolver),
+                strategy_prior_resolver=self._strategy_prior_resolver,
+            )
+        self._last_bar_time = {}
+        self._htf_last_fetch = {}
+        return list(normalized)
+
     def connect(self) -> bool:
         if not self._adapter.connect():
             log.error("LiveEngine: failed to connect to MT5")
@@ -337,6 +392,7 @@ class LiveEngine:
         self._refresh_macro_context()
         if self._adapter.sync_account() is None:
             raise RuntimeError("MT5 account sync failed")
+        self._reconcile()
         if not self._paper_seeded:
             self._paper_seeded = True
             log.info(f"Paper desk seeded from live account "
@@ -420,12 +476,10 @@ class LiveEngine:
         before = {p.position_id: p.as_dict()
                   for p in self._state.open_positions()
                   if not acct or not p.account_id or p.account_id == acct}
-        remote = [p.as_dict() for p in self._adapter.sync_positions()]
-        if not self._reconciled_once and not before:
-            # A newly materialised account desk has no independent local
-            # position snapshot yet. Its first worker read establishes that
-            # baseline; later reads compare against the pre-sync canonical state.
-            before = {str(row["position_id"]): row for row in remote}
+        sync_positions = getattr(self._adapter, "sync_positions", None)
+        if not callable(sync_positions):
+            return
+        remote = [p.as_dict() for p in sync_positions()]
         self._reconciled_once = True
         self._reconciliation.verify(remote, baseline=before)
 
@@ -443,6 +497,33 @@ class LiveEngine:
         return collect_mt5_runtime_checks(
             engine=self, include_operational=include_operational)
 
+    def _require_live_authorization(self) -> None:
+        from accounts.live_authorization import (
+            LiveAuthorizationError,
+            account_live_authorizations,
+        )
+
+        live_identity = getattr(self._adapter, "live_identity", None)
+        if callable(live_identity):
+            authorization = account_live_authorizations.session_status(
+                live_identity())
+            if not authorization.get("authorized"):
+                raise LiveAuthorizationError(
+                    "account_live_authorization_required",
+                    str(authorization.get("reason")
+                        or "account live authorization is required"),
+                    403,
+                )
+            authorized_account = str(authorization.get("account_id") or "")
+            if self._account_id and authorized_account != self._account_id:
+                raise LiveAuthorizationError(
+                    "mt5_session_account_mismatch",
+                    "connected MT5 account does not match the authorized account",
+                    403,
+                )
+            return
+        account_live_authorizations.require_for_account_id(self._account_id)
+
     # -- Background loop ------------------------------------------------
     def start(self, interval: float = 30.0) -> bool:
         if self._thread and self._thread.is_alive():
@@ -452,6 +533,16 @@ class LiveEngine:
                               "MT5_LIVE_TRADING is not enabled")
                     self._errors.append(
                         "live start refused: MT5_LIVE_TRADING not enabled")
+                    self.stop()
+                    return False
+                try:
+                    self._require_live_authorization()
+                except Exception as exc:  # noqa: BLE001 - consent fails closed
+                    log.error("LiveEngine live start refused: account authorization "
+                              "could not be verified (%s)", exc)
+                    self._errors.append(
+                        "live start refused: account authorization could not be "
+                        f"verified ({type(exc).__name__}: {exc})")
                     self.stop()
                     return False
                 current_checks = self._launch_checks(include_operational=True)
@@ -546,6 +637,17 @@ class LiveEngine:
                 self._adapter.disconnect()
                 return False
         if not self._paper:
+            try:
+                self._require_live_authorization()
+            except Exception as exc:  # noqa: BLE001 - live consent fails closed
+                log.error("LiveEngine live start refused: account authorization "
+                          "could not be verified (%s)", exc)
+                self._errors.append(
+                    "live start refused: account authorization could not be "
+                    f"verified ({type(exc).__name__}: {exc})")
+                self._adapter.disconnect()
+                return False
+        if not self._paper:
             # A live desk must prove the venue account before it starts: an
             # unverifiable account is a refusal, not a warning. The paper desk
             # deliberately skips this -- it fills on paper and never reaches the
@@ -581,7 +683,10 @@ class LiveEngine:
                 try:
                     self.cycle()
                 except Exception as exc:  # noqa: BLE001
-                    log.error(f"LiveEngine loop: {exc}")
+                    # Observability only: a chained cause used to be discarded
+                    # here, leaving only the wrapper's generic message in the
+                    # log. exc_info renders the whole chain, cause included.
+                    log.error(f"LiveEngine loop: {exc}", exc_info=True)
                     self._errors.append(str(exc))
                 elapsed = time.time() - started
                 self._stop.wait(max(1.0, interval - elapsed))

@@ -31,6 +31,7 @@ from research.strategy_lab.contracts import (  # noqa: E402
     DrawdownMode,
     DrawdownPolicy,
     OosSplit,
+    PromotionStage,
     StrategyFamily,
     TradeObservation,
     ValidationReport,
@@ -74,12 +75,16 @@ def _sync_registry_entry(registry: StrategyRegistry, sid: str,
     """Register/refresh a strategy's entry from the current run's evidence.
 
     Always attaches the latest validation so the registry never carries a
-    stale (earlier-run) report; promotion only happens on a passing report.
+    stale (earlier-run) report. Passing evidence may advance research and
+    candidate entries to validated; paper and production transitions remain
+    explicit operator actions.
     """
     if registry.get(sid) is None:
         registry.register(sid, variant_hash, family, asset)
     registry.attach_validation(sid, report)
-    if report.passed:
+    entry = registry.get(sid)
+    if report.passed and entry and entry.stage in (
+            PromotionStage.RESEARCH, PromotionStage.CANDIDATE):
         registry.promote(sid, report)
 
 
@@ -104,12 +109,14 @@ def load_csv(path: Path, symbol: str, timeframe: str) -> List[Candle]:
     return candles
 
 
-def load_mt5(symbol: str, timeframe: str, count: int) -> List[Candle]:
+def load_mt5(symbol: str, timeframe: str, count: int,
+             start_pos: int = 0) -> List[Candle]:
     from execution.mt5_adapter import mt5_adapter
     if not mt5_adapter.connect():
         raise RuntimeError(
             f"MT5 unavailable: {mt5_adapter._last_error or 'no connection'}")
-    candles = mt5_adapter.fetch_candles(symbol, timeframe, count=count)
+    candles = mt5_adapter.fetch_candles(
+        symbol, timeframe, count=count, start_pos=start_pos)
     if not candles:
         raise RuntimeError(f"MT5 returned no candles for {symbol}")
     return candles
@@ -146,10 +153,13 @@ def generate_synthetic(symbol: str, count: int, seed: int = 42) -> List[Candle]:
 
 
 def load_candles(source: str, symbol: str, count: int,
-                 csv_path: Optional[Path] = None) -> List[Candle]:
+                 csv_path: Optional[Path] = None,
+                 start_pos: int = 0) -> List[Candle]:
     if source == "mt5":
-        return load_mt5(symbol, "M1", count)
+        return load_mt5(symbol, "M1", count, start_pos=start_pos)
     if source == "csv":
+        if start_pos:
+            raise ValueError("start_pos is supported only for source 'mt5'")
         if csv_path is None:
             raise ValueError("csv_path is required when source is 'csv'")
         return load_csv(csv_path, symbol, "M1")
@@ -251,8 +261,10 @@ def run_asset(asset: str, candles: List[Candle], windows, minute_of_day,
 
 def run_all(source: str, count: int, csv_path: Optional[Path] = None,
             cost_r: float = 0.0, output_dir: Optional[Path] = None,
-            progress_cb=None) -> Dict:
+            progress_cb=None, start_pos: int = 0) -> Dict:
     """Full pipeline across both assets."""
+    if start_pos < 0:
+        raise ValueError("start_pos must be non-negative")
     t0 = time.time()
     out_dir = output_dir or DATA_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -270,7 +282,7 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
         sym = asset.upper()
         if progress_cb:
             progress_cb(f"Loading {sym} ({source}, {count} bars)...")
-        candles = load_candles(source, sym, count, csv_path)
+        candles = load_candles(source, sym, count, csv_path, start_pos)
         if progress_cb:
             progress_cb(f"Running {sym} ({len(candles)} bars)...")
         out = run_asset(asset, candles, windows, minute_of_day, cost_r,
@@ -341,6 +353,8 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
         "ran_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "source": source,
         "count": count,
+        "start_pos": start_pos,
+        "cost_r": cost_r,
         "elapsed_seconds": elapsed,
         "drawdown_policy": drawdown_policy.as_dict(),
         "assets": {},
@@ -419,6 +433,8 @@ def main(argv=None) -> int:
                     default="synthetic")
     ap.add_argument("--count", type=int, default=3000,
                     help="number of M1 candles per asset (mt5: fetch count)")
+    ap.add_argument("--start-pos", type=int, default=0,
+                    help="MT5 bar offset; use a disjoint historical window")
     ap.add_argument("--csv-path", type=Path, default=None,
                     help="CSV file path when --source csv")
     ap.add_argument("--cost-r", type=float, default=0.0,
@@ -434,7 +450,7 @@ def main(argv=None) -> int:
     summary = run_all(
         source=args.source, count=args.count, csv_path=args.csv_path,
         cost_r=args.cost_r, output_dir=args.output_dir,
-        progress_cb=log,
+        progress_cb=log, start_pos=args.start_pos,
     )
     print_summary(summary)
     return 0

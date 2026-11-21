@@ -102,6 +102,36 @@ def test_promote_unknown_raises_404(lab_env):
     assert exc.value.status_code == 404
 
 
+def test_promote_returns_tokenized_equity_research_only_reason(lab_env):
+    registry = api._lab_registry()
+    entry = registry.get("xauusd:ict_liquidity_sweep_reversal:v0")
+    registry.register(
+        entry.strategy_id, entry.variant_hash, entry.family, entry.asset,
+        instrument_type="tokenized_equity")
+
+    with pytest.raises(Exception) as exc:
+        api.lab_promote({"strategy_id": entry.strategy_id})
+
+    assert exc.value.status_code == 409
+    assert exc.value.detail == "tokenized_equity_research_only"
+    assert entry.stage is PromotionStage.CANDIDATE
+
+
+def test_promote_returns_unknown_instrument_reason(lab_env):
+    registry = api._lab_registry()
+    entry = registry.get("xauusd:ict_liquidity_sweep_reversal:v0")
+    assert entry.instrument_type == "unknown"
+    assert registry.promote(
+        entry.strategy_id, validation=_passing_report(entry.strategy_id))
+
+    with pytest.raises(Exception) as exc:
+        api.lab_promote({"strategy_id": entry.strategy_id})
+
+    assert exc.value.status_code == 409
+    assert exc.value.detail == "instrument_type_unknown_research_only"
+    assert entry.stage is PromotionStage.VALIDATED
+
+
 def test_quarantine_sinks(lab_env):
     res = api.lab_quarantine({"strategy_id": "xauusd:ict_liquidity_sweep_reversal:v0",
                               "reason": "unit_test"})
@@ -179,7 +209,8 @@ def _seed_drawdown_candidate(lab_env, strategy_id="btcusd:ob_mitigation:v2"):
     registry = StrategyRegistry(str(lab_env / "registry.json"))
     registry.load()
     registry.register(strategy_id, "h", StrategyFamily.OB_MITIGATION, "BTCUSD",
-                      initial=PromotionStage.CANDIDATE, validation=report)
+                      initial=PromotionStage.CANDIDATE, validation=report,
+                      instrument_type="crypto")
     (lab_env / "observations_btcusd.jsonl").write_text(
         "\n".join(json.dumps(o.as_dict()) for o in rows) + "\n",
         encoding="utf-8")
@@ -401,4 +432,3 @@ def test_reinstate_is_audited(lab_env, monkeypatch):
     assert latest.action == "lab.reinstate"
     assert latest.object_id == sid
     assert latest.details["to"] == "paper"
-

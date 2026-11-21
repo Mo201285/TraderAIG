@@ -235,6 +235,10 @@ def test_account_desk_manager_injects_distinct_runtime_state(
 
     monkeypatch.setattr(desk_module, "RemoteAccountAdapter", Adapter)
     monkeypatch.setattr(
+        "accounts.live_authorization.AccountLiveAuthorizationService.require_for_account",
+        lambda self, account_id, owner_user_id: None,
+    )
+    monkeypatch.setattr(
         AccountStrategyBindings, "summary",
         staticmethod(lambda account_id: {"account_id": account_id,
                                          "count": 0, "bindings": []}))
@@ -261,3 +265,145 @@ def test_account_desk_manager_injects_distinct_runtime_state(
     assert first["history_sync_enabled"] is False
     assert first["history_sync_interval"] == 60
     assert first["history_initial_days"] == 10000
+
+
+def test_live_desk_refuses_to_start_without_account_consent(monkeypatch, tmp_path):
+    from accounts.desk import AccountDecisionDeskManager, AccountDeskError
+    from accounts.live_authorization import LiveAuthorizationError
+
+    account = {
+        "account_id": "A", "owner_user_id": "owner", "status": "active",
+        "venue": "mt5", "venue_login": "71001", "venue_server": "S",
+    }
+
+    class AccountRepo:
+        def get(self, account_id):
+            return account if account_id == "A" else None
+
+    def refuse(self, account_id, owner_user_id):
+        raise LiveAuthorizationError(
+            "account_live_authorization_required",
+            "explicit live authorization is required", 403)
+
+    monkeypatch.setattr(
+        "accounts.live_authorization.AccountLiveAuthorizationService.require_for_account",
+        refuse,
+    )
+    manager = AccountDecisionDeskManager(
+        account_repo=AccountRepo(), data_dir=tmp_path)
+
+    with pytest.raises(AccountDeskError, match="explicit live authorization"):
+        manager.start("A", symbols=["EURUSD"])
+
+
+@pytest.mark.parametrize("attached", [True, False])
+def test_stopped_desk_status_probes_recorded_worker_health(
+        monkeypatch, attached):
+    from accounts.desk import AccountDecisionDeskManager
+    from accounts.strategy_bindings import AccountStrategyBindings
+
+    account = {
+        "account_id": ACCOUNT_A,
+        "owner_user_id": "owner",
+        "status": "active",
+        "venue": "mt5",
+        "venue_login": "71001",
+        "venue_server": "S",
+    }
+
+    class AccountRepo:
+        def get(self, account_id):
+            return account if account_id == ACCOUNT_A else None
+
+    class Client:
+        def __init__(self, endpoint, *, timeout):
+            assert endpoint == "worker-endpoint"
+            assert timeout == 1.0
+
+        def health(self):
+            return {
+                "ok": True,
+                "account_id": ACCOUNT_A,
+                "attached": attached,
+                "cycles": 178,
+            }
+
+    monkeypatch.setattr(
+        "accounts.supervisor.AccountSupervisor.runtime",
+        lambda self, account_id: {
+            "known_connection": True,
+            "account_id": account_id,
+            "pid": 42,
+            "port": 8100,
+            "status": "starting",
+            "process_alive": True,
+        })
+    monkeypatch.setattr(
+        "execution.worker_client.endpoint_for",
+        lambda account_id: "worker-endpoint")
+    monkeypatch.setattr("execution.worker_client.WorkerClient", Client)
+    monkeypatch.setattr(
+        AccountStrategyBindings, "summary",
+        staticmethod(lambda account_id: {"account_id": account_id,
+                                         "count": 0, "bindings": []}))
+
+    status = AccountDecisionDeskManager(account_repo=AccountRepo()).status(
+        ACCOUNT_A)
+
+    assert status["running"] is False
+    assert status["worker"]["process_alive"] is True
+    assert status["worker"]["connected"] is attached
+    assert status["worker"]["cycles"] == 178
+
+
+def test_stopped_desk_status_surfaces_worker_health_failure(monkeypatch):
+    from accounts.desk import AccountDecisionDeskManager
+    from accounts.strategy_bindings import AccountStrategyBindings
+    from execution.worker_client import WorkerError
+
+    account = {
+        "account_id": ACCOUNT_A,
+        "owner_user_id": "owner",
+        "status": "active",
+        "venue": "mt5",
+        "venue_login": "71001",
+        "venue_server": "S",
+    }
+
+    class AccountRepo:
+        def get(self, account_id):
+            return account if account_id == ACCOUNT_A else None
+
+    class Client:
+        def __init__(self, endpoint, *, timeout):
+            pass
+
+        def health(self):
+            raise WorkerError("health endpoint timed out")
+
+    monkeypatch.setattr(
+        "accounts.supervisor.AccountSupervisor.runtime",
+        lambda self, account_id: {
+            "known_connection": True,
+            "account_id": account_id,
+            "pid": 42,
+            "port": 8100,
+            "status": "starting",
+            "process_alive": True,
+        })
+    monkeypatch.setattr(
+        "execution.worker_client.endpoint_for",
+        lambda account_id: "worker-endpoint")
+    monkeypatch.setattr("execution.worker_client.WorkerClient", Client)
+    monkeypatch.setattr(
+        AccountStrategyBindings, "summary",
+        staticmethod(lambda account_id: {"account_id": account_id,
+                                         "count": 0, "bindings": []}))
+
+    status = AccountDecisionDeskManager(account_repo=AccountRepo()).status(
+        ACCOUNT_A)
+
+    assert status["worker"]["process_alive"] is True
+    assert "connected" not in status["worker"]
+    assert status["worker"]["health_error"] == "health endpoint timed out"
+    assert status["last_error"] == "health endpoint timed out"

@@ -150,6 +150,15 @@ class AccountStrategyBindings:
                 raise StrategyBindingError(
                     f"strategy {sid!r} is not in the research registry; a binding "
                     f"may only name a strategy the lab has produced")
+            instrument_type = str(entry.get("instrument_type") or "").strip().lower()
+            if instrument_type == "tokenized_equity":
+                raise StrategyBindingError(
+                    "tokenized_equity_research_only: tokenized-equity "
+                    "strategies cannot be bound to accounts")
+            if instrument_type in ("", "unknown"):
+                raise StrategyBindingError(
+                    "instrument_type_unknown_research_only: strategy "
+                    "instrument type must be classified before account binding")
             stage = str(entry.get("stage") or "").strip().lower()
             if stage not in BINDABLE_STAGES:
                 raise StrategyBindingError(

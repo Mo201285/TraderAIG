@@ -2,19 +2,24 @@ import { useEffect, useRef, useState } from "react";
 import type {
   ChartCandle,
   ChartContextResponse,
+  ChartExternalEvidenceResponse,
   ChartLiquidity,
   ChartProvenance,
   ChartStrategy,
   ChartTimeframes,
   ChartTimelineEvent,
   ChartZone,
+  EvidenceRow,
   Language,
   MarketContext,
 } from "../../types";
+import { toneColors } from "../../design/tokens";
 import { api } from "../../lib/useData";
 import {
   Card,
   EmptyState,
+  ErrorState,
+  LoadingState,
   PageHeader,
   ProgressRing,
   SectionLabel,
@@ -58,6 +63,40 @@ const T = {
     macro: "Macro",
     intermediate: "Intermediate",
     micro: "Micro",
+    indicators: "Technical indicators",
+    indicatorsSub: "Calculated from these candles; descriptive context, not a trade signal.",
+    externalEvidence: "External market evidence",
+    externalEvidenceSub: "Source-reported macro and sentiment data from the Evidence Plane; no composite or impact is inferred.",
+    readOnlyEvidence: "Read-only · source-reported",
+    macroEvidence: "Economic events",
+    sentimentEvidence: "Market sentiment",
+    noExternalEvidence: "No macro or sentiment evidence is recorded for this market.",
+    noExternalEvidenceHint: "Check that an authorized source has delivered records to the Evidence Plane.",
+    noSourceEvidence: "No evidence recorded.",
+    loadingEvidence: "Loading external evidence…",
+    evidenceError: "External evidence is unavailable",
+    evidenceErrorHint: "Check the signed-in principal and Evidence Plane availability.",
+    evidenceRouteUnavailable: "Chart evidence is not available in the active API version.",
+    evidenceRouteUnavailableHint: "The dashboard is newer than the API. Schedule a controlled API update; do not restart the active service without a maintenance window. Use Refresh after the update to retry.",
+    evidenceReceived: "Ingested",
+    evidenceMarket: "Markets",
+    evidenceRecord: "Evidence record",
+    indicatorUnavailable: "Indicator data is unavailable from this source.",
+    insufficientHistory: "Insufficient candle history",
+    rsi: "RSI (14)",
+    macd: "MACD (12, 26, 9)",
+    bollinger: "Bollinger (20, 2)",
+    stochastic: "Stochastic (14, 3)",
+    line: "Line",
+    signal: "Signal",
+    histogram: "Histogram",
+    upper: "Upper",
+    middle: "Middle",
+    lower: "Lower",
+    percentB: "%B",
+    bandwidth: "Width",
+    percentK: "%K",
+    percentD: "%D",
     structure: "Internal structure",
     structureExt: "External structure",
     premium: "Premium / Discount",
@@ -109,6 +148,40 @@ const T = {
     macro: "الطويل",
     intermediate: "المتوسط",
     micro: "القصير",
+    indicators: "المؤشرات الفنية",
+    indicatorsSub: "محسوبة من هذه الشموع؛ سياق وصفي وليست إشارة تداول.",
+    externalEvidence: "أدلة السوق الخارجية",
+    externalEvidenceSub: "بيانات الاقتصاد والمشاعر كما وردت في مساحة الأدلة؛ لا يُشتق منها مؤشر مركب أو أثر.",
+    readOnlyEvidence: "قراءة فقط · من المصدر",
+    macroEvidence: "الأحداث الاقتصادية",
+    sentimentEvidence: "مشاعر السوق",
+    noExternalEvidence: "لا توجد أدلة مسجلة عن الاقتصاد أو المشاعر لهذا السوق.",
+    noExternalEvidenceHint: "تحقق من وصول بيانات من مصدر مخوّل إلى مساحة الأدلة.",
+    noSourceEvidence: "لا توجد أدلة مسجلة.",
+    loadingEvidence: "جارٍ تحميل الأدلة الخارجية…",
+    evidenceError: "الأدلة الخارجية غير متاحة",
+    evidenceErrorHint: "تحقق من هوية الجلسة وإتاحة مساحة الأدلة.",
+    evidenceRouteUnavailable: "مسار أدلة الشارت غير متاح في نسخة الـAPI النشطة.",
+    evidenceRouteUnavailableHint: "اللوحة أحدث من الـAPI. حدّث الخدمة ضمن نافذة صيانة مضبوطة؛ لا تُعد تشغيلها دون نافذة صيانة. استخدم «تحديث» بعد ذلك لإعادة المحاولة.",
+    evidenceReceived: "وقت الإدخال",
+    evidenceMarket: "الأسواق",
+    evidenceRecord: "سجل الدليل",
+    indicatorUnavailable: "بيانات المؤشرات غير متاحة من هذا المصدر.",
+    insufficientHistory: "سجل الشموع غير كافٍ",
+    rsi: "RSI (14)",
+    macd: "MACD (12، 26، 9)",
+    bollinger: "بولينجر (20، 2)",
+    stochastic: "ستوكاستك (14، 3)",
+    line: "الخط",
+    signal: "الإشارة",
+    histogram: "المدرج",
+    upper: "علوي",
+    middle: "وسط",
+    lower: "سفلي",
+    percentB: "%B",
+    bandwidth: "العرض",
+    percentK: "%K",
+    percentD: "%D",
     structure: "البنية الداخلية",
     structureExt: "البنية الخارجية",
     premium: "بريميوم / خصم",
@@ -147,25 +220,24 @@ const TREND_LABEL: Record<string, [string, string]> = {
 };
 
 const TREND_COLOR: Record<string, string> = {
-  bullish: "#22c55e",
-  bearish: "#f87171",
-  sideways: "#64748b",
+  bullish: toneColors.ok,
+  bearish: toneColors.danger,
+  sideways: toneColors.muted,
 };
 
-const SUPPORT = "#22c55e";
-const RESISTANCE = "#f87171";
-const BUY_LIQ = "#60a5fa";
-const SELL_LIQ = "#a78bfa";
-const POI = "#f59e0b";
+const SUPPORT = toneColors.ok;
+const RESISTANCE = toneColors.danger;
+const BUY_LIQ = toneColors.info;
+const SELL_LIQ = toneColors.muted;
+const POI = toneColors.warn;
 
-// Structural event palette: sweep keeps the amber warning tone, displacement is
-// the impulse (violet), an imbalance is the fair-value blue, and a retrace back
-// into the imbalance is the calm reaction grey.
+// Structural events use the shared semantic tones so their labels remain
+// meaningful without depending on a unique chart-only color palette.
 const EVENT_COLOR: Record<ChartTimelineEvent["type"], string> = {
-  sweep: "#f59e0b",
-  displacement: "#a78bfa",
-  fvg: "#60a5fa",
-  retrace: "#94a3b8",
+  sweep: toneColors.warn,
+  displacement: toneColors.info,
+  fvg: toneColors.muted,
+  retrace: toneColors.ok,
 };
 
 // Live refresh cadence. The backend serves a bounded plane read, so a light
@@ -173,6 +245,7 @@ const EVENT_COLOR: Record<ChartTimelineEvent["type"], string> = {
 // decision path or a WebSocket to maintain. Polling only runs while the tab is
 // visible; a backgrounded tab does not hammer the terminal.
 const CHART_POLL_MS = 5000;
+const EVIDENCE_POLL_MS = 60_000;
 
 // ---------------------------------------------------------------- chart
 
@@ -209,6 +282,10 @@ function ChartCanvas({
   const seriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const linesRef = useRef<IPriceLine[]>([]);
   const fittedRef = useRef<string>("");
+  const latest = candles[candles.length - 1];
+  const accessibleLabel = rtl
+    ? `مخطط شموع؛ ${candles.length} شمعة على إطار ${timeframe}. آخر شمعة: الافتتاح ${latest.open}، الأعلى ${latest.high}، الأدنى ${latest.low}، الإغلاق ${latest.close}.`
+    : `Candlestick chart; ${candles.length} candles on ${timeframe}. Latest candle: open ${latest.open}, high ${latest.high}, low ${latest.low}, close ${latest.close}.`;
 
   // The chart itself is built once per (timeframe, rtl). A live refresh must not
   // tear it down: recreating the chart on every poll would reset the operator's
@@ -238,10 +315,10 @@ function ChartCanvas({
     });
 
     const series = chart.addSeries(CandlestickSeries, {
-      upColor: "#22c55e",
-      downColor: "#ef4444",
-      wickUpColor: "#22c55e",
-      wickDownColor: "#ef4444",
+      upColor: toneColors.ok,
+      downColor: toneColors.danger,
+      wickUpColor: toneColors.ok,
+      wickDownColor: toneColors.danger,
       borderVisible: false,
     });
 
@@ -306,7 +383,9 @@ function ChartCanvas({
   return (
     <div
       ref={hostRef}
-      style={{ width: "100%", height: 420, minHeight: 420 }}
+      className="market-chart-canvas"
+      role="img"
+      aria-label={accessibleLabel}
     />
   );
 }
@@ -333,10 +412,27 @@ export default function ChartPage({ lang }: { lang: Language }) {
   } | null>(null);
   const [strategies, setStrategies] = useState<ChartStrategy[]>([]);
   const [events, setEvents] = useState<ChartTimelineEvent[]>([]);
+  const [externalEvidence, setExternalEvidence] =
+    useState<ChartExternalEvidenceResponse | null>(null);
+  const [externalEvidenceSource, setExternalEvidenceSource] =
+    useState<"live" | "mock" | "loading">("loading");
+  const [externalEvidenceError, setExternalEvidenceError] = useState("");
   const [source, setSource] = useState<"live" | "mock" | "loading">("loading");
   const [prov, setProv] = useState<ChartProvenance | null>(null);
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
+  const [executionPositions, setExecutionPositions] = useState<
+    Array<{
+      position_id: string;
+      symbol: string;
+      direction: string;
+      volume: number;
+      entry_price: number;
+      current_price: number;
+      unrealized_pnl: number;
+      strategy_id?: string;
+    }>
+  >([]);
 
   const applyCex = (cex: ChartContextResponse["cex_status"]) => {
     if (!cex) return;
@@ -375,51 +471,94 @@ export default function ChartPage({ lang }: { lang: Language }) {
     };
   }, [symbol]);
 
+  // Live positions are venue truth, not chart inference. They annotate the
+  // selected symbol only, with entry/current/P&L; no entry or exit marker is
+  // created unless a canonical position exists.
+  useEffect(() => {
+    let cancelled = false;
+    let timer: number | undefined;
+    const loadPositions = async () => {
+      const er = await api.getExecutionTruth();
+      if (cancelled || !er.ok || er.source !== "live") return;
+      setExecutionPositions(
+        (er.data.positions ?? []).filter((p) => p.symbol === symbol),
+      );
+    };
+    void loadPositions();
+    timer = window.setInterval(() => {
+      if (!document.hidden) void loadPositions();
+    }, CHART_POLL_MS);
+    return () => {
+      cancelled = true;
+      if (timer) window.clearInterval(timer);
+    };
+  }, [symbol]);
+
   // Candles + context live on a light poll so the page is a live read rather
   // than a snapshot the operator has to refresh by hand. The first load (or a
   // symbol/timeframe/refresh change) shows the loading state; a poll refreshes
   // silently and never clears good candles over a transient error.
   useEffect(() => {
     let cancelled = false;
+    let loading = false;
     let timer: number | undefined;
 
     const loadContext = async (initial: boolean) => {
-      if (initial) {
-        setSource("loading");
-        setProv(null);
-        setError("");
-      }
-      const cr = await api.getChartContext(symbol, timeframe, 300);
-      if (cancelled) return;
-      setMt5Connected(cr.data.mt5_status.connected);
-      applyCex(cr.data.cex_status);
-      const fresh = cr.ok && cr.data.ok;
-      if (fresh) {
-        setCandles(cr.data.candles);
-        setCtx(cr.data.context);
-        setProv(cr.data.provenance ?? null);
-        setError("");
-        setSource("live");
-      } else if (initial) {
-        setCandles([]);
-        setCtx(null);
-        setProv(cr.data.provenance ?? null);
-        setError(cr.error || cr.data.error || "no_candles");
-        setSource(cr.ok ? "live" : "mock");
-      } else {
-        // Silent refresh: keep the last good candles, but keep the provenance
-        // and error truthful so a stopped feed reads as stale, not live.
-        setProv(cr.data.provenance ?? null);
-        setError(cr.error || cr.data.error || "no_candles");
-      }
-      // The timeline is read from the same window as the candles, so it is
-      // refreshed on the same cadence and never outlives the bars it describes.
-      const er = await api.getChartEvents(symbol, timeframe, 300);
-      if (cancelled) return;
-      if (er.ok && er.data.ok) {
-        setEvents(er.data.events ?? []);
-      } else if (initial) {
-        setEvents([]);
+      if (cancelled || loading) return;
+      loading = true;
+      try {
+        if (initial) {
+          setSource("loading");
+          setProv(null);
+          setError("");
+        }
+        const cr = await api.getChartContext(symbol, timeframe, 300);
+        if (cancelled) return;
+        // Connection/running flags are authority, not decoration. The API's
+        // offline fallback carries `connected:false` / `engine_running:false`
+        // placeholders; rendering those as "MT5 · off" / "CEX · off" would turn
+        // an unknown into a definitive negative nobody observed. Only a live
+        // response may set them. An offline first load reads unknown (null),
+        // and a failed silent refresh keeps the last live reading while
+        // `error`/`provenance` mark the feed stale.
+        const statusLive = cr.ok && cr.source === "live";
+        if (statusLive) {
+          setMt5Connected(cr.data.mt5_status.connected);
+          applyCex(cr.data.cex_status);
+        } else if (initial) {
+          setMt5Connected(null);
+          setCexStatus(null);
+        }
+        const fresh = cr.ok && cr.data.ok;
+        if (fresh) {
+          setCandles(cr.data.candles);
+          setCtx(cr.data.context);
+          setProv(cr.data.provenance ?? null);
+          setError("");
+          setSource("live");
+        } else if (initial) {
+          setCandles([]);
+          setCtx(null);
+          setProv(cr.data.provenance ?? null);
+          setError(cr.error || cr.data.error || "no_candles");
+          setSource(cr.ok ? "live" : "mock");
+        } else {
+          // Silent refresh: keep the last good candles, but keep the provenance
+          // and error truthful so a stopped feed reads as stale, not live.
+          setProv(cr.data.provenance ?? null);
+          setError(cr.error || cr.data.error || "no_candles");
+        }
+        // The timeline is read from the same window as the candles, so it is
+        // refreshed on the same cadence and never outlives the bars it describes.
+        const er = await api.getChartEvents(symbol, timeframe, 300);
+        if (cancelled) return;
+        if (er.ok && er.data.ok) {
+          setEvents(er.data.events ?? []);
+        } else if (initial) {
+          setEvents([]);
+        }
+      } finally {
+        loading = false;
       }
     };
 
@@ -443,8 +582,93 @@ export default function ChartPage({ lang }: { lang: Language }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [symbol, timeframe, attempt]);
 
+  useEffect(() => {
+    let cancelled = false;
+    let loading = false;
+    let routeUnavailable = false;
+    const loadEvidence = async (initial: boolean) => {
+      if (cancelled || loading) return;
+      loading = true;
+      if (initial) {
+        setExternalEvidenceSource("loading");
+        setExternalEvidenceError("");
+      }
+      try {
+        const result = await api.getChartExternalEvidence(symbol, 5);
+        if (cancelled) return;
+        if (result.ok && result.data.ok) {
+          setExternalEvidence(result.data);
+          setExternalEvidenceSource(result.source);
+          setExternalEvidenceError("");
+        } else {
+          setExternalEvidence(null);
+          setExternalEvidenceSource(result.source);
+          const error =
+            result.error || result.data.detail || result.data.reason || "unavailable";
+          routeUnavailable = error.includes("HTTP 404");
+          setExternalEvidenceError(error);
+        }
+      } finally {
+        loading = false;
+      }
+    };
+
+    void loadEvidence(true);
+    const timer = window.setInterval(() => {
+      if (!routeUnavailable && !document.hidden) void loadEvidence(false);
+    }, EVIDENCE_POLL_MS);
+    const onVisible = () => {
+      if (!routeUnavailable && !document.hidden) void loadEvidence(false);
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [symbol, attempt]);
+
   const regime = ctx?.regime ?? "";
+  const evidenceRouteMissing = externalEvidenceError.includes("HTTP 404");
   const fit = (s: ChartStrategy) => (regime ? (s.by_regime[regime] ?? 0) : 0);
+  const indicators = ctx?.technical_indicators;
+  const indicatorRows = indicators
+    ? [
+        {
+          label: t.rsi,
+          value: indicators.rsi_14 == null
+            ? t.insufficientHistory
+            : indicators.rsi_14.toFixed(2),
+        },
+        {
+          label: t.macd,
+          value: indicators.macd_12_26_9
+            ? `${indicators.macd_12_26_9.line.toFixed(5)} / ${indicators.macd_12_26_9.signal.toFixed(5)} / ${indicators.macd_12_26_9.histogram.toFixed(5)}`
+            : t.insufficientHistory,
+          detail: indicators.macd_12_26_9
+            ? `${t.line} / ${t.signal} / ${t.histogram}`
+            : undefined,
+        },
+        {
+          label: t.bollinger,
+          value: indicators.bollinger_20_2
+            ? `${indicators.bollinger_20_2.upper.toFixed(5)} / ${indicators.bollinger_20_2.middle.toFixed(5)} / ${indicators.bollinger_20_2.lower.toFixed(5)}`
+            : t.insufficientHistory,
+          detail: indicators.bollinger_20_2
+            ? `${t.upper} / ${t.middle} / ${t.lower} · ${t.percentB} ${indicators.bollinger_20_2.percent_b?.toFixed(2) ?? "—"} · ${t.bandwidth} ${indicators.bollinger_20_2.bandwidth?.toFixed(4) ?? "—"}`
+            : undefined,
+        },
+        {
+          label: t.stochastic,
+          value: indicators.stochastic_14_3
+            ? `${indicators.stochastic_14_3.percent_k.toFixed(2)} / ${indicators.stochastic_14_3.percent_d.toFixed(2)}`
+            : t.insufficientHistory,
+          detail: indicators.stochastic_14_3
+            ? `${t.percentK} / ${t.percentD}`
+            : undefined,
+        },
+      ]
+    : [];
 
   const STAGE_ORDER: Record<string, number> = {
     validated: 0, candidate: 1, research: 2, paper: 3, production: 4, quarantined: 5,
@@ -502,7 +726,7 @@ export default function ChartPage({ lang }: { lang: Language }) {
             <StateChip label={statusLabel} color={statusColor} />
             <StateChip
               label={mt5Connected === null ? "MT5 …" : mt5Connected ? `MT5 · ${t.on}` : `MT5 · ${t.off}`}
-              color={mt5Connected ? "#22c55e" : "#f87171"}
+              color={mt5Connected === null ? "#64748b" : mt5Connected ? "#22c55e" : "#f87171"}
             />
             {cexStatus ? (
               <StateChip
@@ -549,7 +773,7 @@ export default function ChartPage({ lang }: { lang: Language }) {
         </Card>
       ) : (
         <>
-        <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 2fr) minmax(0, 1fr)", gap: "1rem" }}>
+        <div className="market-chart-layout">
           {/* chart */}
           <Card style={{ padding: "0.5rem 0.5rem 0.25rem" }}>
             {ctx && (
@@ -590,6 +814,35 @@ export default function ChartPage({ lang }: { lang: Language }) {
 
           {/* right rail */}
           <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
+            {executionPositions.length > 0 && (
+              <Card>
+                <SectionLabel lang={lang}>
+                  {rtl ? "المراكز الحية" : "Live positions"}
+                </SectionLabel>
+                <div style={{ display: "grid", gap: 8, marginTop: 8 }}>
+                  {executionPositions.map((position) => (
+                    <div
+                      key={position.position_id}
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
+                        gap: 6,
+                        fontSize: "0.72rem",
+                        fontFamily: "var(--font-mono)",
+                        color: "var(--muted-foreground)",
+                      }}
+                    >
+                      <span>{rtl ? "اتجاه" : "Direction"}: {position.direction}</span>
+                      <span>{rtl ? "حجم" : "Volume"}: {position.volume}</span>
+                      <span>{rtl ? "دخول" : "Entry"}: {position.entry_price.toFixed(5)}</span>
+                      <span>{rtl ? "السعر الحالي" : "Current"}: {position.current_price.toFixed(5)}</span>
+                      <span>{rtl ? "P&L غير المحقق" : "Unrealized P&L"}: {position.unrealized_pnl.toFixed(2)}</span>
+                      <span>{rtl ? "الاستراتيجية" : "Strategy"}: {position.strategy_id ?? "—"}</span>
+                    </div>
+                  ))}
+                </div>
+              </Card>
+            )}
             {ctx && (
               <>
                 <Card style={{ display: "flex", gap: 14, alignItems: "center" }}>
@@ -621,6 +874,80 @@ export default function ChartPage({ lang }: { lang: Language }) {
                     <div><b style={{ color: "var(--foreground)" }}>{t.structure}: </b>{ctx.internal_structure}</div>
                     <div style={{ marginTop: 4 }}><b style={{ color: "var(--foreground)" }}>{t.structureExt}: </b>{ctx.external_structure}</div>
                   </div>
+                </Card>
+
+                <Card>
+                  <SectionLabel lang={lang}>{t.indicators}</SectionLabel>
+                  <div
+                    style={{
+                      fontSize: "0.7rem",
+                      color: "var(--muted-foreground)",
+                      fontFamily: ff(lang),
+                      marginBottom: 8,
+                    }}
+                  >
+                    {t.indicatorsSub}
+                  </div>
+                  {!indicators ? (
+                    <EmptyState title={t.indicatorUnavailable} />
+                  ) : (
+                    <dl style={{ display: "grid", gap: 8, margin: 0 }}>
+                      {indicatorRows.map((row) => (
+                        <div
+                          key={row.label}
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "minmax(92px, 0.55fr) minmax(0, 1.45fr)",
+                            gap: 8,
+                            alignItems: "start",
+                          }}
+                        >
+                          <dt style={{ fontSize: "0.7rem", color: "var(--muted-foreground)", fontFamily: ff(lang) }}>
+                            {row.label}
+                          </dt>
+                          <dd style={{ margin: 0, minWidth: 0, overflowWrap: "anywhere", textAlign: rtl ? "left" : "right" }}>
+                            <bdi
+                              dir={rtl && row.value === t.insufficientHistory ? "rtl" : "ltr"}
+                              style={{
+                                fontSize: "0.7rem",
+                                color: "var(--foreground)",
+                                fontFamily: "var(--font-mono)",
+                              }}
+                            >
+                              {row.value}
+                            </bdi>
+                            {row.detail && (
+                              <div
+                                dir={rtl ? "rtl" : "ltr"}
+                                style={{
+                                  marginTop: 3,
+                                  fontSize: "0.64rem",
+                                  color: "var(--muted-foreground)",
+                                  fontFamily: ff(lang),
+                                }}
+                              >
+                                {row.detail}
+                              </div>
+                            )}
+                          </dd>
+                        </div>
+                      ))}
+                    </dl>
+                  )}
+                  {indicators?.as_of != null && (
+                    <div
+                      dir="ltr"
+                      style={{
+                        marginTop: 8,
+                        fontSize: "0.62rem",
+                        color: "var(--muted-foreground)",
+                        fontFamily: "var(--font-mono)",
+                        textAlign: rtl ? "left" : "right",
+                      }}
+                    >
+                      {new Date(indicators.as_of * 1000).toISOString()}
+                    </div>
+                  )}
                 </Card>
 
                 <Card>
@@ -684,6 +1011,57 @@ export default function ChartPage({ lang }: { lang: Language }) {
         <MarketFlow events={events} lang={lang} timeframe={timeframe} />
         </>
       )}
+
+      <Card style={{ marginTop: "1rem", padding: "0.85rem 1rem" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, flexWrap: "wrap", marginBottom: 10 }}>
+          <div>
+            <SectionLabel lang={lang}>{t.externalEvidence}</SectionLabel>
+            <div style={{ fontSize: "0.72rem", lineHeight: 1.5, color: "var(--muted-foreground)", fontFamily: ff(lang), maxWidth: 720 }}>
+              {t.externalEvidenceSub}
+            </div>
+          </div>
+          <StateChip label={t.readOnlyEvidence} color={toneColors.info} />
+        </div>
+        {externalEvidenceSource === "loading" ? (
+          <LoadingState label={t.loadingEvidence} lang={lang} />
+        ) : externalEvidenceError ? (
+          <ErrorState
+            title={evidenceRouteMissing ? t.evidenceRouteUnavailable : t.evidenceError}
+            hint={evidenceRouteMissing
+              ? t.evidenceRouteUnavailableHint
+              : `${t.evidenceErrorHint} (${externalEvidenceError})`}
+            lang={lang}
+          />
+        ) : !externalEvidence?.macro_events.length &&
+          !externalEvidence?.sentiment_snapshots.length ? (
+          <EmptyState
+            title={t.noExternalEvidence}
+            hint={t.noExternalEvidenceHint}
+            lang={lang}
+          />
+        ) : (
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 280px), 1fr))", gap: "1rem" }}>
+            <EvidenceGroup
+              rows={externalEvidence.macro_events}
+              title={t.macroEvidence}
+              empty={t.noSourceEvidence}
+              received={t.evidenceReceived}
+              marketLabel={t.evidenceMarket}
+              recordLabel={t.evidenceRecord}
+              lang={lang}
+            />
+            <EvidenceGroup
+              rows={externalEvidence.sentiment_snapshots}
+              title={t.sentimentEvidence}
+              empty={t.noSourceEvidence}
+              received={t.evidenceReceived}
+              marketLabel={t.evidenceMarket}
+              recordLabel={t.evidenceRecord}
+              lang={lang}
+            />
+          </div>
+        )}
+      </Card>
 
       {/* strategy selection */}
       <div style={{ marginTop: "1.5rem" }}>
@@ -751,6 +1129,83 @@ export default function ChartPage({ lang }: { lang: Language }) {
 function binnedRegime(s: ChartStrategy): string {
   const keys = Object.keys(s.by_regime);
   return keys[keys.length - 1] ?? "—";
+}
+
+function EvidenceGroup({
+  rows,
+  title,
+  empty,
+  received,
+  marketLabel,
+  recordLabel,
+  lang,
+}: {
+  rows: EvidenceRow[];
+  title: string;
+  empty: string;
+  received: string;
+  marketLabel: string;
+  recordLabel: string;
+  lang: Language;
+}) {
+  const rtl = isRtl(lang);
+  return (
+    <section style={{ minWidth: 0 }}>
+      <h3 style={{ margin: 0, paddingBlockEnd: 6, fontSize: "0.78rem", fontWeight: 600, fontFamily: ff(lang), color: "var(--foreground)" }}>
+        {title}
+      </h3>
+      {!rows.length ? (
+        <div style={{ paddingBlock: 8, fontSize: "0.72rem", color: "var(--muted-foreground)", fontFamily: ff(lang) }}>
+          {empty}
+        </div>
+      ) : (
+        <div>
+          {rows.map((row, index) => {
+            const heading = row.headline?.trim() || row.topic?.trim() || row.evidence_id;
+            return (
+              <article
+                key={row.evidence_id}
+                style={{
+                  minWidth: 0,
+                  paddingBlock: "0.65rem",
+                  borderBlockStart: index ? "1px solid var(--border)" : undefined,
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+                  <div style={{ minWidth: 0, overflowWrap: "anywhere", fontSize: "0.74rem", lineHeight: 1.5, fontFamily: ff(lang), color: "var(--foreground)" }}>
+                    {heading}
+                  </div>
+                  <StateChip label={row.source_kind} color={toneColors.muted} />
+                </div>
+                {row.note?.trim() && (
+                  <p dir={rtl ? "rtl" : "ltr"} style={{ marginBlock: 6, fontSize: "0.7rem", lineHeight: 1.55, overflowWrap: "anywhere", color: "var(--muted-foreground)", fontFamily: ff(lang) }}>
+                    {row.note}
+                  </p>
+                )}
+                {row.source_uri?.trim() && (
+                  <div dir="ltr" style={{ marginBlock: 4, fontSize: "0.64rem", overflowWrap: "anywhere", color: "var(--muted-foreground)", fontFamily: "var(--font-mono)" }}>
+                    {row.source_uri}
+                  </div>
+                )}
+                <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "4px 12px", marginBlockStart: 6, fontSize: "0.62rem", color: "var(--muted-foreground)", fontFamily: "var(--font-mono)" }}>
+                  {row.markets?.length ? (
+                    <span>
+                      {marketLabel}:{" "}
+                      {row.markets.map((market) => (
+                        <bdi key={market} dir="ltr" style={{ marginInlineEnd: 5 }}>{market}</bdi>
+                      ))}
+                    </span>
+                  ) : null}
+                  <span>{received}: <bdi dir="ltr">{row.created_at}</bdi></span>
+                  <span>{recordLabel}: <bdi dir="ltr">{row.evidence_id}</bdi></span>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
 }
 
 // Read-only chronological narration of the candle window. The events are

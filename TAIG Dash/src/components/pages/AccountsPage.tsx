@@ -1,15 +1,20 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type {
   AccountRow,
   AccountDecisionDeskView,
   AccountRuntimeStartView,
+  AccountRiskPolicyLimits,
   AccountLearningRecord,
   AccountRegistrationResult,
+  ChallengePolicyRecord,
+  ForTradersAccountType,
   Language,
   OnboardingApproval,
   OnboardingCandidate,
   OnboardingDiscovery,
+  OnboardingReport,
   OnboardingScanView,
+  OnboardingTournamentTemplate,
   StrategyContract,
 } from "../../types";
 import {
@@ -25,6 +30,7 @@ import {
   fd,
 } from "../ui/shared";
 import { ErrorState } from "../../design";
+import { toneColors } from "../../design/tokens";
 import { useData, api } from "../../lib/useData";
 import ChallengeManager from "./ChallengeManager";
 
@@ -73,6 +79,37 @@ const STATUS_COLOR: Record<string, string> = {
 
 type Source = "mt5" | "cex";
 type AccountKind = "real" | "demo" | "challenge";
+type ForTradersWorkerLaunch = "launched" | "not_alive" | "unknown";
+
+const isForTradersProvider = (value: string) =>
+  ["fortraders", "fortradersltd", "fttrading", "fttradingltd"].includes(
+    value.replace(/[^a-z]/gi, "").toLowerCase(),
+  );
+
+const isVerifiedForTradersScan = (report: OnboardingReport) =>
+  report.identity.provider_basis === "probe" &&
+  isForTradersProvider(report.identity.provider) &&
+  report.verification.status === "verified" &&
+  report.kind_confirmed &&
+  report.approval.allowed &&
+  !report.approval.requires_acknowledgement;
+
+const PROGRAM_TYPE_LABEL: Record<
+  ForTradersAccountType["program_type"],
+  { en: string; ar: string }
+> = {
+  tournament: { en: "Tournament", ar: "مسابقة" },
+  challenge: { en: "Challenge", ar: "تحدٍّ" },
+  funded: { en: "Funded / instant", ar: "ممول / فوري" },
+};
+
+type ChallengePolicyOption = {
+  key: string;
+  provider: string;
+  program: string;
+  server: string;
+  policies: ChallengePolicyRecord[];
+};
 
 const SOURCE_LABEL: Record<Source, { en: string; ar: string }> = {
   mt5: { en: "MT5 — broker account", ar: "MT5 — حساب وسيط" },
@@ -90,6 +127,13 @@ const KIND_COLOR: Record<string, string> = {
   demo: "#38bdf8",
   challenge: "#a78bfa",
   unknown: "#f59e0b",
+};
+
+const MT5_COMPATIBILITY_LABEL: Record<string, { en: string; ar: string }> = {
+  mt5_outside_us: { en: "MT5 documented outside the US", ar: "MT5 موثق خارج الولايات المتحدة" },
+  event_specific: { en: "event-specific; verify in the event", ar: "حسب الفعالية؛ تحقق من تفاصيلها" },
+  unconfirmed: { en: "not confirmed for MT5", ar: "توافق MT5 غير مؤكد" },
+  not_mt5: { en: "not an MT5 product", ar: "ليس منتج MT5" },
 };
 
 const REFUSAL_LABEL: Record<string, { en: string; ar: string }> = {
@@ -186,6 +230,10 @@ export default function AccountsPage({ lang }: { lang: Language }) {
     () => api.getChallengePrograms(),
     version,
   );
+  const forTradersCatalog = useData(
+    () => api.getForTradersAccountCatalog(),
+    version,
+  );
 
   // -- Smart Account Onboarding wizard ------------------------------------
   // Step 1 source/kind, step 2 details + discovery and registration mode,
@@ -212,10 +260,21 @@ export default function AccountsPage({ lang }: { lang: Language }) {
     useState<"verify" | "direct">("verify");
   const [wizardBusy, setWizardBusy] = useState(false);
   const [wizardError, setWizardError] = useState<string | null>(null);
+  const [wizardNotice, setWizardNotice] = useState<string | null>(null);
   const [mt5ProbeEnabled, setMt5ProbeEnabled] = useState<boolean | null>(null);
   const [challengeProgram, setChallengeProgram] = useState("");
+  const [challengePolicyOptionKey, setChallengePolicyOptionKey] = useState("");
   const [challengeEnrollmentSource, setChallengeEnrollmentSource] = useState("");
   const [challengeSetupConfirmed, setChallengeSetupConfirmed] = useState(false);
+  const [forTradersProductType, setForTradersProductType] = useState("");
+  const [tournamentTemplateId, setTournamentTemplateId] = useState("");
+  const [tournamentTemplates, setTournamentTemplates] = useState<
+    OnboardingTournamentTemplate[]
+  >([]);
+  const [forTradersCredentialsSaved, setForTradersCredentialsSaved] =
+    useState(false);
+  const [forTradersWorkerLaunch, setForTradersWorkerLaunch] =
+    useState<ForTradersWorkerLaunch | null>(null);
 
   useEffect(() => {
     let mounted = true;
@@ -223,6 +282,7 @@ export default function AccountsPage({ lang }: { lang: Language }) {
       if (mounted && res.ok) {
         const enabled = res.data.probe_environment.mt5_enabled;
         setMt5ProbeEnabled(enabled);
+        setTournamentTemplates(res.data.tournament_templates ?? []);
         if (!enabled) {
           setSecrets((current) => {
             const next = { ...current };
@@ -260,6 +320,59 @@ export default function AccountsPage({ lang }: { lang: Language }) {
   const sourceLabel = accounts.source;
   const rows = accounts.data ?? [];
   const effectiveVenue: Venue = source === "mt5" ? "mt5" : cexVenue;
+  const selectedForTradersProduct = forTradersCatalog.data?.account_types.find(
+    (item) => item.id === forTradersProductType,
+  );
+  const selectedTournamentTemplate = tournamentTemplates.find(
+    (item) => item.id === tournamentTemplateId,
+  );
+  const canAutoConnectForTraders = Boolean(
+    approved &&
+      scan &&
+      selectedForTradersProduct?.selection_enabled &&
+      scan.report.identity.provider_product_type === forTradersProductType &&
+      isVerifiedForTradersScan(scan.report),
+  );
+  const challengePolicyOptions = useMemo(() => {
+    if (challengePolicies.source !== "live" || !challengePolicies.data) return [];
+    const groups = new Map<string, ChallengePolicyOption>();
+    const enteredServer = server.trim().toLowerCase();
+    for (const policy of challengePolicies.data.detail) {
+      const provider = policy.provider.trim();
+      const program = policy.program.trim();
+      const policyServer = policy.server?.trim() ?? "";
+      const serverKey = policyServer.toLowerCase();
+      if (!provider || !program || (enteredServer && serverKey
+        && serverKey !== enteredServer)) continue;
+      const key = JSON.stringify([
+        provider.toLowerCase(), program.toLowerCase(), serverKey,
+      ]);
+      const option = groups.get(key) ?? {
+        key,
+        provider,
+        program,
+        server: policyServer,
+        policies: [],
+      };
+      option.policies.push(policy);
+      groups.set(key, option);
+    }
+    return [...groups.values()]
+      .map((option) => ({
+        ...option,
+        policies: [...option.policies].sort((left, right) =>
+          (right.effective_from ?? "").localeCompare(left.effective_from ?? "")
+          || right.policy_version.localeCompare(left.policy_version)),
+      }))
+      .sort((left, right) =>
+        left.provider.localeCompare(right.provider)
+        || left.program.localeCompare(right.program)
+        || left.server.localeCompare(right.server));
+  }, [challengePolicies.data, challengePolicies.source, server]);
+  const selectedChallengePolicyOption = challengePolicyOptions.find((option) =>
+    option.key === challengePolicyOptionKey
+    && option.provider.toLowerCase() === hint.trim().toLowerCase()
+    && option.program.toLowerCase() === challengeProgram.trim().toLowerCase());
   const mt5ProbeDisabled = mt5ProbeEnabled === false;
   const registrationGateMessage = ownerOverride
     ? en
@@ -354,14 +467,27 @@ export default function AccountsPage({ lang }: { lang: Language }) {
     setAcknowledge(false);
     setRegistrationMode(ownerOverride ? "direct" : "verify");
     setWizardError(null);
+    setWizardNotice(null);
     setChallengeProgram("");
+    setChallengePolicyOptionKey("");
     setChallengeEnrollmentSource("");
     setChallengeSetupConfirmed(false);
+    setForTradersProductType("");
+    setTournamentTemplateId("");
+    setForTradersCredentialsSaved(false);
+    setForTradersWorkerLaunch(null);
   };
 
   const applyCandidate = (candidate: OnboardingCandidate) => {
     if (candidate.provider) {
       setHint(candidate.provider);
+      if (!isForTradersProvider(candidate.provider)) {
+        setForTradersProductType("");
+        setTournamentTemplateId("");
+      }
+      setChallengePolicyOptionKey("");
+      setChallengeProgram("");
+      setChallengeEnrollmentSource("");
       setChallengeSetupConfirmed(false);
     }
     if (candidate.server) {
@@ -376,6 +502,7 @@ export default function AccountsPage({ lang }: { lang: Language }) {
   const runDiscover = async () => {
     setWizardBusy(true);
     setWizardError(null);
+    setWizardNotice(null);
     const res = await api.onboardingDiscover({
       source,
       account_kind: accountKind,
@@ -492,19 +619,28 @@ export default function AccountsPage({ lang }: { lang: Language }) {
         return false;
       }
     }
+    // Binding now requires the registered account's id and is applied after the
+    // account is created, so pre-scan validation stops here.
+    return true;
+  };
 
-    if (!existingBinding) {
-      const binding = await api.bindChallengeProgram({
-        account_login: login.trim(),
-        provider,
-        program,
-        server: serverName,
-        source: challengeEnrollmentSource.trim(),
-      });
-      if (!binding.ok || binding.source !== "live") {
-        setWizardError(binding.error ?? (en ? "Program binding refused." : "رُفض ربط البرنامج."));
-        return false;
-      }
+  const bindChallengeForAccount = async (accountId: string): Promise<boolean> => {
+    if (accountKind !== "challenge") return true;
+    if (source !== "mt5") return false;
+    const provider = hint.trim();
+    const program = challengeProgram.trim();
+    if (!provider || !program || !challengeEnrollmentSource.trim()) return false;
+    const binding = await api.bindChallengeProgram({
+      account_id: accountId,
+      provider,
+      program,
+      source: challengeEnrollmentSource.trim(),
+    });
+    if (!binding.ok || binding.source !== "live") {
+      setWizardError(
+        binding.error ?? (en ? "Program binding refused." : "رُفض ربط البرنامج."),
+      );
+      return false;
     }
     return true;
   };
@@ -525,6 +661,7 @@ export default function AccountsPage({ lang }: { lang: Language }) {
     }
     setWizardBusy(true);
     setWizardError(null);
+    setWizardNotice(null);
     const challengeReady = await prepareChallengeProgram();
     if (!challengeReady) {
       setWizardBusy(false);
@@ -539,15 +676,87 @@ export default function AccountsPage({ lang }: { lang: Language }) {
       server: source === "mt5" ? server.trim() : "",
       display_name: displayName.trim(),
       credentials: scanCredentials(),
+      provider_product_type: forTradersProductType,
+      tournament_template_id: tournamentTemplateId,
     });
-    setWizardBusy(false);
     if (!res.ok) {
+      setWizardBusy(false);
       setWizardError(res.error ?? (en ? "Scan refused" : "رُفض الفحص"));
+      return;
+    }
+    if (source === "mt5"
+      && res.data.report.kind_basis === "probe:trade_mode=1"
+      && accountKind !== "challenge") {
+      setWizardBusy(false);
+      setAccountKind("challenge");
+      setChallengeSetupConfirmed(false);
+      setScan(null);
+      setStep(2);
+      setWizardNotice(
+        en
+          ? "MT5 reports Contest mode; Challenge was selected. This does not identify a provider or competition, prove enrollment, or supply customized rules. Add the exact sourced policy and enrollment before scanning again."
+          : "أبلغ MT5 عن وضع Contest؛ تم اختيار «تحدٍّ». هذا لا يحدد المزوّد أو المسابقة، ولا يثبت التسجيل أو يوفّر الشروط المخصصة. أضف السياسة ومصدر التسجيل المحددين قبل إعادة الفحص.",
+      );
       return;
     }
     setScan(res.data);
     setAcknowledge(false);
-    setStep(3);
+    const autoRegisterForTraders = Boolean(
+      source === "mt5" &&
+        isVerifiedForTradersScan(res.data.report) &&
+        (
+          (
+            selectedForTradersProduct?.selection_enabled &&
+            res.data.report.identity.provider_product_type === forTradersProductType
+          ) ||
+          (
+            selectedTournamentTemplate?.auto_register_after_verified_scan &&
+            res.data.report.identity.tournament_template_id === tournamentTemplateId &&
+            res.data.report.account_kind === "demo"
+          )
+        ),
+    );
+    if (autoRegisterForTraders) {
+      setWizardNotice(
+        en
+          ? "MT5 verified the For Traders identity and account kind. Registering the account now; this does not save credentials, start a worker, bind an event, create a baseline, or arm trading."
+          : "تحقّق MT5 من هوية For Traders ونوع الحساب. يجري تسجيل الحساب الآن؛ لا يحفظ ذلك بيانات الاعتماد أو يشغّل عاملاً أو يربط فعالية أو ينشئ خط أساس أو يفعّل التداول.",
+      );
+      const approval = await api.onboardingApprove({
+        scan_id: res.data.scan_id,
+        acknowledge_unverified: false,
+        display_name: displayName.trim(),
+      });
+      if (!approval.ok) {
+        setWizardBusy(false);
+        setStep(3);
+        setWizardError(
+          approval.error ??
+            (en ? "Automatic registration refused; review the scan." : "رُفض التسجيل التلقائي؛ راجع نتيجة الفحص."),
+        );
+        return;
+      }
+      if (!(await bindChallengeForAccount(approval.data.account.account_id))) {
+        // Account is registered but binding was refused: show both truths.
+        setApproved(approval.data);
+        setStep(4);
+        setVersion((v) => v + 1);
+        setWizardNotice(
+          en
+            ? "Account registered, but the program binding was refused. Review the binding state before proceeding."
+            : "تم تسجيل الحساب، لكن رُفض ربط البرنامج. راجع حالة الربط قبل المتابعة.",
+        );
+        // bindChallengeForAccount set the refusal as wizardError.
+        setWizardBusy(false);
+        return;
+      }
+      setApproved(approval.data);
+      setStep(4);
+      setVersion((v) => v + 1);
+    } else {
+      setStep(3);
+    }
+    setWizardBusy(false);
   };
 
   const runApprove = async () => {
@@ -563,11 +772,24 @@ export default function AccountsPage({ lang }: { lang: Language }) {
       acknowledge_unverified: acknowledge,
       display_name: displayName.trim(),
     });
-    setWizardBusy(false);
     if (!res.ok) {
+      setWizardBusy(false);
       setWizardError(res.error ?? (en ? "Approval refused" : "رُفض الاعتماد"));
       return;
     }
+    if (!(await bindChallengeForAccount(res.data.account.account_id))) {
+      setApproved(res.data);
+      setStep(4);
+      setVersion((v) => v + 1);
+      setWizardNotice(
+        en
+          ? "Account registered, but the program binding was refused. Review the binding state before proceeding."
+          : "تم تسجيل الحساب، لكن رُفض ربط البرنامج. راجع حالة الربط قبل المتابعة.",
+      );
+      setWizardBusy(false);
+      return;
+    }
+    setWizardBusy(false);
     setApproved(res.data);
     setStep(4);
     setVersion((v) => v + 1);
@@ -603,13 +825,29 @@ export default function AccountsPage({ lang }: { lang: Language }) {
       venue_server: source === "mt5" ? server.trim() : "",
       account_kind: accountKind,
       provider: hint.trim(),
+      provider_product_type: forTradersProductType,
+      tournament_template_id: tournamentTemplateId,
       display_name: displayName.trim(),
     });
-    setWizardBusy(false);
     if (!res.ok || res.source !== "live") {
+      setWizardBusy(false);
       setWizardError(res.error ?? (en ? "Registration refused" : "رُفض التسجيل"));
       return;
     }
+    if (!(await bindChallengeForAccount(res.data.account.account_id))) {
+      setDirectRegistration(res.data);
+      setSecrets({});
+      setVersion((v) => v + 1);
+      setStep(4);
+      setWizardNotice(
+        en
+          ? "Account registered, but the program binding was refused. Review the binding state before proceeding."
+          : "تم تسجيل الحساب، لكن رُفض ربط البرنامج. راجع حالة الربط قبل المتابعة.",
+      );
+      setWizardBusy(false);
+      return;
+    }
+    setWizardBusy(false);
     setDirectRegistration(res.data);
     setSecrets({});
     setVersion((v) => v + 1);
@@ -630,6 +868,14 @@ export default function AccountsPage({ lang }: { lang: Language }) {
 
   const finishWizard = async (storeCredentials: boolean) => {
     setWizardError(null);
+    if (storeCredentials && source === "mt5" && mt5ProbeDisabled) {
+      setWizardError(
+        en
+          ? "MT5 credential verification is disabled on this deployment. Credentials were not sent or stored; retry after the operator enables the read-only MT5 probe."
+          : "التحقق من بيانات MT5 معطّل في هذا النشر. لم تُرسل بيانات الاعتماد أو تُحفظ؛ أعد المحاولة بعد أن يفعّل المشغّل فاحص MT5 للقراءة فقط.",
+      );
+      return;
+    }
     if (storeCredentials && approved?.account?.account_id) {
       setWizardBusy(true);
       const res = await api.setAccountCredentials(
@@ -651,6 +897,91 @@ export default function AccountsPage({ lang }: { lang: Language }) {
     setVersion((v) => v + 1);
   };
 
+  const saveAndStartForTradersWorker = async () => {
+    if (mt5ProbeDisabled) {
+      setWizardError(
+        en
+          ? "MT5 credential verification is disabled on this deployment."
+          : "التحقق من بيانات MT5 معطّل في هذا النشر.",
+      );
+      return;
+    }
+    if (
+      !approved?.account.account_id ||
+      !scan ||
+      !isVerifiedForTradersScan(scan.report) ||
+      !forTradersProductType ||
+      scan.report.identity.provider_product_type !== forTradersProductType
+    ) {
+      setWizardError(en
+        ? "A verified For Traders MT5 scan is required."
+        : "يلزم فحص MT5 موثّق لحساب For Traders.");
+      return;
+    }
+    setWizardBusy(true);
+    setWizardError(null);
+    setWizardNotice(null);
+    if (!forTradersCredentialsSaved) {
+      const saved = await api.setAccountCredentials(
+        approved.account.account_id,
+        vaultPayload(),
+      );
+      if (!saved.ok) {
+        setWizardBusy(false);
+        setWizardError(
+          saved.error ??
+            (en ? "The account is registered, but credentials were not saved." : "سُجل الحساب لكن لم تُحفظ بيانات الاعتماد."),
+        );
+        return;
+      }
+      setForTradersCredentialsSaved(true);
+      setSecrets({});
+    }
+
+    const runtime = await api.startAccountRuntime(approved.account.account_id);
+    setWizardBusy(false);
+    if (!runtime.ok) {
+      setWizardNotice(
+        en
+          ? "Credentials are saved. The worker did not start; retry or use Manage to inspect the account."
+          : "حُفظت بيانات الاعتماد. لم يبدأ العامل؛ أعد المحاولة أو استخدم إدارة لفحص الحساب.",
+      );
+      setWizardError(runtime.error ?? (en ? "Worker start refused" : "رُفض تشغيل العامل"));
+      return;
+    }
+    if (!runtime.data.started) {
+      setWizardNotice(
+        en
+          ? "Credentials are saved, but the worker start was not confirmed."
+          : "حُفظت بيانات الاعتماد، لكن لم يتأكد بدء العامل.",
+      );
+      setWizardError(en ? "Worker start was not confirmed." : "لم يتأكد بدء العامل.");
+      return;
+    }
+
+    const launchState: ForTradersWorkerLaunch =
+      runtime.data.process_alive === true
+        ? "launched"
+        : runtime.data.process_alive === false
+          ? "not_alive"
+          : "unknown";
+    setForTradersWorkerLaunch(launchState);
+    setVersion((v) => v + 1);
+    setWizardNotice(
+      launchState === "launched"
+        ? en
+          ? "Worker process is alive. Confirm it connects to the intended account before starting any decision desk; trading remains off."
+          : "عملية العامل حية. تحقق من اتصالها بالحساب المقصود قبل تشغيل أي مكتب قرارات؛ يظل التداول متوقفاً."
+        : launchState === "not_alive"
+          ? en
+            ? "The worker process is not alive. Inspect its runtime status before any retry; the decision desk and trading remain off."
+            : "عملية العامل ليست حية. افحص حالة التشغيل قبل أي إعادة محاولة؛ يظل مكتب القرارات والتداول متوقفين."
+          : en
+            ? "The worker launch was accepted, but process liveness is unknown. Verify runtime status before starting a decision desk; trading remains off."
+            : "قُبل تشغيل العامل لكن حالة العملية غير معروفة. تحقق من حالة التشغيل قبل تشغيل مكتب قرارات؛ يظل التداول متوقفاً.",
+    );
+  };
+
   // -- existing account management ---------------------------------------
   const openEditor = (row: AccountRow) => {
     if (openId === row.account_id) {
@@ -666,6 +997,14 @@ export default function AccountsPage({ lang }: { lang: Language }) {
   const saveCredentials = async (row: AccountRow) => {
     setRowError(null);
     setRowNote(null);
+    if (row.venue === "mt5" && mt5ProbeDisabled) {
+      setRowError(
+        en
+          ? "MT5 credential verification is disabled on this deployment; credentials were not sent."
+          : "التحقق من بيانات MT5 معطّل في هذا النشر؛ لم تُرسل بيانات الاعتماد.",
+      );
+      return;
+    }
     const fields = VENUE_FIELDS[(row.venue as Venue)] ?? [];
     const payload: Record<string, string> = {};
     for (const f of fields) {
@@ -786,9 +1125,12 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                   variant={s === source ? "primary" : "ghost"}
                   onClick={() => {
                     setSource(s);
+                    if (s !== "mt5") setForTradersProductType("");
+                    if (s !== "mt5") setTournamentTemplateId("");
                     setDiscovery(null);
                     setScan(null);
                     setChallengeSetupConfirmed(false);
+                    setWizardNotice(null);
                   }}
                 >
                   {en ? SOURCE_LABEL[s].en : SOURCE_LABEL[s].ar}
@@ -804,9 +1146,11 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                   variant={k === accountKind ? "primary" : "ghost"}
                   onClick={() => {
                     setAccountKind(k);
+                    if (k !== "demo") setTournamentTemplateId("");
                     setDiscovery(null);
                     setScan(null);
                     setChallengeSetupConfirmed(false);
+                    setWizardNotice(null);
                   }}
                 >
                   {en ? KIND_LABEL[k].en : KIND_LABEL[k].ar}
@@ -842,6 +1186,15 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                 value={hint}
                 onChange={(value) => {
                   setHint(value);
+                  if (forTradersProductType && !isForTradersProvider(value)) {
+                    setForTradersProductType("");
+                  }
+                  if (tournamentTemplateId && !isForTradersProvider(value)) {
+                    setTournamentTemplateId("");
+                  }
+                  setChallengePolicyOptionKey("");
+                  setChallengeProgram("");
+                  setChallengeEnrollmentSource("");
                   setChallengeSetupConfirmed(false);
                 }}
               />
@@ -920,6 +1273,158 @@ export default function AccountsPage({ lang }: { lang: Language }) {
               </div>
             )}
 
+            {source === "mt5" && (
+              <div style={{ marginBottom: 12, padding: 12, border: "1px solid var(--border)", borderRadius: 8 }}>
+                <div style={labelStyle}>
+                  {en ? "FORTRADERS · MT5 PRODUCT CHANNEL" : "قناة منتجات ForTraders · MT5"}
+                </div>
+                <label style={{ display: "flex", flexDirection: "column", gap: 5, marginTop: 8 }}>
+                  <span style={{ fontSize: "0.62rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                    {en ? "monthly tournament model (optional)" : "نموذج المسابقة الشهرية (اختياري)"}
+                  </span>
+                  <select
+                    value={tournamentTemplateId}
+                    disabled={accountKind !== "demo" || tournamentTemplates.length === 0}
+                    onChange={(event) => {
+                      const templateId = event.target.value;
+                      setTournamentTemplateId(templateId);
+                      if (templateId) setHint("For Traders");
+                    }}
+                    style={{
+                      padding: "6px 9px",
+                      borderRadius: 5,
+                      border: "1px solid var(--border)",
+                      background: "var(--muted)",
+                      color: "var(--foreground)",
+                      fontSize: "0.78rem",
+                      fontFamily: "var(--font-body)",
+                      minWidth: 250,
+                    }}
+                  >
+                    <option value="">
+                      {tournamentTemplates.length
+                        ? (en ? "No tournament template" : "بدون نموذج مسابقة")
+                        : (en ? "Template catalog unavailable" : "دليل النماذج غير متاح")}
+                    </option>
+                    {tournamentTemplates.map((template) => (
+                      <option key={template.id} value={template.id}>
+                        {en ? template.label_en : template.label_ar}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {accountKind !== "demo" && (
+                  <div style={{ ...hintStyle(en, lang), marginTop: 6 }}>
+                    {en ? "Select Demo account type to use this template." : "اختر نوع الحساب التجريبي لاستخدام هذا النموذج."}
+                  </div>
+                )}
+                {selectedTournamentTemplate && (
+                  <div style={{ ...hintStyle(en, lang), marginTop: 6 }}>
+                    {en
+                      ? "This versioned template records the monthly MT5 Demo model only. It does not prove event enrollment or fee, import event rules, create an event binding or baseline, or authorize trading."
+                      : "يسجل هذا النموذج ذو الإصدار نموذج MT5 التجريبي الشهري فقط. لا يثبت التسجيل في فعالية أو رسومها، ولا يستورد قواعد نسخة، ولا ينشئ ربط فعالية أو خط أساس، ولا يمنح إذن تداول."}
+                  </div>
+                )}
+                <label style={{ display: "flex", flexDirection: "column", gap: 5, marginTop: 8 }}>
+                  <span style={{ fontSize: "0.62rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                    {en ? "optional account / tournament product type" : "نوع منتج الحساب / المسابقة (اختياري)"}
+                  </span>
+                  <select
+                    value={forTradersProductType}
+                    disabled={forTradersCatalog.source !== "live"}
+                    onChange={(event) => {
+                      const typeId = event.target.value;
+                      setForTradersProductType(typeId);
+                      if (typeId && !isForTradersProvider(hint)) {
+                        setHint("For Traders");
+                      }
+                    }}
+                    style={{
+                      padding: "6px 9px",
+                      borderRadius: 5,
+                      border: "1px solid var(--border)",
+                      background: "var(--muted)",
+                      color: "var(--foreground)",
+                      fontSize: "0.78rem",
+                      fontFamily: "var(--font-body)",
+                      minWidth: 250,
+                    }}
+                  >
+                    <option value="">
+                      {forTradersCatalog.source === "loading"
+                        ? (en ? "Loading curated product catalog…" : "جارٍ تحميل دليل المنتجات...")
+                        : forTradersCatalog.source !== "live"
+                          ? (en ? "Live catalog unavailable" : "الدليل الحي غير متاح")
+                          : (en ? "No ForTraders product label" : "بدون تصنيف منتج ForTraders")}
+                    </option>
+                    {[...new Set(forTradersCatalog.data?.account_types.map((item) => item.group) ?? [])]
+                      .map((group) => (
+                        <optgroup key={group} label={group}>
+                          {forTradersCatalog.data?.account_types
+                            .filter((item) => item.group === group)
+                            .map((item) => (
+                              <option
+                                key={item.id}
+                                value={item.id}
+                                disabled={!item.selection_enabled}
+                              >
+                                {en ? item.label_en : item.label_ar}
+                              </option>
+                            ))}
+                        </optgroup>
+                      ))}
+                  </select>
+                </label>
+                <div style={{ ...hintStyle(en, lang), marginTop: 8 }}>
+                  {en
+                    ? `Curated public catalog reviewed ${forTradersCatalog.data?.reviewed_at || "—"}; not a live offer or price feed. This selection is an unverified label only: it does not prove purchase, enrollment, event fee, account kind, policy, or trading permission.`
+                    : `دليل عام مُراجع بتاريخ ${forTradersCatalog.data?.reviewed_at || "—"}؛ وليس عروضاً أو أسعاراً مباشرة. هذا الاختيار تصنيف غير متحقق فقط؛ لا يثبت الشراء أو التسجيل أو رسوم الفعالية أو نوع الحساب أو السياسة أو صلاحية التداول.`}
+                </div>
+                {selectedForTradersProduct && (
+                  <div style={{ marginTop: 8, fontSize: "0.7rem" }}>
+                    <div>
+                      {en ? "Catalog class" : "تصنيف الدليل"}:{" "}
+                      {en
+                        ? PROGRAM_TYPE_LABEL[selectedForTradersProduct.program_type].en
+                        : PROGRAM_TYPE_LABEL[selectedForTradersProduct.program_type].ar}
+                      {" · "}
+                      {en
+                        ? selectedForTradersProduct.fee_model_en
+                        : selectedForTradersProduct.fee_model_ar}
+                      {" · "}
+                      {en
+                        ? `MT5 status: ${MT5_COMPATIBILITY_LABEL[selectedForTradersProduct.mt5_compatibility]?.en
+                          ?? selectedForTradersProduct.mt5_compatibility}`
+                        : `حالة MT5: ${MT5_COMPATIBILITY_LABEL[selectedForTradersProduct.mt5_compatibility]?.ar
+                          ?? selectedForTradersProduct.mt5_compatibility}`}
+                    </div>
+                    <a
+                      href={selectedForTradersProduct.source_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      style={{ color: "var(--primary)", overflowWrap: "anywhere" }}
+                    >
+                      {en ? "Open product source" : "فتح مصدر المنتج"}
+                    </a>
+                  </div>
+                )}
+                {forTradersProductType && (
+                  <div style={{ ...hintStyle(en, lang), marginTop: 8 }}>
+                    {en
+                      ? "For a selected For Traders type, a successful MT5 identity and account-kind check automatically registers the account. Credentials and worker startup remain a separate explicit action; no program is bound and no trading is armed."
+                      : "عند اختيار نوع For Traders، يؤدي نجاح تحقق MT5 من الهوية ونوع الحساب إلى تسجيل الحساب تلقائياً. يبقى حفظ الاعتماد وبدء العامل إجراءً صريحاً منفصلاً؛ ولا يُربط برنامج ولا يُفعّل التداول."}
+                  </div>
+                )}
+                {tournamentTemplateId && (
+                  <div style={{ ...hintStyle(en, lang), marginTop: 8 }}>
+                    {en
+                      ? "A successful read-only MT5 verification automatically registers this selected monthly-template account. Credential storage and monitoring remain separate explicit actions."
+                      : "يؤدي نجاح تحقق MT5 للقراءة فقط إلى تسجيل هذا الحساب المختار وفق النموذج الشهري تلقائياً. يظل حفظ بيانات الاعتماد وبدء المراقبة إجراءين منفصلين وصريحين."}
+                  </div>
+                )}
+              </div>
+            )}
+
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "end" }}>
               {source === "mt5" && (
                 <Field
@@ -928,6 +1433,7 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                   value={server}
                   onChange={(value) => {
                     setServer(value);
+                    setChallengeEnrollmentSource("");
                     setChallengeSetupConfirmed(false);
                   }}
                   placeholder={discovery?.questions.find((q) => q.field === "server")?.prefill ?? ""}
@@ -939,6 +1445,7 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                 value={login}
                 onChange={(value) => {
                   setLogin(value);
+                  setChallengeEnrollmentSource("");
                   setChallengeSetupConfirmed(false);
                 }}
               />
@@ -988,48 +1495,154 @@ export default function AccountsPage({ lang }: { lang: Language }) {
               />
             </div>
 
-            {source === "mt5" && accountKind === "challenge" &&
-              registrationMode !== "direct" && (
+            {source === "mt5" && accountKind === "challenge" && (
               <div style={{ marginTop: 12, padding: 12, border: "1px solid var(--border)", borderRadius: 8 }}>
-                <div style={labelStyle}>{en ? "COMPETITION ENROLLMENT" : "تسجيل المسابقة"}</div>
-                <div style={{ ...hintStyle(en, lang), marginBottom: 10 }}>
-                  {en
-                    ? "Create a versioned, sourced policy in Competition Management first. This enrollment step records only the login/server binding; the source is your claim, not independent provider verification. It creates no baseline and does not enable trading."
-                    : "أنشئ سياسة ذات إصدار ومصادر في إدارة المسابقات أولاً. تسجّل هذه الخطوة ربط الدخول والخادم فقط؛ ومصدر التسجيل إقرار منك وليس تحققاً مستقلاً. لا تنشئ خط أساس ولا تفعّل التداول."}
+                <div style={labelStyle}>
+                  {registrationMode === "direct"
+                    ? (en ? "REGISTERED COMPETITION POLICY" : "سياسة المسابقة المسجلة")
+                    : (en ? "COMPETITION ENROLLMENT" : "تسجيل المسابقة")}
                 </div>
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "end" }}>
-                  <Field
-                    lang={lang}
-                    label={en ? "tournament / program" : "البطولة / البرنامج"}
-                    value={challengeProgram}
-                    onChange={(value) => {
-                      setChallengeProgram(value);
-                      setChallengeSetupConfirmed(false);
-                    }}
-                  />
-                  <Field
-                    lang={lang}
-                    label={en ? "account enrollment source" : "مصدر تسجيل الحساب في الفعالية"}
-                    value={challengeEnrollmentSource}
-                    onChange={(value) => {
-                      setChallengeEnrollmentSource(value);
-                      setChallengeSetupConfirmed(false);
-                    }}
-                  />
-                </div>
-                <label style={{ display: "flex", gap: 8, alignItems: "flex-start", marginTop: 10, fontSize: "0.72rem", fontFamily: ff(lang) }}>
-                  <input
-                    type="checkbox"
-                    checked={challengeSetupConfirmed}
-                    onChange={(event) => setChallengeSetupConfirmed(event.target.checked)}
-                    style={{ marginTop: 2 }}
-                  />
-                  <span>
-                    {en
-                      ? `I confirm MT5 login ${login || "—"} on ${server || "this server"} is enrolled in ${challengeProgram || "this competition"}.`
-                      : `أؤكد أن حساب MT5 ${login || "—"} على ${server || "هذا الخادم"} مسجل في ${challengeProgram || "هذه المسابقة"}.`}
+                <label style={{ display: "flex", flexDirection: "column", gap: 3, marginTop: 8 }}>
+                  <span style={{ fontSize: "0.62rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                    {en ? "registered competition policy option" : "خيار سياسة مسابقة مسجل"}
                   </span>
+                  <select
+                    value={selectedChallengePolicyOption?.key ?? ""}
+                    disabled={challengePolicies.source !== "live" || challengePolicyOptions.length === 0}
+                    onChange={(event) => {
+                      const option = challengePolicyOptions.find(
+                        (row) => row.key === event.target.value,
+                      );
+                      setChallengePolicyOptionKey(option?.key ?? "");
+                      setChallengeSetupConfirmed(false);
+                      setChallengeEnrollmentSource("");
+                      if (option) {
+                        setHint(option.provider);
+                        setChallengeProgram(option.program);
+                      }
+                    }}
+                    style={{
+                      padding: "6px 9px",
+                      borderRadius: 5,
+                      border: "1px solid var(--border)",
+                      background: "var(--muted)",
+                      color: "var(--foreground)",
+                      fontSize: "0.78rem",
+                      fontFamily: "var(--font-body)",
+                      minWidth: 150,
+                    }}
+                  >
+                    <option value="">
+                      {challengePolicies.source === "loading"
+                        ? (en ? "Loading registered policies…" : "جارٍ تحميل السياسات المسجلة…")
+                        : challengePolicies.source !== "live"
+                          ? (en ? "Live policy registry unavailable" : "سجل السياسات الحي غير متاح")
+                          : challengePolicyOptions.length === 0
+                            ? (en ? "No matching registered policy" : "لا توجد سياسة مسجلة مطابقة")
+                            : (en ? "Choose a registered competition" : "اختر مسابقة مسجلة")}
+                    </option>
+                    {challengePolicyOptions.map((option) => (
+                      <option key={option.key} value={option.key}>
+                        {option.provider} · {option.program} ·
+                        {" "}{option.server || (en ? "all MT5 servers" : "كل خوادم MT5")} ·
+                        {" "}{option.policies.map((policy) => policy.policy_version).join(", ")}
+                      </option>
+                    ))}
+                  </select>
                 </label>
+                {selectedChallengePolicyOption?.policies.map((policy) => {
+                  const drawdown = policy.max_drawdown;
+                  const drawdownLabel = drawdown?.status === "known"
+                    && typeof drawdown.value === "number"
+                    ? `${drawdown.value * 100}%`
+                    : drawdown?.status === "not_applicable"
+                      ? (en ? "not applicable" : "لا ينطبق")
+                      : (en ? "unknown" : "غير معروف");
+                  return (
+                    <div key={policy.policy_version} style={{ marginTop: 8, paddingTop: 8, borderTop: "1px solid var(--border)", fontSize: "0.7rem" }}>
+                      <div>
+                        {en ? "Version" : "الإصدار"} {policy.policy_version}
+                        {" · "}
+                        {policy.is_fully_resolved
+                          ? (en ? "resolved" : "مكتمل")
+                          : (en ? "incomplete · restrictive" : "ناقص · مقيّد")}
+                      </div>
+                      <div>{en ? "Starting balance" : "رصيد البداية"}: {policy.account_size}</div>
+                      <div>{en ? "Maximum drawdown" : "أقصى تراجع"}: {drawdownLabel}</div>
+                      <div>
+                        {en ? "Window" : "الفترة"}: {policy.effective_from || "—"}
+                        {" → "}{policy.effective_until || "—"}
+                        {" · "}{policy.window_utc_offset_hours == null
+                          ? (en ? "UTC offset unknown" : "إزاحة UTC مجهولة")
+                          : `UTC${policy.window_utc_offset_hours >= 0 ? "+" : ""}${policy.window_utc_offset_hours}`}
+                      </div>
+                      <div style={{ overflowWrap: "anywhere", color: "var(--muted-foreground)" }}>
+                        {en ? "Size source" : "مصدر الرصيد"}: {policy.account_size_source || (en ? "not recorded" : "غير مسجل")}
+                      </div>
+                      <div style={{ overflowWrap: "anywhere", color: "var(--muted-foreground)" }}>
+                        {en ? "Drawdown source" : "مصدر التراجع"}: {drawdown?.source || (en ? "not recorded" : "غير مسجل")}
+                      </div>
+                      <div style={{ overflowWrap: "anywhere", color: "var(--muted-foreground)" }}>
+                        {en ? "Window source" : "مصدر الفترة"}: {policy.effective_window_source || (en ? "not recorded" : "غير مسجل")}
+                        {" · "}{policy.window_utc_offset_source || (en ? "offset source not recorded" : "مصدر الإزاحة غير مسجل")}
+                      </div>
+                      {(policy.missing_rules?.length ?? 0) > 0 && (
+                        <div style={{ color: "#f59e0b" }}>
+                          {en ? "Still unresolved; trading remains restrictive:" : "لا تزال غير محسومة؛ يبقى التداول مقيّداً:"}
+                          {" "}{policy.missing_rules?.join(", ")}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+                <div style={{ ...hintStyle(en, lang), marginBottom: 10 }}>
+                  {registrationMode === "direct"
+                    ? (en
+                      ? "Choose only a policy already recorded for this provider/program. Direct registration uses the existing binding and policy; it does not create, change, or prove either."
+                      : "اختر سياسة مسجلة مسبقاً لهذا المزوّد والبرنامج فقط. يستخدم التسجيل المباشر الربط والسياسة القائمين؛ ولا ينشئهما أو يغيّرهما أو يثبت التسجيل.")
+                    : (en
+                      ? "Choose a registered sourced policy, then provide the enrollment source and confirm. This scan step records only the login/server binding; it creates no baseline and does not enable trading."
+                      : "اختر سياسة موثقة مسجلة، ثم أدخل مصدر التسجيل وأكّد الالتحاق. تسجّل خطوة الفحص ربط الدخول والخادم فقط؛ ولا تنشئ خط أساس ولا تفعّل التداول.")}
+                </div>
+                {registrationMode !== "direct" && (
+                  <>
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "end" }}>
+                      <Field
+                        lang={lang}
+                        label={en ? "tournament / program" : "البطولة / البرنامج"}
+                        value={challengeProgram}
+                        onChange={(value) => {
+                          setChallengeProgram(value);
+                          setChallengePolicyOptionKey("");
+                          setChallengeEnrollmentSource("");
+                          setChallengeSetupConfirmed(false);
+                        }}
+                      />
+                      <Field
+                        lang={lang}
+                        label={en ? "account enrollment source" : "مصدر تسجيل الحساب في الفعالية"}
+                        value={challengeEnrollmentSource}
+                        onChange={(value) => {
+                          setChallengeEnrollmentSource(value);
+                          setChallengeSetupConfirmed(false);
+                        }}
+                      />
+                    </div>
+                    <label style={{ display: "flex", gap: 8, alignItems: "flex-start", marginTop: 10, fontSize: "0.72rem", fontFamily: ff(lang) }}>
+                      <input
+                        type="checkbox"
+                        checked={challengeSetupConfirmed}
+                        onChange={(event) => setChallengeSetupConfirmed(event.target.checked)}
+                        style={{ marginTop: 2 }}
+                      />
+                      <span>
+                        {en
+                          ? `I confirm MT5 login ${login || "—"} on ${server || "this server"} is enrolled in ${challengeProgram || "this competition"}.`
+                          : `أؤكد أن حساب MT5 ${login || "—"} على ${server || "هذا الخادم"} مسجل في ${challengeProgram || "هذه المسابقة"}.`}
+                      </span>
+                    </label>
+                  </>
+                )}
               </div>
             )}
 
@@ -1089,7 +1702,9 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                       : en ? "Verifying…" : "جارٍ التحقق…"
                     : source === "mt5" && mt5ProbeDisabled
                       ? en ? "Prepare unverified report" : "إعداد تقرير غير متحقق"
-                      : en ? "Scan this account" : "فحص هذا الحساب"}
+                      : forTradersProductType || tournamentTemplateId
+                        ? en ? "Verify & add automatically" : "تحقّق وأضف تلقائياً"
+                        : en ? "Scan this account" : "فحص هذا الحساب"}
                 </Btn>
               )}
               <Btn variant="ghost" onClick={() => setStep(1)} disabled={wizardBusy}>
@@ -1114,7 +1729,11 @@ export default function AccountsPage({ lang }: { lang: Language }) {
 
         {step === 3 && scan && (
           <div style={{ marginTop: 12 }}>
-            <ScanReport scan={scan} lang={lang} />
+            <ScanReport
+              scan={scan}
+              lang={lang}
+              forTradersTypes={forTradersCatalog.data?.account_types ?? []}
+            />
 
             {scan.report.approval.requires_acknowledgement && (
               <label style={{ display: "flex", gap: 8, alignItems: "flex-start", marginTop: 12, fontSize: "0.75rem", fontFamily: ff(lang), color: "#f59e0b" }}>
@@ -1186,6 +1805,24 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                 ? ` · ${directRegistration.account.program}`
                 : ""}
             </div>
+            {directRegistration.account.provider_product_type && (
+              <div style={{ fontSize: "0.68rem", marginBottom: 8 }}>
+                {en ? "ForTraders type · unverified: " : "نوع ForTraders · غير متحقق: "}
+                {forTradersCatalog.data?.account_types.find(
+                  (item) => item.id === directRegistration.account.provider_product_type,
+                )?.[en ? "label_en" : "label_ar"]
+                  ?? directRegistration.account.provider_product_type}
+              </div>
+            )}
+            {directRegistration.account.tournament_template_id && (
+              <div style={{ fontSize: "0.68rem", marginBottom: 8 }}>
+                {en ? "Tournament model · not event enrollment: " : "نموذج المسابقة · ليس تسجيلاً في فعالية: "}
+                {tournamentTemplates.find(
+                  (template) => template.id === directRegistration.account.tournament_template_id,
+                )?.[en ? "label_en" : "label_ar"]
+                  ?? directRegistration.account.tournament_template_id}
+              </div>
+            )}
             <div style={hintStyle(en, lang)}>
               {en
                 ? "The account identity was registered as an assertion. No probe, credentials, or baseline were used or created; this did not authorize or start trading. Add credentials separately if permitted, then complete the Risk Governor gates."
@@ -1223,27 +1860,109 @@ export default function AccountsPage({ lang }: { lang: Language }) {
               {approved.account.venue_server ? ` · ${approved.account.venue_server}` : ""}
               {approved.account.program ? ` · ${approved.account.program}` : ""}
             </div>
+            {approved.account.provider_product_type && (
+              <div style={{ fontSize: "0.68rem", marginBottom: 8 }}>
+                {en ? "ForTraders type · unverified: " : "نوع ForTraders · غير متحقق: "}
+                {forTradersCatalog.data?.account_types.find(
+                  (item) => item.id === approved.account.provider_product_type,
+                )?.[en ? "label_en" : "label_ar"]
+                  ?? approved.account.provider_product_type}
+                {selectedForTradersProduct && (
+                  <>
+                    {" · "}
+                    {en
+                      ? PROGRAM_TYPE_LABEL[selectedForTradersProduct.program_type].en
+                      : PROGRAM_TYPE_LABEL[selectedForTradersProduct.program_type].ar}
+                  </>
+                )}
+                {approved.account.tournament_template_id && (
+                  <div style={{ fontSize: "0.68rem", marginBottom: 8 }}>
+                    {en ? "Tournament model · not event enrollment: " : "نموذج المسابقة · ليس تسجيلاً في فعالية: "}
+                    {tournamentTemplates.find(
+                      (template) => template.id === approved.account.tournament_template_id,
+                    )?.[en ? "label_en" : "label_ar"]
+                      ?? approved.account.tournament_template_id}
+                  </div>
+                )}
+              </div>
+            )}
             <div style={hintStyle(en, lang)}>
               {en
-                ? "The account is added. Live trading stays off until it is armed separately through the Risk Governor. Store the credentials now to make the connection usable, or use Manage later."
-                : "أُضيف الحساب. يبقى التداول الحي متوقفاً حتى يُفعّل بشكل منفصل عبر حاكم المخاطر. احفظ بيانات الاعتماد الآن لتصبح الوصلة قابلة للاستخدام، أو استخدم إدارة لاحقاً."}
+                ? "The account is added. Live trading stays off until its provider/program binding, sourced policy, baseline, and all Risk Governor gates are satisfied. For verified For Traders MT5 accounts, you can explicitly save credentials and start a monitoring worker below; this does not start the decision desk or place trades."
+                : "أُضيف الحساب. يبقى التداول الحي متوقفاً حتى استيفاء ربط المزوّد/البرنامج والسياسة الموثقة وخط الأساس وكل بوابات حاكم المخاطر. لحسابات For Traders MT5 الموثقة، يمكنك صراحةً حفظ بيانات الاعتماد وبدء عامل مراقبة أدناه؛ ولا يشغّل ذلك مكتب القرارات أو يرسل أوامر."}
             </div>
+            {source === "mt5" && mt5ProbeDisabled && (
+              <div style={{ ...hintStyle(en, lang), color: "#f59e0b", marginTop: 8 }}>
+                {en
+                  ? "Credential saving is blocked because the deployment's MT5 verifier is disabled. Credentials are not sent; ask the operator to enable the read-only verifier."
+                  : "حفظ بيانات الاعتماد متوقف لأن فاحص MT5 معطّل في هذا النشر. لن تُرسل البيانات؛ اطلب من المشغّل تفعيل الفاحص للقراءة فقط."}
+              </div>
+            )}
             <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
-              <Btn variant="primary" onClick={() => finishWizard(true)} disabled={wizardBusy}>
-                {wizardBusy
-                  ? en ? "Storing…" : "جارٍ الحفظ…"
-                  : en ? "Store credentials & finish" : "حفظ البيانات والانتهاء"}
-              </Btn>
+              {canAutoConnectForTraders ? (
+                <>
+                  <Btn
+                    variant="primary"
+                    onClick={saveAndStartForTradersWorker}
+                    disabled={wizardBusy || forTradersWorkerLaunch !== null}
+                  >
+                    {wizardBusy
+                      ? en ? "Saving & starting…" : "جارٍ الحفظ والتشغيل…"
+                      : forTradersWorkerLaunch
+                        ? en ? "Worker start submitted" : "أُرسل طلب بدء العامل"
+                        : forTradersCredentialsSaved
+                          ? en ? "Retry worker start" : "إعادة محاولة بدء العامل"
+                          : en ? "Save credentials & start monitor" : "حفظ البيانات وبدء المراقبة"}
+                  </Btn>
+                  <Btn
+                    variant="ghost"
+                    onClick={() => finishWizard(true)}
+                    disabled={wizardBusy}
+                  >
+                    {en ? "Store credentials only" : "حفظ بيانات الاعتماد فقط"}
+                  </Btn>
+                </>
+              ) : (
+                <Btn
+                  variant="primary"
+                  onClick={() => finishWizard(true)}
+                  disabled={wizardBusy || (source === "mt5" && mt5ProbeDisabled)}
+                >
+                  {wizardBusy
+                    ? en ? "Storing…" : "جارٍ الحفظ…"
+                    : en ? "Store credentials & finish" : "حفظ البيانات والانتهاء"}
+                </Btn>
+              )}
               <Btn variant="ghost" onClick={() => finishWizard(false)} disabled={wizardBusy}>
                 {en ? "Finish without storing" : "الانتهاء دون حفظ"}
               </Btn>
             </div>
+            {forTradersWorkerLaunch && (
+              <div style={{ ...hintStyle(en, lang), marginTop: 10 }}>
+                {forTradersWorkerLaunch === "launched"
+                  ? en
+                    ? "The worker process is alive; verify its account connection in Manage before starting a decision desk."
+                    : "عملية العامل حية؛ تحقق من اتصال الحساب في إدارة قبل تشغيل مكتب القرارات."
+                  : forTradersWorkerLaunch === "not_alive"
+                    ? en
+                      ? "The worker process is not alive. Inspect runtime status in Manage before retrying."
+                      : "عملية العامل ليست حية. افحص حالة التشغيل في إدارة قبل إعادة المحاولة."
+                    : en
+                      ? "The worker start was accepted, but process liveness is unknown. Verify runtime status in Manage."
+                      : "قُبل بدء العامل لكن حالة العملية غير معروفة. تحقق من حالة التشغيل في إدارة."}
+              </div>
+            )}
           </div>
         )}
 
         {wizardError && (
           <div style={{ marginTop: 10, fontSize: "0.74rem", color: "#f87171", fontFamily: ff(lang) }}>
             {wizardError}
+          </div>
+        )}
+        {wizardNotice && (
+          <div style={{ marginTop: 10, fontSize: "0.74rem", color: "#38bdf8", fontFamily: ff(lang) }}>
+            {wizardNotice}
           </div>
         )}
       </Card>
@@ -1298,6 +2017,24 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                     <div style={{ fontFamily: "var(--font-mono)", fontSize: "0.64rem", color: "var(--muted-foreground)", marginTop: 2 }}>
                       {row.provider}
                       {row.program ? ` · ${row.program}` : ""}
+                    </div>
+                  )}
+                  {row.provider_product_type && (
+                    <div style={{ fontSize: "0.66rem", color: "var(--muted-foreground)", marginTop: 3 }}>
+                      {en ? "ForTraders type · unverified: " : "نوع ForTraders · غير متحقق: "}
+                      {forTradersCatalog.data?.account_types.find(
+                        (item) => item.id === row.provider_product_type,
+                      )?.[en ? "label_en" : "label_ar"]
+                        ?? row.provider_product_type}
+                    </div>
+                  )}
+                  {row.tournament_template_id && (
+                    <div style={{ fontSize: "0.66rem", color: "var(--muted-foreground)", marginTop: 3 }}>
+                      {en ? "Tournament model · not event enrollment: " : "نموذج المسابقة · ليس تسجيلاً في فعالية: "}
+                      {tournamentTemplates.find(
+                        (template) => template.id === row.tournament_template_id,
+                      )?.[en ? "label_en" : "label_ar"]
+                        ?? row.tournament_template_id}
                     </div>
                   )}
                   <div style={{ fontFamily: "var(--font-mono)", fontSize: "0.62rem", color: "var(--muted-foreground)", marginTop: 2 }}>
@@ -1435,6 +2172,13 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                       ? "Enter the full set; a partial submission is refused whole. Values you leave blank keep their current secret."
                       : "أدخل المجموعة كاملةً؛ يُرفض الإدخال الجزئي بالكامل. الحقول الفارغة تُبقي السر الحالي."}
                   </div>
+                  {row.venue === "mt5" && mt5ProbeDisabled && (
+                    <div style={{ ...hintStyle(en, lang), color: "#f59e0b", marginBottom: 10 }}>
+                      {en
+                        ? "The deployment's read-only MT5 verifier is disabled. Save is blocked here; ask the operator to enable it before entering credentials."
+                        : "فاحص MT5 للقراءة فقط معطّل في هذا النشر. تم إيقاف الحفظ هنا؛ اطلب من المشغّل تفعيله قبل إدخال بيانات الاعتماد."}
+                    </div>
+                  )}
                   <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                     {fields.map((f) => (
                       <Field
@@ -1447,7 +2191,11 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                         onChange={(val) => setDraft((s) => ({ ...s, [f.key]: val }))}
                       />
                     ))}
-                    <Btn variant="primary" onClick={() => saveCredentials(row)} disabled={busy}>
+                    <Btn
+                      variant="primary"
+                      onClick={() => saveCredentials(row)}
+                      disabled={busy || (row.venue === "mt5" && mt5ProbeDisabled)}
+                    >
                       {en ? "Save credentials" : "حفظ البيانات"}
                     </Btn>
                     <Btn variant="danger" onClick={() => removeAccount(row)} disabled={busy}>
@@ -1486,6 +2234,7 @@ function AccountDecisionDeskPanel({
   const [symbolsInput, setSymbolsInput] = useState("");
   const [timeframe, setTimeframe] = useState("M15");
   const [intervalInput, setIntervalInput] = useState("30");
+  const [deskPaper, setDeskPaper] = useState(true);
   const [busy, setBusy] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNote, setActionNote] = useState<string | null>(null);
@@ -1516,8 +2265,7 @@ function AccountDecisionDeskPanel({
       ),
   );
   const worker = desk.data?.worker;
-  const workerReady =
-    worker?.connected === true || worker?.process_alive === true;
+  const workerReady = worker?.connected === true;
   const workerStartable =
     worker?.known_connection === false ||
     worker?.process_alive === false ||
@@ -1626,6 +2374,39 @@ function AccountDecisionDeskPanel({
     }
   }
 
+  async function stopWorker() {
+    if (!worker || desk.data?.running) return;
+    const confirmed = window.confirm(
+      en
+        ? "Stop this account's worker process? Open broker positions are not closed by this action. The decision desk must already be stopped."
+        : "إيقاف عملية عامل هذا الحساب؟ لن تُغلق مراكز الوسيط المفتوحة بهذا الإجراء. يجب إيقاف مكتب القرارات أولاً.",
+    );
+    if (!confirmed) return;
+    const result = await mutate(
+      "worker-stop",
+      () => api.stopAccountRuntime(accountId),
+      en
+        ? "Account worker stopped. Open positions were not closed."
+        : "أُوقف عامل الحساب. لم تُغلق المراكز المفتوحة.",
+    );
+    if (
+      result &&
+      (result.account_id !== accountId ||
+        result.stopped !== true ||
+        (result.forgot_pid !== null &&
+          result.process_alive_after !== false) ||
+        result.is_authorisation !== false ||
+        result.trade_authority !== "risk/governor.py")
+    ) {
+      setActionError(
+        en
+          ? "The API did not confirm that this account worker exited. Check runtime status before proceeding."
+          : "لم تؤكد الواجهة خروج عامل هذا الحساب. تحقّق من حالة التشغيل قبل المتابعة.",
+      );
+      setActionNote(null);
+    }
+  }
+
   async function removeBinding(binding: (typeof bindings)[number]) {
     const confirmed = window.confirm(
       en
@@ -1664,9 +2445,13 @@ function AccountDecisionDeskPanel({
       return;
     }
     const confirmed = window.confirm(
-      en
-        ? "Starting this account desk is operational. If the live rail is armed and every server gate passes, it may reach governed live execution. The Risk Governor remains authoritative. Continue?"
-        : "تشغيل مكتب الحساب إجراء تشغيلي. إذا كان مسار التداول الحي مفعّلاً واجتازت بوابات الخادم، فقد يصل إلى تنفيذ حي محكوم. يظل حاكم المخاطر صاحب القرار. هل تريد المتابعة؟",
+      deskPaper
+        ? en
+          ? "Start this account desk in paper-only mode? It will not construct a live venue order or flip MT5_LIVE_TRADING."
+          : "تشغيل مكتب الحساب في وضع الورق فقط؟ لن ينشئ أمر سوق حياً ولا يغيّر MT5_LIVE_TRADING."
+        : en
+          ? "Starting live mode is operational. If the live rail is armed and every server gate passes, it may reach governed live execution. The Risk Governor remains authoritative. Continue?"
+          : "تشغيل الوضع الحي إجراء تشغيلي. إذا كان مسار التداول الحي مفعّلاً واجتازت بوابات الخادم، فقد يصل إلى تنفيذ حي محكوم. يظل حاكم المخاطر صاحب القرار. هل تريد المتابعة؟",
     );
     if (!confirmed) return;
     const result = await mutate(
@@ -1676,6 +2461,7 @@ function AccountDecisionDeskPanel({
           symbols,
           timeframe: timeframe.trim(),
           interval,
+          paper: deskPaper,
         }),
       en ? "Account decision desk started." : "بدأ مكتب قرارات الحساب.",
     );
@@ -1722,27 +2508,35 @@ function AccountDecisionDeskPanel({
       ? en
         ? "Connected"
         : "متصل"
-      : worker?.process_alive === true
+      : worker?.connected === false
         ? en
-          ? "Process alive; terminal attachment not confirmed"
-          : "العملية حية؛ لم يُؤكّد اتصال الطرفية"
-        : worker?.process_alive === false
+          ? "Worker is running; terminal is not attached"
+          : "العامل يعمل؛ الطرفية غير متصلة"
+        : worker?.health_error
           ? en
-            ? "Worker process is not alive"
-            : "عملية العامل غير حيّة"
-          : worker?.known_connection === true &&
-              worker.pid == null &&
-              worker.status === "disconnected"
+            ? "Worker health check failed"
+            : "فشل فحص صحة العامل"
+          : worker?.process_alive === true
             ? en
-              ? "No worker process is recorded"
-              : "لا توجد عملية عامل مسجّلة"
-          : worker?.known_connection === false
-            ? en
-              ? "No worker runtime is recorded"
-              : "لا يوجد تشغيل عامل مسجّل"
-            : en
-              ? "Worker state unavailable"
-              : "حالة العامل غير متاحة";
+              ? "Process alive; terminal attachment not confirmed"
+              : "العملية حية؛ لم يُؤكّد اتصال الطرفية"
+            : worker?.process_alive === false
+              ? en
+                ? "Worker process is not alive"
+                : "عملية العامل غير حيّة"
+              : worker?.known_connection === true &&
+                  worker.pid == null &&
+                  worker.status === "disconnected"
+                ? en
+                  ? "No worker process is recorded"
+                  : "لا توجد عملية عامل مسجّلة"
+                : worker?.known_connection === false
+                  ? en
+                    ? "No worker runtime is recorded"
+                    : "لا يوجد تشغيل عامل مسجّل"
+                  : en
+                    ? "Worker state unavailable"
+                    : "حالة العامل غير متاحة";
 
   return (
     <div
@@ -1847,6 +2641,55 @@ function AccountDecisionDeskPanel({
               {desk.data.last_error}
             </div>
           )}
+
+          <div style={{ marginBottom: 12, padding: "10px", border: "1px solid var(--border)", borderRadius: 6 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
+              <SectionLabel lang={lang}>
+                {en ? "MT5 LIVE READINESS" : "جاهزية تداول MT5 الحي"}
+              </SectionLabel>
+              <StateChip
+                label={
+                  desk.data.execution_readiness.status === "LIVE"
+                    ? (en ? "LIVE" : "مباشر")
+                    : (en ? "BLOCKED" : "محجوب")
+                }
+                color={desk.data.execution_readiness.ready
+                  ? toneColors.ok
+                  : toneColors.danger}
+              />
+            </div>
+            {desk.data.execution_readiness.blockers.length === 0 ? (
+              <div style={{ fontSize: "0.72rem", color: "var(--muted-foreground)" }}>
+                {en ? "No readiness blocker is reported." : "لا توجد عوائق جاهزية معلن عنها."}
+              </div>
+            ) : (
+              <div style={{ display: "grid", gap: 6, fontSize: "0.72rem", color: "var(--muted-foreground)" }}>
+                {desk.data.execution_readiness.blockers.map((blocker) => (
+                  <div key={blocker.code}>
+                    <strong>{blocker.code}</strong>
+                    {blocker.detail ? ` — ${blocker.detail}` : ""}
+                    {blocker.missing_rules?.length
+                      ? `: ${blocker.missing_rules.join(", ")}`
+                      : ""}
+                    {typeof blocker.enabled_binding_count === "number"
+                      ? ` (${en ? "enabled" : "مفعّلة"} ${blocker.enabled_binding_count}`
+                      : ""}
+                    {typeof blocker.paper_stage_count === "number"
+                      ? `, ${en ? "paper" : "ورقي"} ${blocker.paper_stage_count})`
+                      : typeof blocker.enabled_binding_count === "number"
+                        ? ")"
+                        : ""}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <AccountGovernancePanel
+            accountId={accountId}
+            lang={lang}
+            version={version + refreshVersion}
+          />
 
           <div style={{ marginBottom: 12 }}>
             <SectionLabel lang={lang}>
@@ -2035,6 +2878,18 @@ function AccountDecisionDeskPanel({
                 </Btn>
               </>
             )}
+            {worker?.known_connection === true &&
+              (worker.pid != null || worker.port != null) && (
+                <Btn
+                  variant="danger"
+                  disabled={busy !== null || desk.data.running}
+                  onClick={stopWorker}
+                >
+                  {busy === "worker-stop"
+                    ? en ? "Stopping worker…" : "جارٍ إيقاف العامل…"
+                    : en ? "Stop account worker" : "إيقاف عامل الحساب"}
+                </Btn>
+              )}
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
               <label
                 style={{
@@ -2113,6 +2968,23 @@ function AccountDecisionDeskPanel({
                   }}
                 />
               </label>
+              <label style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+                marginBottom: 8,
+                fontSize: "0.72rem",
+                color: "var(--muted-foreground)",
+              }}>
+                <input
+                  type="checkbox"
+                  checked={deskPaper}
+                  onChange={(event) => setDeskPaper(event.target.checked)}
+                />
+                {en
+                  ? "Paper-only desk (no live venue orders)"
+                  : "مكتب ورقي فقط (لا أوامر سوق حية)"}
+              </label>
               <div style={{ display: "flex", gap: 8, alignItems: "flex-end" }}>
                 <Btn
                   variant="primary"
@@ -2169,6 +3041,353 @@ function AccountDecisionDeskPanel({
             fontFamily: ff(lang),
           }}
         >
+          {actionNote}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AccountGovernancePanel({
+  accountId,
+  lang,
+  version,
+}: {
+  accountId: string;
+  lang: Language;
+  version: number;
+}) {
+  const en = lang === "en";
+  const [refreshVersion, setRefreshVersion] = useState(0);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionNote, setActionNote] = useState<string | null>(null);
+  const [riskDraft, setRiskDraft] = useState<AccountRiskPolicyLimits | null>(null);
+  const risk = useData(
+    () => api.getAccountRiskPolicy(accountId),
+    version + refreshVersion,
+  );
+  const authorization = useData(
+    () => api.getAccountLiveAuthorization(accountId),
+    version + refreshVersion,
+  );
+
+  useEffect(() => {
+    if (risk.source === "live" && risk.data) {
+      setRiskDraft(risk.data.policy);
+    }
+  }, [risk.data, risk.source]);
+
+  const numericFields: {
+    key: Exclude<keyof AccountRiskPolicyLimits, "require_stop_loss">;
+    label: { en: string; ar: string };
+  }[] = [
+    { key: "max_risk_per_trade", label: { en: "Max risk per trade", ar: "أقصى مخاطر للصفقة" } },
+    { key: "max_daily_loss", label: { en: "Max daily loss", ar: "أقصى خسارة يومية" } },
+    { key: "max_drawdown", label: { en: "Max drawdown", ar: "أقصى تراجع" } },
+    { key: "max_open_positions", label: { en: "Max open positions", ar: "أقصى مراكز مفتوحة" } },
+    { key: "max_leverage", label: { en: "Max leverage", ar: "أقصى رافعة" } },
+  ];
+
+  async function mutate<T>(
+    request: () => Promise<{
+      ok: boolean;
+      data: T;
+      source: "live" | "mock";
+      error?: string;
+    }>,
+    success: string,
+  ): Promise<T | null> {
+    setBusy("action");
+    setActionError(null);
+    setActionNote(null);
+    try {
+      const result = await request();
+      if (!result.ok || result.source !== "live") {
+        setActionError(
+          result.error ??
+            (en ? "The API did not confirm the action." : "لم تؤكد الواجهة تنفيذ الإجراء."),
+        );
+        return null;
+      }
+      setActionNote(success);
+      setRefreshVersion((current) => current + 1);
+      return result.data;
+    } catch (error) {
+      setActionError(String(error));
+      return null;
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  function changedRiskPolicy(): Partial<AccountRiskPolicyLimits> {
+    if (!risk.data || !riskDraft) return {};
+    const changed: Partial<AccountRiskPolicyLimits> = {};
+    if (riskDraft.max_risk_per_trade !== risk.data.policy.max_risk_per_trade)
+      changed.max_risk_per_trade = riskDraft.max_risk_per_trade;
+    if (riskDraft.max_daily_loss !== risk.data.policy.max_daily_loss)
+      changed.max_daily_loss = riskDraft.max_daily_loss;
+    if (riskDraft.max_drawdown !== risk.data.policy.max_drawdown)
+      changed.max_drawdown = riskDraft.max_drawdown;
+    if (riskDraft.max_open_positions !== risk.data.policy.max_open_positions)
+      changed.max_open_positions = riskDraft.max_open_positions;
+    if (riskDraft.max_leverage !== risk.data.policy.max_leverage)
+      changed.max_leverage = riskDraft.max_leverage;
+    if (riskDraft.require_stop_loss !== risk.data.policy.require_stop_loss)
+      changed.require_stop_loss = riskDraft.require_stop_loss;
+    return changed;
+  }
+
+  async function saveRiskPolicy() {
+    const changes = changedRiskPolicy();
+    if (Object.keys(changes).length === 0) return;
+    const result = await mutate(
+      () => api.updateAccountRiskPolicy(accountId, changes),
+      en
+        ? "Account risk limits updated. The Risk Governor still controls every execution."
+        : "حُدّثت حدود مخاطر الحساب. يظل حاكم المخاطر متحكماً في كل تنفيذ.",
+    );
+    if (
+      result &&
+      (result.account_id !== accountId ||
+        result.is_authorisation !== false ||
+        result.authoritative_body !== "risk/governor.py")
+    ) {
+      setActionError(
+        en
+          ? "The API response did not confirm the account risk profile."
+          : "لم تؤكد استجابة الواجهة ملف مخاطر الحساب.",
+      );
+      setActionNote(null);
+    }
+  }
+
+  async function resetRiskPolicy() {
+    if (!risk.data || Object.keys(risk.data.override).length === 0) return;
+    const confirmed = window.confirm(
+      en
+        ? "Remove all account-specific risk overrides and inherit the owner's limits?"
+        : "إزالة جميع تجاوزات المخاطر الخاصة بالحساب والعودة إلى حدود المالك؟",
+    );
+    if (!confirmed) return;
+    await mutate(
+      () => api.resetAccountRiskPolicy(accountId),
+      en
+        ? "Account overrides removed; owner risk limits are inherited."
+        : "أُزيلت تجاوزات الحساب؛ يجري توريث حدود مخاطر المالك.",
+    );
+  }
+
+  async function grantLiveAuthorization() {
+    const confirmed = window.confirm(
+      en
+        ? "Grant this account's explicit live-trading authorization after the server rechecks its MT5 identity? This does not start a worker or decision desk and does not place an order."
+        : "منح هذا الحساب تفويض التداول الحي الصريح بعد أن يعيد الخادم التحقق من هوية MT5؟ لن يشغّل ذلك عاملاً أو مكتب قرارات ولن يرسل أمراً.",
+    );
+    if (!confirmed) return;
+    const result = await mutate(
+      () => api.grantAccountLiveAuthorization(accountId),
+      en
+        ? "Live authorization updated. No worker, desk, or order was started."
+        : "حُدّث تفويض التداول الحي. لم يبدأ عامل أو مكتب ولم يُرسل أمر.",
+    );
+    if (
+      result &&
+      (result.account_id !== accountId ||
+        result.authorized !== true ||
+        result.is_authorisation !== false ||
+        result.trade_authority !== "risk/governor.py")
+    ) {
+      setActionError(
+        en
+          ? "The API did not confirm this account's live authorization."
+          : "لم تؤكد الواجهة تفويض التداول الحي لهذا الحساب.",
+      );
+      setActionNote(null);
+    }
+  }
+
+  async function revokeLiveAuthorization() {
+    const confirmed = window.confirm(
+      en
+        ? "Revoke this account's live-trading authorization? Existing broker positions are not closed by revocation."
+        : "إلغاء تفويض التداول الحي لهذا الحساب؟ لا يؤدي الإلغاء إلى إغلاق مراكز الوسيط المفتوحة.",
+    );
+    if (!confirmed) return;
+    const result = await mutate(
+      () => api.revokeAccountLiveAuthorization(accountId),
+      en
+        ? "Live authorization revoked. Existing broker positions were not closed."
+        : "أُلغي تفويض التداول الحي. لم تُغلق مراكز الوسيط المفتوحة.",
+    );
+    if (result && (result.account_id !== accountId || result.authorized !== false)) {
+      setActionError(
+        en
+          ? "The API did not confirm that live authorization was revoked."
+          : "لم تؤكد الواجهة إلغاء تفويض التداول الحي.",
+      );
+      setActionNote(null);
+    }
+  }
+
+  const riskChanges = changedRiskPolicy();
+
+  return (
+    <div style={{ marginBottom: 12, padding: 10, border: "1px solid var(--border)", borderRadius: 6 }}>
+      <SectionLabel lang={lang}>
+        {en ? "ACCOUNT RISK & LIVE AUTHORIZATION" : "مخاطر الحساب والتفويض الحي"}
+      </SectionLabel>
+      <div style={{ ...hintStyle(en, lang), marginBottom: 10 }}>
+        {en
+          ? "Risk overrides can only tighten inherited limits. Risk values are fractions (0.004 = 0.4%); positions are a count and leverage is a multiple. Live authorization never starts execution."
+          : "لا يمكن لتجاوزات المخاطر إلا تشديد الحدود الموروثة. قيم المخاطر كسور (0.004 = 0.4٪)، والمراكز عدد والرافعة مضاعف. التفويض الحي لا يبدأ التنفيذ."}
+      </div>
+
+      {risk.source === "loading" ? (
+        <LoadingState label={en ? "Reading account risk limits…" : "جارٍ قراءة حدود مخاطر الحساب…"} lang={lang} />
+      ) : risk.source !== "live" || !risk.data ? (
+        <ErrorState
+          title={en ? "Account risk policy unavailable" : "سياسة مخاطر الحساب غير متاحة"}
+          hint={risk.error ?? (en ? "The live owner-scoped policy could not be read." : "تعذّرت قراءة السياسة الحية المقيّدة بالمالك.")}
+          lang={lang}
+        />
+      ) : (
+        <>
+          <div style={{ fontSize: "0.68rem", color: "var(--muted-foreground)", marginBottom: 8 }}>
+            {en ? "Effective limits inherited from " : "الحدود الفعلية موروثة من "}
+            {risk.data.source === "owner"
+              ? en ? "owner policy" : "سياسة المالك"
+              : en ? "account policy" : "سياسة الحساب"}
+            {risk.data.authoritative_body
+              ? ` · ${en ? "authority" : "المرجعية"}: ${risk.data.authoritative_body}`
+              : ""}
+          </div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "flex-end" }}>
+            {numericFields.map((field) => (
+              <label
+                key={field.key}
+                style={{ display: "flex", flexDirection: "column", gap: 4, color: "var(--muted-foreground)", fontSize: "0.68rem", fontFamily: ff(lang) }}
+              >
+                {field.label[en ? "en" : "ar"]}
+                <input
+                  aria-label={field.label[en ? "en" : "ar"]}
+                  type="number"
+                  min={field.key === "max_open_positions" ? "1" : "0.001"}
+                  step={field.key === "max_open_positions" ? "1" : "any"}
+                  value={
+                    riskDraft?.[field.key] ??
+                    risk.data?.policy[field.key] ??
+                    ""
+                  }
+                  onChange={(event) => {
+                    const value = Number(event.target.value);
+                    setRiskDraft((current) =>
+                      current ? { ...current, [field.key]: value } : current,
+                    );
+                  }}
+                  style={{ width: 130, color: "var(--foreground)", background: "var(--background)", border: "1px solid var(--border)", borderRadius: 6, padding: "0.45rem 0.55rem" }}
+                />
+              </label>
+            ))}
+            <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: "0.7rem", color: "var(--muted-foreground)" }}>
+              <input
+                type="checkbox"
+                checked={riskDraft?.require_stop_loss ?? risk.data.policy.require_stop_loss}
+                onChange={(event) =>
+                  setRiskDraft((current) =>
+                    current
+                      ? { ...current, require_stop_loss: event.target.checked }
+                      : current,
+                  )
+                }
+              />
+              {en ? "Require stop loss" : "اشتراط وقف الخسارة"}
+            </label>
+            <Btn
+              variant="primary"
+              disabled={busy !== null || Object.keys(riskChanges).length === 0}
+              onClick={saveRiskPolicy}
+            >
+              {busy === "action"
+                ? en ? "Saving…" : "جارٍ الحفظ…"
+                : en ? "Save risk limits" : "حفظ حدود المخاطر"}
+            </Btn>
+            <Btn
+              variant="ghost"
+              disabled={
+                busy !== null ||
+                Object.keys(risk.data?.override ?? {}).length === 0
+              }
+              onClick={resetRiskPolicy}
+            >
+              {en ? "Inherit owner limits" : "توريث حدود المالك"}
+            </Btn>
+          </div>
+        </>
+      )}
+
+      <div style={{ borderTop: "1px solid var(--border)", marginTop: 12, paddingTop: 10 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
+          <strong style={{ fontSize: "0.72rem", fontFamily: ff(lang) }}>
+            {en ? "MT5 live authorization" : "تفويض MT5 الحي"}
+          </strong>
+          <StateChip
+            label={
+              authorization.source === "live" && authorization.data
+                ? authorization.data.authorized
+                  ? en ? "AUTHORIZED" : "مفوّض"
+                  : en ? "NOT AUTHORIZED" : "غير مفوّض"
+                : authorization.source === "loading"
+                  ? en ? "LOADING" : "جارٍ التحميل"
+                  : en ? "UNAVAILABLE" : "غير متاح"
+            }
+            color={
+              authorization.source === "live" && authorization.data?.authorized
+                ? "#22c55e"
+                : "#f59e0b"
+            }
+          />
+          {authorization.source === "live" && authorization.data?.account_environment && (
+            <span style={{ fontSize: "0.68rem", color: "var(--muted-foreground)" }}>
+              {en ? "Environment" : "البيئة"}: {authorization.data.account_environment}
+            </span>
+          )}
+          {authorization.source === "live" && authorization.data?.consented_at && (
+            <span style={{ fontSize: "0.68rem", color: "var(--muted-foreground)" }}>
+              {en ? "Consented" : "الموافقة"}: {authorization.data.consented_at}
+            </span>
+          )}
+        </div>
+        {authorization.source === "loading" ? (
+          <LoadingState label={en ? "Reading live authorization…" : "جارٍ قراءة التفويض الحي…"} lang={lang} />
+        ) : authorization.source !== "live" || !authorization.data ? (
+          <ErrorState
+            title={en ? "Live authorization unavailable" : "التفويض الحي غير متاح"}
+            hint={authorization.error ?? (en ? "Authorization status could not be verified." : "تعذّر التحقق من حالة التفويض.")}
+            lang={lang}
+          />
+        ) : (
+          <Btn
+            variant={authorization.data.authorized ? "danger" : "primary"}
+            disabled={busy !== null}
+            onClick={authorization.data.authorized ? revokeLiveAuthorization : grantLiveAuthorization}
+          >
+            {busy === "action"
+              ? en ? "Updating…" : "جارٍ التحديث…"
+              : authorization.data.authorized
+                ? en ? "Revoke live authorization" : "إلغاء التفويض الحي"
+                : en ? "Grant live authorization" : "منح التفويض الحي"}
+          </Btn>
+        )}
+      </div>
+      {actionError && (
+        <div role="alert" style={{ color: "#f87171", fontSize: "0.72rem", marginTop: 8, fontFamily: ff(lang) }}>
+          {actionError}
+        </div>
+      )}
+      {actionNote && (
+        <div role="status" style={{ color: "#22c55e", fontSize: "0.72rem", marginTop: 8, fontFamily: ff(lang) }}>
           {actionNote}
         </div>
       )}
@@ -2359,9 +3578,20 @@ function StepBar({
   );
 }
 
-function ScanReport({ scan, lang }: { scan: OnboardingScanView; lang: Language }) {
+function ScanReport({
+  scan,
+  lang,
+  forTradersTypes,
+}: {
+  scan: OnboardingScanView;
+  lang: Language;
+  forTradersTypes: ForTradersAccountType[];
+}) {
   const en = lang === "en";
   const report = scan.report;
+  const productType = forTradersTypes.find(
+    (item) => item.id === report.identity.provider_product_type,
+  );
   const verificationColor =
     report.verification.status === "verified"
       ? "#22c55e"
@@ -2403,7 +3633,31 @@ function ScanReport({ scan, lang }: { scan: OnboardingScanView; lang: Language }
           <Row label={en ? "login" : "الحساب"} value={report.identity.venue_login} />
           <Row label={en ? "server" : "الخادم"} value={report.identity.venue_server || "—"} />
           <Row label={en ? "provider" : "المزوّد"} value={report.identity.provider || "—"} />
+          <Row
+            label={en ? "provider evidence" : "دليل المزوّد"}
+            value={report.identity.provider_basis ?? "unknown"}
+          />
           <Row label={en ? "program" : "البرنامج"} value={report.identity.program || "—"} />
+          {report.identity.provider_product_type && (
+            <>
+              <Row
+                label={en
+                  ? "ForTraders type · unverified"
+                  : "نوع ForTraders · غير متحقق"}
+                value={productType
+                  ? en ? productType.label_en : productType.label_ar
+                  : report.identity.provider_product_type}
+              />
+              {report.identity.provider_program_type && (
+                <Row
+                  label={en ? "catalog class" : "تصنيف الدليل"}
+                  value={en
+                    ? PROGRAM_TYPE_LABEL[report.identity.provider_program_type].en
+                    : PROGRAM_TYPE_LABEL[report.identity.provider_program_type].ar}
+                />
+              )}
+            </>
+          )}
           <Row label={en ? "currency" : "العملة"} value={report.identity.currency || "—"} />
         </div>
 

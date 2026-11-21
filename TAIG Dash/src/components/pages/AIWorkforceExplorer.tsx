@@ -76,6 +76,11 @@ const UI: Record<string, Record<string, string>> = {
     missionsTotal: "Missions",
     missionsOpen: "Open",
     noMissions: "No research missions",
+    runnerDisabled: "The operator has not enabled the mission runner.",
+    runnerStatusLabel: "Mission runner",
+    runnerRunning: "Worker thread is running.",
+    runnerEnabledNotRunning: "Enabled, but no worker thread is running.",
+    runnerStatusUnavailable: "Runner status is unavailable.",
     missionModel: "Model",
     crewLabel: "Crew",
     queueItemLabel: "Queue item",
@@ -143,6 +148,11 @@ const UI: Record<string, Record<string, string>> = {
     missionsTotal: "المهام",
     missionsOpen: "مفتوحة",
     noMissions: "لا توجد مهام بحث",
+    runnerDisabled: "لم يُفعّل المشغّل من قبل المشغّل البشري.",
+    runnerStatusLabel: "مشغّل المهام البحثية",
+    runnerRunning: "عامل التنفيذ يعمل حاليًا.",
+    runnerEnabledNotRunning: "المشغّل مفعّل، لكن لا يوجد عامل تنفيذ يعمل.",
+    runnerStatusUnavailable: "حالة المشغّل غير متاحة.",
     missionModel: "النموذج",
     crewLabel: "الطاقم",
     queueItemLabel: "عنصر الطابور",
@@ -208,7 +218,8 @@ export default function AIWorkforceExplorer({ lang }: { lang: Language }) {
   const proposalsQ = useData(() => api.getWorkforceProposals(), version);
 
   const report = router.data;
-  const missionRows = missions.data ?? [];
+  const missionRows = missions.data?.missions ?? [];
+  const missionRunner = missions.data?.runner;
   const summaryView = summary.data;
   const loading = router.source === "loading" || missions.source === "loading";
   const seats = seatsQ.data;
@@ -491,6 +502,18 @@ export default function AIWorkforceExplorer({ lang }: { lang: Language }) {
       <div>
         <SectionLabel lang={lang}>{t.missionsLabel}</SectionLabel>
         <p style={{ ...rowText, fontSize: "0.74rem", color: "var(--muted-foreground)" }}>{t.missionsHint}</p>
+        {missions.source === "live" && (
+          <p style={{ ...rowText, fontSize: "0.72rem", color: "var(--muted-foreground)" }}>
+            {t.runnerStatusLabel}:{" "}
+            {missionRunner
+              ? missionRunner.running
+                ? t.runnerRunning
+                : missionRunner.enabled_by_env
+                  ? t.runnerEnabledNotRunning
+                  : t.runnerDisabled
+              : t.runnerStatusUnavailable}
+          </p>
+        )}
         <div style={{ display: "flex", flexWrap: "wrap", gap: 20, marginTop: 6 }}>
           <div>
             <div style={tileLabel}>{t.missionsTotal}</div>

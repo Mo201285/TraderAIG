@@ -9,6 +9,8 @@ import tempfile
 import os
 from dataclasses import replace
 
+import pytest
+
 from research.strategy_lab.contracts import (
     ExitReason,
     OosSplit,
@@ -64,7 +66,8 @@ def test_promote_requires_passing_report_at_validated():
 
 def test_full_promotion_ladder():
     reg = StrategyRegistry()
-    reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD")
+    reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
+                 instrument_type="commodity")
     report = _passing_report("s1")
     assert reg.promote("s1")                          # CANDIDATE
     assert reg.promote("s1", validation=report)      # VALIDATED
@@ -72,6 +75,72 @@ def test_full_promotion_ladder():
     assert reg.promote("s1")                          # PRODUCTION
     assert reg.get("s1").stage is PromotionStage.PRODUCTION
     assert not reg.promote("s1")                      # terminal
+
+
+def test_tokenized_equity_registry_entry_cannot_reach_validated_stage():
+    reg = StrategyRegistry()
+    report = _passing_report("okx:aapl")
+    reg.register(
+        "okx:aapl", "h", StrategyFamily.OB_MITIGATION, "AAPL",
+        initial=PromotionStage.CANDIDATE, validation=report,
+        instrument_type="tokenized_equity")
+
+    assert reg.promotion_block_reason("okx:aapl") == (
+        "tokenized_equity_research_only")
+    assert not reg.promote("okx:aapl", validation=report)
+    assert reg.get("okx:aapl").stage is PromotionStage.CANDIDATE
+
+
+def test_instrument_type_is_normalized_before_promotion_gate():
+    reg = StrategyRegistry()
+    reg.register(
+        "okx:aapl", "h", StrategyFamily.OB_MITIGATION, "AAPL",
+        initial=PromotionStage.CANDIDATE,
+        instrument_type=" Tokenized_Equity ")
+
+    assert reg.promotion_block_reason("okx:aapl") == (
+        "tokenized_equity_research_only")
+
+
+def test_tokenized_equity_cannot_register_at_a_live_eligible_stage():
+    reg = StrategyRegistry()
+    with pytest.raises(ValueError, match="tokenized_equity"):
+        reg.register(
+            "okx:aapl", "h", StrategyFamily.OB_MITIGATION, "AAPL",
+            initial=PromotionStage.PAPER, instrument_type="tokenized_equity")
+
+
+def test_existing_tokenized_entry_cannot_bypass_initial_stage_guard():
+    reg = StrategyRegistry()
+    reg.register(
+        "okx:aapl", "h", StrategyFamily.OB_MITIGATION, "AAPL",
+        instrument_type="tokenized_equity")
+
+    with pytest.raises(ValueError, match="tokenized_equity"):
+        reg.register(
+            "okx:aapl", "h", StrategyFamily.OB_MITIGATION, "AAPL",
+            initial=PromotionStage.PAPER)
+
+
+def test_unknown_instrument_cannot_register_at_a_live_eligible_stage():
+    reg = StrategyRegistry()
+
+    with pytest.raises(ValueError, match="unknown instrument_type"):
+        reg.register(
+            "legacy:unknown", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
+            initial=PromotionStage.PAPER)
+
+
+def test_unknown_instrument_can_be_validated_but_not_promoted_to_paper():
+    reg = StrategyRegistry()
+    report = _passing_report("legacy:unknown")
+    reg.register("legacy:unknown", "h", StrategyFamily.OB_MITIGATION, "XAUUSD")
+    assert reg.promote("legacy:unknown")
+    assert reg.promote("legacy:unknown", validation=report)
+    assert reg.get("legacy:unknown").stage is PromotionStage.VALIDATED
+    assert reg.promotion_block_reason("legacy:unknown") == (
+        "instrument_type_unknown_research_only")
+    assert not reg.promote("legacy:unknown")
 
 
 def test_demote_to_quarantine_sink_and_terminal():
@@ -87,15 +156,17 @@ def test_demote_to_quarantine_sink_and_terminal():
 def test_registry_persistence_roundtrip():
     tmp = os.path.join(tempfile.mkdtemp(), "registry.json")
     reg = StrategyRegistry(tmp)
-    reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD")
+    reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
+                 instrument_type="tokenized_equity")
     reg.promote("s1")
     reg.promote("s1", validation=_passing_report("s1"))
 
     reg2 = StrategyRegistry()
     loaded = reg2.load(tmp)
     assert loaded == 1
-    assert reg2.get("s1").stage is PromotionStage.VALIDATED
-    assert reg2.get("s1").validation.samples == 40
+    assert reg2.get("s1").stage is PromotionStage.CANDIDATE
+    assert reg2.get("s1").validation is None
+    assert reg2.get("s1").instrument_type == "tokenized_equity"
 
 
 def test_registry_knows_its_entries():
@@ -125,7 +196,8 @@ def test_a_failing_report_quarantines_an_already_promoted_strategy():
     """
     reg = StrategyRegistry()
     passing = _passing_report("s1")
-    reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD")
+    reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
+                 instrument_type="commodity")
     reg.attach_validation("s1", passing)
     reg.promote("s1")                              # -> CANDIDATE
     reg.promote("s1", validation=passing)          # -> VALIDATED
@@ -152,7 +224,8 @@ def test_a_failing_report_does_not_quarantine_a_non_live_stage():
 def _promoted_to_paper(reg, strategy_id="s1"):
     """A strategy that reached the stage a live order needs."""
     passing = _passing_report(strategy_id)
-    reg.register(strategy_id, "h", StrategyFamily.OB_MITIGATION, "XAUUSD")
+    reg.register(strategy_id, "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
+                 instrument_type="commodity")
     reg.attach_validation(strategy_id, passing)
     reg.promote(strategy_id)                       # -> CANDIDATE
     reg.promote(strategy_id, validation=passing)   # -> VALIDATED
@@ -207,3 +280,16 @@ def test_reinstatement_restores_the_stage_the_strategy_actually_held():
 
     assert reg.reinstate("s1", validation=passing) is True
     assert reg.get("s1").stage is PromotionStage.VALIDATED
+
+
+def test_tokenized_equity_cannot_be_reinstated_to_a_live_eligible_stage():
+    reg = StrategyRegistry()
+    passing = _promoted_to_paper(reg, "okx:aapl")
+    entry = reg.get("okx:aapl")
+    entry.instrument_type = "tokenized_equity"
+    reg.demote("okx:aapl", reason="revalidation_failed")
+
+    assert reg.promotion_block_reason("okx:aapl") == (
+        "tokenized_equity_research_only")
+    assert reg.reinstate("okx:aapl", validation=passing) is False
+    assert reg.get("okx:aapl").stage is PromotionStage.QUARANTINED

@@ -38,6 +38,7 @@ from persistence.models_accounts import (  # noqa: E402
     ResearchMissionRecord,
     ResearchPackageRecord,
     ResearchQueueItemRecord,
+    ResearchMissionRunRecord,
 )
 from research.evidence_plane import EvidencePlaneService  # noqa: E402
 from research.missions.intelligence import TASK_CLASSES  # noqa: E402
@@ -56,6 +57,7 @@ def rmi_db(monkeypatch):
     session.execute(delete(ResearchMissionRecord))
     session.execute(delete(ResearchQueueItemRecord))
     session.execute(delete(ResearchPackageRecord))
+    session.execute(delete(ResearchMissionRunRecord))
     session.execute(delete(EvidenceRecord))
     session.commit()
     monkeypatch.setattr("persistence.repositories_accounts.make_live_session",
@@ -65,8 +67,48 @@ def rmi_db(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _principal(monkeypatch):
+    """A real ACTIVE institutional principal, not just a principal string.
+
+    The mutation routes use `_guard(CAN_MANAGE_RISK)`, which resolves the acting
+    principal through the identity service. A bare monkeypatched id produced 404
+    "user not found" before any route domain logic ran, so the operator has to
+    exist in the identity map as well as being named as the acting principal.
+    """
+    import time
+
+    import governance.identity as gov
+    from governance.identity import (
+        Subscription,
+        SubscriptionPlan,
+        SubscriptionStatus,
+        User,
+    )
+
+    idents = gov.identity
+    saved = (idents._users, idents._subscriptions, idents._audit)
+    idents._users = {}
+    idents._subscriptions = {}
+    idents._audit = []
+
+    user = User(user_id=OPERATOR, email=f"{OPERATOR}@x.co",
+                display_name="Mission route operator",
+                plan=SubscriptionPlan.INSTITUTIONAL,
+                subscription_status=SubscriptionStatus.ACTIVE)
+    user.grant_plan_entitlements()
+    idents._users[OPERATOR] = user
+    idents._subscriptions[OPERATOR] = Subscription(
+        subscription_id=f"test-sub-{OPERATOR}",
+        user_id=OPERATOR,
+        plan=SubscriptionPlan.INSTITUTIONAL,
+        status=SubscriptionStatus.ACTIVE,
+        started_at=time.time(),
+        expires_at=time.time() + 3600,
+    )
+
     monkeypatch.setattr("operations.api.identity.principal_user_id",
                         lambda: OPERATOR)
+    yield OPERATOR
+    idents._users, idents._subscriptions, idents._audit = saved
 
 
 def _problem_payload(**extra):
@@ -80,8 +122,11 @@ def _problem_payload(**extra):
     return payload
 
 
-def _seed_queue(client) -> str:
-    r = client.post("/research/queue", json=_problem_payload())
+def _seed_queue(client, evidence_ids=None) -> str:
+    payload = _problem_payload()
+    if evidence_ids is not None:
+        payload["evidence_ids"] = evidence_ids
+    r = client.post("/research/queue", json=payload)
     assert r.status_code == 200, r.text
     return r.json()["item"]["item_id"]
 
@@ -111,6 +156,8 @@ def test_all_mission_routes_need_a_principal(client, rmi_db, monkeypatch):
         ("get", "/research/missions"),
         ("get", "/research/missions/summary"),
         ("get", "/research/missions/any"),
+        ("get", "/research/missions/any/run"),
+        ("post", "/research/missions/any/run"),
         ("post", "/research/missions/any/start"),
         ("post", "/research/missions/any/deliver"),
         ("post", "/research/missions/any/fail"),
@@ -188,10 +235,127 @@ def test_summary_is_not_shadowed_by_the_mission_id_route(client):
     assert body["is_authorisation"] is False
 
 
+def test_mission_list_reports_runner_status(client, monkeypatch):
+    status = {
+        "enabled_by_env": True,
+        "running": False,
+        "is_authorisation": False,
+        "trade_authority": "risk/governor.py",
+    }
+    monkeypatch.setattr(
+        "research.missions.runner.mission_runner.status",
+        lambda: status,
+    )
+
+    response = client.get("/research/missions")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["missions"] == []
+    assert response.json()["runner"] == status
+    assert response.json()["read_only"] is True
+    assert response.json()["is_authorisation"] is False
+
+
 def test_get_mission_unknown_id_is_404(client):
     r = client.get("/research/missions/nope")
     assert r.status_code == 404
     assert r.json()["reason"] == "unknown_mission"
+
+
+def test_mission_run_requires_confirmation_and_enabled_runner(client,
+                                                              monkeypatch):
+    item_id = _seed_queue(client)
+    mission_id = client.post(
+        "/research/missions",
+        json=_mission_payload(queue_item_id=item_id)).json()[
+        "mission"]["mission_id"]
+    monkeypatch.setattr("research.missions.runner.enabled_by_env",
+                        lambda: False)
+
+    unconfirmed = client.post(f"/research/missions/{mission_id}/run",
+                              json={"confirm_model_processing": False})
+    assert unconfirmed.status_code == 400
+    assert unconfirmed.json()["reason"] == "processing_not_confirmed"
+    disabled = client.post(f"/research/missions/{mission_id}/run",
+                           json={"confirm_model_processing": True})
+    assert disabled.status_code == 503
+    assert disabled.json()["reason"] == "runner_disabled"
+
+
+def test_confirmed_mission_run_is_durable_and_idempotent(client, rmi_db,
+                                                         monkeypatch):
+    evidence_id = _seed_evidence(tag="mission-run-ready")
+    item_id = _seed_queue(client, evidence_ids=[evidence_id])
+    mission_id = client.post(
+        "/research/missions",
+        json=_mission_payload(queue_item_id=item_id)).json()[
+        "mission"]["mission_id"]
+    monkeypatch.setattr("research.missions.runner.enabled_by_env",
+                        lambda: True)
+
+    readiness = client.get(
+        f"/research/missions/{mission_id}/run")
+    assert readiness.status_code == 200, readiness.text
+    assert readiness.json()["input_readiness"]["ready"] is True
+
+    queued = client.post(
+        f"/research/missions/{mission_id}/run",
+        json={"confirm_model_processing": True})
+    assert queued.status_code == 202, queued.text
+    assert queued.json()["action"] == "queued"
+    assert queued.json()["run"]["status"] == "queued"
+    assert queued.json()["is_authorisation"] is False
+
+    duplicate = client.post(
+        f"/research/missions/{mission_id}/run",
+        json={"confirm_model_processing": True})
+    assert duplicate.status_code == 202
+    assert duplicate.json()["action"] == "already_queued"
+    assert duplicate.json()["run"]["run_id"] == queued.json()["run"]["run_id"]
+
+    status = client.get(f"/research/missions/{mission_id}/run")
+    assert status.status_code == 200, status.text
+    assert status.json()["run"]["status"] == "queued"
+    assert status.json()["read_only"] is True
+    assert status.json()["is_authorisation"] is False
+
+
+def test_market_only_mission_is_refused_before_a_run_is_queued(
+        client, rmi_db, monkeypatch):
+    evidence_id = _seed_evidence(source_kind="market", tag="market-only")
+    item_id = _seed_queue(client, evidence_ids=[evidence_id])
+    mission_id = client.post(
+        "/research/missions",
+        json=_mission_payload(queue_item_id=item_id)).json()[
+            "mission"]["mission_id"]
+    monkeypatch.setattr("research.missions.runner.enabled_by_env",
+                        lambda: True)
+
+    status = client.get(f"/research/missions/{mission_id}/run")
+    assert status.status_code == 200, status.text
+    assert status.json()["input_readiness"]["ready"] is False
+    assert status.json()["input_readiness"]["reason"] == (
+        "source_content_unavailable")
+
+    refused = client.post(
+        f"/research/missions/{mission_id}/run",
+        json={"confirm_model_processing": True})
+    assert refused.status_code == 409
+    assert refused.json()["reason"] == "source_content_unavailable"
+    assert refused.json()["is_authorisation"] is False
+    assert client.get(
+        f"/research/missions/{mission_id}/run").json()["run"] is None
+
+
+def test_mission_run_status_unknown_id_is_404(client):
+    r = client.get("/research/missions/nope/run")
+    assert r.status_code == 404
+    assert r.json()["reason"] == "unknown_mission"
+    queued = client.post(
+        "/research/missions/nope/run",
+        json={"confirm_model_processing": True})
+    assert queued.status_code == 404
+    assert queued.json()["reason"] == "unknown_mission"
 
 
 def test_unknown_status_filter_is_400(client):
@@ -311,7 +475,13 @@ def test_intelligence_report_is_honest_and_needs_a_principal(client,
     assert client.get("/research/intelligence").status_code == 409
 
 
-def test_intelligence_report_surfaces_the_s6_tiers(client):
+def test_intelligence_report_surfaces_the_s6_tiers(client, monkeypatch):
+    from ai.dspy import lm
+
+    monkeypatch.setattr(lm, "load_dotenv", lambda *_args, **_kwargs: None)
+    for key in ("TRADERAIG_GATEWAY_BASE_URL", "TRADERAIG_GATEWAY_API_KEY",
+                "TRADERAIG_GATEWAY_MODEL"):
+        monkeypatch.delenv(key, raising=False)
     r = client.get("/research/intelligence")
     assert r.status_code == 200, r.text
     body = r.json()

@@ -61,6 +61,10 @@ from persistence.repositories_accounts import (
     ExternalProviderRepository,
 )
 from persistence.repositories_onboarding import OnboardingRepository
+from accounts.tournament_templates import (
+    get_tournament_template,
+    list_tournament_templates,
+)
 
 log = get_logger("accounts.onboarding")
 
@@ -118,6 +122,78 @@ class OnboardingError(Exception):
                 "detail": self.detail, **self.payload,
                 "is_authorisation": IS_AUTHORISATION,
                 "trade_authority": TRADE_AUTHORITY}
+
+
+def _fortraders_product_type(type_id: str, source: str):
+    type_id = str(type_id or "").strip()
+    if not type_id:
+        return None
+    if source != "mt5":
+        raise OnboardingError(
+            "provider_product_requires_mt5",
+            "provider_product_requires_mt5",
+            "ForTraders product selections are only supported for MT5 accounts",
+            status=400,
+        )
+    from providers.fortraders_catalog import find_account_type
+
+    product = find_account_type(type_id)
+    if product is None:
+        raise OnboardingError(
+            "unknown_provider_product_type",
+            "unknown_provider_product_type",
+            "the selected ForTraders account type is not in the public catalog",
+            status=400,
+        )
+    if not product.selection_enabled:
+        raise OnboardingError(
+            "provider_product_not_mt5_selectable",
+            "provider_product_not_mt5_selectable",
+            "this ForTraders product is unavailable or not confirmed for MT5",
+            status=409,
+            payload={
+                "product_type": product.id,
+                "mt5_compatibility": product.mt5_compatibility,
+            },
+        )
+    return product
+
+
+def _tournament_template(template_id: str, *, source: str, venue: str,
+                        requested_kind: str, provider: str):
+    template_id = str(template_id or "").strip()
+    if not template_id:
+        return None
+    template = get_tournament_template(template_id)
+    if template is None:
+        raise OnboardingError(
+            "unknown_tournament_template", "unknown_tournament_template",
+            "the selected tournament template is not available", status=400,
+        )
+    if source != template["source"] or venue != template["venue"]:
+        raise OnboardingError(
+            "tournament_template_requires_mt5",
+            "tournament_template_requires_mt5",
+            "the monthly For Traders tournament template requires MT5",
+            status=400,
+        )
+    if requested_kind != template["account_kind"]:
+        raise OnboardingError(
+            "tournament_template_requires_demo",
+            "tournament_template_requires_demo",
+            "the monthly For Traders tournament template requires a demo account",
+            status=400,
+        )
+    from providers.fortraders_catalog import is_fortraders_provider
+
+    if not is_fortraders_provider(provider):
+        raise OnboardingError(
+            "tournament_template_provider_mismatch",
+            "tournament_template_provider_mismatch",
+            "the monthly tournament template requires the For Traders provider",
+            status=400,
+        )
+    return template
 
 
 @dataclass(frozen=True)
@@ -240,8 +316,8 @@ class MT5Probe:
         mode = _as_int(account.get("trade_mode"))
         return ProbeResult(
             ok=True, venue="mt5",
-            login=str(account.get("login") or payload["login"]),
-            server=str(account.get("server") or payload["server"]),
+            login=str(account.get("login") or ""),
+            server=str(account.get("server") or ""),
             provider=str(terminal.get("company") or account.get("company") or ""),
             display_name=str(account.get("name") or ""),
             currency=str(account.get("currency") or ""),
@@ -565,11 +641,15 @@ class SmartAccountOnboarding:
     def scan(self, *, owner_user_id: str, source: str, requested_kind: str,
              venue: str = "", credentials: Optional[Mapping[str, Any]] = None,
              provider: str = "", server: str = "", login: str = "",
-             display_name: str = "") -> Dict[str, Any]:
+             display_name: str = "",
+             provider_product_type: str = "",
+             tournament_template_id: str = "") -> Dict[str, Any]:
         owner_user_id = self._owner(owner_user_id)
         source = self._source(source)
         requested_kind = self._kind(requested_kind)
         credentials = dict(credentials or {})
+        selected_product = _fortraders_product_type(
+            provider_product_type, source)
 
         venues = SOURCES[source]["venues"]
         venue = str(venue or (venues[0] if len(venues) == 1 else "")).strip().lower()
@@ -612,14 +692,74 @@ class SmartAccountOnboarding:
         # describe the account that answered, not the one that was typed.
         effective_login = result.login or venue_login
         effective_server = result.server or str(server or "").strip()
-        effective_provider = str(provider or result.provider or "").strip()
+        observed_provider = str(result.provider or "").strip()
+        provider_basis = (
+            "user_asserted" if provider else
+            "probe" if result.ok and observed_provider else
+            "unknown"
+        )
+        effective_provider = str(provider or observed_provider or "").strip()
         effective_display = str(display_name or result.display_name or "").strip()
+        if selected_product is not None:
+            from providers.fortraders_catalog import (
+                PROVIDER_NAME,
+                is_fortraders_provider,
+            )
+
+            if result.ok and observed_provider:
+                if not is_fortraders_provider(observed_provider):
+                    raise OnboardingError(
+                        "provider_product_provider_mismatch",
+                        "provider_product_provider_mismatch",
+                        "the verified MT5 company is not For Traders",
+                        status=409,
+                    )
+                effective_provider = PROVIDER_NAME
+                provider_basis = "probe"
+            elif not is_fortraders_provider(effective_provider):
+                raise OnboardingError(
+                    "provider_product_provider_mismatch",
+                    "provider_product_provider_mismatch",
+                    "a ForTraders product type requires the ForTraders provider",
+                    status=400,
+                )
+            else:
+                effective_provider = PROVIDER_NAME
+                provider_basis = "user_asserted"
+
+        template_provider = (
+            observed_provider if result.ok and observed_provider
+            else effective_provider
+        )
+        selected_template = _tournament_template(
+            tournament_template_id,
+            source=source,
+            venue=venue,
+            requested_kind=requested_kind,
+            provider=template_provider,
+        )
+        if selected_template is not None and result.ok and observed_provider:
+            from providers.fortraders_catalog import PROVIDER_NAME
+
+            effective_provider = PROVIDER_NAME
+            provider_basis = "probe"
 
         binding: Optional[Mapping[str, Any]] = None
         policy: Optional[Mapping[str, Any]] = None
         if requested_kind == "challenge":
             binding = self._binding(effective_login, effective_server)
             if binding is not None:
+                if selected_product is not None:
+                    from providers.fortraders_catalog import is_fortraders_provider
+
+                    if not is_fortraders_provider(
+                            str(binding.get("provider") or "")):
+                        raise OnboardingError(
+                            "provider_product_provider_mismatch",
+                            "provider_product_provider_mismatch",
+                            "the account is bound to a different provider",
+                            status=409,
+                        )
                 policy = _policy_in_force(
                     self._safe_policies(),
                     provider=str(binding.get("provider") or effective_provider),
@@ -629,10 +769,23 @@ class SmartAccountOnboarding:
         classification = self._classify(
             requested_kind=requested_kind, result=result,
             binding=binding, policy=policy)
+        if (selected_template is not None and result.ok
+                and classification["account_kind"] != selected_template["account_kind"]):
+            raise OnboardingError(
+                "tournament_template_account_kind_mismatch",
+                "tournament_template_account_kind_mismatch",
+                "the verified MT5 account kind does not match the monthly "
+                "tournament template",
+                status=409,
+            )
         if classification["account_kind"] == "challenge":
             effective_provider = str(binding.get("provider") or effective_provider)
-        program = (str(binding.get("program") or "")
-                   if classification["account_kind"] == "challenge" else "")
+        program = (
+            str(binding.get("program") or "")
+            if binding is not None
+            and classification["account_kind"] == "challenge"
+            else ""
+        )
 
         verification = self._verification(result)
         permissions = dict(result.permissions or {
@@ -644,7 +797,11 @@ class SmartAccountOnboarding:
             requested_server=str(server or "").strip(),
             effective_server=effective_server)
         refusals = list(classification.get("refusals") or [])
-        requires_ack = (not result.ok) or (not classification["confirmed"])
+        requires_ack = (
+            (not result.ok)
+            or (not classification["confirmed"])
+            or (selected_template is not None and provider_basis != "probe")
+        )
         approval = {
             "allowed": not refusals,
             "refusals": refusals,
@@ -668,7 +825,18 @@ class SmartAccountOnboarding:
                 "venue_login": effective_login,
                 "venue_server": effective_server,
                 "provider": effective_provider,
+                "provider_basis": provider_basis,
+                "provider_observed": observed_provider,
                 "program": program,
+                "provider_product_type": (
+                    selected_product.id if selected_product is not None else ""),
+                "provider_program_type": (
+                    selected_product.program_type
+                    if selected_product is not None else ""),
+                "provider_product_type_basis": (
+                    "user_asserted" if selected_product is not None else ""),
+                "tournament_template_id": (
+                    selected_template["id"] if selected_template is not None else ""),
                 "display_name": effective_display,
                 "currency": result.currency,
             },
@@ -719,7 +887,10 @@ class SmartAccountOnboarding:
     def register_unverified(self, *, owner_user_id: str, source: str,
                             venue: str, venue_login: str,
                             venue_server: str = "", account_kind: str = "",
-                            provider: str = "", display_name: str = "",
+                            provider: str = "",
+                            provider_product_type: str = "",
+                            tournament_template_id: str = "",
+                            display_name: str = "",
                             venue_currency: str = "USD") -> Dict[str, Any]:
         """Register an asserted account identity without probing credentials.
 
@@ -754,10 +925,29 @@ class SmartAccountOnboarding:
                 "invalid_account_kind", "invalid_account_kind",
                 f"account kind must be one of {', '.join(ACCOUNT_KINDS)}; "
                 f"got {requested_kind!r}")
+        selected_product = _fortraders_product_type(
+            provider_product_type, source)
 
         effective_provider = str(provider or "").strip()
         program = ""
         kind_basis = "asserted" if requested_kind else "unclassified"
+        if selected_product is not None:
+            from providers.fortraders_catalog import is_fortraders_provider
+
+            if not is_fortraders_provider(effective_provider):
+                raise OnboardingError(
+                    "provider_product_provider_mismatch",
+                    "provider_product_provider_mismatch",
+                    "a ForTraders product type requires the ForTraders provider",
+                    status=400,
+                )
+        selected_template = _tournament_template(
+            tournament_template_id,
+            source=source,
+            venue=venue,
+            requested_kind=requested_kind,
+            provider=effective_provider,
+        )
         if requested_kind == "challenge":
             if source != "mt5":
                 raise OnboardingError(
@@ -770,6 +960,16 @@ class SmartAccountOnboarding:
                     "a challenge account needs a binding for this login and "
                     "server; a server name is not evidence", status=409)
             effective_provider = str(binding.get("provider") or "").strip()
+            if selected_product is not None:
+                from providers.fortraders_catalog import is_fortraders_provider
+
+                if not is_fortraders_provider(effective_provider):
+                    raise OnboardingError(
+                        "provider_product_provider_mismatch",
+                        "provider_product_provider_mismatch",
+                        "the account is bound to a different provider",
+                        status=409,
+                    )
             program = str(binding.get("program") or "").strip()
             policy = _policy_in_force(
                 self._safe_policies(), provider=effective_provider,
@@ -779,7 +979,8 @@ class SmartAccountOnboarding:
                     "challenge_requires_policy", "challenge_requires_policy",
                     "the account binding has no matching policy in force; "
                     "unknown challenge rules remain restrictive", status=409)
-            kind_basis = "binding+policy"
+            if requested_kind == "challenge":
+                kind_basis = "binding+policy"
 
         try:
             from accounts.registry import AccountRegistry
@@ -791,6 +992,10 @@ class SmartAccountOnboarding:
                 "venue_currency": str(venue_currency or "USD").strip() or "USD",
                 "provider": effective_provider,
                 "program": program,
+                "provider_product_type": (
+                    selected_product.id if selected_product is not None else ""),
+                "tournament_template_id": (
+                    selected_template["id"] if selected_template is not None else ""),
                 "binding_source": "direct:unverified_assertion",
             }
             if venue == "mt5":
@@ -893,6 +1098,10 @@ class SmartAccountOnboarding:
                 venue_currency=str(identity.get("currency") or "USD") or "USD",
                 provider=str(identity.get("provider") or ""),
                 program=program,
+                provider_product_type=str(
+                    identity.get("provider_product_type") or ""),
+                tournament_template_id=str(
+                    identity.get("tournament_template_id") or ""),
                 binding_source=binding_source,
             )
         except PermissionError as exc:
@@ -951,6 +1160,7 @@ class SmartAccountOnboarding:
                 for source, meta in SOURCES.items()
             ],
             "account_kinds": list(ACCOUNT_KINDS),
+            "tournament_templates": list_tournament_templates(),
             "scan_ttl_seconds": self.ttl_seconds,
             "probe_environment": {
                 "mt5_enabled": bool(getattr(self._probes.get("mt5"), "enabled", False)),
@@ -962,6 +1172,8 @@ class SmartAccountOnboarding:
                 "report_contains_credentials": False,
                 "memory_stores_credentials": False,
                 "unverified_approval_requires_acknowledgement": True,
+                "tournament_template_creates_event_binding": False,
+                "tournament_template_creates_baseline": False,
             },
             "is_authorisation": IS_AUTHORISATION,
             "trade_authority": TRADE_AUTHORITY,

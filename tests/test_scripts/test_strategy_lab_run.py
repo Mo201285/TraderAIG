@@ -27,7 +27,7 @@ def test_synthetic_run_writes_all_artifacts(tmp_path):
     assert "xauusd" in summary["assets"]
     assert "btcusd" in summary["assets"]
     for k in ("run_id", "ranking", "validation_reports", "registry",
-              "drawdown_policy"):
+              "drawdown_policy", "cost_r"):
         assert k in summary
     assert summary["drawdown_policy"]["mode"] == "governed"  # default w/ governance
 
@@ -52,6 +52,35 @@ def test_csv_source_requires_a_path_instead_of_using_synthetic_candles():
 
     with pytest.raises(ValueError, match="csv_path is required"):
         slr.load_candles("csv", "XAUUSD", 60)
+
+
+def test_load_candles_forwards_mt5_start_position(monkeypatch):
+    seen = {}
+
+    def fake_load_mt5(symbol, timeframe, count, start_pos=0):
+        seen.update(symbol=symbol, timeframe=timeframe, count=count,
+                    start_pos=start_pos)
+        return []
+
+    monkeypatch.setattr(slr, "load_mt5", fake_load_mt5)
+    slr.load_candles("mt5", "XAUUSD", 100, start_pos=250)
+
+    assert seen == {
+        "symbol": "XAUUSD",
+        "timeframe": "M1",
+        "count": 100,
+        "start_pos": 250,
+    }
+
+
+def test_run_all_rejects_negative_start_position_before_writing(tmp_path):
+    import pytest
+
+    with pytest.raises(ValueError, match="start_pos must be non-negative"):
+        slr.run_all(source="synthetic", count=150, output_dir=tmp_path,
+                    start_pos=-1)
+
+    assert not list(tmp_path.iterdir())
 
 
 def test_synthetic_run_deterministic_registry(tmp_path):
@@ -160,3 +189,24 @@ def test_sync_promotes_new_entry_on_passing_report(tmp_path):
     entry = reg.get(sid)
     assert entry.stage is PromotionStage.CANDIDATE
     assert entry.validation.passed is True
+
+
+def test_sync_does_not_auto_advance_validated_or_live_stage_entries(tmp_path):
+    sid = "btcusd:ob_mitigation:v2"
+    report = _report(sid, win=True)
+    for stage in (
+            PromotionStage.VALIDATED,
+            PromotionStage.PAPER,
+            PromotionStage.PRODUCTION):
+        reg = StrategyRegistry(str(tmp_path / f"{stage.value}.json"))
+        reg.register(sid, "h", StrategyFamily.OB_MITIGATION, "BTCUSD",
+                     initial=stage, validation=report,
+                     instrument_type="crypto")
+
+        slr._sync_registry_entry(reg, sid, "h",
+                                 StrategyFamily.OB_MITIGATION, "BTCUSD",
+                                 report)
+
+        entry = reg.get(sid)
+        assert entry.stage is stage
+        assert entry.validation.passed is True

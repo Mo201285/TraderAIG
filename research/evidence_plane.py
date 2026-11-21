@@ -1,9 +1,9 @@
 """Evidence Plane -- the ONE institutional object the external world feeds (row 746, P1).
 
 Every source the TrederAIG extension accepts -- arXiv/SSRN papers, GitHub
-events, macro prints, sentiment snapshots -- is normalised by `providers.sources`
-into the same payload and stored here as an `evidence` item. This module is the
-domain vocabulary for that plane:
+events, macro prints, FX/crypto market evidence, sentiment snapshots -- is
+normalised into the same payload and stored here as an `evidence` item. This
+module is the domain vocabulary for that plane:
 
 * `ingest` -- an external item arrived. `content_hash` de-duplicates the same
   inbound payload (idempotent: a channel re-delivering a paper returns the
@@ -68,6 +68,13 @@ TRUST_LABELS = {
     9: "production",
 }
 
+SOURCE_TEXT_KINDS = {
+    "arxiv": "abstract",
+    "ssrn": "abstract",
+    "news": "publisher_summary",
+}
+MAX_SOURCE_TEXT_CHARS = 4000
+
 # External families arrive as evidence (level 1); an `internal` idea starts at
 # level 0 -- a hypothesis the lab invents has no external backing yet.
 EXTERNAL_START_LEVEL = TRUST_EXTERNAL_EVIDENCE
@@ -75,7 +82,7 @@ INTERNAL_START_LEVEL = TRUST_AI_IDEA
 
 # Reachable for callers that want a research surface without claiming any
 # trading authority at all.
-EXTERNAL_SOURCE_KINDS = ("arxiv", "ssrn", "github", "macro", "news",
+EXTERNAL_SOURCE_KINDS = ("arxiv", "ssrn", "github", "macro", "market", "news",
                          "sentiment")
 
 TRADE_AUTHORITY = "risk/governor.py"
@@ -87,7 +94,22 @@ def _enrich_evidence(row: Dict[str, Any]) -> Dict[str, Any]:
         label = TRUST_LABELS.get(int(row.get("trust_ladder", 0)), "unknown")
     except (TypeError, ValueError):
         label = "unknown"
+    source_kind = str(row.get("source_kind") or "")
+    source_text = str(row.get("hypothesis") or "").strip()
+    content_kind = SOURCE_TEXT_KINDS.get(source_kind)
+    research_content = None
+    if content_kind and source_text:
+        research_content = {
+            "kind": content_kind,
+            "text": source_text[:MAX_SOURCE_TEXT_CHARS],
+            "truncated": len(source_text) > MAX_SOURCE_TEXT_CHARS,
+            "source_kind": source_kind,
+            "source_uri": str(row.get("source_uri") or ""),
+            "external_id": str(row.get("external_id") or ""),
+            "content_hash": str(row.get("content_hash") or ""),
+        }
     return {**row, "trust_label": label,
+            "research_content": research_content,
             "is_authorisation": IS_AUTHORISATION,
             "trade_authority": TRADE_AUTHORITY}
 
@@ -117,7 +139,8 @@ class EvidencePlaneService:
                timeframes: Optional[List[str]] = None,
                regimes: Optional[List[str]] = None,
                hypothesis: str = "", partner_id: str = "",
-               note: str = "") -> Dict[str, Any]:
+               note: str = "",
+               market_data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Store one evidence item, idempotently (same payload -> same row).
 
         `payload` is the normalised matter the hash de-duplicates on: two
@@ -145,7 +168,7 @@ class EvidencePlaneService:
             source_quality=source_quality,
             markets=markets, timeframes=timeframes, regimes=regimes,
             hypothesis=hypothesis, trust_ladder=start, partner_id=partner_id,
-            note=note))
+            note=note, market_data=market_data))
 
     # -- classification: the structured reading ------------------------------
 
@@ -191,6 +214,13 @@ class EvidencePlaneService:
                                    partner_id=partner_id,
                                    min_trust=min_trust, limit=limit)
         return [_enrich_evidence(r) for r in rows]
+
+    def list_recent(self, *, source_kind: str,
+                    markets: Optional[List[str]] = None,
+                    limit: int = 20) -> List[Dict[str, Any]]:
+        rows = self._repo.list_recent(source_kind=source_kind,
+                                      markets=markets, limit=limit)
+        return [_enrich_evidence(row) for row in rows]
 
     def summary(self) -> Dict[str, Any]:
         """One call for dashboards: buckets per source and per ladder level."""

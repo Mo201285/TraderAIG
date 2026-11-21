@@ -74,8 +74,41 @@ def partner_db(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _principal(monkeypatch):
+    """A real institutional identity, restored after each test.
+
+    Attest/status are trust-plane controls over the global provider registry and
+    carry the `CAN_MANAGE_RISK` gate, which resolves a real user rather than a
+    bare principal string. Registering one here (and restoring the identity maps
+    afterwards) keeps these tests independent of collection order.
+    """
+    import time
+    import governance.identity as gov
+    from governance.identity import (
+        Subscription,
+        SubscriptionPlan,
+        SubscriptionStatus,
+        User,
+    )
+
+    idents = gov.identity
+    saved = (idents._users, idents._subscriptions, idents._audit)
+    idents._users = {}
+    idents._subscriptions = {}
+    idents._audit = []
+    user = User(user_id=OPERATOR, email=f"{OPERATOR}@x.co",
+                display_name="Partner network operator",
+                plan=SubscriptionPlan.INSTITUTIONAL,
+                subscription_status=SubscriptionStatus.ACTIVE)
+    user.grant_plan_entitlements()
+    idents._users[OPERATOR] = user
+    idents._subscriptions[OPERATOR] = Subscription(
+        subscription_id=f"test-sub-{OPERATOR}", user_id=OPERATOR,
+        plan=SubscriptionPlan.INSTITUTIONAL, status=SubscriptionStatus.ACTIVE,
+        started_at=time.time(), expires_at=time.time() + 3600)
     monkeypatch.setattr("operations.api.identity.principal_user_id",
                         lambda: OPERATOR)
+    yield OPERATOR
+    idents._users, idents._subscriptions, idents._audit = saved
 
 
 def _seed(db, provider_id="fortraders", name="ForTraders", venues=("mt5",)):
@@ -106,6 +139,41 @@ def test_attest_needs_a_principal(partner_db, monkeypatch):
                         lambda: None)
     assert TestClient(app).post(
         "/partner-network/fortraders/attest").status_code == 409
+
+
+def test_attest_and_status_require_the_entitlement(client, partner_db,
+                                                   monkeypatch):
+    """A free principal cannot attest or suspend a provider (403).
+
+    Both routes change the trust state of the global provider registry, the same
+    class of action as the research/partner control surfaces. Without the gate,
+    any authenticated free user could mark a venue 'accounted' or suspend a
+    provider. Downgrade the sole operator to FREE (a second identity would flip
+    the deployment into multi-tenant mode and produce a 401 before the gate).
+    """
+    import governance.identity as gov
+    from governance.identity import SubscriptionPlan
+
+    _seed(partner_db)
+    # Establish a real attestation while still entitled, so the status refusal
+    # is about the gate, not about a missing attestation.
+    assert client.post("/partner-network/fortraders/attest",
+                       json={}).status_code == 200
+
+    user = gov.identity._users[OPERATOR]
+    user.plan = SubscriptionPlan.FREE
+    user.grant_plan_entitlements()
+    gov.identity._subscriptions[OPERATOR].plan = SubscriptionPlan.FREE
+
+    attest = client.post("/partner-network/fortraders/attest", json={})
+    assert attest.status_code == 403
+    status = client.post("/partner-network/fortraders/status",
+                         json={"status": "suspended"})
+    assert status.status_code == 403
+    # Neither refusal changed the attestation that existed before the downgrade.
+    still = client.get("/partner-network/attestations/fortraders")
+    assert still.status_code == 200
+    assert still.json()["status"] == "attested"
 
 
 def test_attest_unknown_provider_is_404(client):

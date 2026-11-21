@@ -237,3 +237,24 @@ def test_console_commands_take_tmp_targets(fake_root, tmp_path, monkeypatch):
     out = backup(tmp_path / "bk", root=fake_root)
     assert Path(out["archive"]).exists()
     # the real repo root is untouched by construction (tmp-only paths above)
+
+
+def test_console_backup_can_use_an_isolated_source_root(tmp_path, capsys):
+    import argparse
+    import tools.tradraig as tc
+
+    source_root = tmp_path / "smoke-source"
+    proof = source_root / ".proofs" / "smoke.txt"
+    proof.parent.mkdir(parents=True)
+    proof.write_bytes(b"isolated smoke data\n")
+    output = tmp_path / "backup"
+
+    rc = tc.cmd_backup(argparse.Namespace(
+        root=str(source_root), out=str(output), note="smoke",
+        json=True, lang="en"))
+
+    assert rc == 0
+    result = json.loads(capsys.readouterr().out)
+    with zipfile.ZipFile(result["archive"]) as archive:
+        assert archive.namelist() == [".proofs/smoke.txt", "manifest.json"]
+        assert archive.read(".proofs/smoke.txt") == b"isolated smoke data\n"

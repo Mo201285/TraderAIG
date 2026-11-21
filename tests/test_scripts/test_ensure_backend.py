@@ -16,6 +16,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts import ensure_backend as eb  # noqa: E402
 
 
+def _connected_mt5_status():
+    return {
+        "connected": True,
+        "login": 844,
+        "session_login": "844",
+        "server": "FTTrading-Server",
+        "account_id": "registered-mt5-account",
+    }
+
+
 def test_backend_healthy_needs_the_endpoint_not_just_a_listener(monkeypatch):
     class _Resp:
         def __init__(self, status=200):
@@ -65,8 +75,8 @@ def test_rail_is_not_ok_when_the_watcher_did_not_start(monkeypatch):
     def fake_post(url, *_a, **_k):
         calls.append(url)
         if url.endswith("/mt5/connect"):
-            return 200, {"connected": True}
-        return 200, {"started": False, "status": {}}
+            return 200, _connected_mt5_status()
+        return 200, {"started": False, "status": _connected_mt5_status()}
 
     monkeypatch.setattr(eb, "http_post", fake_post)
     ok, detail = eb.start_mt5_rail()
@@ -77,12 +87,66 @@ def test_rail_is_not_ok_when_the_watcher_did_not_start(monkeypatch):
 def test_rail_is_ok_when_the_watcher_started(monkeypatch):
     def fake_post(url, *_a, **_k):
         if url.endswith("/mt5/connect"):
-            return 200, {"connected": True}
-        return 200, {"started": True, "status": {}}
+            return 200, _connected_mt5_status()
+        return 200, {"started": True, "status": _connected_mt5_status()}
 
     monkeypatch.setattr(eb, "http_post", fake_post)
     ok, detail = eb.start_mt5_rail(interval=7.0, symbols=["BTCUSD"])
     assert ok is True and detail == "watcher running"
+
+
+def test_rail_uses_boot_credential_and_waits_for_connect(monkeypatch):
+    calls = []
+
+    monkeypatch.setattr(eb, "mt5_boot_headers",
+                        lambda: {"X-MT5-Boot-Token": "mt5-only"})
+    monkeypatch.setattr(
+        eb, "service_headers",
+        lambda: pytest.fail("MT5 boot must not fall back to the broad token"))
+
+    def fake_post(url, payload=None, **kwargs):
+        calls.append((url, kwargs.get("credential_headers"),
+                      kwargs.get("timeout")))
+        if url.endswith("/mt5/connect"):
+            return 200, _connected_mt5_status()
+        return 200, {"started": True, "status": _connected_mt5_status()}
+
+    monkeypatch.setattr(eb, "http_post", fake_post)
+    ok, detail = eb.start_mt5_rail()
+
+    assert ok is True and detail == "watcher running"
+    assert len(calls) == 2
+    assert all(headers == {"X-MT5-Boot-Token": "mt5-only"}
+               for _url, headers, _timeout in calls)
+    assert calls[0][2] >= 60
+
+
+def test_rail_rejects_a_success_shaped_disconnected_response(monkeypatch):
+    monkeypatch.setattr(eb, "mt5_boot_headers", lambda: {})
+    monkeypatch.setattr(
+        eb, "http_post",
+        lambda *_a, **_k: (200, {"connected": False, "started": True,
+                                 "status": {"connected": False}}))
+    ok, detail = eb.start_mt5_rail()
+    assert ok is False and "live MT5 session" in detail
+
+
+def test_rail_refuses_a_mismatched_terminal_profile(monkeypatch):
+    status = _connected_mt5_status()
+    status["session_login"] = "wrong-login"
+    monkeypatch.setattr(eb, "mt5_boot_headers", lambda: {})
+    monkeypatch.setattr(eb, "http_post", lambda *_a, **_k: (200, status))
+    ok, detail = eb.start_mt5_rail()
+    assert ok is False and "profile does not match" in detail
+
+
+def test_rail_refuses_an_unregistered_terminal_account(monkeypatch):
+    status = _connected_mt5_status()
+    status["account_id"] = ""
+    monkeypatch.setattr(eb, "mt5_boot_headers", lambda: {})
+    monkeypatch.setattr(eb, "http_post", lambda *_a, **_k: (200, status))
+    ok, detail = eb.start_mt5_rail()
+    assert ok is False and "not registered" in detail
 
 
 def test_main_does_not_start_a_second_backend(monkeypatch, tmp_path):
@@ -96,11 +160,22 @@ def test_main_does_not_start_a_second_backend(monkeypatch, tmp_path):
 def test_main_starts_once_and_waits_for_real_health(monkeypatch, tmp_path):
     started = []
     monkeypatch.setattr(eb, "backend_healthy", lambda **_k: False)
+    monkeypatch.setattr(eb, "backend_process_running", lambda **_k: False)
     monkeypatch.setattr(eb, "port_listening", lambda *_a, **_k: False)
     monkeypatch.setattr(eb, "start_backend", lambda **_k: started.append(1) or 4321)
     monkeypatch.setattr(eb, "wait_healthy", lambda **_k: True)
     assert eb.main(["--log", str(tmp_path / "b.log")]) == 1
     assert started == [1]
+
+
+def test_main_refuses_a_second_backend_when_stale_python_process_still_runs(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(eb, "backend_healthy", lambda **_k: False)
+    monkeypatch.setattr(eb, "backend_process_running", lambda **_k: True)
+    monkeypatch.setattr(eb, "port_listening", lambda *_a, **_k: False)
+    monkeypatch.setattr(eb, "start_backend", lambda **_k: calls.append("started") or 9999)
+    assert eb.main(["--log", str(tmp_path / "b.log")]) == 2
+    assert calls == []
 
 
 def test_main_reports_an_unhealthy_backend(monkeypatch, tmp_path):

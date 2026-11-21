@@ -60,13 +60,18 @@ class ResearchQueueService:
                 data_availability: float = 0.0,
                 research_cost: float = 0.0, risk: float = 0.0,
                 novelty: float = 0.0, reproducibility: float = 0.0,
+                market_type: str = "", candidate_type: str = "",
+                symbol: str = "", timeframe: str = "",
                 evidence_ids: Optional[List[str]] = None,
-                note: str = "") -> Dict[str, Any]:
+                note: str = "",
+                origin_ref: Optional[str] = None) -> Dict[str, Any]:
         row = self._repo.enqueue(
             problem=problem, expected_value=expected_value,
             data_availability=data_availability, research_cost=research_cost,
             risk=risk, novelty=novelty, reproducibility=reproducibility,
-            evidence_ids=evidence_ids, note=note)
+            market_type=market_type, candidate_type=candidate_type,
+            symbol=symbol, timeframe=timeframe,
+            evidence_ids=evidence_ids, note=note, origin_ref=origin_ref)
         return _enrich(row, self._index())
 
     def enqueue_batch(self, candidates: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -94,6 +99,10 @@ class ResearchQueueService:
                     risk=candidate.get("risk", 0.0),
                     novelty=candidate.get("novelty", 0.0),
                     reproducibility=candidate.get("reproducibility", 0.0),
+                    market_type=candidate.get("market_type", ""),
+                    candidate_type=candidate.get("candidate_type", ""),
+                    symbol=candidate.get("symbol", ""),
+                    timeframe=candidate.get("timeframe", ""),
                     evidence_ids=candidate.get("evidence_ids"),
                     note=candidate.get("note", ""))
                 accepted += 1
@@ -101,7 +110,11 @@ class ResearchQueueService:
                     "accepted": True, "reason": "enqueued",
                     "problem": problem, "item_id": row["item_id"],
                     "priority_score": row["priority_score"],
-                    "priority_label": row["priority_label"]})
+                    "priority_label": row["priority_label"],
+                    "market_type": row["market_type"],
+                    "candidate_type": row["candidate_type"],
+                    "symbol": row["symbol"],
+                    "timeframe": row["timeframe"]})
             except ValueError as exc:
                 receipts.append({
                     "accepted": False, "reason": str(exc), "problem": problem})

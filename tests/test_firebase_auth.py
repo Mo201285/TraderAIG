@@ -341,6 +341,26 @@ def test_login_links_a_existing_local_user_by_verified_email():
     assert result.user.user_id == local.user_id
 
 
+def test_login_refuses_email_linking_when_disabled(monkeypatch):
+    repo = FirebaseIdentityRepository(bind_test_session())
+    local = identity.create_user("existing-local-disabled@example.com", "Existing")
+    claims = FirebaseIdentity(
+        uid="uid-login-email-link-disabled",
+        email="existing-local-disabled@example.com",
+        email_verified=True, display_name="Existing",
+        sign_in_provider="google.com", issued_at=time.time(),
+        expires_at=time.time() + 3600)
+    monkeypatch.setenv("FIREBASE_LINK_BY_EMAIL", "0")
+
+    with pytest.raises(FirebaseLoginError) as exc:
+        firebase_login(claims, repository=repo)
+
+    assert exc.value.detail == "firebase_email_linking_disabled"
+    assert exc.value.status_code == 403
+    assert repo.get_by_user_id(local.user_id) is None
+    assert repo.get_by_uid(claims.uid) is None
+
+
 def test_login_refuses_an_email_change_on_an_existing_link():
     repo = FirebaseIdentityRepository(bind_test_session())
     identity.create_user("stable-email@example.com", "Stable")

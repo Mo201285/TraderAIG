@@ -1,5 +1,12 @@
 import { useState } from "react";
-import type { Language, ReaJob, ReaJobEvidenceView } from "../../types";
+import type {
+  Language,
+  ReaJob,
+  ReaJobEvidenceView,
+  ReaObservation,
+  ReaObservationDisposition,
+  ReaQueueAdmissionResult,
+} from "../../types";
 import {
   Btn,
   Card,
@@ -15,8 +22,8 @@ import {
 import { useData, api } from "../../lib/useData";
 
 // Reverse Engineering Agent. REA runs an external engine over a shipped artifact
-// and records the run as a job. The page is a read surface plus one mutation
-// (open an investigation): it never claims a trade authority, and every payload
+// and records the run as a job. The page also records operator review
+// dispositions; it never claims trade authority, and every payload
 // the backend returns says `is_authorisation: false`, which the page carries
 // forward rather than inventing a "ready" signal.
 //
@@ -51,6 +58,7 @@ export default function ReaPage({ lang }: { lang: Language }) {
   const [statusFilter, setStatusFilter] = useState("");
 
   const health = useData(async () => api.getReaHealth(), version);
+  const autoStatus = useData(async () => api.getReaAutoStatus(), version);
   const capabilities = useData(async () => api.getReaCapabilities(), version);
   const summary = useData(async () => api.getReaSummary(), version);
   const jobs = useData(
@@ -79,6 +87,28 @@ export default function ReaPage({ lang }: { lang: Language }) {
   const [evidenceBusy, setEvidenceBusy] = useState(false);
   const [evidenceError, setEvidenceError] = useState<string | null>(null);
 
+  const [notesJob, setNotesJob] = useState<ReaJob | null>(null);
+  const [notesBusy, setNotesBusy] = useState(false);
+  const [notesError, setNotesError] = useState<string | null>(null);
+
+  const openNotes = async (jobId: string) => {
+    if (notesJob?.job_id === jobId) {
+      setNotesJob(null);
+      setNotesError(null);
+      return;
+    }
+    setNotesJob(null);
+    setNotesError(null);
+    setNotesBusy(true);
+    const res = await api.getReaJob(jobId);
+    setNotesBusy(false);
+    if (!res.ok || !res.data) {
+      setNotesError(res.error ?? (en ? "Could not read the REA notes" : "تعذّرت قراءة ملاحظات REA"));
+      return;
+    }
+    setNotesJob(res.data.job);
+  };
+
   const openEvidence = async (jobId: string) => {
     if (evidenceJob === jobId) {
       setEvidenceJob(null);
@@ -97,6 +127,21 @@ export default function ReaPage({ lang }: { lang: Language }) {
       return;
     }
     setEvidence(res.data);
+  };
+
+  const runAutoCycle = async () => {
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    const res = await api.runReaAutoCycle();
+    setBusy(false);
+    if (!res.ok) {
+      setError(res.error ?? (en ? "Automatic cycle refused" : "رُفضت الدورة التلقائية"));
+      return;
+    }
+    setNotice(en ? "Automatic REA cycle completed" : "اكتملت دورة REA التلقائية");
+    setPage(0);
+    setVersion((v) => v + 1);
   };
 
   const submit = async () => {
@@ -209,6 +254,50 @@ export default function ReaPage({ lang }: { lang: Language }) {
                 : "تُقرأ جاهزية المحرك مباشرةً. تعذّر الوصول إلى الواجهة، لذا لا يُعرض شيء."
             }
           />
+        )}
+      </Card>
+
+      {/* ---- Automatic scanner ---- */}
+      <Card style={{ marginBottom: "1.25rem" }}>
+        <SectionLabel lang={lang}>{en ? "AUTOMATIC SCANNER" : "الفحص التلقائي"}</SectionLabel>
+        {autoStatus.source === "loading" && (
+          <LoadingState lang={lang} label={en ? "Reading scanner status…" : "جارٍ قراءة حالة الفحص التلقائي…"} />
+        )}
+        {autoStatus.source !== "loading" && autoStatus.data && (
+          <div style={{ fontSize: "0.74rem", fontFamily: ff(lang) }}>
+            <div style={{ display: "flex", gap: 16, flexWrap: "wrap", alignItems: "center" }}>
+              <Meta label={en ? "enabled" : "مفعّل"} value={autoStatus.data.enabled ? (en ? "yes" : "نعم") : en ? "no" : "لا"} />
+              <Meta label={en ? "running" : "يعمل"} value={autoStatus.data.running ? (en ? "yes" : "نعم") : en ? "no" : "لا"} />
+              <Meta label={en ? "interval (s)" : "الفترة (ث)"} value={String(autoStatus.data.interval_seconds)} />
+              <Meta label={en ? "cycles" : "الدورات"} value={String(autoStatus.data.cycles)} />
+              <Meta label={en ? "feed evidence" : "تغذية الأدلة"} value={autoStatus.data.feed_evidence ? (en ? "yes" : "نعم") : en ? "no" : "لا"} />
+              <Btn onClick={runAutoCycle} disabled={busy}>
+                {busy ? (en ? "Running…" : "جارٍ التشغيل…") : en ? "Run cycle" : "شغّل دورة"}
+              </Btn>
+            </div>
+            {autoStatus.data.targets.length > 0 ? (
+              <div style={{ marginTop: 8, color: "var(--muted-foreground)" }}>
+                {autoStatus.data.targets.map((target) => `${target.command} · ${target.target}`).join("  |  ")}
+              </div>
+            ) : (
+              <EmptyState lang={lang} title={en ? "No automatic targets" : "لا أهداف آلية"} hint={en ? "Set TRADERAIG_REA_AUTO_TARGETS or enable the default targets." : "اضبط TRADERAIG_REA_AUTO_TARGETS أو فعّل الأهداف الافتراضية."} />
+            )}
+            {autoStatus.data.results.length > 0 && (
+              <div style={{ marginTop: 10, display: "grid", gap: 6 }}>
+                {autoStatus.data.results.map((result) => (
+                  <div key={`${result.command}:${result.target}`} style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <StateChip label={result.ok ? "VALIDATED" : "FAILED"} color={result.ok ? "var(--muted-foreground)" : "var(--muted-foreground)"} />
+                    <span style={{ color: "var(--muted-foreground)" }}>{result.command}</span>
+                    <span>{result.outcome}</span>
+                    {result.job_id && <span style={{ color: "var(--muted-foreground)", fontFamily: "JetBrains Mono" }}>{result.job_id}</span>}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+        {autoStatus.source !== "loading" && !autoStatus.data && (
+          <UnreachableState lang={lang} hint={en ? "Automatic scanner status is read live." : "تُقرأ حالة الفحص التلقائي مباشرةً."} />
         )}
       </Card>
 
@@ -335,6 +424,7 @@ export default function ReaPage({ lang }: { lang: Language }) {
                   <th style={thStyle}>{en ? "TARGET" : "الهدف"}</th>
                   <th style={thStyle}>{en ? "STATUS" : "الحالة"}</th>
                   <th style={thStyle}>{en ? "OUTCOME" : "النتيجة"}</th>
+                  <th style={thStyle}>{en ? "NOTES" : "الملاحظات"}</th>
                   <th style={thStyle}>{en ? "EVIDENCE" : "الأدلة"}</th>
                 </tr>
               </thead>
@@ -351,6 +441,33 @@ export default function ReaPage({ lang }: { lang: Language }) {
                       {j.detail && (
                         <span style={{ marginInlineStart: 6, fontSize: "0.66rem", color: "var(--muted-foreground)" }}>{j.detail}</span>
                       )}
+                    </td>
+                    <td style={tdStyle}>
+                      {j.summary?.observations?.length ||
+                      j.summary?.inferences?.length ||
+                      j.summary?.unknowns?.length ? (
+                        <button
+                          type="button"
+                          aria-expanded={notesJob?.job_id === j.job_id}
+                          onClick={() => openNotes(j.job_id)}
+                          style={{
+                            background: "none",
+                            border: "none",
+                            padding: 0,
+                            cursor: "pointer",
+                            color: "var(--primary)",
+                            fontFamily: "var(--font-body)",
+                            fontSize: "0.72rem",
+                            textDecoration: "underline",
+                            minHeight: 44,
+                            paddingInline: 8,
+                          }}
+                        >
+                          {notesJob?.job_id === j.job_id
+                            ? (en ? "hide notes" : "إخفاء الملاحظات")
+                            : (en ? "review notes" : "راجع الملاحظات")}
+                        </button>
+                      ) : "—"}
                     </td>
                     <td style={{ ...tdStyle, fontFamily: "var(--font-mono)", fontSize: "0.62rem" }}>
                       {j.evidence_id ? (
@@ -393,6 +510,62 @@ export default function ReaPage({ lang }: { lang: Language }) {
               </div>
             </div>
 
+            {notesBusy && (
+              <div style={{ marginTop: 12 }}>
+                <LoadingState lang={lang} label={en ? "Loading REA notes…" : "جارٍ تحميل ملاحظات REA…"} />
+              </div>
+            )}
+            {!notesBusy && notesError && (
+              <div style={{ marginTop: 12 }}>
+                <UnreachableState lang={lang} hint={notesError} />
+              </div>
+            )}
+            {!notesBusy && !notesError && notesJob && (
+              <div
+                style={{
+                  marginTop: 12,
+                  padding: 12,
+                  border: "1px solid var(--border)",
+                  borderRadius: 6,
+                  background: "var(--muted)",
+                }}
+              >
+                <SectionLabel lang={lang}>{en ? "OBSERVATION REVIEW" : "مراجعة الملاحظات"}</SectionLabel>
+                <div style={{ marginBottom: 10, fontSize: "0.68rem", color: "var(--muted-foreground)", fontFamily: ff(lang) }}>
+                  {en
+                    ? "REA notes are not verified facts. Record a disposition and rationale; this does not send content externally or authorize a trade."
+                    : "ملاحظات REA ليست حقائق متحققة. سجّل القرار ومبرره؛ لا يؤدي ذلك إلى إرسال المحتوى خارجيًا أو السماح بتداول."}
+                </div>
+                {(notesJob.summary?.observations?.length ?? 0) === 0 &&
+                (notesJob.summary?.inferences?.length ?? 0) === 0 &&
+                (notesJob.summary?.unknowns?.length ?? 0) === 0 ? (
+                  <EmptyState
+                    lang={lang}
+                    title={en ? "No structured notes" : "لا توجد ملاحظات منظّمة"}
+                    hint={en ? "This completed run returned no observations, inferences, or unknowns." : "لم يُرجع هذا التشغيل المكتمل ملاحظات أو استنتاجات أو مجهولات."}
+                  />
+                ) : (
+                  <>
+                    {(notesJob.summary?.observations ?? []).map((observation) => (
+                      <ObservationReview
+                        key={observation.observation_id}
+                        lang={lang}
+                        jobId={notesJob.job_id}
+                        canQueue={
+                          notesJob.status === "completed" &&
+                          notesJob.outcome === "completed" &&
+                          Boolean(notesJob.evidence_id)
+                        }
+                        observation={observation}
+                        onReviewed={setNotesJob}
+                      />
+                    ))}
+                    <NoteList lang={lang} title={en ? "INFERENCES — NOT FACTS" : "استنتاجات — ليست حقائق"} rows={notesJob.summary?.inferences ?? []} />
+                    <NoteList lang={lang} title={en ? "UNKNOWNS" : "مجهولات"} rows={notesJob.summary?.unknowns ?? []} />
+                  </>
+                )}
+              </div>
+            )}
             {evidenceJob && (
               <div
                 style={{
@@ -446,6 +619,304 @@ export default function ReaPage({ lang }: { lang: Language }) {
       </Card>
     </div>
   );
+}
+
+function ObservationReview({
+  lang,
+  jobId,
+  canQueue,
+  observation,
+  onReviewed,
+}: {
+  lang: Language;
+  jobId: string;
+  canQueue: boolean;
+  observation: ReaObservation;
+  onReviewed: (job: ReaJob) => void;
+}) {
+  const en = lang === "en";
+  const [disposition, setDisposition] = useState<
+    Exclude<ReaObservationDisposition, "unreviewed">
+  >(
+    observation.disposition === "unreviewed"
+      ? "needs_verification"
+      : observation.disposition,
+  );
+  const [rationale, setRationale] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [problem, setProblem] = useState("");
+  const [scores, setScores] = useState({
+    expected_value: "",
+    data_availability: "",
+    research_cost: "",
+    risk: "",
+    novelty: "",
+    reproducibility: "",
+  });
+  const [queueBusy, setQueueBusy] = useState(false);
+  const [queueError, setQueueError] = useState<string | null>(null);
+  const [queueAdmission, setQueueAdmission] =
+    useState<ReaQueueAdmissionResult | null>(null);
+
+  const submit = async () => {
+    setError(null);
+    if (!rationale.trim()) {
+      setError(en ? "A rationale is required" : "مبرر المراجعة مطلوب");
+      return;
+    }
+    setBusy(true);
+    const res = await api.reviewReaObservation(jobId, observation.observation_id, {
+      disposition,
+      rationale: rationale.trim(),
+    });
+    setBusy(false);
+    if (!res.ok || !res.data) {
+      setError(res.error ?? (en ? "Could not record this review" : "تعذّر تسجيل هذه المراجعة"));
+      return;
+    }
+    setRationale("");
+    onReviewed(res.data.job);
+  };
+
+  const submitQueueAdmission = async (
+    event: React.FormEvent<HTMLFormElement>,
+  ) => {
+    event.preventDefault();
+    setQueueError(null);
+    const problemText = problem.trim();
+    if (!problemText) {
+      setQueueError(en ? "A research question is required" : "سؤال البحث مطلوب");
+      return;
+    }
+    const parsedScores = Object.fromEntries(
+      Object.entries(scores).map(([key, value]) => [key, Number(value)]),
+    ) as Record<keyof typeof scores, number>;
+    if (
+      Object.values(scores).some((value) => value === "") ||
+      Object.values(parsedScores).some(
+        (value) => !Number.isFinite(value) || value < 0 || value > 1,
+      )
+    ) {
+      setQueueError(
+        en
+          ? "Enter all six scores as numbers from 0 to 1"
+          : "أدخل الدرجات الست كلها كأرقام من 0 إلى 1",
+      );
+      return;
+    }
+    setQueueBusy(true);
+    const res = await api.enqueueReaObservation(
+      jobId,
+      observation.observation_id,
+      { problem: problemText, ...parsedScores },
+    );
+    setQueueBusy(false);
+    if (!res.ok || !res.data) {
+      setQueueError(
+        res.error ??
+          (en ? "Could not admit this research question" : "تعذّر إدخال سؤال البحث"),
+      );
+      return;
+    }
+    setQueueAdmission(res.data);
+  };
+
+  const latestReview = observation.review_history?.[
+    (observation.review_history?.length ?? 0) - 1
+  ];
+  const mayQueue =
+    observation.disposition === "needs_external_research" &&
+    latestReview?.disposition === "needs_external_research";
+
+  return (
+    <div style={{ padding: 10, marginBottom: 8, border: "1px solid var(--border)", borderRadius: 6 }}>
+      <div style={{ fontSize: "0.74rem", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{observation.text}</div>
+      <div style={{ marginTop: 6, fontSize: "0.66rem", color: "var(--muted-foreground)", fontFamily: ff(lang) }}>
+        {en ? "Current disposition" : "القرار الحالي"}: {dispositionLabel(observation.disposition, en)}
+      </div>
+      {(observation.review_history ?? []).map((review) => (
+        <div key={review.review_id} style={{ marginTop: 5, fontSize: "0.66rem", color: "var(--muted-foreground)", fontFamily: ff(lang) }}>
+          {review.created_at} · {review.reviewed_by} · {dispositionLabel(review.disposition, en)} · {review.rationale}
+        </div>
+      ))}
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "flex-end", marginTop: 8 }}>
+        <label style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+          <span style={labelStyle}>{en ? "REVIEW DISPOSITION" : "قرار المراجعة"}</span>
+          <select
+            value={disposition}
+            onChange={(event) => setDisposition(event.target.value as typeof disposition)}
+            style={{ ...selectStyle, minHeight: 44 }}
+          >
+            <option value="needs_verification">{en ? "Needs verification" : "يحتاج إلى تحقق"}</option>
+            <option value="needs_external_research">{en ? "Needs external research" : "يحتاج إلى بحث خارجي"}</option>
+            <option value="dismissed">{en ? "Dismissed" : "مستبعد"}</option>
+          </select>
+        </label>
+        <label style={{ display: "flex", flexDirection: "column", gap: 3, flex: "1 1 240px" }}>
+          <span style={labelStyle}>{en ? "RATIONALE" : "المبرر"}</span>
+          <input
+            type="text"
+            value={rationale}
+            maxLength={2000}
+            onChange={(event) => setRationale(event.target.value)}
+            style={{ ...selectStyle, minHeight: 44 }}
+          />
+        </label>
+        <Btn onClick={submit} disabled={busy} style={{ minHeight: 44 }}>
+          {busy ? (en ? "Recording…" : "جارٍ التسجيل…") : en ? "Record review" : "سجّل المراجعة"}
+        </Btn>
+      </div>
+      {error && <div role="alert" style={{ marginTop: 6, fontSize: "0.68rem", color: "var(--danger)", fontFamily: ff(lang) }}>{error}</div>}
+      {mayQueue && (
+        <div
+          style={{
+            marginTop: 12,
+            padding: 10,
+            border: "1px solid var(--border)",
+            borderRadius: 6,
+          }}
+        >
+          <SectionLabel lang={lang}>
+            {en ? "ADMIT TO RESEARCH QUEUE" : "إدراج في قائمة البحث"}
+          </SectionLabel>
+          {!canQueue ? (
+            <div style={{ fontSize: "0.72rem", color: "var(--muted-foreground)", fontFamily: ff(lang) }}>
+              {en
+                ? "This completed run has no linked evidence. A new investigation must explicitly enable feed_evidence before this observation can be admitted."
+                : "لا يرتبط بهذا التحقيق المكتمل دليل. يجب تشغيل تحقيق جديد مع تفعيل feed_evidence صراحةً قبل إدراج هذه الملاحظة."}
+            </div>
+          ) : queueAdmission ? (
+            <div role="status" style={{ fontSize: "0.72rem", fontFamily: ff(lang) }}>
+              <div>
+                {en ? "Queued" : "أُدرج في القائمة"} ·{" "}
+                <span style={{ fontFamily: "var(--font-mono)" }}>
+                  {queueAdmission.item.item_id}
+                </span>
+              </div>
+              <div style={{ color: "var(--muted-foreground)" }}>
+                {en ? "Priority" : "الأولوية"}:{" "}
+                {queueAdmission.item.priority_label} ·{" "}
+                {queueAdmission.item.priority_score}
+              </div>
+              <div style={{ marginTop: 4, color: "var(--muted-foreground)" }}>
+                {en
+                  ? "This creates research work only. It does not create a mission or authorize a trade."
+                  : "ينشئ هذا عملاً بحثياً فقط؛ لا ينشئ مهمة ولا يجيز تداولاً."}
+              </div>
+            </div>
+          ) : (
+            <>
+              <div style={{ marginBottom: 8, fontSize: "0.72rem", color: "var(--muted-foreground)", fontFamily: ff(lang) }}>
+                {en
+                  ? "Write the question and score every dimension yourself. Values are bounded 0–1; none are inferred or prefilled."
+                  : "اكتب السؤال وحدد كل بُعد بنفسك. القيم بين 0 و1؛ لا تُستنتج الدرجات ولا تُملأ مسبقاً."}
+              </div>
+              <form onSubmit={submitQueueAdmission}>
+                <label style={{ display: "flex", flexDirection: "column", gap: 3, marginBottom: 8 }}>
+                  <span style={labelStyle}>
+                    {en ? "RESEARCH QUESTION" : "سؤال البحث"}
+                  </span>
+                  <textarea
+                    value={problem}
+                    maxLength={2000}
+                    required
+                    onChange={(event) => setProblem(event.target.value)}
+                    style={{
+                      ...selectStyle,
+                      minHeight: 72,
+                      resize: "vertical",
+                    }}
+                  />
+                </label>
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 150px), 1fr))",
+                    gap: 8,
+                  }}
+                >
+                  {QUEUE_SCORE_FIELDS.map(({ key, en: english, ar }) => (
+                    <label
+                      key={key}
+                      style={{ display: "flex", flexDirection: "column", gap: 3 }}
+                    >
+                      <span style={labelStyle}>{en ? english : ar} · 0–1</span>
+                      <input
+                        type="number"
+                        min="0"
+                        max="1"
+                        step="any"
+                        required
+                        value={scores[key]}
+                        onChange={(event) =>
+                          setScores((current) => ({
+                            ...current,
+                            [key]: event.target.value,
+                          }))
+                        }
+                        style={{ ...selectStyle, minHeight: 44 }}
+                      />
+                    </label>
+                  ))}
+                </div>
+                <div style={{ marginTop: 8 }}>
+                  <Btn variant="primary" disabled={queueBusy} style={{ minHeight: 44 }}>
+                    {queueBusy
+                      ? en ? "Enqueuing…" : "جارٍ الإدراج…"
+                      : en ? "Add to research queue" : "أضف إلى قائمة البحث"}
+                  </Btn>
+                </div>
+              </form>
+            </>
+          )}
+          {queueError && (
+            <div role="alert" style={{ marginTop: 6, fontSize: "0.68rem", color: "var(--danger)", fontFamily: ff(lang) }}>
+              {queueError}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const QUEUE_SCORE_FIELDS = [
+  { key: "expected_value", en: "EXPECTED VALUE", ar: "القيمة المتوقعة" },
+  { key: "data_availability", en: "DATA AVAILABILITY", ar: "توفر البيانات" },
+  { key: "research_cost", en: "RESEARCH COST", ar: "تكلفة البحث" },
+  { key: "risk", en: "RISK", ar: "المخاطر" },
+  { key: "novelty", en: "NOVELTY", ar: "الحداثة" },
+  { key: "reproducibility", en: "REPRODUCIBILITY", ar: "قابلية التكرار" },
+] as const;
+
+function NoteList({ lang, title, rows }: { lang: Language; title: string; rows: string[] }) {
+  if (rows.length === 0) return null;
+  return (
+    <div style={{ marginTop: 10 }}>
+      <SectionLabel lang={lang}>{title}</SectionLabel>
+      <ul style={{ margin: 0, paddingInlineStart: 20, fontSize: "0.72rem", fontFamily: ff(lang) }}>
+        {rows.map((row, index) => <li key={`${index}:${row}`} style={{ marginBlock: 4, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{row}</li>)}
+      </ul>
+    </div>
+  );
+}
+
+function dispositionLabel(disposition: ReaObservationDisposition, en: boolean): string {
+  const labels: Record<ReaObservationDisposition, string> = en
+    ? {
+        unreviewed: "Unreviewed",
+        needs_verification: "Needs verification",
+        needs_external_research: "Needs external research",
+        dismissed: "Dismissed",
+      }
+    : {
+        unreviewed: "غير مُراجع",
+        needs_verification: "يحتاج إلى تحقق",
+        needs_external_research: "يحتاج إلى بحث خارجي",
+        dismissed: "مستبعد",
+      };
+  return labels[disposition];
 }
 
 const labelStyle: React.CSSProperties = {

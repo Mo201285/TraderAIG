@@ -1685,9 +1685,23 @@ Frontend payment confirmation alone must never activate the service.
 
 An operator console or dashboard that believes a payment succeeded is a display
 of a belief, not a payment. Only a verified webhook from the billing system, or
-a recorded charge in the canonical ledger, may activate an entitlement. This is
-the Â§28.20 rule applied to money: a client-side success callback is not proof of
-receipt.
+a recorded charge in the canonical ledger, may activate a **paid** entitlement.
+This is the Â§28.20 rule applied to money: a client-side success callback is not
+proof of receipt.
+
+A zero-price partner promotion is not a payment and must never be represented
+as one. The narrowly scoped ForTraders affiliate promotion may be issued only
+from an operator-controlled import of a positive `first` commission row visible
+in the official ForTraders affiliate account, carrying this platform's exact
+affiliate code, and an operator-created Customer ID -> TraderAIG user mapping.
+The local collector's HMAC authenticates the collector, not ForTraders; the
+record is therefore an explicit local operator attestation, not an independently
+verified provider webhook. The operator must inspect a dry-run and explicitly
+invoke `--apply`. Clicks, registrations, arbitrary signed webhooks, unmatched
+Customer IDs, subsequent commissions and sub-affiliate commissions never
+qualify. The server chooses only an existing non-trading product and its
+catalogue duration; the grant is recorded at price zero and creates no charge.
+This promotion path does not grant trading authority.
 
 ---
 
@@ -2591,11 +2605,48 @@ Growth surfaces report ONLY what exists. Per source family: `evidence_count`, `p
 
 **A registered source is reference data; a queue item is a problem ledger; neither is a permission.** The most important part of the Research & Market Intelligence Factory per the operator (§29.6) is that the AI does NOT pick at random what to research: sources enter the formal `source_registry` (25th table), and problems enter `research_queue_items` (26th table) scored deterministically and worked top-down. Three rules bind them:
 
-1. **Everything is registered, or it is not ingested.** A source enters with a canonical lowercase slug, one of the seven `source_type` categories and a plane family `kind`. Unknown type/kind/status/cost, an out-of-range reliability, an empty provider and a duplicate source_id are all refused at the door — no agent invents a source on the fly, and the ledger is idempotent reference data (§28.4: an invented source is the same fabrication as an invented number).
+1. **Everything is registered, or it is not ingested.** A source enters with a canonical lowercase slug, a supported `source_type` and a plane family `kind`. FX and crypto sources use `source_type=fx|crypto` and `kind=market`; these are source classifications, not execution capabilities. Unknown type/kind/status/cost, an out-of-range reliability, an empty provider and a duplicate source_id are all refused at the door — no agent invents a source on the fly, and the ledger is idempotent reference data (§28.4: an invented source is the same fabrication as an invented number).
 2. **Priority is scored, deterministic and fail-closed.** `ResearchPriorityScorer` weights the six bounded 0..1 dimensions as expected_value 0.30, data_availability 0.20, reproducibility 0.20, research_cost 0.15 (INVERTED — cheap research scores higher), novelty 0.10, risk 0.05 (INVERTED — low risk scores higher), into a 0..100 score with high/medium/low labels; the same inputs always give the same score, and an out-of-range dimension is a rejection, never a silent re-clamp. Reads order by score descending, so the lab studies what is worth the cost of research first.
 3. **Grounding is provenance, never a requirement.** A queue item MAY cite evidence (each cited id validated fail-closed against the plane — a ghost id refuses the item), but an un-grounded problem is allowed because the queue holds matters still to be studied. The lifecycle is `queued -> active -> completed | queued -> superseded`; a terminal item is never re-opened, and rows stay as provenance rather than being deleted.
 
 Bursts enqueue with per-candidate receipts, `External Source -> n8n -> API -> Canonical State` holds unchanged, every payload carries `is_authorisation: False` and names the Risk Governor, and neither table carries a trade-permission column or a foreign key. There is deliberately NO checker kind for the registry or the queue: registry `kind`s are broader than plane kinds, so auditing them would alarm on every ssrn/news/market row that §29.4's plane checker already governs.
+
+### 29.8.1 FX/Crypto research classification
+
+The existing registry and queue support explicit FX and crypto research without creating a feed adapter or execution path. A market source is registered as `source_type=fx|crypto`, `kind=market`, with its declared symbols in `markets`; Evidence Plane records use the `market` family. A classified queue candidate carries `market_type` (`fx|crypto`), `candidate_type` (`price_context|event_driven|volatility_shift|session_structure`), `symbol`, and one of the supported `timeframe` values. Those four fields are either all present and validated or all absent for legacy/general research items. The queue item remains a scored research problem and its cited evidence IDs must resolve; none of these classifications authorizes a signal, order, strategy promotion, or live feed. The bounded mission runner still requires supported source-provided text, so raw market evidence alone is not model input.
+
+### 29.8.2 Bounded FX/Crypto market-evidence intake and capture (row 880)
+
+`POST /research/market-data/intake` accepts normalized bars already fetched by a caller. `POST /research/market-data/capture` reads the existing canonical `MarketPlane` cache with `allow_pull=False`, never starting a feed fetch; the Evidence Plane row records the MarketPlane technical source, version, read time and freshness separately from the registered provider. Both routes require an active source-registry row whose `source_type` is `fx` or `crypto`, whose `kind` is `market`, and whose declared `markets` covers the symbol. Provider, URI, and partner attribution come from that registry row, not the request. The pure validator requires a supported timeframe, positive finite OHLC, chronological unique timestamps, consistent highs/lows, and no more than 500 bars or 262,144 UTF-8 bytes. `volume` and `tick_volume` are separately optional, never inferred or merged. The actual validated values are retained in `evidence_items.market_data_json`; canonical SHA-256 de-duplicates identical content while ignoring capture-time-only metadata. Evidence list reads expose only whether market data exists, while intake and one-row detail reads include the bounded payload. SQLite adds the column additively and PostgreSQL requires `migrations/postgresql/2026_11_14_market_evidence_payload.sql`. This is evidence persistence only: no independent store/process, automatic queue candidate, signal, model input, MarketPlane mutation, or trading/promotion authority is created.
+
+## 29.8.3 Explicit market evidence to queue admission (row 881)
+
+`POST /research/queue/from-market-evidence/{evidence_id}` is the operator-controlled bridge from a stored, bar-backed FX/Crypto evidence row to the scored research queue. The request must explicitly provide a non-empty question, a supported candidate type, and all six priority dimensions as finite, non-boolean numbers in 0..1; no score is silently defaulted. `market_type`, `symbol`, `timeframe`, and the sole evidence citation are derived from the stored row, and caller-supplied replacements are rejected. Only stored market evidence with actual bars and complete context is accepted; the timeframe must also be supported by the queue. `ResearchPriorityScorer` derives the aggregate score from the supplied dimensions. Intake and capture remain non-enqueueing. The bridge does not generate a question or assessment, expose bars as model input, or grant signal, order, strategy-promotion, or trade authority.
+
+## 29.8.4 Dashboard market-evidence queue action (row 882)
+
+The bilingual Evidence tab exposes the row-881 action only for a `market` row whose list response reports `market_data_available: true`. The form begins with no question, candidate type, or dimension values filled in; it requires all fields and uses the typed `lib/api.ts` service method rather than page-level fetches. A success receipt comes from the API and triggers fresh queue reads; backend failure remains visible. This interface is only an operator-assisted call to the existing queue seam, not a second ledger, automatic scorer, or trading authority.
+
+## 29.8.5 Deterministic market-window descriptives (row 883)
+
+`GET /research/market-data/{evidence_id}/analysis` is an authenticated, read-only view over the OHLCV window already held by the Evidence Plane. It revalidates the stored payload before calculating the first-to-last close change, close-step directions, mean `(high-low)/open`, mean absolute simple close change, sample standard deviation of simple close changes, and close-based maximum drawdown. Standard deviation is `null` until there are at least two close changes; all close changes are unannualized. Non-finite derived values fail explicitly. The response carries the algorithm version, a normalized window hash and the original evidence content hash, never the raw bars; it grants no research-model input, prediction, strategy evaluation, signal, order, or promotion authority. In TAIG Dash the bilingual summary loads only when the operator opens it for a row whose API list payload confirms stored market bars. `ResearchMarketAnalysis` and the page use the service layer; failure and absence remain visible.
+
+## 29.8.6 Human-reviewed REA to research queue admission (row 908)
+
+REA remains an internal, bounded analysis source. A completed run can enter the Evidence Plane only when the operator explicitly enables `feed_evidence`, at trust 0; failed runs are never fed. An observation can be admitted to `research_queue_items` only when its latest append-only human review is `needs_external_research`, its linked evidence still resolves as `source_kind=internal` and trust ladder 0, and the operator provides a non-empty research question plus all six finite, non-boolean priority dimensions in 0..1. `POST /research/queue/from-rea-observation/{job_id}/{observation_id}` derives the evidence citation and stable `origin_ref` from the stored REA records, rejects caller replacements, and enforces one queue item per observation with a unique index. SQLite patches the column/index additively; PostgreSQL uses `migrations/postgresql/2026_11_18_research_queue_origin_ref.sql`.
+
+The bilingual REA page exposes this action only for the latest eligible review and requires explicit operator input for every field. The queue item links to the existing Evidence row and retains the review ID as provenance. No queue item is created automatically, no Research Mission is created directly, and the existing mission route still requires a queue item. This is a research handoff only: `is_authorisation: False`, no model call, no evidence-trust upgrade, and no signal, order, risk, or promotion authority.
+
+## 29.8.7 Read-only chart evidence view (row 910)
+
+`GET /chart/external-evidence` requires an acting principal and returns bounded,
+newest-first `macro` evidence plus `sentiment` evidence tagged for the selected
+chart market. The view preserves source fields and ingestion time, keeps the two
+families separate, and fails explicitly when the store is unavailable. The
+bilingual Chart panel has loading, empty, error, and data states. This read does
+not calculate a fear/greed composite or macro impact and does not feed
+`MacroSchool`, context scoring, risk, or execution.
+
 ## 29.9 SSRN and News delivery seams (row 750, RMI-02)
 
 **New families join the Evidence Plane through the same door; they never get a second door.** The External Intelligence expansion (operator roadmap: RMI-01 -> RMI-02 -> TAIG Dash -> RMI-03) adds `POST /webhooks/ssrn` and `POST /webhooks/news` beside macro and sentiment; all four share `_deliver_webhook` and `EvidenceIntakeBus`, so the URL fixes the source family (a payload claiming another `source_kind` is refused with `kind_mismatch`), a dict is one raw item and a list is a burst, and every receipt carries `is_authorisation: False` naming the Risk Governor.
@@ -2612,3 +2663,20 @@ A governed mission object with deterministic 4-role crew; deliver fail-closed vi
 
 ## 29.12 The Unified Interface System (row 753)
 One system, three surfaces (User/Control/Developer), spec D:\Unified Interface System; no UI->DB; UI never source of truth; TAIG Dash kept as Control Center base; UX-01..UX-14 roadmap.
+
+## 30. AI Enterprise & Digital Economy layer — design and bounded slices (rows 912–914)
+
+**Initial status at row 912 (2026-11-20): DESIGN / PLANNED.** Full record: `TRADERAIG_AI_ENTERPRISE_AND_DIGITAL_ECONOMY_ARCHITECTURE.md`. The initial Phase-1 read-only inventory established the seams; subsequent accepted, bounded implementations are recorded in rows 913 and 914 of `PROJECT_MAP.md`.
+
+Seven departments plus an Executive Orchestrator sit as a **coordination layer above existing modules**, never a second authority: agents analyze/propose/request, the specialist module executes, Governance validates. `risk/governor.py` stays trade authority; `research/workforce/gateway.py` stays the action gate (`propose` only); `governance/payments.py` stays the single wallet ledger; entitlements remain `identity.can(...) OR products.has(...)` from two sources; `core/events.py` and `/system/routes` are the only event/API contracts.
+
+`agent_runtime/` now exists as a bounded P0 coordinator; `company/economy.py` exists as a read-only P1 observation model. Neither is a full enterprise runtime, autonomous department, accounting system or treasury. Still planned/absent: runtime department roster `agents/`, `digital_economy/`, standalone `orchestrator/`, `tasks/`, `memory/`, `evaluation/`, `treasury/`, `finance/`, `tokenomics/`, and an XTAIG ledger. XTAIG remains wallet-credit entries (`accounts/research_rewards.py`) plus vision (`MASTER_ARCHITECTURE.md`); standalone `XT` is absent. Keep future XTAIG records separate from dollar/revenue accounting; no issuance/mining/value promises before deterministic rules, approved budgets, protected keys, an auditable ledger and legal/financial/tax review; no raw biometrics.
+
+**P0 (row 913):** bounded coordination through the canonical AI Action Gateway and Workforce service; advisory inference only.
+**P1 (row 914):** read-only economy observations over canonical payment, product and PnL readers; no new ledger or write authority.
+
+Development Agents (`egm/`, `.github/agents/`, `.opencode/commands/`) stay separate from Runtime Agents and Governance Core. Any creation of a directory, agent, token ledger, API route or implementation requires a new explicit gate. `governance/EGM.md:71` (opt-in) is stale vs `governance/auth.py:583-596` (opt-out): code wins.
+
+**P0 implemented under row 913 (2026-11-20).** `agent_runtime/` now holds an orchestrator that routes every action through the canonical AI Action Gateway, read-only adapters, and an advisory inference provider. OmniRoute (existing `ai.gateway.omniroute`) is the real primary, opt-in per request and drafting-only; Suparagent is a documented inactive alternative on the same upstream, not a runtime API. No entitlement, wallet, trading, event or API authority was added. Targeted `34 passed`; full suite `3289 passed`.
+
+**P1 Economy & Finance implemented under row 914 (2026-11-20).** `company/economy.py` is a read-only fact sheet over injected canonical readers (`PaymentService.status()/wallet()`, `ProductService.catalog()/status()`, `PnLAttribution.report()`). It keeps no balance, exposes no write/approval method, and reports every unmeasured finance metric as `measured: False, value: None, reason`. Wallet credits, sandbox amounts, declared prices and trading PnL stay separate caveated observations — never audited revenue/cost/treasury. XTAIG is a distinct namespace (wallet credits today, `XT` absent, no dollar conversion). No API route, dashboard, ledger, token, flag, DB, order, restart or commit was added.

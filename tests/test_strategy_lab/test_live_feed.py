@@ -21,7 +21,8 @@ def _registry(tmp_path):
     r = StrategyRegistry(str(tmp_path / "registry.json"))
     for sid in ("s:one", "s:small"):
         r.register(sid, "h1", StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL,
-                   "XAUUSD", initial=PromotionStage.PAPER)
+                   "XAUUSD", initial=PromotionStage.PAPER,
+                   instrument_type="commodity")
     return r
 
 

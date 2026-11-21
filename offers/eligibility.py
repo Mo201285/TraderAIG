@@ -310,7 +310,8 @@ class OfferService:
                 redeemed=True, redemption=current)
 
         try:
-            entitlement_ref = self._grant(user_id, offer)
+            entitlement_ref = self._grant(
+                user_id, offer, redemption_id=row["redemption_id"])
         except _GrantRefused as exc:
             failed = self._redemptions.set_outcome(
                 row["redemption_id"], "declined", reason=str(exc))
@@ -332,7 +333,8 @@ class OfferService:
                        status="granted", reason="eligible", granted=True,
                        entitlement_ref=entitlement_ref, redemption=granted)
 
-    def _grant(self, user_id: str, offer: Dict[str, Any]) -> str:
+    def _grant(self, user_id: str, offer: Dict[str, Any], *,
+               redemption_id: str) -> str:
         """Perform the offer's grant through its one legal channel.
 
         Raises `_GrantRefused` for a *policy* refusal (a downgrade, an unknown
@@ -347,7 +349,8 @@ class OfferService:
                 raise _GrantRefused("grant_target_missing")
             products.grant(user_id, ref, charge_id=charge_id,
                            actor=OFFER_ACTOR, price_usd=0.0,
-                           note=f"offer {offer['offer_id']}")
+                           note=f"offer {offer['offer_id']}",
+                           source_event_key=f"offer:{redemption_id}")
             return ref
         if kind == "plan":
             plan = _plan(ref)

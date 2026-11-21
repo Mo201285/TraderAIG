@@ -31,8 +31,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
+import json
 import os
 import socket
+import time
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 from accounts.registry import (
     MT5_TERMINAL,
@@ -53,6 +57,7 @@ DEFAULT_PORT_BASE = 8100
 #: accounts exist, only how many can run at once -- an operator with more than
 #: this many live accounts raises the ceiling deliberately.
 DEFAULT_PORT_COUNT = 100
+WORKER_STOP_TIMEOUT_SECONDS = 5.0
 
 #: The connection kinds that name a runnable engine process. CEX routes are a
 #: different shape (no terminal, no port) and are not supervised here yet.
@@ -160,12 +165,21 @@ class AccountSupervisor:
                  connections: Optional[AccountConnectionRepository] = None,
                  credentials: Optional[CredentialService] = None,
                  spawn: Optional[Callable[[LaunchPlan], int]] = None,
-                 worker_module: str = "scripts.account_worker") -> None:
+                 worker_module: str = "scripts.account_worker",
+                 worker_terminal_path: str = "",
+                 worker_stop_timeout: float = WORKER_STOP_TIMEOUT_SECONDS) -> None:
         self._registry = registry or AccountRegistry()
         self._connections = connections or AccountConnectionRepository()
         self._credentials = credentials or CredentialService()
         self._spawn = spawn
         self._worker_module = worker_module
+        # Per-worker terminal path. Empty means "inherit the parent's path",
+        # i.e. the historical single-terminal behaviour. When set, only the
+        # child worker's environment carries MT5_TERMINAL_PATH; the global
+        # .env, the backend and argv are untouched. It takes effect when the
+        # worker next imports core.config, never by launching a terminal here.
+        self._worker_terminal_path = str(worker_terminal_path or "").strip()
+        self._worker_stop_timeout = max(0.0, float(worker_stop_timeout))
 
     @classmethod
     def with_launcher(cls, **kwargs: Any) -> "AccountSupervisor":
@@ -217,6 +231,10 @@ class AccountSupervisor:
             "MT5_PASSWORD": values.get("password", ""),
             "MT5_SERVER": values.get("server", ""),
         }
+        if self._worker_terminal_path:
+            # Distinct path -> distinct terminal-ownership lock key, so a
+            # second terminal can be owned concurrently instead of contending.
+            env["MT5_TERMINAL_PATH"] = self._worker_terminal_path
         # The worker's order route is a machine rail. Gating it with a
         # per-account derived bearer means a leaked token for one worker cannot
         # drive another, without introducing a second secret store. Empty when
@@ -344,24 +362,126 @@ class AccountSupervisor:
                 "started": True}
 
     def stop(self, account_id: str, *, reason: str = "") -> Dict[str, Any]:
-        """Forget the recorded engine process for an account.
+        """Gracefully stop the account worker, then clear its durable runtime.
 
-        This does not (yet) signal the OS process -- terminating a child is F5b's
-        job and belongs with the real launcher. It clears the durable runtime so
-        a stopped account stops advertising a worker, and reports the pid it
-        forgot so a caller *can* terminate it.
+        A live pid is never forgotten on the strength of a port number alone:
+        the worker must identify itself as this account before it receives the
+        authenticated shutdown request, and the process must exit before its
+        runtime record is cleared.
         """
         prev = self.runtime(account_id)
         if not prev.get("known_connection"):
             raise SupervisorError(f"no connection recorded for {account_id!r}")
-        self._connections.clear_runtime(
-            account_id, MT5_TERMINAL,
-            status="disconnected",
-            last_error=(reason or None))
+
+        pid = prev.get("pid")
+        port = prev.get("port")
+        shutdown_requested = False
+        if port and not (pid and pid_alive(pid)) and port_in_use(int(port)):
+            raise SupervisorError(
+                f"account {account_id!r} has a recorded worker port but no "
+                "verified live pid; the port is still occupied, so runtime "
+                "was retained")
+        if pid and pid_alive(pid):
+            if not port:
+                raise SupervisorError(
+                    f"account {account_id!r} has a live process but no worker port; "
+                    "runtime was retained")
+            try:
+                self._request_worker_shutdown(account_id, int(port), reason)
+                shutdown_requested = True
+            except SupervisorError:
+                # The worker may have exited between the liveness check and the
+                # request. Only that independently verified outcome permits
+                # clearing the stale runtime.
+                if pid_alive(pid):
+                    raise
+
+            deadline = time.monotonic() + self._worker_stop_timeout
+            while (pid_alive(pid) or port_in_use(int(port))) \
+                    and time.monotonic() < deadline:
+                time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+            if pid_alive(pid) or port_in_use(int(port)):
+                raise SupervisorError(
+                    f"account worker for {account_id!r} did not exit cleanly within "
+                    f"{self._worker_stop_timeout:g}s; runtime was retained")
+
+        if not self._connections.clear_runtime(
+                account_id, MT5_TERMINAL,
+                status="disconnected",
+                last_error=(reason or None)):
+            raise SupervisorError(
+                f"account {account_id!r} runtime could not be cleared")
         return {"account_id": account_id, "stopped": True,
-                "forgot_pid": prev.get("pid"), "port": prev.get("port"),
+                "forgot_pid": pid, "port": port,
+                "shutdown_requested": shutdown_requested,
+                "process_alive_after": False if pid else None,
                 "is_authorisation": False,
                 "trade_authority": "risk/governor.py"}
+
+    @staticmethod
+    def _worker_request(account_id: str, port: int, path: str, *,
+                        method: str, payload: Optional[Dict[str, Any]] = None
+                        ) -> Dict[str, Any]:
+        if not 1 <= int(port) <= 65535:
+            raise SupervisorError("recorded worker port is invalid")
+        from accounts.worker_auth import worker_token
+
+        headers = {"Accept": "application/json"}
+        token = worker_token(account_id)
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        body = None
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+            body = json.dumps(payload).encode("utf-8")
+        request = Request(
+            f"http://127.0.0.1:{int(port)}{path}",
+            data=body,
+            headers=headers,
+            method=method,
+        )
+        try:
+            with urlopen(request, timeout=2.0) as response:
+                raw = response.read(65537)
+        except HTTPError as exc:
+            raise SupervisorError(
+                f"account worker {method} {path} returned HTTP {exc.code}") \
+                from exc
+        except (URLError, TimeoutError, OSError) as exc:
+            raise SupervisorError(
+                f"account worker {method} {path} is unreachable: {exc}") from exc
+        if len(raw) > 65536:
+            raise SupervisorError("account worker returned an oversized response")
+        try:
+            result = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise SupervisorError(
+                f"account worker {method} {path} returned invalid JSON") from exc
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            raise SupervisorError(
+                f"account worker {method} {path} did not confirm success")
+        return result
+
+    @classmethod
+    def _request_worker_shutdown(cls, account_id: str, port: int,
+                                 reason: str = "") -> None:
+        health = cls._worker_request(
+            account_id, port, "/worker/health", method="GET")
+        if (health.get("account_id") != account_id
+                or health.get("role") != "mt5_account_worker"):
+            raise SupervisorError(
+                "worker health did not confirm the registered account identity")
+        result = cls._worker_request(
+            account_id,
+            port,
+            "/worker/shutdown",
+            method="POST",
+            payload={"reason": str(reason or "")},
+        )
+        if result.get("account_id") != account_id or \
+                result.get("stopping") is not True:
+            raise SupervisorError(
+                "account worker did not confirm its shutdown request")
 
     def reconcile(self) -> Dict[str, Any]:
         """Reconcile recorded runtimes against the live process table.
@@ -407,6 +527,11 @@ def default_spawn(plan: LaunchPlan) -> int:
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     extra_env = dict(plan.env)
     extra_env.setdefault("TRADERAIG_ACCOUNT_PORT", str(plan.port))
+    # A detached worker's stderr used to buffer its shutdown prints, which made
+    # a clean signal exit indistinguishable from a native crash. Unbuffered
+    # output lands in the .err.log immediately; this is a Python runtime env
+    # var only -- it changes no trading risk, auth or platform flag.
+    extra_env.setdefault("PYTHONUNBUFFERED", "1")
     if sys.platform == "win32":
         # A worker must not fight the parent for the console; the launcher
         # already detaches, this only names the intent.

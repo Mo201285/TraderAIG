@@ -5,7 +5,10 @@ import type {
   IntelligenceRouterView,
   Language,
   MissionsSummaryView,
+  ResearchMarketAnalysis,
   ResearchMissionRow,
+  ResearchCandidateType,
+  ResearchMarketCandidateInput,
   ResearchPackageRow,
   ResearchQueueItem,
   ResearchQueueSummary,
@@ -88,6 +91,45 @@ const UI: Record<string, Record<string, string>> = {
     evidenceEmpty: "No evidence recorded",
     evidenceEmptyHint:
       "Deliver evidence with POST /evidence/intake or a webhook; nothing is invented here.",
+    marketDataAvailable: "Stored market bars",
+    marketAnalysisButton: "View descriptive analysis",
+    marketAnalysisClose: "Hide analysis",
+    marketAnalysisTitle: "Deterministic market-window summary",
+    marketAnalysisLoading: "Calculating descriptive metrics…",
+    marketAnalysisUnavailable: "Market analysis unavailable",
+    marketAnalysisHint: "The stored window could not be summarized.",
+    marketAnalysisBars: "Bars",
+    marketAnalysisCloseChange: "Close-to-close window change",
+    marketAnalysisUpSteps: "Up close steps",
+    marketAnalysisDownSteps: "Down close steps",
+    marketAnalysisFlatSteps: "Unchanged close steps",
+    marketAnalysisMeanRange: "Mean intrabar range / open",
+    marketAnalysisMeanAbsMove: "Mean absolute close change",
+    marketAnalysisStdMove: "Sample std. dev. of close changes",
+    marketAnalysisDrawdown: "Maximum close drawdown",
+    marketAnalysisMethod: "Method",
+    marketAnalysisHash: "Window hash",
+    marketAnalysisEvidenceHash: "Evidence content hash",
+    marketAnalysisNote:
+      "Descriptive only; close changes are unannualized. This is not a strategy-performance test or prediction, is not sent to research models, and grants no trade authority.",
+    queueMarketButton: "Queue for research",
+    queueMarketClose: "Close",
+    queueMarketHelp:
+      "You provide the research question and all six ratings. Market context is taken from this evidence; nothing is invented.",
+    queueMarketQuestion: "Research question",
+    queueMarketCandidateType: "Candidate type",
+    queueMarketChooseType: "Choose a type",
+    queueMarketExpectedValue: "Expected value (0–1)",
+    queueMarketDataAvailability: "Data availability (0–1)",
+    queueMarketResearchCost: "Research cost (0–1)",
+    queueMarketRisk: "Risk (0–1)",
+    queueMarketNovelty: "Novelty (0–1)",
+    queueMarketReproducibility: "Reproducibility (0–1)",
+    queueMarketSubmit: "Add scored research problem",
+    queueMarketSubmitting: "Adding to queue…",
+    queueMarketInvalid: "Enter a question, candidate type, and all six ratings from 0 to 1.",
+    queueMarketFailed: "The research problem could not be added.",
+    queueMarketSuccess: "Added to queue",
     ladder: "Ladder",
     trustTotal: "Rows",
     trustBySource: "By source family",
@@ -120,6 +162,25 @@ const UI: Record<string, Record<string, string>> = {
       "Next: review the delivered package in the New Intelligence tab.",
     stepFailed:
       "Next: the stated reason stays on the row and the queue problem stays in the ledger.",
+    runMission: "Run research draft",
+    runConfirm:
+      "Send the linked source-provided abstracts/summaries (not full text) to the configured model for a research-only draft?",
+    runnerDisabled: "The operator has not enabled the mission runner.",
+    runnerChecking: "Checking runner…",
+    runnerStatusLabel: "Mission runner",
+    runnerRunning: "Worker thread is running.",
+    runnerEnabledNotRunning: "Enabled, but no worker thread is running.",
+    runnerStatusUnavailable: "Runner status is unavailable.",
+    modelRequired: "Select the configured research model on the mission first.",
+    inputUnavailable: "Linked evidence is missing or unavailable for this run.",
+    sourceContentUnavailable:
+      "This mission has no supported source-provided abstract or summary. Add eligible source evidence before running.",
+    runStatus: "Run",
+    runError: "Research run failed",
+    runDraft: "Draft result",
+    runDraftOnly:
+      "Model output is a research draft only; it has not been delivered as a Research Package.",
+    runSubmitting: "Queueing draft…",
     routerTitle: "Ollama intelligence router",
     routerProbe: "Local probe",
     routerModels: "Local models",
@@ -133,7 +194,7 @@ const UI: Record<string, Record<string, string>> = {
     // Shared
     emptyAccess: "The store answered but holds no rows yet.",
     loadError: "Backend unreachable; showing the empty live view.",
-    authority: "Read-only surface; not a trade authority.",
+    authority: "Research-only actions; no trade authority.",
   },
   ar: {
     page: "ذكاء البحث",
@@ -190,6 +251,45 @@ const UI: Record<string, Record<string, string>> = {
     evidenceEmpty: "لا أدلة مسجَّلة",
     evidenceEmptyHint:
       "أدخل أدلة عبر POST /evidence/intake أو webhook؛ لا يُخترع هنا شيء.",
+    marketDataAvailable: "شموع سوق محفوظة",
+    marketAnalysisButton: "عرض التحليل الوصفي",
+    marketAnalysisClose: "إخفاء التحليل",
+    marketAnalysisTitle: "ملخص حتمي لنافذة السوق",
+    marketAnalysisLoading: "جارٍ حساب المقاييس الوصفية…",
+    marketAnalysisUnavailable: "تحليل السوق غير متاح",
+    marketAnalysisHint: "تعذّر تلخيص النافذة المحفوظة.",
+    marketAnalysisBars: "عدد الشموع",
+    marketAnalysisCloseChange: "تغير الإغلاق خلال النافذة",
+    marketAnalysisUpSteps: "خطوات الإغلاق الصاعدة",
+    marketAnalysisDownSteps: "خطوات الإغلاق الهابطة",
+    marketAnalysisFlatSteps: "خطوات الإغلاق دون تغيير",
+    marketAnalysisMeanRange: "متوسط النطاق داخل الشمعة / الافتتاح",
+    marketAnalysisMeanAbsMove: "متوسط التغير المطلق للإغلاق",
+    marketAnalysisStdMove: "الانحراف المعياري لعينة تغيرات الإغلاق",
+    marketAnalysisDrawdown: "أقصى تراجع للإغلاق",
+    marketAnalysisMethod: "المنهج",
+    marketAnalysisHash: "بصمة النافذة",
+    marketAnalysisEvidenceHash: "بصمة محتوى الدليل",
+    marketAnalysisNote:
+      "وصف فقط؛ تغيرات الإغلاق غير مُسنَّنة. هذا ليس اختبار أداء لاستراتيجية أو تنبؤاً، ولا يُرسل إلى نماذج البحث أو يمنح صلاحية تداول.",
+    queueMarketButton: "أضف إلى قائمة البحث",
+    queueMarketClose: "إغلاق",
+    queueMarketHelp:
+      "أدخل سؤال البحث والتقييمات الستة بنفسك. يُستمد سياق السوق من هذا الدليل؛ لا تُختلق قيم أو فرضيات.",
+    queueMarketQuestion: "سؤال البحث",
+    queueMarketCandidateType: "نوع المرشح",
+    queueMarketChooseType: "اختر النوع",
+    queueMarketExpectedValue: "القيمة المتوقعة (0–1)",
+    queueMarketDataAvailability: "توافر البيانات (0–1)",
+    queueMarketResearchCost: "كلفة البحث (0–1)",
+    queueMarketRisk: "المخاطر (0–1)",
+    queueMarketNovelty: "الجِدّة (0–1)",
+    queueMarketReproducibility: "قابلية إعادة الإنتاج (0–1)",
+    queueMarketSubmit: "أدرج مشكلة بحثية مُقيَّمة",
+    queueMarketSubmitting: "جارٍ الإدراج…",
+    queueMarketInvalid: "أدخل سؤالًا ونوع مرشح والتقييمات الستة بين 0 و1.",
+    queueMarketFailed: "تعذّر إدراج المشكلة البحثية.",
+    queueMarketSuccess: "أُضيفت إلى القائمة",
     ladder: "السُّلَّم",
     trustTotal: "الصفوف",
     trustBySource: "حسب عائلة المصدر",
@@ -220,6 +320,25 @@ const UI: Record<string, Record<string, string>> = {
       "التالي: راجع الحزمة المسلَّمة في تبويب ذكاء جديد.",
     stepFailed:
       "التالي: السبب المُصرَّح يبقى على الصف ومشكلة القائمة تبقى في السجل.",
+    runMission: "تشغيل مسودة بحثية",
+    runConfirm:
+      "هل تسمح بإرسال الملخصات/المستخلصات المقدمة من المصدر فقط (وليس النص الكامل) إلى النموذج المُهيّأ لإنتاج مسودة بحثية؟",
+    runnerDisabled: "لم يُفعّل المشغّل من قبل المشغّل البشري.",
+    runnerChecking: "جارٍ التحقق من المشغّل…",
+    runnerStatusLabel: "مشغّل المهام البحثية",
+    runnerRunning: "عامل التنفيذ يعمل حاليًا.",
+    runnerEnabledNotRunning: "المشغّل مفعّل، لكن لا يوجد عامل تنفيذ يعمل.",
+    runnerStatusUnavailable: "حالة المشغّل غير متاحة.",
+    modelRequired: "حدّد النموذج البحثي المُهيّأ للمهمة أولاً.",
+    inputUnavailable: "الأدلة المرتبطة مفقودة أو غير متاحة لهذا التشغيل.",
+    sourceContentUnavailable:
+      "لا تحتوي المهمة على مستخلص أو ملخص مدعوم مقدم من المصدر. أضف دليلًا مؤهلًا قبل التشغيل.",
+    runStatus: "التشغيل",
+    runError: "فشل التشغيل البحثي",
+    runDraft: "نتيجة المسودة",
+    runDraftOnly:
+      "ناتج النموذج مسودة بحثية فقط؛ لم تُسلَّم كحزمة بحثية.",
+    runSubmitting: "جارٍ إدراج المسودة…",
     routerTitle: "موجّه Ollama الاستخباراتي",
     routerProbe: "فحص محلي",
     routerModels: "نماذج محلية",
@@ -232,7 +351,7 @@ const UI: Record<string, Record<string, string>> = {
     routerEmpty: "تقرير الموجّه غير متاح",
     emptyAccess: "أجاب المتجر لكنه بلا صفوف بعد.",
     loadError: "تعذّر الوصول للخادم؛ يُعرض العرض المباشر الفارغ.",
-    authority: "سطح قراءة فقط؛ ليس سلطة تداول.",
+    authority: "إجراءات بحثية فقط؛ بلا سلطة تداول.",
   },
 };
 
@@ -244,6 +363,15 @@ const MISSION_COLORS: Record<string, string> = {
   running: "#3b82f6",
   delivered: "#22c55e",
   failed: "#ef4444",
+};
+
+const CANDIDATE_TYPE_LABELS: Record<
+  ResearchCandidateType, { en: string; ar: string }
+> = {
+  price_context: { en: "Price context", ar: "سياق السعر" },
+  event_driven: { en: "Event driven", ar: "مدفوع بالأحداث" },
+  volatility_shift: { en: "Volatility shift", ar: "تحوّل التقلب" },
+  session_structure: { en: "Session structure", ar: "بنية الجلسة" },
 };
 
 const dash = (v?: string | null) => (v ? v : "—");
@@ -509,7 +637,13 @@ export default function IntelligencePage({ lang }: { lang: Language }) {
               : (<>
                 <SectionLabel lang={lang}>{t.evidenceTitle} ({evidence.data.length})</SectionLabel>
                 {evidence.data.map((e) => (
-                  <EvidenceRowCard key={e.evidence_id} e={e} lang={lang} rtl={rtl} />
+                  <EvidenceRowCard
+                    key={e.evidence_id}
+                    e={e}
+                    lang={lang}
+                    rtl={rtl}
+                    onQueued={() => setVersion((v) => v + 1)}
+                  />
                 ))}
               </>)}
           </div>)}
@@ -530,6 +664,22 @@ export default function IntelligencePage({ lang }: { lang: Language }) {
       {tab === "missions" &&
         (missions.source === "loading" ? loading(t.loading) : (
           <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem", marginTop: 10 }}>
+            {missions.source === "live" && (
+              <Card style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <span style={{ color: "var(--muted-foreground)", fontFamily: ff(lang) }}>
+                  {t.runnerStatusLabel}
+                </span>
+                <span style={{ fontFamily: ff(lang) }}>
+                  {missions.data?.runner
+                    ? missions.data.runner.running
+                      ? t.runnerRunning
+                      : missions.data.runner.enabled_by_env
+                        ? t.runnerEnabledNotRunning
+                        : t.runnerDisabled
+                    : t.runnerStatusUnavailable}
+                </span>
+              </Card>
+            )}
             {missionsSummary.data && (
               <Card style={{ display: "flex", gap: 24, alignItems: "center", flexWrap: "wrap" }}>
                 <div>
@@ -551,12 +701,20 @@ export default function IntelligencePage({ lang }: { lang: Language }) {
                 </div>
               </Card>
             )}
-            {!missions.data?.length
+            {!missions.data?.missions.length
               ? (missions.error ? failed(missions.error) : empty(t.missionsEmpty, t.missionsEmptyHint))
               : (<>
-                <SectionLabel lang={lang}>{t.missionsTitle} ({missions.data.length})</SectionLabel>
-                {missions.data.map((m) => (
-                  <MissionCard key={m.mission_id} m={m} lang={lang} t={t} packages={packages.data ?? []} />
+                <SectionLabel lang={lang}>{t.missionsTitle} ({missions.data.missions.length})</SectionLabel>
+                {missions.data.missions.map((m) => (
+                  <MissionCard
+                    key={m.mission_id}
+                    m={m}
+                    lang={lang}
+                    t={t}
+                    packages={packages.data ?? []}
+                    version={version}
+                    onRefresh={() => setVersion((v) => v + 1)}
+                  />
                 ))}
               </>)}
             {routerReport.source === "loading" ? loading(t.loading)
@@ -623,6 +781,19 @@ function QueueRow({ q, lang, rtl, labels }: {
             label={`${q.priority_label} ${q.priority_score.toFixed(2)}`}
             color={q.priority_label === "high" ? "#ef4444" : q.priority_label === "medium" ? "#f59e0b" : "#3b82f6"}
           />
+          {q.market_type && q.candidate_type && q.symbol && q.timeframe && (
+            <span style={{ fontSize: "0.62rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+              {q.market_type === "fx" ? (rtl ? "فوركس" : "FX") : (rtl ? "كريبتو" : "Crypto")}
+              {" · "}{q.symbol}{" · "}
+              {{
+                price_context: rtl ? "سياق سعري" : "price context",
+                event_driven: rtl ? "قائم على حدث" : "event-driven",
+                volatility_shift: rtl ? "تحول تقلب" : "volatility shift",
+                session_structure: rtl ? "بنية الجلسات" : "session structure",
+              }[q.candidate_type]}
+              {" · "}{q.timeframe}
+            </span>
+          )}
           {q.backed_trust !== null && q.backed_trust !== undefined && (
             <span style={{ fontSize: "0.62rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
               {labels.priority === "Priority" ? "trust" : "ثقة"} L{q.backed_trust}
@@ -666,8 +837,13 @@ function PackageRow({ p, lang, rtl, label }: {
   );
 }
 
-function EvidenceRowCard({ e, lang, rtl }: { e: EvidenceRow; lang: Language; rtl: boolean }) {
+function EvidenceRowCard({ e, lang, rtl, onQueued }: {
+  e: EvidenceRow; lang: Language; rtl: boolean; onQueued: () => void;
+}) {
+  const t = UI[lang];
   const color = LADDER_COLORS[e.trust_ladder] ?? "var(--muted-foreground)";
+  const [queueFormOpen, setQueueFormOpen] = useState(false);
+  const [analysisOpen, setAnalysisOpen] = useState(false);
   return (
     <Card style={{ display: "flex", gap: 12, alignItems: "flex-start" }}>
       <div style={{ width: 4, alignSelf: "stretch", background: color, borderRadius: 2, flexShrink: 0 }} />
@@ -695,17 +871,312 @@ function EvidenceRowCard({ e, lang, rtl }: { e: EvidenceRow; lang: Language; rtl
             ))}
           </div>
         )}
+        {e.source_kind === "market" && e.market_data_available === true && (
+          <div style={{ marginTop: 9 }}>
+            <div style={{
+              fontSize: "0.68rem", color: "var(--muted-foreground)",
+              fontFamily: ff(lang), marginBottom: 6,
+            }}>{t.marketDataAvailable}</div>
+            <button
+              type="button"
+              aria-expanded={queueFormOpen}
+              onClick={() => setQueueFormOpen((open) => !open)}
+              style={{
+                padding: "6px 10px", borderRadius: 5,
+                fontSize: "0.72rem", fontFamily: ff(lang),
+                cursor: "pointer", color: "var(--foreground)",
+                background: "var(--muted)", border: "1px solid var(--border)",
+              }}
+            >{queueFormOpen ? t.queueMarketClose : t.queueMarketButton}</button>
+            <button
+              type="button"
+              aria-expanded={analysisOpen}
+              onClick={() => setAnalysisOpen((open) => !open)}
+              style={{
+                marginInlineStart: 6, padding: "6px 10px", borderRadius: 5,
+                fontSize: "0.72rem", fontFamily: ff(lang),
+                cursor: "pointer", color: "var(--foreground)",
+                background: "var(--muted)", border: "1px solid var(--border)",
+              }}
+            >{analysisOpen ? t.marketAnalysisClose : t.marketAnalysisButton}</button>
+            {queueFormOpen && (
+              <MarketEvidenceQueueForm
+                evidenceId={e.evidence_id}
+                lang={lang}
+                rtl={rtl}
+                onQueued={onQueued}
+              />
+            )}
+            {analysisOpen && (
+              <MarketEvidenceAnalysis evidenceId={e.evidence_id} lang={lang} t={t} />
+            )}
+          </div>
+        )}
       </div>
     </Card>
   );
 }
 
-function MissionCard({ m, lang, t, packages }: {
+function MarketEvidenceAnalysis({ evidenceId, lang, t }: {
+  evidenceId: string; lang: Language; t: Record<string, string>;
+}) {
+  const analysis = useData(
+    () => api.getResearchMarketAnalysis(evidenceId), 0);
+  if (analysis.source === "loading") {
+    return <div role="status" style={{
+      marginTop: 10, fontSize: "0.7rem", fontFamily: ff(lang),
+      color: "var(--muted-foreground)",
+    }}>{t.marketAnalysisLoading}</div>;
+  }
+  if (!analysis.data) {
+    return analysis.error
+      ? <ErrorState title={t.marketAnalysisUnavailable} hint={analysis.error} lang={lang} />
+      : <EmptyState title={t.marketAnalysisUnavailable} hint={t.marketAnalysisHint} lang={lang} />;
+  }
+
+  const { metrics } = analysis.data;
+  const percent = (value: number | null) =>
+    value === null ? "—" : `${(value * 100).toFixed(2)}%`;
+  const rows: Array<[string, string]> = [
+    [t.marketAnalysisBars, String(analysis.data.bar_count)],
+    [t.marketAnalysisCloseChange, percent(metrics.close_change_fraction)],
+    [t.marketAnalysisUpSteps, String(metrics.up_close_steps)],
+    [t.marketAnalysisDownSteps, String(metrics.down_close_steps)],
+    [t.marketAnalysisFlatSteps, String(metrics.unchanged_close_steps)],
+    [t.marketAnalysisMeanRange, percent(metrics.mean_intrabar_range_fraction)],
+    [t.marketAnalysisMeanAbsMove, percent(metrics.mean_absolute_close_change_fraction)],
+    [t.marketAnalysisStdMove, percent(metrics.sample_std_close_change_fraction)],
+    [t.marketAnalysisDrawdown, percent(metrics.max_close_drawdown_fraction)],
+  ];
+  return (
+    <div style={{
+      marginTop: 10, padding: 12, maxWidth: 620,
+      border: "1px solid var(--border)", borderRadius: 7,
+      background: "var(--muted)",
+    }}>
+      <div style={{ fontSize: "0.75rem", fontFamily: ff(lang), fontWeight: 600 }}>
+        {t.marketAnalysisTitle} · {analysis.data.symbol} · {analysis.data.timeframe}
+      </div>
+      <div style={{
+        display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
+        gap: 8, marginTop: 9,
+      }}>
+        {rows.map(([label, value]) => (
+          <div key={label} style={{ fontSize: "0.68rem", fontFamily: ff(lang) }}>
+            <div style={{ color: "var(--muted-foreground)" }}>{label}</div>
+            <div style={{ fontFamily: "var(--font-mono)" }}>{value}</div>
+          </div>
+        ))}
+      </div>
+      <div style={{
+        fontSize: "0.62rem", fontFamily: "var(--font-mono)",
+        color: "var(--muted-foreground)", marginTop: 8, overflowWrap: "anywhere",
+      }}>
+        <div>{t.marketAnalysisMethod}: {analysis.data.method}</div>
+        <div>{t.marketAnalysisHash}: {analysis.data.window_hash}</div>
+        <div>{t.marketAnalysisEvidenceHash}: {dash(analysis.data.evidence_content_hash)}</div>
+      </div>
+      <div style={{
+        fontSize: "0.68rem", fontFamily: ff(lang),
+        color: "var(--muted-foreground)", marginTop: 6, lineHeight: 1.5,
+      }}>{t.marketAnalysisNote}</div>
+    </div>
+  );
+}
+
+function MarketEvidenceQueueForm({ evidenceId, lang, rtl, onQueued }: {
+  evidenceId: string; lang: Language; rtl: boolean; onQueued: () => void;
+}) {
+  const t = UI[lang];
+  const [problem, setProblem] = useState("");
+  const [candidateType, setCandidateType] =
+    useState<ResearchCandidateType | "">("");
+  const [scores, setScores] = useState({
+    expected_value: "",
+    data_availability: "",
+    research_cost: "",
+    risk: "",
+    novelty: "",
+    reproducibility: "",
+  });
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState("");
+  const [created, setCreated] = useState<ResearchQueueItem | null>(null);
+  const scoreFields = [
+    ["expected_value", "queueMarketExpectedValue"],
+    ["data_availability", "queueMarketDataAvailability"],
+    ["research_cost", "queueMarketResearchCost"],
+    ["risk", "queueMarketRisk"],
+    ["novelty", "queueMarketNovelty"],
+    ["reproducibility", "queueMarketReproducibility"],
+  ] as const;
+  const fieldStyle: React.CSSProperties = {
+    width: "100%", boxSizing: "border-box", padding: "7px 9px",
+    borderRadius: 5, border: "1px solid var(--border)",
+    background: "var(--background)", color: "var(--foreground)",
+    fontFamily: ff(lang), fontSize: "0.75rem",
+  };
+
+  const submit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setError("");
+    setCreated(null);
+    if (!problem.trim() || !candidateType
+        || Object.values(scores).some((value) => {
+          const number = Number(value);
+          return value === "" || !Number.isFinite(number)
+            || number < 0 || number > 1;
+        })) {
+      setError(t.queueMarketInvalid);
+      return;
+    }
+
+    const payload: ResearchMarketCandidateInput = {
+      problem: problem.trim(),
+      candidate_type: candidateType,
+      expected_value: Number(scores.expected_value),
+      data_availability: Number(scores.data_availability),
+      research_cost: Number(scores.research_cost),
+      risk: Number(scores.risk),
+      novelty: Number(scores.novelty),
+      reproducibility: Number(scores.reproducibility),
+    };
+    setSubmitting(true);
+    try {
+      const result = await api.enqueueResearchFromMarketEvidence(
+        evidenceId, payload);
+      if (!result.ok || !result.data?.item) {
+        setError(result.error ?? t.queueMarketFailed);
+        return;
+      }
+      setCreated(result.data.item);
+      onQueued();
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <form
+      dir={rtl ? "rtl" : "ltr"}
+      onSubmit={submit}
+      style={{
+        marginTop: 10, padding: 12, maxWidth: 620,
+        border: "1px solid var(--border)", borderRadius: 7,
+        background: "var(--muted)", display: "grid", gap: 10,
+      }}
+    >
+      <div style={{
+        fontSize: "0.7rem", fontFamily: ff(lang),
+        color: "var(--muted-foreground)", lineHeight: 1.5,
+      }}>{t.queueMarketHelp}</div>
+      <label style={{ display: "grid", gap: 4, fontSize: "0.72rem", fontFamily: ff(lang) }}>
+        {t.queueMarketQuestion}
+        <textarea
+          required
+          value={problem}
+          onChange={(event) => setProblem(event.currentTarget.value)}
+          rows={2}
+          style={{ ...fieldStyle, resize: "vertical" }}
+        />
+      </label>
+      <label style={{ display: "grid", gap: 4, fontSize: "0.72rem", fontFamily: ff(lang) }}>
+        {t.queueMarketCandidateType}
+        <select
+          required
+          value={candidateType}
+          onChange={(event) => setCandidateType(
+            event.currentTarget.value as ResearchCandidateType | "")}
+          style={fieldStyle}
+        >
+          <option value="">{t.queueMarketChooseType}</option>
+          {Object.entries(CANDIDATE_TYPE_LABELS).map(([value, labels]) => (
+            <option key={value} value={value}>
+              {lang === "ar" ? labels.ar : labels.en}
+            </option>
+          ))}
+        </select>
+      </label>
+      <div style={{
+        display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))",
+        gap: 8,
+      }}>
+        {scoreFields.map(([field, label]) => (
+          <label key={field} style={{
+            display: "grid", gap: 4, fontSize: "0.68rem", fontFamily: ff(lang),
+          }}>
+            {t[label]}
+            <input
+              required
+              type="number"
+              min={0}
+              max={1}
+              step="any"
+              value={scores[field]}
+              onChange={(event) => setScores((current) => ({
+                ...current, [field]: event.currentTarget.value,
+              }))}
+              style={fieldStyle}
+            />
+          </label>
+        ))}
+      </div>
+      {error && (
+        <div role="alert" style={{
+          color: "#f87171", fontSize: "0.72rem", fontFamily: ff(lang),
+        }}>{error}</div>
+      )}
+      {created && (
+        <div role="status" style={{
+          color: "#22c55e", fontSize: "0.72rem", fontFamily: ff(lang),
+        }}>
+          {t.queueMarketSuccess}: {created.item_id} · {created.priority_score.toFixed(2)}
+        </div>
+      )}
+      <button
+        type="submit"
+        disabled={submitting}
+        style={{
+          justifySelf: "start", padding: "7px 12px", borderRadius: 5,
+          border: "none", background: "var(--primary)",
+          color: "var(--primary-foreground)", fontSize: "0.72rem",
+          fontFamily: ff(lang), cursor: submitting ? "wait" : "pointer",
+          opacity: submitting ? 0.65 : 1,
+        }}
+      >{submitting ? t.queueMarketSubmitting : t.queueMarketSubmit}</button>
+    </form>
+  );
+}
+
+function MissionCard({ m, lang, t, packages, version, onRefresh }: {
   m: ResearchMissionRow; lang: Language; t: Record<string, string>;
   packages: ResearchPackageRow[];
+  version: number;
+  onRefresh: () => void;
 }) {
+  const [submitting, setSubmitting] = useState(false);
+  const [runError, setRunError] = useState("");
+  const runStatus = useData(() => api.getResearchMissionRun(m.mission_id), version);
   const delivered = packages.find((p) => p.package_id === (m.output_package_id ?? ""));
   const evidenceTotal = delivered ? delivered.evidence_ids.length : null;
+  const run = runStatus.data?.run;
+  const runnerEnabled = runStatus.data?.runner.enabled_by_env === true;
+  const inputReadiness = runStatus.data?.input_readiness;
+  const canRun = m.status === "assigned" || m.status === "running";
+  const runMission = async () => {
+    if (!window.confirm(t.runConfirm)) return;
+    setSubmitting(true);
+    setRunError("");
+    const response = await api.runResearchMission(m.mission_id);
+    setSubmitting(false);
+    if (!response.ok) {
+      setRunError(response.error ?? t.runError);
+      return;
+    }
+    onRefresh();
+  };
   const nextStep =
     m.status === "assigned" ? t.stepAssigned :
       m.status === "running" ? t.stepRunning :
@@ -747,6 +1218,59 @@ function MissionCard({ m, lang, t, packages }: {
       <div style={{ fontSize: "0.7rem", fontFamily: ff(lang), color: "var(--muted-foreground)", marginTop: 4 }}>
         {t.modelLabel}: {dash(m.model)}
       </div>
+      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 8 }}>
+        <Btn
+          variant="primary"
+          disabled={
+            submitting || !canRun || !m.model || !runnerEnabled ||
+            runStatus.source !== "live" || inputReadiness?.ready !== true ||
+            Boolean(run)
+          }
+          onClick={runMission}
+        >
+          {submitting ? t.runSubmitting : t.runMission}
+        </Btn>
+        {runStatus.source === "loading" ? (
+          <span style={{ fontSize: "0.68rem", color: "var(--muted-foreground)" }}>{t.runnerChecking}</span>
+        ) : !m.model ? (
+          <span style={{ fontSize: "0.68rem", color: "var(--muted-foreground)" }}>{t.modelRequired}</span>
+        ) : runStatus.data && !runnerEnabled ? (
+          <span style={{ fontSize: "0.68rem", color: "var(--muted-foreground)" }}>{t.runnerDisabled}</span>
+        ) : run ? (
+          <span style={{ fontSize: "0.68rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+            {t.runStatus}: {run.status}
+          </span>
+        ) : canRun && inputReadiness && !inputReadiness.ready ? (
+          <span style={{ fontSize: "0.68rem", color: "var(--muted-foreground)" }}>
+            {inputReadiness.reason === "source_content_unavailable"
+              ? t.sourceContentUnavailable : t.inputUnavailable}
+          </span>
+        ) : null}
+      </div>
+      {runError && (
+        <div style={{ marginTop: 4, fontSize: "0.68rem", color: "#ef4444" }}>{runError}</div>
+      )}
+      {runStatus.error && (
+        <div style={{ marginTop: 4, fontSize: "0.68rem", color: "#ef4444" }}>
+          {runStatus.error}
+        </div>
+      )}
+      {run?.error_detail && (
+        <div style={{ marginTop: 4, fontSize: "0.68rem", color: "#ef4444" }}>
+          {t.runError}: {run.error_detail}
+        </div>
+      )}
+      {run?.result.draft && (
+        <div style={{ marginTop: 8, fontSize: "0.72rem", fontFamily: ff(lang) }}>
+          <div style={labelStyle}>{t.runDraft}: {dash(run.result.draft.title)}</div>
+          <div style={{ color: "var(--muted-foreground)", marginTop: 2 }}>
+            {t.runDraftOnly}
+          </div>
+          <div style={{ color: "var(--muted-foreground)", marginTop: 2 }}>
+            {dash(run.result.draft.hypothesis)}
+          </div>
+        </div>
+      )}
       <div style={{ display: "flex", gap: 18, flexWrap: "wrap", marginTop: 10, fontSize: "0.72rem", fontFamily: ff(lang) }}>
         <div><span style={labelStyle}>{t.evidenceCount}</span>{" "}
           <b style={{ fontFamily: "var(--font-mono)" }}>{evidenceTotal !== null ? evidenceTotal : "—"}</b></div>

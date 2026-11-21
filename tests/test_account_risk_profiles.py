@@ -65,7 +65,7 @@ def test_account_overrides_are_isolated_and_inherit_the_owner(risk_profiles):
 
 @pytest.mark.parametrize(
     "owner_limit, requested",
-    [(0.008, 0.009), (0.02, 0.015)],
+    [(0.008, 0.009), (0.05, 0.03)],
 )
 def test_account_policy_cannot_loosen_owner_or_institutional_limit(
         owner_limit, requested, risk_profiles):

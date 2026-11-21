@@ -53,7 +53,8 @@ def lab_env(tmp_path, monkeypatch):
     registry.register(
         "xauusd:ict_liquidity_sweep_reversal:v0", "h",
         StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL, "XAUUSD",
-        initial=PromotionStage.PAPER, validation=live)
+        initial=PromotionStage.PAPER, validation=live,
+        instrument_type="commodity")
     notyet = _passing_report("xauusd:ict_liquidity_sweep_reversal:v1")
     notyet.gates["positive_ev"] = False
     notyet.passed = False

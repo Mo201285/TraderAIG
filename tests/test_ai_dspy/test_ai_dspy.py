@@ -26,11 +26,12 @@ from ai.dspy import (
 
 
 def _clear_gate_env(monkeypatch):
-    monkeypatch.delenv("TRADERAIG_DSPY_ENABLED", raising=False)
-    # this machine has the local-provider vars set at User scope; clear them
-    # so every test runs against a deterministic offline baseline.
+    # The worker reloads .env; an explicit off value keeps it gated in child processes.
+    monkeypatch.setenv("TRADERAIG_DSPY_ENABLED", "0")
+    # Clear local-provider vars so every test uses a deterministic offline baseline.
     for key in ("TRADERAIG_DSPY_LM_BASE_URL", "TRADERAIG_DSPY_LM",
-                "TRADERAIG_DSPY_LM_API_KEY"):
+                "TRADERAIG_DSPY_LM_API_KEY", "TRADERAIG_GATEWAY_BASE_URL",
+                "TRADERAIG_GATEWAY_API_KEY", "TRADERAIG_GATEWAY_MODEL"):
         monkeypatch.delenv(key, raising=False)
 
 
@@ -79,7 +80,8 @@ def test_status_enabled_requires_lm_key_even_when_gate_on(monkeypatch):
     monkeypatch.setenv("TRADERAIG_DSPY_ENABLED", "1")
     for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DSPY_LM_API_KEY",
                 "TRADERAIG_DSPY_LM_BASE_URL", "TRADERAIG_DSPY_LM",
-                "TRADERAIG_DSPY_LM_API_KEY"):
+                "TRADERAIG_DSPY_LM_API_KEY", "TRADERAIG_GATEWAY_BASE_URL",
+                "TRADERAIG_GATEWAY_API_KEY", "TRADERAIG_GATEWAY_MODEL"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(runtime, "dspy_installed", lambda: True)
     out = runtime.status()
@@ -561,7 +563,124 @@ def test_lm_spec_local_requires_model(monkeypatch):
     assert "model" in spec["error"]
 
 
+def test_lm_spec_gateway_requires_model_and_uses_gateway_settings(monkeypatch):
+    from ai.dspy.lm import lm_spec
+
+    _clear_gate_env(monkeypatch)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("TRADERAIG_GATEWAY_BASE_URL", "http://127.0.0.1:20128/v1")
+    missing_model = lm_spec()
+    assert missing_model["ok"] is False
+    assert missing_model["provider"] == "gateway"
+    assert "TRADERAIG_GATEWAY_MODEL" in missing_model["error"]
+
+    monkeypatch.setenv("TRADERAIG_GATEWAY_MODEL", "grok-cli/grok-4.7-low")
+    missing_key = lm_spec()
+    assert missing_key["ok"] is False
+    assert "TRADERAIG_GATEWAY_API_KEY" in missing_key["error"]
+    monkeypatch.setenv("TRADERAIG_GATEWAY_API_KEY", "gateway-test-key")
+    spec = lm_spec()
+    assert spec["ok"] is True
+    assert spec["provider"] == "gateway"
+    assert spec["model"] == "grok-cli/grok-4.7-low"
+    assert spec["base_url"] == "http://127.0.0.1:20128/v1"
+    assert spec["api_key_present"] is True
+
+
+def test_runtime_accepts_omniroute_as_a_configured_provider(monkeypatch):
+    _clear_gate_env(monkeypatch)
+    monkeypatch.setenv("TRADERAIG_DSPY_ENABLED", "1")
+    monkeypatch.setenv(
+        "TRADERAIG_GATEWAY_BASE_URL", "http://127.0.0.1:20128/v1")
+    monkeypatch.setenv("TRADERAIG_GATEWAY_MODEL", "grok-cli/grok-4.7-low")
+    monkeypatch.setenv("TRADERAIG_GATEWAY_API_KEY", "gateway-test-key")
+    monkeypatch.setattr(runtime, "dspy_installed", lambda: True)
+    assert runtime.enabled() is True
+    assert "OmniRoute(TRADERAIG_GATEWAY_API_KEY)" in runtime._configured_lms()
+
+
+def test_configure_lm_uses_gateway_model_url_and_key(monkeypatch):
+    import sys
+    from ai.dspy.lm import configure_lm
+
+    _clear_gate_env(monkeypatch)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("TRADERAIG_GATEWAY_BASE_URL", "http://127.0.0.1:20128/v1")
+    monkeypatch.setenv("TRADERAIG_GATEWAY_MODEL", "grok-cli/grok-4.7-low")
+    monkeypatch.setenv("TRADERAIG_GATEWAY_API_KEY", "gateway-test-key")
+    calls = {}
+
+    def fake_lm(**kwargs):
+        calls["lm"] = kwargs
+        return object()
+
+    def fake_configure(**kwargs):
+        calls["configure"] = kwargs
+
+    monkeypatch.setitem(
+        sys.modules, "dspy",
+        SimpleNamespace(LM=fake_lm, configure=fake_configure))
+    result = configure_lm()
+    assert result["ok"] is True
+    assert result["provider"] == "gateway"
+    assert calls["lm"]["model"] == "openai/grok-cli/grok-4.7-low"
+    assert calls["lm"]["api_base"] == "http://127.0.0.1:20128/v1"
+    assert calls["lm"]["api_key"] == "gateway-test-key"
+
+
+def test_probe_gateway_models_uses_configured_auth(monkeypatch):
+    from ai.dspy import models
+
+    monkeypatch.setenv("TRADERAIG_GATEWAY_BASE_URL", "http://127.0.0.1:20128/v1")
+    monkeypatch.setenv("TRADERAIG_GATEWAY_API_KEY", "gateway-test-key")
+    captured = {}
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def read(self):
+            return b'{"data":[{"id":"grok-cli/grok-4.7-low"}]}'
+
+    def fake_urlopen(request, timeout):
+        captured["url"] = request.full_url
+        captured["authorization"] = request.get_header("Authorization")
+        captured["timeout"] = timeout
+        return Response()
+
+    monkeypatch.setattr(models.urllib.request, "urlopen", fake_urlopen)
+    result = models.probe_gateway_models(timeout=0.25)
+    assert result["reachable"] is True
+    assert result["models"] == [{
+        "name": "grok-cli/grok-4.7-low",
+        "size_gb": 0.0,
+        "digest": "",
+    }]
+    assert captured == {
+        "url": "http://127.0.0.1:20128/v1/models",
+        "authorization": "Bearer gateway-test-key",
+        "timeout": 0.25,
+    }
+
+
 # -- model registry / provider adapter ---------------------------------------
+
+
+def test_gateway_client_loads_dotenv_and_keeps_authorisation_read_only(monkeypatch):
+    from ai.gateway import omniroute
+
+    monkeypatch.setattr(omniroute, "_req", lambda path, timeout=2.0, **kwargs: {
+        "data": [{"id": "grok-cli/grok-4.7-low"}]
+    })
+    result = omniroute.status()
+    assert result["reachable"] is True
+    assert result["model"] == "grok-cli/grok-4.7-low"
+    assert result["model_present"] is True
 
 
 def test_models_catalog_shape_no_dspy_import():
@@ -572,7 +691,8 @@ def test_models_catalog_shape_no_dspy_import():
     assert isinstance(cat["providers"], list) and cat["providers"]
     assert isinstance(cat["models"], list)
     assert cat["local_reachable"] in (True, False)
-    assert cat["configured"]["provider"] in ("openai", "anthropic", "local", "dspy")
+    assert cat["configured"]["provider"] in (
+        "openai", "anthropic", "local", "gateway", "dspy")
     local_entry = next(p for p in cat["providers"] if p["provider"] == "local")
     assert local_entry["kind"]
     assert "dspy" not in sys.modules
@@ -600,11 +720,35 @@ def test_models_catalog_adapter_priority(monkeypatch):
     assert catalog()["configured"]["provider"] == "anthropic"
 
 
+def test_explicit_gateway_configuration_overrides_user_local_provider(monkeypatch):
+    from ai.dspy import models
+
+    _clear_gate_env(monkeypatch)
+    monkeypatch.setenv(
+        "TRADERAIG_DSPY_LM_BASE_URL", "http://127.0.0.1:11434/v1")
+    monkeypatch.setenv("TRADERAIG_DSPY_LM", "llama3.2:1b")
+    monkeypatch.setenv("TRADERAIG_GATEWAY_BASE_URL", "http://127.0.0.1:20128/v1")
+    monkeypatch.setenv("TRADERAIG_GATEWAY_MODEL", "grok-cli/grok-4.7-low")
+    monkeypatch.setattr(
+        models, "probe_local_models",
+        lambda: {"reachable": False, "models": []})
+    monkeypatch.setattr(
+        models, "probe_gateway_models",
+        lambda: {"reachable": True, "models": [{"name": "grok-cli/grok-4.7-low"}]})
+
+    configured = models.catalog()["configured"]
+    assert configured["provider"] == "gateway"
+    assert configured["model"] == "grok-cli/grok-4.7-low"
+
+
 def test_optimize_program_rejects_lm_before_dspy_import(monkeypatch):
     import sys
     from ai.dspy.datasets import strategy_lab
     from ai.dspy.optimizers.run import optimize_program
 
+    for key in ("TRADERAIG_GATEWAY_BASE_URL", "TRADERAIG_GATEWAY_API_KEY",
+                "TRADERAIG_GATEWAY_MODEL"):
+        monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("TRADERAIG_DSPY_ENABLED", "1")
     monkeypatch.setenv("OPENAI_API_KEY", "fake-key-for-gate")
     monkeypatch.setattr(runtime, "dspy_installed", lambda: True)

@@ -34,6 +34,7 @@ the loop an institutional research assignment and never a permission:
 - every payload is `is_authorisation: False` and names the Risk Governor.
 """
 
+import json
 from pathlib import Path
 import sys
 
@@ -46,6 +47,7 @@ from persistence.db import bind_test_session  # noqa: E402
 from persistence.models_accounts import (  # noqa: E402
     EvidenceRecord,
     ResearchMissionRecord,
+    ResearchMissionRunRecord,
     ResearchPackageRecord,
     ResearchQueueItemRecord,
 )
@@ -54,6 +56,7 @@ from persistence.repositories_accounts import (  # noqa: E402
     EvidenceRepository,
     MISSION_STATUSES,
     ResearchMissionRepository,
+    ResearchMissionRunRepository,
     ResearchPackageRepository,
     ResearchQueueRepository,
 )
@@ -64,16 +67,19 @@ from research.missions.intelligence import (  # noqa: E402
     FAST_LOCAL_TASKS,
     STRONG_LOCAL_TASKS,
     TASK_CLASSES,
+    cloud_route,
     route,
     router_report,
 )
 from research.missions.service import ResearchMissionService  # noqa: E402
+from research.missions.runner import ResearchMissionRunner  # noqa: E402
 
 
 @pytest.fixture
 def session():
     s = bind_test_session()
     s.execute(delete(ResearchMissionRecord))
+    s.execute(delete(ResearchMissionRunRecord))
     s.execute(delete(ResearchQueueItemRecord))
     s.execute(delete(ResearchPackageRecord))
     s.execute(delete(EvidenceRecord))
@@ -193,6 +199,101 @@ def test_crew_composition_is_deterministic_and_pinned_to_s9_roles():
         compose_crew("   ")
 
 
+def test_runner_completes_a_bounded_evidence_backed_draft(
+        session, service, plane, monkeypatch):
+    evidence = plane.ingest(
+        source_kind="arxiv", external_id="runner-paper",
+        headline="A paper summary", content_hash="runner-paper-hash",
+        hypothesis="A source-provided abstract.")
+    queue = ResearchQueueRepository(session)
+    item = queue.enqueue(
+        problem="study the source claim", evidence_ids=[evidence["evidence_id"]])
+    mission = service.create(
+        queue_item_id=item["item_id"], brief="study the source claim",
+        model="test-model")
+    run_repository = ResearchMissionRunRepository(session)
+    run_repository.enqueue(mission["mission_id"], "test-operator")
+    calls = []
+
+    def complete(task_class, prompt, **_kwargs):
+        calls.append(task_class)
+        if "Role: researcher" in prompt:
+            response = {
+                "summary": "The abstract describes the claim.",
+                "evidence_ids": [evidence["evidence_id"]],
+                "unknowns": ["full text not available"],
+            }
+        elif "Role: quant" in prompt:
+            response = {"analysis": "No measurements supplied.",
+                        "limits": "Abstract only."}
+        elif "Role: data_analyst" in prompt:
+            response = {"summary": "No dataset fields supplied.",
+                        "unknowns": ["underlying data"]}
+        else:
+            response = {
+                "title": "Evidence-limited draft",
+                "hypothesis": "The claim needs verification.",
+                "method": "Review the cited abstract.",
+                "limits": "Source summary only.",
+                "evidence_ids": [evidence["evidence_id"]],
+            }
+        return {"ok": True, "text": json.dumps(response)}
+
+    monkeypatch.setattr(
+        "research.missions.runner.ResearchMissionService", lambda: service)
+    monkeypatch.setattr(
+        "research.missions.runner.ResearchQueueRepository", lambda: queue)
+    monkeypatch.setattr(
+        "research.missions.runner.EvidencePlaneService", lambda: plane)
+    runner = ResearchMissionRunner(
+        repository=run_repository, model_complete=complete,
+        provider_model="test-model")
+
+    finished = runner.run_once()
+    assert finished["status"] == "completed"
+    assert finished["provider"] == "omniroute"
+    assert finished["model"] == "test-model"
+    assert finished["result"]["draft"]["evidence_ids"] == [
+        evidence["evidence_id"]]
+    assert len(calls) == 4
+    assert {step["status"] for step in finished["steps"]} == {"succeeded"}
+    assert finished["result"]["is_authorisation"] is False
+
+
+def test_runner_refuses_evidence_without_supported_source_content(
+        session, service, plane, monkeypatch):
+    evidence = plane.ingest(
+        source_kind="macro", external_id="runner-macro",
+        headline="A macro print", content_hash="runner-macro-hash",
+        hypothesis="A structured macro observation.")
+    queue = ResearchQueueRepository(session)
+    item = queue.enqueue(
+        problem="study the macro observation",
+        evidence_ids=[evidence["evidence_id"]])
+    mission = service.create(
+        queue_item_id=item["item_id"], brief="study the macro observation",
+        model="test-model")
+    run_repository = ResearchMissionRunRepository(session)
+    run_repository.enqueue(mission["mission_id"], "test-operator")
+    calls = []
+    monkeypatch.setattr(
+        "research.missions.runner.ResearchMissionService", lambda: service)
+    monkeypatch.setattr(
+        "research.missions.runner.ResearchQueueRepository", lambda: queue)
+    monkeypatch.setattr(
+        "research.missions.runner.EvidencePlaneService", lambda: plane)
+    runner = ResearchMissionRunner(
+        repository=run_repository,
+        model_complete=lambda *args, **kwargs: calls.append(args),
+        provider_model="test-model")
+
+    failed = runner.run_once()
+    assert failed["status"] == "failed"
+    assert failed["error_code"] == "source_content_unavailable"
+    assert calls == []
+    assert service.get(mission["mission_id"])["status"] == "failed"
+
+
 # -- Ollama router: s6 tiers, honest offline -----------------------------------
 
 
@@ -222,7 +323,9 @@ def test_the_router_names_models_deterministically_and_honestly():
     assert offline["reachable"] is False
 
 
-def test_router_report_is_a_read_surface_that_never_calls_a_model():
+def test_router_report_is_a_read_surface_that_never_calls_a_model(monkeypatch):
+    monkeypatch.delenv("TRADERAIG_GATEWAY_BASE_URL", raising=False)
+    monkeypatch.delenv("TRADERAIG_GATEWAY_MODEL", raising=False)
     report = router_report(probe={
         "reachable": True,
         "models": [{"name": "llama3.2:3b", "size_gb": 2.1},
@@ -242,13 +345,64 @@ def test_router_report_is_a_read_surface_that_never_calls_a_model():
     assert report["is_authorisation"] is False
 
 
-def test_router_report_is_honest_offline():
+def test_router_report_is_honest_offline(monkeypatch):
+    monkeypatch.delenv("TRADERAIG_GATEWAY_BASE_URL", raising=False)
+    monkeypatch.delenv("TRADERAIG_GATEWAY_MODEL", raising=False)
     report = router_report(probe={"reachable": False, "models": []},
                            configured="")
     assert report["probe"]["reachable"] is False
     assert report["configured_model"] is None
     assert all(r["source"] == "unavailable" for r in report["routes"])
     assert all(r["model"] == "" for r in report["routes"])
+
+
+def test_cloud_route_needs_explicit_model_and_only_accepts_strong_tasks(
+        monkeypatch):
+    monkeypatch.delenv("TRADERAIG_GATEWAY_BASE_URL", raising=False)
+    monkeypatch.delenv("TRADERAIG_GATEWAY_MODEL", raising=False)
+    offline = cloud_route("hypothesis")
+    assert offline["model"] == ""
+    assert offline["source"] == "unavailable"
+    assert offline["wired"] is False
+    with pytest.raises(ValueError):
+        cloud_route("summarize")
+
+    monkeypatch.setenv(
+        "TRADERAIG_GATEWAY_BASE_URL", "http://127.0.0.1:20128/v1")
+    monkeypatch.setenv("TRADERAIG_GATEWAY_API_KEY", "gateway-test-key")
+    configured = cloud_route(
+        "hypothesis", gateway_model="grok-cli/grok-4.7-low",
+        reachable=True)
+    assert configured["model"] == "grok-cli/grok-4.7-low"
+    assert configured["source"] == "gateway_env"
+    assert configured["reachable"] is True
+    assert configured["wired"] is True
+
+
+def test_router_report_does_not_confuse_gateway_configuration_with_reachability(
+        monkeypatch):
+    from ai.dspy import models
+
+    monkeypatch.setenv(
+        "TRADERAIG_GATEWAY_BASE_URL", "http://127.0.0.1:20128/v1")
+    monkeypatch.setenv("TRADERAIG_GATEWAY_API_KEY", "gateway-test-key")
+    monkeypatch.setenv("TRADERAIG_GATEWAY_MODEL", "grok-cli/grok-4.7-low")
+    monkeypatch.setenv(
+        "TRADERAIG_DSPY_LM_BASE_URL", "http://127.0.0.1:11434/v1")
+    monkeypatch.setenv("TRADERAIG_DSPY_LM", "llama3.2:1b")
+    monkeypatch.setattr(
+        models, "probe_gateway_models",
+        lambda timeout: {"reachable": False, "models": []})
+    report = router_report(
+        probe={"reachable": True, "models": [{"name": "local-model"}]})
+    fallback = report["cloud_fallback"]
+    assert report["configured_model"] is None
+    assert all(route_item["model"] == "local-model"
+               for route_item in report["routes"])
+    assert fallback["wired"] is True
+    assert fallback["reachable"] is False
+    assert fallback["model"] == "grok-cli/grok-4.7-low"
+    assert report["is_authorisation"] is False
 
 
 # -- lifecycle -----------------------------------------------------------------

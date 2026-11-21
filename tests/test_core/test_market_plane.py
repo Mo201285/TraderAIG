@@ -945,6 +945,93 @@ def test_snapshot_marks_a_stale_quote_and_window():
     assert snap["summary"]["live"] is False
 
 
+def test_a_scoped_snapshot_does_not_report_another_partitions_gauges():
+    """Counters are gauges of the partition, not of the whole process.
+
+    A shared-partition read used to count every account window, so the health
+    line could claim two windows while showing none.
+    """
+    p = MarketPlane()
+    p.publish_quote(quote(), source="mt5")
+    p.publish_candles("XAUUSD", "M15", series(1), source="mt5")
+    p.publish_candles("EURUSD", "M15", series(1), source="desk",
+                      account_scope="acct-1")
+    snap = p.snapshot()
+    assert snap["counters"]["windows"] == 1
+    assert snap["counters"]["quotes"] == 1
+    assert snap["symbols"] == ["XAUUSD"]
+
+
+def test_a_merged_snapshot_sees_an_account_desk_that_only_publishes_locally():
+    """Otherwise `/system/health` reads "no market feed" while desks run."""
+    p = MarketPlane()
+    p.publish_quote(quote("EURUSD", tick=live()), source="desk",
+                    account_scope="acct-1")
+    p.publish_candles("EURUSD", "M15", series(1, start=live()),
+                      source="desk", account_scope="acct-1")
+    shared = p.snapshot()
+    assert shared["summary"]["live"] is False
+    assert shared["windows"] == []
+    assert shared["counters"]["windows"] == 0
+    merged = p.snapshot(include_account_scopes=True)
+    assert merged["scopes"] == ["acct-1"]
+    assert merged["summary"]["live"] is True
+    assert merged["summary"]["windows_total"] == 1
+    assert merged["summary"]["quotes_total"] == 1
+    assert merged["sources"] == ["desk"]
+    assert merged["windows"][0]["account_scope"] == "acct-1"
+    assert merged["quotes"]["acct-1/EURUSD"]["account_scope"] == "acct-1"
+    assert merged["counters"]["windows"] == 1
+
+
+def test_a_merged_snapshot_keeps_two_accounts_prices_apart():
+    """Two accounts can hold one symbol at different prices; merging keys by
+    symbol would invent a quote that no feed published."""
+    p = MarketPlane()
+    p.publish_quote(quote(tick=live(), last=2000.0), source="a",
+                    account_scope="a")
+    p.publish_quote(quote(tick=live(), last=2010.0), source="b",
+                    account_scope="b")
+    merged = p.snapshot(include_account_scopes=True)
+    assert merged["quotes"]["a/XAUUSD"]["last_price"] == 2000.0
+    assert merged["quotes"]["b/XAUUSD"]["last_price"] == 2010.0
+    assert merged["summary"]["quotes_total"] == 2
+    assert merged["symbols"] == ["XAUUSD"]
+
+
+def test_a_merged_snapshot_keeps_process_counters_once():
+    p = MarketPlane()
+    p.register_feed(
+        "mt5",
+        lambda symbol, timeframe, count: series(
+            count, start=live(), symbol=symbol, timeframe=timeframe))
+    p.publish_quote(quote(tick=live()), source="mt5")
+    p.publish_candles(
+        "XAUUSD", "M15", series(1, start=live()), source="mt5")
+    p.append_bars(
+        "XAUUSD", "M15", [bar(live())], source="mt5")
+    p.publish_quote(
+        quote("EURUSD", tick=live()), source="desk",
+        account_scope="acct-1")
+    p.publish_candles(
+        "EURUSD", "M15", series(1, start=live(), symbol="EURUSD"),
+        source="desk", account_scope="acct-1")
+    p.read("XAUUSD", "M15", allow_pull=False)
+    p.read("GBPUSD", "M15", allow_pull=True)
+    p.refresh("GBPUSD", "M15", source="mt5")
+
+    shared = p.snapshot()
+    merged = p.snapshot(include_account_scopes=True)
+    process_counters = ("publishes", "appends", "reads", "pulls")
+    assert all(shared["counters"][key] > 0 for key in process_counters), (
+        shared["counters"])
+    assert {
+        key: merged["counters"][key] for key in process_counters
+    } == {
+        key: shared["counters"][key] for key in process_counters
+    }
+
+
 # -- isolation + reset -----------------------------------------------------
 
 def test_a_second_plane_is_isolated_from_the_singleton():

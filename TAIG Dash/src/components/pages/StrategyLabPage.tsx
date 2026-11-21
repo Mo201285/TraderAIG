@@ -225,6 +225,7 @@ export default function StrategyLabPage({ lang }: { lang: Language }) {
   const [refresh, setRefresh] = useState(0);
   const [busy, setBusy] = useState<string | null>(null);
   const [flash, setFlash] = useState("");
+  const [labRunning, setLabRunning] = useState(false);
   const rtl = isRtl(lang);
   const en = lang === "en";
   const t = AI_UI[lang];
@@ -273,6 +274,32 @@ export default function StrategyLabPage({ lang }: { lang: Language }) {
   const refreshAfter = (sideName: string) => {
     setFlash(sideName);
     window.setTimeout(() => setFlash(""), 4000);
+  };
+
+  const doRunLab = async () => {
+    if (labRunning || !live) return;
+    const confirmed = window.confirm(en
+      ? "Run the MT5 lab on 25,000 M1 bars for BTCUSD and XAUUSD at 0.1R costs? This replaces the current lab results, observations, and registry snapshot. It sends no trades and only advances Research to Candidate or Candidate to Validated. Later-stage promotion remains explicit."
+      : "تشغيل مختبر MT5 على 25,000 شمعة M1 لكل من BTCUSD وXAUUSD بتكلفة 0.1R؟ سيستبدل لقطة نتائج المختبر وملاحظاته وسجله الحالية. لن يرسل صفقات، ويقتصر التقدم الآلي على البحث إلى مرشح أو المرشح إلى موثّق؛ أما المراحل اللاحقة فتتطلب ترقية صريحة.");
+    if (!confirmed) return;
+
+    setLabRunning(true);
+    const result = await api.runStrategyLab({
+      source: "mt5",
+      count: 25000,
+      cost_r: 0.1,
+    });
+    setLabRunning(false);
+    if (result.ok) {
+      setRefresh((x) => x + 1);
+      const total = result.data.validation.length;
+      const passed = result.data.validation.filter((row) => row.passed).length;
+      refreshAfter(en
+        ? `Lab ${result.data.run_id} · ${passed}/${total} passed`
+        : `المختبر ${result.data.run_id} · اجتاز ${passed}/${total}`);
+    } else {
+      refreshAfter(result.error ?? (en ? "Lab run failed" : "فشل تشغيل المختبر"));
+    }
   };
 
   const doRevalidate = async () => {
@@ -363,7 +390,11 @@ export default function StrategyLabPage({ lang }: { lang: Language }) {
               color={live ? "#22c55e" : "#64748b"}
             />
             <Btn variant="ghost" disabled>{en ? "Filter" : "تصفية"}</Btn>
-            <Btn variant="primary" disabled>{en ? "+ Claim Contract" : "+ عقد جديد"}</Btn>
+            <Btn variant="primary" disabled={!live || labRunning} onClick={doRunLab}>
+              {labRunning
+                ? (en ? "Running lab…" : "جارٍ تشغيل المختبر…")
+                : (en ? "Run MT5 Lab (25k)" : "تشغيل مختبر MT5 (25 ألف)")}
+            </Btn>
           </>
         }
       />

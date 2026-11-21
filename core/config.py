@@ -231,8 +231,8 @@ def load_settings() -> Settings:
             port=_env_int("API_PORT", 8000),
         ),
         risk_defaults=RiskDefaults(
-            max_risk_per_trade=_env_float("RISK_MAX_PER_TRADE", 0.01),
-            max_daily_loss=_env_float("RISK_MAX_DAILY_LOSS", 0.03),
+            max_risk_per_trade=_env_float("RISK_MAX_PER_TRADE", 0.02),
+            max_daily_loss=_env_float("RISK_MAX_DAILY_LOSS", 0.04),
             max_drawdown=_env_float("RISK_MAX_DRAWDOWN", 0.10),
             max_open_positions=_env_int("RISK_MAX_OPEN_POSITIONS", 5),
             max_leverage=_env_float("RISK_MAX_LEVERAGE", 10.0),

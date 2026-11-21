@@ -268,25 +268,29 @@ class ExperienceLedger:
 
             if not persistence_enabled():
                 return 0
-            repo = ExperienceRepository(make_live_session())
-            if owner is None:
-                rows = repo.list(limit)
-                self._records = rows
-                self._by_id = {r.record_id: r for r in rows}
-            elif owner == _default_owner():
-                # The default tenant also owns every unowned row, and the repo
-                # cannot express "mine or unowned" without that rule leaking
-                # upward. Read the table as before and select here instead.
-                rows = [r for r in repo.list(limit) if self._matches(r, owner)]
-                self._by_owner[owner] = rows
-                for r in rows:
-                    self._by_id.setdefault(r.record_id, r)
-            else:
-                rows = repo.list(limit, owner_user_id=owner)
-                self._by_owner[owner] = rows
-                for r in rows:
-                    self._by_id.setdefault(r.record_id, r)
-            return len(rows)
+            session = make_live_session()
+            try:
+                repo = ExperienceRepository(session)
+                if owner is None:
+                    rows = repo.list(limit)
+                    self._records = rows
+                    self._by_id = {r.record_id: r for r in rows}
+                elif owner == _default_owner():
+                    # The default tenant also owns every unowned row, and the repo
+                    # cannot express "mine or unowned" without that rule leaking
+                    # upward. Read the table as before and select here instead.
+                    rows = [r for r in repo.list(limit) if self._matches(r, owner)]
+                    self._by_owner[owner] = rows
+                    for r in rows:
+                        self._by_id.setdefault(r.record_id, r)
+                else:
+                    rows = repo.list(limit, owner_user_id=owner)
+                    self._by_owner[owner] = rows
+                    for r in rows:
+                        self._by_id.setdefault(r.record_id, r)
+                return len(rows)
+            finally:
+                session.close()
         except Exception:  # noqa: BLE001
             # Not the same as "nothing to load": this means the DURABLE ledger
             # could not be read, and the process then runs with an empty

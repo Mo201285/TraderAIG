@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { Language, OfferRow } from "../../types";
+import { statusLabel, toneColors } from "../../design/tokens";
 import {
   Btn,
   Card,
@@ -53,6 +54,10 @@ export default function OffersPage({ lang }: { lang: Language }) {
   const redemptions = useData(async () => api.getMyRedemptions(), version);
   const reviews = useData(
     async () => api.getOfferAttributionReviews(),
+    version,
+  );
+  const forTradersTracking = useData(
+    async () => api.getForTradersAffiliateTracking(),
     version,
   );
 
@@ -153,6 +158,31 @@ export default function OffersPage({ lang }: { lang: Language }) {
     setVersion((v) => v + 1);
   };
 
+  const setReminderConsent = async (
+    attributionId: string,
+    enabled: boolean,
+  ) => {
+    setRowError(null);
+    setRowNote(null);
+    setBusyId(attributionId);
+    const res = await api.setOfferReminderConsent(attributionId, enabled);
+    setBusyId(null);
+    if (!res.ok) {
+      setRowError(res.error ?? (en ? "Reminder preference failed" : "تعذر تحديث التذكير"));
+      return;
+    }
+    setRowNote(
+      enabled
+        ? en
+          ? "One reminder is queued for 24 hours after consent; email delivery is not configured."
+          : "جُدول تذكير واحد بعد 24 ساعة من الموافقة؛ إرسال البريد غير مهيأ حالياً."
+        : en
+          ? "Reminder consent revoked; the queued reminder was cancelled."
+          : "أُلغيت الموافقة وأُلغي التذكير المجدول.",
+    );
+    setVersion((v) => v + 1);
+  };
+
   const reviewAttribution = async (attributionId: string, approved: boolean) => {
     setRowError(null);
     setRowNote(null);
@@ -163,11 +193,16 @@ export default function OffersPage({ lang }: { lang: Language }) {
       setRowError(res.error ?? (en ? "Review failed" : "فشلت المراجعة"));
       return;
     }
-    setRowNote(
-      approved
-        ? en ? "Verified; 30-day service activated" : "تم التحقق وتفعيل الخدمة لمدة 30 يوماً"
-        : en ? "Referral declined" : "رُفضت الإحالة",
-    );
+    const notification = res.data?.notification;
+    setRowNote(approved
+      ? notification?.queued
+        ? en
+          ? "Verified; service activated and congratulation queued (not sent)."
+          : "تم التحقق وتفعيل الخدمة وجدولة التهنئة (لم تُرسل)."
+        : en
+          ? `Verified; service activated. Email not queued: ${notification?.reason ?? "unknown reason"}.`
+          : `تم التحقق وتفعيل الخدمة. لم تُجدول التهنئة: ${notification?.reason ?? "سبب غير معروف"}.`
+      : en ? "Referral declined" : "رُفضت الإحالة");
     setVersion((v) => v + 1);
   };
 
@@ -451,8 +486,91 @@ export default function OffersPage({ lang }: { lang: Language }) {
       )}
 
       {/* ---- Client face: attribution status (pending → manual review → granted) ---- */}
+      {reviews.source === "live" && (
+        <Card style={{ marginBottom: "1.25rem" }}>
+          <SectionLabel lang={lang}>
+            {en ? "FORTRADERS PARTNER LINK" : "رابط شراكة ForTraders"}
+          </SectionLabel>
+          {forTradersTracking.source === "loading" && (
+            <LoadingState lang={lang} />
+          )}
+          {forTradersTracking.source === "live" && forTradersTracking.data && (
+            <>
+              <div style={{ fontSize: "0.74rem", fontFamily: ff(lang) }}>
+                {en ? "Affiliate code" : "رمز الشراكة"}:{" "}
+                <span style={{ fontFamily: "var(--font-mono)" }}>
+                  {forTradersTracking.data.affiliate_code}
+                </span>
+              </div>
+              <div style={{ fontSize: "0.74rem", fontFamily: ff(lang), marginTop: 6 }}>
+                {en ? "Redirect requests" : "طلبات التحويل"}:{" "}
+                <strong>{forTradersTracking.data.redirect_requests}</strong>
+                <span style={{ color: "var(--muted-foreground)" }}>
+                  {en
+                    ? " · includes previews; not unique visitors, signups, purchases, or commissions"
+                    : " · تشمل معاينات الروابط؛ وليست زواراً فريدين أو تسجيلات أو مشتريات أو عمولات"}
+                </span>
+              </div>
+              {forTradersTracking.data.last_redirect_at !== null && (
+                <div style={{ fontSize: "0.68rem", color: "var(--muted-foreground)", marginTop: 4 }}>
+                  {en ? "Last redirect request" : "آخر طلب تحويل"}:{" "}
+                  {new Date(
+                    forTradersTracking.data.last_redirect_at * 1000,
+                  ).toLocaleString()}
+                </div>
+              )}
+              {forTradersTracking.data.share_url ? (
+                <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
+                  <input
+                    readOnly
+                    value={forTradersTracking.data.share_url}
+                    aria-label={en ? "Tracked ForTraders referral link" : "رابط إحالة ForTraders المتتبّع"}
+                    style={{
+                      flex: "1 1 320px",
+                      minWidth: 0,
+                      padding: "8px",
+                      border: "1px solid var(--border)",
+                      borderRadius: 6,
+                      background: "var(--background)",
+                      color: "var(--foreground)",
+                      fontFamily: "var(--font-mono)",
+                      fontSize: "0.68rem",
+                    }}
+                  />
+                  <Btn
+                    onClick={() => {
+                      const shareUrl = forTradersTracking.data?.share_url;
+                      if (shareUrl) void copyReferral(shareUrl);
+                    }}
+                  >
+                    {en ? "Copy tracked link" : "نسخ رابط التتبع"}
+                  </Btn>
+                </div>
+              ) : (
+                <div style={{ fontSize: "0.7rem", color: "var(--muted-foreground)", marginTop: 8 }}>
+                  {en
+                    ? "A shareable link requires VITE_API_URL or VITE_API_BASE_URL to point to the public HTTPS API."
+                    : "لإنشاء رابط قابل للمشاركة، اضبط VITE_API_URL أو VITE_API_BASE_URL على عنوان API عام عبر HTTPS."}
+                </div>
+              )}
+            </>
+          )}
+          {forTradersTracking.source === "mock" && (
+            <div style={{ fontSize: "0.72rem", color: "var(--danger)", fontFamily: ff(lang) }}>
+              {en
+                ? `ForTraders tracking could not be loaded: ${forTradersTracking.error ?? "unknown error"}`
+                : `تعذر تحميل تتبع ForTraders: ${forTradersTracking.error ?? "خطأ غير معروف"}`}
+            </div>
+          )}
+        </Card>
+      )}
       <Card style={{ marginBottom: "1.25rem" }}>
         <SectionLabel lang={lang}>{en ? "YOUR REFERRAL ATTRIBUTIONS" : "إحالاتك"}</SectionLabel>
+        <div style={{ fontSize: "0.7rem", color: "var(--muted-foreground)", fontFamily: ff(lang), marginBottom: 8 }}>
+          {en
+            ? "Reminders are off by default. You may opt in to one reminder 24 hours after consent while the referral is pending. Messages are queued only; email delivery is not configured."
+            : "التذكيرات متوقفة افتراضياً. يمكنك الموافقة على تذكير واحد بعد 24 ساعة من الموافقة ما دامت الإحالة معلّقة. تُسجّل الرسائل في الطابور فقط؛ إرسال البريد غير مهيأ."}
+        </div>
         {myAttrs.length === 0 && (
           <div style={{ fontSize: "0.74rem", color: "var(--muted-foreground)", fontFamily: ff(lang) }}>
             {en
@@ -463,9 +581,11 @@ export default function OffersPage({ lang }: { lang: Language }) {
         {myAttrs.map((row, idx) => {
           const status = String(row.status ?? "pending");
           const trackingUrl = String(row.tracking_url ?? "");
+          const attributionId = String(row.attribution_id ?? `${idx}`);
+          const reminderOptIn = row.reminder_opt_in === true;
           return (
             <div
-              key={String(row.attribution_id ?? `${idx}`)}
+              key={attributionId}
               style={{
                 display: "flex",
                 justifyContent: "space-between",
@@ -493,6 +613,16 @@ export default function OffersPage({ lang }: { lang: Language }) {
                     disabled={busyId === String(row.offer_id ?? "")}
                   >
                     {en ? "Submit for verification" : "إرسال للتحقق"}
+                  </Btn>
+                )}
+                {(status === "pending" || reminderOptIn) && (
+                  <Btn
+                    onClick={() => setReminderConsent(attributionId, !reminderOptIn)}
+                    disabled={busyId === attributionId}
+                  >
+                    {reminderOptIn
+                      ? en ? "Turn reminder off" : "إيقاف التذكير"
+                      : en ? "Remind me in 24h" : "ذكّرني بعد 24 ساعة"}
                   </Btn>
                 )}
                 {trackingUrl && (
@@ -564,36 +694,52 @@ export default function OffersPage({ lang }: { lang: Language }) {
           />
         )}
         {source === "live" &&
-          offers.map((o) => (
-            <div key={o.offer_id} style={{ borderTop: "1px solid var(--border)", padding: "10px 0" }}>
-              <div style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap", alignItems: "flex-start" }}>
-                <div>
-                  <div style={{ fontFamily: fd(lang), fontWeight: 600, fontSize: "0.9rem" }}>{o.title}</div>
-                  <div style={{ fontFamily: "var(--font-mono)", fontSize: "0.66rem", color: "var(--muted-foreground)", marginTop: 2 }}>
-                    {grantLabel(o.grant_kind, o.grant_ref)} · {o.provider_id}
-                    {o.referral_code ? ` · ${o.referral_code}` : ""}
-                    {o.max_redemptions ? ` · ${o.redemption_count}/${o.max_redemptions}` : ` · ${o.redemption_count}`}
+          offers.map((o) => {
+            const status = STATUSES.find((candidate) => candidate === o.status);
+            return (
+              <div key={o.offer_id} style={{ borderTop: "1px solid var(--border)", padding: "10px 0" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap", alignItems: "flex-start" }}>
+                  <div>
+                    <div style={{ fontFamily: fd(lang), fontWeight: 600, fontSize: "0.9rem" }}>{o.title}</div>
+                    <div style={{ fontFamily: "var(--font-mono)", fontSize: "0.66rem", color: "var(--muted-foreground)", marginTop: 2 }}>
+                      {grantLabel(o.grant_kind, o.grant_ref)} · {o.provider_id}
+                      {o.referral_code ? ` · ${o.referral_code}` : ""}
+                      {o.max_redemptions ? ` · ${o.redemption_count}/${o.max_redemptions}` : ` · ${o.redemption_count}`}
+                    </div>
+                    {o.note && (
+                      <div style={{ fontSize: "0.72rem", color: "var(--muted-foreground)", marginTop: 4, fontFamily: ff(lang) }}>{o.note}</div>
+                    )}
                   </div>
-                  {o.note && (
-                    <div style={{ fontSize: "0.72rem", color: "var(--muted-foreground)", marginTop: 4, fontFamily: ff(lang) }}>{o.note}</div>
-                  )}
-                </div>
-                <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-                  <StateChip label={o.status.toUpperCase()} color={STATUS_COLOR[o.status] ?? "var(--muted-foreground)"} />
-                  {STATUSES.filter((s) => s !== o.status).map((s) => (
-                    <Btn
-                      key={s}
-                      variant={s === "active" ? "accent" : s === "retired" ? "danger" : "ghost"}
-                      onClick={() => changeStatus(o, s)}
-                      disabled={busyId === o.offer_id}
-                    >
-                      {en ? `→ ${s}` : `→ ${s}`}
-                    </Btn>
-                  ))}
+                  <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                    {status ? (
+                      <>
+                        <StateChip label={status.toUpperCase()} color={STATUS_COLOR[status]} />
+                        {STATUSES.filter((s) => s !== status).map((s) => (
+                          <Btn
+                            key={s}
+                            variant={s === "active" ? "accent" : s === "retired" ? "danger" : "ghost"}
+                            onClick={() => changeStatus(o, s)}
+                            disabled={busyId === o.offer_id}
+                          >
+                            {en ? `→ ${s}` : `→ ${s}`}
+                          </Btn>
+                        ))}
+                      </>
+                    ) : (
+                      <>
+                        <StateChip label={statusLabel("ERROR", lang)} color={toneColors.danger} />
+                        <span style={{ color: "var(--danger)", fontSize: "0.7rem", fontFamily: ff(lang) }}>
+                          {en
+                            ? "Offer status is unavailable or invalid; status actions are disabled."
+                            : "حالة العرض غير متاحة أو غير صالحة؛ إجراءات الحالة معطّلة."}
+                        </span>
+                      </>
+                    )}
+                  </div>
                 </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
       </Card>
     </div>
   );

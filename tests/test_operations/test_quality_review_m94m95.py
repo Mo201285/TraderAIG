@@ -22,6 +22,7 @@ from research.strategy_lab.validation import ValidationLab
 
 import operations.api as api
 from operations.quality import (
+    ReviewLoop,
     confluence_quality,
     macro_freshness,
     ownership_snapshot,
@@ -62,7 +63,8 @@ def lab_env(tmp_path, monkeypatch):
     live = _passing_report(strategy_v0)
     registry.register(strategy_v0, "h",
                       StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL, "XAUUSD",
-                      initial=PromotionStage.PAPER, validation=live)
+                      initial=PromotionStage.PAPER, validation=live,
+                      instrument_type="commodity")
     notyet = _passing_report(strategy_v1)
     notyet.gates["positive_ev"] = False
     notyet.passed = False
@@ -193,6 +195,73 @@ def test_review_queue_is_read_only(lab_env, ledger_snapshot):
     after = {e["strategy_id"]: e["stage"]
              for e in api.lab_strategies()}
     assert before == after
+
+
+def test_review_loop_vetoes_tokenized_equity_production_promotion():
+    registry = StrategyRegistry()
+    strategy_id = "okx:aapl:daily"
+    registry.register(
+        strategy_id, "h", StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL,
+        "AAPL", initial=PromotionStage.CANDIDATE,
+        validation=_passing_report(strategy_id),
+        instrument_type="tokenized_equity")
+    loop = ReviewLoop(registry, engine_guard=lambda _asset: False)
+
+    queue = loop.queue([])
+    item = next(row for row in queue["items"]
+                if row["strategy_id"] == strategy_id)
+    assert item["to_stage"] == "validated"
+    assert item["eligible"] is False
+    assert item["reasons"] == ["tokenized_equity_research_only"]
+
+    result = loop.apply("promote", strategy_id)
+    assert result["applied"] is False
+    assert result["reason"] == "tokenized_equity_research_only"
+    assert registry.get(strategy_id).stage is PromotionStage.CANDIDATE
+
+
+def test_review_loop_reports_tokenized_equity_reinstatement_veto():
+    registry = StrategyRegistry()
+    strategy_id = "okx:aapl:daily"
+    report = _passing_report(strategy_id)
+    registry.register(
+        strategy_id, "h", StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL,
+        "AAPL")
+    registry.promote(strategy_id)
+    registry.promote(strategy_id, validation=report)
+    registry.promote(strategy_id)
+    registry.get(strategy_id).instrument_type = "tokenized_equity"
+    registry.demote(strategy_id, reason="revalidation_failed")
+    loop = ReviewLoop(registry, engine_guard=lambda _asset: False)
+
+    result = loop.apply("reinstate", strategy_id)
+
+    assert result["applied"] is False
+    assert result["reason"] == "tokenized_equity_research_only"
+    assert registry.get(strategy_id).stage is PromotionStage.QUARANTINED
+
+
+def test_review_loop_vetoes_unknown_instrument_before_paper():
+    registry = StrategyRegistry()
+    strategy_id = "legacy:unknown"
+    report = _passing_report(strategy_id)
+    registry.register(
+        strategy_id, "h", StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL,
+        "XAUUSD")
+    assert registry.promote(strategy_id)
+    assert registry.promote(strategy_id, validation=report)
+    loop = ReviewLoop(registry, engine_guard=lambda _asset: False)
+
+    item = next(row for row in loop.queue([])["items"]
+                if row["strategy_id"] == strategy_id)
+    result = loop.apply("promote", strategy_id)
+
+    assert item["to_stage"] == "paper"
+    assert item["eligible"] is False
+    assert item["reasons"] == ["instrument_type_unknown_research_only"]
+    assert result["applied"] is False
+    assert result["reason"] == "instrument_type_unknown_research_only"
+    assert registry.get(strategy_id).stage is PromotionStage.VALIDATED
 
 
 # ---------------------------------------------------------------------------

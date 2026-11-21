@@ -1,9 +1,11 @@
 import { useState } from "react";
 import type {
   Language,
+  OkxEquityDailyCapture,
   OkxEquityInstrument,
 } from "../../types";
 import { EmptyState, ErrorState, LoadingState } from "../../design";
+import { toneColors } from "../../design/tokens";
 import { useData, api } from "../../lib/useData";
 import { Btn, Card, SectionLabel, ff } from "../ui/shared";
 
@@ -11,7 +13,7 @@ const UI: Record<Language, Record<string, string>> = {
   en: {
     title: "OKX X-stock market data",
     subtitle:
-      "Read-only public spot instruments and confirmed candles for research context.",
+      "Inspect public spot instruments and confirmed candles; save a validated daily window to research evidence explicitly.",
     refresh: "Refresh instruments",
     source: "Source",
     live: "Live API data",
@@ -34,8 +36,26 @@ const UI: Record<Language, Record<string, string>> = {
     low: "Low",
     close: "Close",
     volume: "Base volume",
+    integrityTitle: "Daily-bar integrity",
+    barCount: "Bars",
+    structuralOnly: "STRUCTURALLY VALID · NOT A STRATEGY TEST",
+    firstDay: "First UTC day",
+    lastDay: "Last UTC day",
+    observedGaps: "Unrepresented UTC calendar days",
+    fingerprint: "Reproducibility fingerprint",
+    productionGate: "This preview marks tokenized equity as not production eligible.",
+    capture: "Capture fresh D1 to Evidence",
+    capturePrerequisite:
+      "Requires active source okx-xstocks-public registered as tokenized_equity for this market.",
+    capturing: "Capturing…",
+    captureSaved: "New research evidence recorded",
+    captureExisting: "Identical research evidence was already recorded",
+    captureFailed: "Could not capture OKX daily evidence.",
+    evidenceId: "Evidence ID",
+    captureFingerprint: "Captured fingerprint",
+    gapCaveat: "UTC date gaps are observations only; the X-stock session calendar is not verified.",
     validation:
-      "Research preview only. These instruments are not connected to the Strategy Lab validation runner, the live MarketPlane, or order execution.",
+      "Research only. Explicit capture stores validated D1 data in the Evidence Plane; it does not connect to the Strategy Lab runner, MarketPlane, or order execution.",
     limits:
       "OKX X-stock spot symbols do not establish legal ownership, regional availability, redemption rights, or trading eligibility. Prices are quoted in the listed stablecoin; corporate-action adjustment is unknown.",
     loadError: "OKX data could not be loaded.",
@@ -43,7 +63,7 @@ const UI: Record<Language, Record<string, string>> = {
   ar: {
     title: "بيانات سوق X-stocks من OKX",
     subtitle:
-      "أدوات Spot عامة وشموع مؤكدة للبحث فقط، مع قراءة دون صلاحية كتابة.",
+      "استعرض الأدوات والشموع العامة، واحفظ نافذة D1 البحثية صراحةً في Evidence Plane.",
     refresh: "تحديث الأدوات",
     source: "المصدر",
     live: "بيانات API مباشرة",
@@ -66,8 +86,26 @@ const UI: Record<Language, Record<string, string>> = {
     low: "الأدنى",
     close: "الإغلاق",
     volume: "حجم الأصل",
+    integrityTitle: "سلامة الشموع اليومية",
+    barCount: "عدد الشموع",
+    structuralOnly: "سليم بنيوياً · ليس اختباراً لاستراتيجية",
+    firstDay: "أول يوم UTC",
+    lastDay: "آخر يوم UTC",
+    observedGaps: "أيام تقويمية UTC غير ممثلة",
+    fingerprint: "بصمة قابلية إعادة الإنتاج",
+    productionGate: "تصنّف هذه المعاينة الأصل المرمّز بأنه غير مؤهل للإنتاج.",
+    capture: "حفظ D1 في الأدلة البحثية",
+    capturePrerequisite:
+      "يتطلب المصدر okx-xstocks-public نشطاً ومسجلاً بنوع tokenized_equity ويغطي هذا السوق.",
+    capturing: "جارٍ الحفظ…",
+    captureSaved: "تم تسجيل دليل بحثي جديد",
+    captureExisting: "هذا الدليل البحثي مسجل مسبقاً",
+    captureFailed: "تعذّر حفظ بيانات OKX اليومية.",
+    evidenceId: "معرّف الدليل",
+    captureFingerprint: "بصمة البيانات المحفوظة",
+    gapCaveat: "فجوات تواريخ UTC ملاحظات فقط؛ لم يتم التحقق من تقويم جلسات X-stock.",
     validation:
-      "معاينة بحثية فقط. هذه الأدوات غير موصولة بمحرك التحقق في المختبر أو MarketPlane الحي أو تنفيذ الأوامر.",
+      "للبحث فقط. الحفظ الصريح يسجل بيانات D1 المتحققة في Evidence Plane ولا يربطها بمحرك المختبر أو MarketPlane أو تنفيذ الأوامر.",
     limits:
       "رمز OKX X-stock لا يثبت الملكية القانونية أو التوافر الإقليمي أو حق الاسترداد أو أهلية التداول. الأسعار مقومة بالعملة المستقرة المدرجة، ومعالجة إجراءات الشركات غير معروفة.",
     loadError: "تعذّر تحميل بيانات OKX.",
@@ -91,6 +129,10 @@ export default function OKXEquityResearchPanel({
   const [catalogVersion, setCatalogVersion] = useState(0);
   const [windowVersion, setWindowVersion] = useState(0);
   const [marketId, setMarketId] = useState("");
+  const [capturing, setCapturing] = useState(false);
+  const [captureError, setCaptureError] = useState<string | null>(null);
+  const [captureReceipt, setCaptureReceipt] =
+    useState<OkxEquityDailyCapture | null>(null);
   const catalog = useData(
     () => api.getOkxEquityInstruments(),
     catalogVersion,
@@ -98,7 +140,7 @@ export default function OKXEquityResearchPanel({
   const window = useData(
     () =>
       marketId
-        ? api.getOkxEquityCandles(marketId, "D1", 60)
+        ? api.getOkxEquityDailyValidation(marketId, 60)
         : Promise.resolve({
             ok: true,
             data: null,
@@ -111,8 +153,28 @@ export default function OKXEquityResearchPanel({
   const selected = instruments.find(
     (instrument: OkxEquityInstrument) => instrument.market_id === marketId,
   );
-  const marketWindow = window.data;
+  const marketWindow = window.data?.window;
+  const dailyValidation = window.data?.validation;
   const rows = marketWindow?.bars.slice(-12).reverse() ?? [];
+
+  const captureDailyEvidence = async () => {
+    if (!marketId) return;
+    setCapturing(true);
+    setCaptureError(null);
+    setCaptureReceipt(null);
+    try {
+      const result = await api.captureOkxEquityDaily(marketId, 60);
+      if (!result.ok || result.source !== "live") {
+        setCaptureError(result.error ?? t.captureFailed);
+      } else {
+        setCaptureReceipt(result.data);
+      }
+    } catch (error) {
+      setCaptureError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setCapturing(false);
+    }
+  };
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12, marginTop: 10 }}>
@@ -151,6 +213,8 @@ export default function OKXEquityResearchPanel({
               onChange={(event) => {
                 setMarketId(event.target.value);
                 setWindowVersion((value) => value + 1);
+                setCaptureError(null);
+                setCaptureReceipt(null);
               }}
               style={{
                 width: "100%",
@@ -173,6 +237,53 @@ export default function OKXEquityResearchPanel({
           </div>
         )}
       </Card>
+
+      {dailyValidation && (
+        <Card>
+          <SectionLabel lang={lang}>{t.integrityTitle}</SectionLabel>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 12, marginTop: 8, fontSize: "0.68rem", fontFamily: "var(--font-mono)" }}>
+            <span>{t.structuralOnly}</span>
+            <span>{t.barCount}: {dailyValidation.bar_count.toLocaleString(lang === "ar" ? "ar" : "en")}</span>
+            <span>{t.firstDay}: {dailyValidation.first_bar_date}</span>
+            <span>{t.lastDay}: {dailyValidation.last_bar_date}</span>
+            <span>{t.observedGaps}: {dailyValidation.observed_missing_utc_calendar_days.toLocaleString(lang === "ar" ? "ar" : "en")}</span>
+          </div>
+          <div style={{ marginTop: 8, fontSize: "0.65rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)", overflowWrap: "anywhere" }}>
+            {t.fingerprint}: {dailyValidation.content_hash}
+          </div>
+          <div style={{ marginTop: 8, fontSize: "0.68rem", fontFamily: ff(lang), color: "var(--muted-foreground)" }}>
+            {t.gapCaveat}
+          </div>
+          <div style={{ marginTop: 8, fontSize: "0.68rem", fontFamily: ff(lang), color: toneColors.danger }}>
+            {t.productionGate}
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10, marginTop: 12 }}>
+            <Btn
+              variant="primary"
+              disabled={!marketId || capturing || window.source === "loading"}
+              onClick={captureDailyEvidence}
+              style={{ minHeight: 44 }}
+            >
+              {capturing ? t.capturing : t.capture}
+            </Btn>
+            <span style={{ fontSize: "0.66rem", fontFamily: ff(lang), color: "var(--muted-foreground)" }}>
+              {t.capturePrerequisite}
+            </span>
+          </div>
+          {captureError && (
+            <div role="alert" style={{ marginTop: 8, fontSize: "0.68rem", color: toneColors.danger, overflowWrap: "anywhere" }}>
+              {captureError}
+            </div>
+          )}
+          {captureReceipt && (
+            <div role="status" style={{ marginTop: 8, fontSize: "0.68rem", fontFamily: "var(--font-mono)", overflowWrap: "anywhere" }}>
+              {captureReceipt.is_new ? t.captureSaved : t.captureExisting}
+              {" · "}{t.evidenceId}: {captureReceipt.evidence.evidence_id}
+              {" · "}{t.captureFingerprint}: {captureReceipt.validation.content_hash}
+            </div>
+          )}
+        </Card>
+      )}
 
       <Card>
         <SectionLabel lang={lang}>{t.bars}{selected ? ` · ${selected.market_id}` : ""}</SectionLabel>

@@ -11,7 +11,7 @@ import threading
 from pathlib import Path
 from typing import Generator
 
-from sqlalchemy import create_engine, event, inspect, text
+from sqlalchemy import Connection, create_engine, event, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -125,7 +125,12 @@ def _required_schema() -> dict[str, dict[str, str]]:
         "users": {"password_hash": "TEXT", "password_set_at": "FLOAT"},
         # Per-account risk overrides; an empty object means the account inherits
         # its owner's policy. Additive so existing account ownership is intact.
-        "accounts": {"risk_policy_json": "TEXT DEFAULT '{}'"},
+        "accounts": {
+            "risk_policy_json": "TEXT DEFAULT '{}'",
+            "provider_product_type": "TEXT DEFAULT ''",
+            "tournament_template_id": "TEXT DEFAULT ''",
+            "live_authorization_json": "TEXT DEFAULT '{}'",
+        },
         # The trailing high-water mark. Nullable so the ALTER is additive and no
         # existing row is rewritten: a row written before trailing existed has
         # no peak, and inventing one here would be a fabricated limit wearing a
@@ -141,7 +146,17 @@ def _required_schema() -> dict[str, dict[str, str]]:
         # inventing one would attribute external matter to a provider that never
         # supplied it -- an unattributed row stays unattributed.
         "source_registry": {"partner_id": "TEXT"},
-        "evidence_items": {"partner_id": "TEXT"},
+        "evidence_items": {"partner_id": "TEXT", "market_data_json": "TEXT"},
+        # Research queue market context (FX/crypto). Existing generic research
+        # items have no such classification; leave those fields empty rather than
+        # infer an asset class or timeframe from their free-text problem.
+        "research_queue_items": {
+            "market_type": "TEXT DEFAULT ''",
+            "candidate_type": "TEXT DEFAULT ''",
+            "symbol": "TEXT DEFAULT ''",
+            "timeframe": "TEXT DEFAULT ''",
+            "origin_ref": "TEXT",
+        },
         # The referral reward contract: the commercial product a referral
         # program pays out in, added to the ExternalProviderRecord model
         # without a migration entry, so databases created before it existed
@@ -160,6 +175,9 @@ def _required_schema() -> dict[str, dict[str, str]]:
                                # secret lives in the vault, never here (28.18).
                                "affiliate_code": "TEXT",
                                "tracking_url": "TEXT"},
+        # P1.4 Phase B: event identity is nullable for historical entitlements;
+        # old rows are not assigned a fabricated source event.
+        "product_entitlements": {"source_event_key": "VARCHAR(128)"},
         # The engine process serving a connection (Phase F5): pid, port and an
         # instance label, so the AccountSupervisor can reconcile an orphan after
         # a restart. Additive and nullable -- a connection declared before any
@@ -169,12 +187,41 @@ def _required_schema() -> dict[str, dict[str, str]]:
     }
 
 
+def _assert_product_entitlement_data_unique(conn: Connection) -> None:
+    """Refuse entitlement ALTER/INDEX DDL if existing rows conflict."""
+    table = "product_entitlements"
+    inspector = inspect(conn)
+    if not inspector.has_table(table):
+        return
+    columns_present = {
+        column["name"] for column in inspector.get_columns(table)
+    }
+    definitions = (
+        ("uq_product_entitlement_source_event_key", ("source_event_key",),
+         "source_event_key IS NOT NULL"),
+        ("uq_product_entitlement_user_product", ("user_id", "product_id"),
+         "user_id IS NOT NULL AND product_id IS NOT NULL"),
+    )
+    for name, columns, where in definitions:
+        if not set(columns) <= columns_present:
+            continue
+        grouped_columns = ", ".join(columns)
+        duplicate = conn.execute(text(
+            f"SELECT 1 FROM {table} WHERE {where} "
+            f"GROUP BY {grouped_columns} HAVING COUNT(*) > 1 LIMIT 1"
+        )).first()
+        if duplicate:
+            raise RuntimeError(
+                f"cannot create {name}: duplicate product entitlement rows exist")
+
+
 def _patch_sqlite_schema() -> None:
     """Additive, non-destructive: SQLite cannot ADD COLUMN with a NOT NULL
     constraint or a default that backfills a non-constant, and every column
     added here is nullable, so no data is rewritten and no row is lost."""
     inspector = inspect(engine)
     with engine.begin() as conn:
+        _assert_product_entitlement_data_unique(conn)
         for table_name, required_columns in _required_schema().items():
             if not inspector.has_table(table_name):
                 continue
@@ -185,6 +232,53 @@ def _patch_sqlite_schema() -> None:
                 conn.execute(text(
                     f"ALTER TABLE {table_name} ADD COLUMN {column} {ddl_type}"))
                 print(f"schema: added {table_name}.{column}")
+        if inspector.has_table("research_queue_items"):
+            conn.execute(text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS "
+                "uq_research_queue_origin_ref "
+                "ON research_queue_items (origin_ref)"))
+        _ensure_sqlite_product_entitlement_indexes(conn)
+
+
+def _ensure_sqlite_product_entitlement_indexes(conn: Connection) -> None:
+    """Install P1.4's durable uniqueness after checking legacy data first."""
+    table = "product_entitlements"
+    inspector = inspect(conn)
+    if not inspector.has_table(table):
+        return
+    _assert_product_entitlement_data_unique(conn)
+
+    indexes = inspector.get_indexes(table)
+    constraints = inspector.get_unique_constraints(table)
+    unique_column_sets = {
+        tuple(constraint["column_names"]) for constraint in constraints
+    }
+    unique_column_sets.update(
+        tuple(index.get("column_names") or ())
+        for index in indexes
+        if index.get("unique")
+    )
+
+    definitions = (
+        ("uq_product_entitlement_source_event_key", ("source_event_key",)),
+        ("uq_product_entitlement_user_product", ("user_id", "product_id")),
+    )
+    for name, columns in definitions:
+        existing_named = next(
+            (index for index in indexes if index["name"] == name), None)
+        if existing_named is not None:
+            if (not existing_named.get("unique")
+                    or tuple(existing_named.get("column_names") or ()) != columns):
+                raise RuntimeError(
+                    f"schema index {name} exists with an incompatible definition")
+            continue
+        if columns in unique_column_sets:
+            continue
+
+        index_columns = ", ".join(columns)
+        conn.execute(text(
+            f'CREATE UNIQUE INDEX IF NOT EXISTS "{name}" '
+            f'ON "{table}" ({index_columns})'))
 
 
 def _assert_non_sqlite_schema_compatible() -> None:
@@ -195,6 +289,20 @@ def _assert_non_sqlite_schema_compatible() -> None:
             continue
         existing = {col["name"] for col in inspector.get_columns(table_name)}
         missing = sorted(set(required_columns) - existing)
+        if table_name == "product_entitlements":
+            unique_column_sets = {
+                tuple(constraint["column_names"])
+                for constraint in inspector.get_unique_constraints(table_name)
+            }
+            unique_column_sets.update(
+                tuple(index.get("column_names") or ())
+                for index in inspector.get_indexes(table_name)
+                if index.get("unique")
+                and not index.get("dialect_options", {}).get("postgresql_where")
+            )
+            for columns in (("source_event_key",), ("user_id", "product_id")):
+                if columns not in unique_column_sets:
+                    missing.append(f"unique({', '.join(columns)})")
         if missing:
             missing_by_table[table_name] = missing
     if missing_by_table:

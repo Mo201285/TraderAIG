@@ -30,6 +30,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 # `operations` -- which is why the first run of these tests failed at import
 # rather than at the assertion it was written to make.
 ROOT = Path(__file__).resolve().parents[2]
+DURABILITY_OWNER_EMAIL = "durability-owner@example.com"
 
 
 def _free_port() -> int:
@@ -56,14 +57,24 @@ class Backend:
             "TRADERAIG_STATE_REDIS": "0",
             "TRADERAIG_MT5_ENABLED": "0",
             "TRADERAIG_DSPY_ENABLED": "0",
+            # A challenge baseline is owner-scoped control-plane data. The
+            # hard-kill test seeds this principal before declaring one, and
+            # naming it makes the acting identity deterministic after restart
+            # (the first-user fallback would be an accidental contract).
+            "IDENTITY_PRIMARY_EMAIL": DURABILITY_OWNER_EMAIL,
+            # `main.py` is the production entrypoint that calls
+            # `identity.rehydrate()` before handing the app to uvicorn. A bare
+            # `uvicorn operations.api:app` skips it, so a restart "proved" that
+            # persisted baselines survived while the acting principal had not.
+            "API_HOST": "127.0.0.1",
+            "API_PORT": str(self.port),
         })
         return env
 
     def start(self) -> None:
         handle = open(self.log, "ab")
         self.proc = subprocess.Popen(
-            [sys.executable, "-m", "uvicorn", "operations.api:app",
-             "--host", "127.0.0.1", "--port", str(self.port), "--log-level", "warning"],
+            [sys.executable, "-m", "main"],
             cwd=str(ROOT), env=self.env(), stdout=handle, stderr=handle)
         try:
             self.wait_healthy()
@@ -112,8 +123,16 @@ class Backend:
     HTTP_TIMEOUT = 90.0
 
     def get(self, path: str):
-        return json.load(urllib.request.urlopen(
-            f"http://127.0.0.1:{self.port}{path}", timeout=self.HTTP_TIMEOUT))
+        try:
+            return json.load(urllib.request.urlopen(
+                f"http://127.0.0.1:{self.port}{path}", timeout=self.HTTP_TIMEOUT))
+        except urllib.error.HTTPError as exc:
+            # A 403 after a restart has to say which gate refused it; without
+            # the body this test only reports "Forbidden" and hides whether the
+            # principal, the subscription or the account ownership was lost.
+            raise AssertionError(
+                f"GET {path} -> {exc.code}: "
+                f"{exc.read().decode('utf-8', 'replace')[:500]}") from exc
 
     def post(self, path: str, payload: dict):
         request = urllib.request.Request(
@@ -126,6 +145,28 @@ class Backend:
         except urllib.error.HTTPError as exc:
             return {"_status": exc.code,
                     "detail": exc.read().decode("utf-8", "replace")[:300]}
+
+    def seed_owned_account(self, *, login: str, label: str) -> str:
+        """Create the owner and the MT5 row the baseline routes now require.
+
+        These routes used to accept a bare account id; ownership hardening made
+        that correctly refuse until a principal and an owned registry row exist.
+        Seed them over HTTP on the throwaway backend, so the test exercises the
+        same control plane a real operator uses and never touches `.data`.
+        """
+        user = self.post("/users", {"email": DURABILITY_OWNER_EMAIL,
+                                    "display_name": "Durability owner"})
+        assert "_status" not in user and user.get("user_id"), user
+        uid = user["user_id"]
+        plan = self.post(f"/users/{uid}/subscription/activate",
+                         {"plan": "institutional"})
+        assert "_status" not in plan, plan
+        account = self.post("/accounts", {
+            "venue": "mt5", "venue_login": login, "venue_server": "DURABILITY",
+            "display_name": label,
+        })
+        assert "_status" not in account and account.get("account"), account
+        return str(account["account"]["account_id"])
 
 
 @pytest.fixture
@@ -504,6 +545,39 @@ def test_an_unreachable_store_degrades_instead_of_raising():
     assert payload["decision"]["permission"] == "halt"
 
 
+def test_a_stored_policy_with_a_removed_key_names_it_instead_of_forgetting_it():
+    """`weekly_window` no longer exists; a stored policy may still carry it.
+
+    Dropping the key silently would make the loaded terms differ from the ones
+    the account was verified against with nothing in the operator surface to
+    show it. The terms still load; the removal is reported.
+    """
+    from challenge.registry import PolicyRegistry
+
+    class LegacyStore:
+        def load_baselines(self):
+            return []
+
+        def load_states(self):
+            return []
+
+        def load_program_bindings(self):
+            return []
+
+        def load_policies(self):
+            payload = _policy().as_dict()
+            payload["weekly_window"] = {"start": "Monday", "end": "Friday"}
+            return [payload]
+
+    service = ChallengeService(registry=PolicyRegistry(), store=LegacyStore())
+    durability = service.durability
+    assert durability["durable"] is True
+    assert durability["restored"], durability
+    assert len(durability["restore_migrations"]) == 1, durability
+    assert "weekly_window" in durability["restore_migrations"][0]
+    assert not durability["restore_failures"]
+
+
 def test_no_store_means_no_durability_and_says_so():
     service = ChallengeService(store=None)
     service.declare_baseline("900009", 100_000.0, source="terms", verified=True)
@@ -759,7 +833,8 @@ def test_the_api_and_the_store_agree_after_a_hard_kill(backend):
     fresh process on the same database. This is the shape of a watchdog restart,
     and it is the one the earlier rows kept describing without testing.
     """
-    account = "TEST-ACCT-HARDPROBE"
+    account = backend.seed_owned_account(
+        login="TEST-ACCT-HARDPROBE", label="Hard-kill probe account")
     seeded = backend.post(f"/challenge/accounts/{account}/baseline",
                           {"start_equity": 100_000, "source": "terms p.1",
                            "verified": True})
@@ -783,7 +858,7 @@ def test_the_api_and_the_store_agree_after_a_hard_kill(backend):
 
     durability = backend.get("/challenge/policies")["durability"]
     assert durability["durable"] is True
-    assert account in durability["restored"]
+    assert "TEST-ACCT-HARDPROBE" in durability["restored"]
 
 
 def test_a_real_backend_does_not_regrant_the_day_after_a_hard_kill(backend):
@@ -1136,6 +1211,19 @@ def test_rebinding_replaces_the_claim_rather_than_accumulating_them(db):
     assert rows[0]["source"] == "second, corrected"
 
 
+def test_rebinding_matches_server_case_without_leaving_a_durable_duplicate(db):
+    svc = _isolated_service(db)
+    svc.bind_program("5150", provider="For Traders", program="challenge",
+                     server="FTTrading-Server", source="first claim")
+    svc.bind_program("5150", provider="For Traders", program="weekend-crypto",
+                     server="fttrading-server", source="corrected claim")
+
+    rows = _isolated_service(db).program_bindings()
+    assert len(rows) == 1
+    assert rows[0]["program"] == "weekend-crypto"
+    assert rows[0]["server"] == "FTTrading-Server"
+
+
 def test_one_login_can_hold_a_claim_per_server(db):
     """A login is only unique inside a broker; the server is part of the key."""
     svc = _isolated_service(db)
@@ -1161,6 +1249,15 @@ def test_unbinding_returns_the_account_to_inference(db):
     assert svc.resolve_account_program("For Traders", login="5150",
                                        server="FTTrading-Server",
                                        default="").program is None
+
+
+def test_unbinding_matches_server_case_after_restart(db):
+    svc = _isolated_service(db)
+    svc.bind_program("5150", provider="For Traders", program="challenge",
+                     server="FTTrading-Server", source="signup confirmation")
+
+    assert svc.unbind_program("5150", "fttrading-server") is True
+    assert _isolated_service(db).program_bindings() == []
 
 
 def test_a_binding_without_a_source_is_refused(db):

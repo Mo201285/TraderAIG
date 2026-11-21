@@ -135,6 +135,21 @@ export default function SystemHealthPage({ lang }: { lang: Language }) {
         }
       />
 
+      <Card style={{ marginBottom: "1rem", background: "rgba(59,130,246,0.04)", borderColor: "rgba(59,130,246,0.22)" }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+          <SectionLabel lang={lang}>{rtl ? "بوابة التحكم التشغيلية" : "Operational Control Gate"}</SectionLabel>
+          <StateChip
+            label={rtl ? "وضع حوكمة" : "governance mode"}
+            color="#3b82f6"
+          />
+        </div>
+        <p style={{ fontSize: "0.75rem", color: "var(--muted-foreground)", lineHeight: 1.6, margin: "8px 0 0", fontFamily: ff(lang) }}>
+          {rtl
+            ? "المشروع يبقى في وضع القراءة فقط حتى يصدر تفويض بشري واضح؛ لا توجد صلاحية تنفيذ من الواجهة أو من القنوات التشغيلية."
+            : "The project remains read-only until explicit human authorization; no live execution authority is granted from the UI or operational channels."}
+        </p>
+      </Card>
+
       <LaunchGate lang={lang} version={version} />
 
       <ReconciliationPanel lang={lang} version={version} />

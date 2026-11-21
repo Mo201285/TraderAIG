@@ -59,6 +59,25 @@ export default function OnboardingPage({ lang, user, onLaunch, onBack }: Props) 
                 ? "TraderAIG is a research-and-execution operating system. In two minutes you will pick a working mode, set a risk baseline, and confirm the paper-first boundary — then your workspace is live."
                 : "TraderAIG نظام تشغيل للبحث والتنفيذ. في دقيقتين ستختار وضع العمل، وتضبط أساس المخاطر، وتؤكد حد الورق أولاً — ثم تعمل مساحتك."}
             </p>
+            <p
+              role="note"
+              style={{
+                margin: "0 auto 1.4rem",
+                padding: "0.75rem 1rem",
+                border: "1px solid var(--border)",
+                borderRadius: 6,
+                color: "var(--muted-foreground)",
+                background: "var(--background)",
+                fontSize: "0.78rem",
+                lineHeight: 1.6,
+                fontFamily: ff(lang),
+                textAlign: "start",
+              }}
+            >
+              {en
+                ? "These choices are a local preview only. They are not saved to the server or applied to account risk policy."
+                : "هذه الخيارات معاينة محلية فقط؛ لا تُحفظ في الخادم ولا تُطبَّق على سياسة مخاطر الحساب."}
+            </p>
             <Btn variant="primary" onClick={() => setStep(1)}>{en ? "Begin setup" : "ابدأ الإعداد"}</Btn>
           </Card>
         )}
@@ -161,14 +180,14 @@ export default function OnboardingPage({ lang, user, onLaunch, onBack }: Props) 
           <Card style={{ textAlign: "center", padding: "2.5rem" }}>
             <div style={{ fontSize: "2rem", marginBottom: 10, color: "var(--primary)" }}>✓</div>
             <h1 style={{ fontFamily: fd(lang), fontSize: "1.4rem", fontWeight: 700, marginBottom: 8 }}>
-              {en ? "Your workspace is ready." : "مساحة عملك جاهزة."}
+              {en ? "Preview complete." : "اكتملت المعاينة."}
             </h1>
             <p style={{ fontSize: "0.85rem", color: "var(--muted-foreground)", lineHeight: 1.7, maxWidth: 460, margin: "0 auto 1.5rem", fontFamily: ff(lang) }}>
               {en
-                ? `Mode: ${mode ?? "paper"}. Risk: ${riskPct}% per trade, ${maxDaily}% daily. Watchlist: ${symbols.join(", ")}. All governed by the paper-first boundary.`
-                : `الوضع: ${mode ?? "ورق"}. المخاطر: ${riskPct}% للصفقة، ${maxDaily}% يومياً. المتابعة: ${symbols.join(", ")}. كل ذلك ضمن حد الورق أولاً.`}
+                ? `Mode: ${mode ?? "paper"}. Risk: ${riskPct}% per trade, ${maxDaily}% daily. Watchlist: ${symbols.join(", ")}. These choices are not saved or applied to account policy.`
+                : `الوضع: ${mode ?? "ورق"}. المخاطر: ${riskPct}% للصفقة، ${maxDaily}% يومياً. المتابعة: ${symbols.join(", ")}. هذه الخيارات غير محفوظة ولا تُطبَّق على سياسة الحساب.`}
             </p>
-            <Btn variant="primary" onClick={() => onLaunch(mode ?? "paper")}>{en ? "Launch Command Center" : "افتح مركز القيادة"}</Btn>
+            <Btn variant="primary" onClick={() => onLaunch(mode ?? "paper")}>{en ? "Open Command Center" : "افتح مركز القيادة"}</Btn>
             <div style={{ marginTop: 14 }}>
               <Btn variant="ghost" onClick={onBack}>{en ? "Back to start" : "العودة للبداية"}</Btn>
             </div>

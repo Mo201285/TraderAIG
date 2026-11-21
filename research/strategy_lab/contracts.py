@@ -30,6 +30,10 @@ class PromotionStage(str, enum.Enum):
         return order.index(other) > order.index(self)
 
 
+TOKENIZED_EQUITY_INSTRUMENT_TYPE = "tokenized_equity"
+UNKNOWN_INSTRUMENT_TYPE = "unknown"
+
+
 class OosSplit(str, enum.Enum):
     IN_SAMPLE = "is"
     OUT_OF_SAMPLE = "oos"
@@ -293,6 +297,7 @@ class StrategyRegistryEntry:
     validation: Optional[ValidationReport] = None
     history: List[str] = field(default_factory=list)
     live_performance: Optional[Dict] = field(default_factory=dict)
+    instrument_type: str = "unknown"
 
     def as_dict(self) -> dict:
         return {
@@ -300,6 +305,7 @@ class StrategyRegistryEntry:
             "variant_hash": self.variant_hash,
             "family": self.family.value,
             "asset": self.asset,
+            "instrument_type": self.instrument_type,
             "stage": self.stage.value,
             "validation": None if self.validation is None
             else self.validation.as_dict(),

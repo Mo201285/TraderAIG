@@ -13,6 +13,7 @@ account it does not own.
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -22,6 +23,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import core.secrets_vault as sv  # noqa: E402
 from operations.api import app  # noqa: E402
+from accounts.live_authorization import (  # noqa: E402
+    verify_mt5_credentials as _verify_mt5_credentials,
+)
 from persistence.db import bind_test_session  # noqa: E402
 from persistence.models_accounts import (  # noqa: E402
     AccountConnectionRecord,
@@ -42,6 +46,15 @@ def temp_vault(tmp_path, monkeypatch):
     test_vault = sv.SecretsVault(data_dir=tmp_path / "secrets")
     monkeypatch.setattr(sv, "vault", test_vault)
     monkeypatch.setattr("accounts.registry.vault", test_vault)
+    monkeypatch.setattr(
+        "accounts.live_authorization.verify_mt5_credentials",
+        lambda account, credentials, **kwargs: {
+            "venue_login": str(credentials["login"]),
+            "venue_server": str(credentials["server"]),
+            "account_environment": "contest",
+            "terminal_identity": "verified-test-terminal",
+        },
+    )
     return test_vault
 
 
@@ -165,6 +178,45 @@ def test_credentials_go_to_the_vault_not_a_row(client, registry, temp_vault,
     assert values["password"] == "s3cret-pw"
 
 
+def test_live_authorization_requires_explicit_consent(
+        client, registry, acting_as_operator):
+    account = _register_mt5(client).json()["account"]
+
+    response = client.put(
+        f"/accounts/{account['account_id']}/live-authorization",
+        json={"consent": False},
+    )
+
+    assert response.status_code == 400
+    assert "consent=true" in response.json()["detail"]
+    from persistence.repositories_accounts import AccountRegistryRepository
+    assert AccountRegistryRepository().get_live_authorization(
+        account["account_id"]) == {}
+
+
+def test_live_authorization_is_persisted_only_for_explicit_consent(
+        client, registry, temp_vault, acting_as_operator):
+    account = _register_mt5(client).json()["account"]
+    credentials = {
+        "login": "TEST-ACCT-1", "password": "pw",
+        "server": "FTTrading-Server",
+    }
+    assert client.put(
+        f"/accounts/{account['account_id']}/credentials",
+        json=credentials,
+    ).status_code == 200
+
+    response = client.put(
+        f"/accounts/{account['account_id']}/live-authorization",
+        json={"consent": True},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["authorized"] is True
+    assert response.json()["account_environment"] == "contest"
+    assert "password" not in response.text
+
+
 def test_partial_credentials_are_refused_whole(client, registry, temp_vault,
                                                acting_as_operator):
     acct = _register_mt5(client).json()["account"]
@@ -190,6 +242,58 @@ def test_credentials_on_an_unowned_account_are_refused(client, registry,
     r = client.put(f"/accounts/{other['account_id']}/credentials",
                    json={"login": "x", "password": "y", "server": "z"})
     assert r.status_code == 403
+
+
+@pytest.mark.skipif(__import__("os").name != "nt",
+                    reason="DPAPI backend requires Windows")
+def test_mt5_credentials_are_not_stored_when_identity_probe_is_unavailable(
+        client, registry, temp_vault, acting_as_operator, monkeypatch):
+    monkeypatch.delenv("TRADERAIG_MT5_PROBE", raising=False)
+    account = _register_mt5(client).json()["account"]
+    monkeypatch.setattr(
+        "accounts.live_authorization.verify_mt5_credentials",
+        _verify_mt5_credentials,
+    )
+
+    response = client.put(
+        f"/accounts/{account['account_id']}/credentials",
+        json={"login": "TEST-ACCT-1", "password": "pw",
+              "server": "FTTrading-Server"},
+    )
+
+    assert response.status_code == 503
+    assert temp_vault.exists(
+        f"mt5.{account['account_id']}.password") is False
+
+
+@pytest.mark.skipif(__import__("os").name != "nt",
+                    reason="DPAPI backend requires Windows")
+def test_mt5_credentials_for_another_login_are_not_stored(
+        client, registry, temp_vault, acting_as_operator, monkeypatch):
+    account = _register_mt5(client).json()["account"]
+    monkeypatch.setattr(
+        "accounts.live_authorization.verify_mt5_credentials",
+        _verify_mt5_credentials,
+    )
+
+    class _Probe:
+        def verify(self, **kwargs):
+            return SimpleNamespace(
+                ok=True, probe_available=True, login="OTHER-LOGIN",
+                server="FTTrading-Server", trade_mode=1, reason="",
+            )
+
+    monkeypatch.setattr("accounts.onboarding.MT5Probe", _Probe)
+    response = client.put(
+        f"/accounts/{account['account_id']}/credentials",
+        json={"login": "TEST-ACCT-1", "password": "pw",
+              "server": "FTTrading-Server"},
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "mt5_identity_mismatch"
+    assert temp_vault.exists(
+        f"mt5.{account['account_id']}.password") is False
 
 
 @pytest.mark.skipif(__import__("os").name != "nt",

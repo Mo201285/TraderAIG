@@ -23,6 +23,7 @@ are tested here at the domain layer, without a route and without the real engine
 from __future__ import annotations
 
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -31,7 +32,11 @@ from sqlalchemy import delete, select
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from persistence.db import bind_test_session  # noqa: E402
-from persistence.models_accounts import EvidenceRecord, ReaJobRecord  # noqa: E402
+from persistence.models_accounts import (  # noqa: E402
+    EvidenceRecord,
+    ReaJobRecord,
+    ReaObservationReviewRecord,
+)
 from persistence.repositories_accounts import (  # noqa: E402
     EvidenceRepository,
     ReaJobRepository,
@@ -55,6 +60,11 @@ _FAKE_EVIDENCE = {
     "subject": {"name": "app", "local_path": "C:/tmp/app"},
     "limitations": ["parsed as inert text; bundle code was never executed"],
     "normalized_result": {
+        "observations": [
+            {"description": "A route is registered without an owner check."},
+            "The route accepts an empty target.",
+        ],
+        "inferences": ["The route may expose another user's data."],
         "unknowns": [
             {"detail": "Unsupported FunctionDeclaration value."},
             {"reason": "dynamic syntax prevents an exact relation."},
@@ -83,7 +93,7 @@ class _StubAdapter:
 @pytest.fixture
 def session():
     s = bind_test_session()
-    for model in (ReaJobRecord, EvidenceRecord):
+    for model in (ReaJobRecord, ReaObservationReviewRecord, EvidenceRecord):
         s.execute(delete(model))
     s.commit()
     return s
@@ -123,6 +133,80 @@ def test_adapter_refuses_empty_target_without_engine():
     result = ReaAdapter().run("analyze-javascript-application", "  ")
     assert result["outcome"] == "invalid_request"
     assert result["ok"] is False
+
+
+def test_adapter_refuses_js_file_before_engine(tmp_path):
+    target = tmp_path / "adapter.py"
+    target.write_text("export const x = 1;\n", encoding="utf-8")
+    result = ReaAdapter().run("analyze-javascript-application", str(target))
+    assert result["outcome"] == "invalid_request"
+    assert result["ok"] is False
+    assert "directory or a .asar" in result["detail"]
+
+
+def test_adapter_accepts_js_directory_before_engine(tmp_path):
+    result = ReaAdapter(node_bin=str(tmp_path / "no-node.exe"),
+                        runtime_dir=str(tmp_path / "no-pkg")).run(
+                            "analyze-javascript-application", str(tmp_path))
+    assert result["outcome"] == "unavailable"
+
+
+def test_rea_auto_scanner_defaults_to_opt_in(monkeypatch):
+    from research.rea.auto import enabled_by_env
+
+    monkeypatch.delenv("TRADERAIG_REA_AUTO", raising=False)
+    assert enabled_by_env() is False
+    monkeypatch.setenv("TRADERAIG_REA_AUTO", "1")
+    assert enabled_by_env() is True
+
+
+def test_rea_auto_scanner_start_checks_status_outside_lock(
+        monkeypatch, tmp_path):
+    from research.rea import auto
+
+    monkeypatch.setattr(auto, "enabled_by_env", lambda: True)
+    monkeypatch.setattr(auto, "configured_targets", lambda _root=None: [])
+    scanner = auto.ReaAutoScanner(root=tmp_path)
+    worker = threading.Thread(target=scanner._stop.wait, daemon=True)
+    worker.start()
+    scanner._thread = worker
+
+    def status():
+        assert not scanner._lock.locked()
+        return {"running": worker.is_alive()}
+
+    monkeypatch.setattr(scanner, "status", status)
+    try:
+        assert scanner.start()["running"] is True
+    finally:
+        scanner.stop()
+    assert not worker.is_alive()
+
+
+def test_rea_auto_scanner_records_each_target(monkeypatch, tmp_path):
+    from research.rea.auto import ReaAutoScanner
+
+    class _AutoService:
+        def investigate(self, **kwargs):
+            return {
+                "ok": True,
+                "job_id": "rea-auto-test",
+                "status": "completed",
+                "outcome": "completed",
+                **kwargs,
+            }
+
+    monkeypatch.setenv("TRADERAIG_REA_AUTO_TARGETS", "")
+    scanner = ReaAutoScanner(service=_AutoService(), root=tmp_path)
+    scanner._targets = [
+        {"command": "inspect-sqlite-database", "target": str(tmp_path / "x.db"),
+         "note": "test"},
+    ]
+    scanner._feed_evidence = True
+    report = scanner.cycle()
+    assert report["cycles"] == 1
+    assert report["results"][0]["outcome"] == "completed"
+    assert report["is_authorisation"] is False
 
 
 def test_adapter_reports_unavailable_when_engine_absent(tmp_path):
@@ -183,6 +267,12 @@ def test_service_completes_and_feeds_evidence_at_trust_zero(session):
     # the summary is digest-sized and carries the engine's own limits/unknowns
     assert job["summary"]["evidence_id"] == "ev_deadbeef"
     assert job["summary"]["operation"] == "analyze_javascript_application"
+    assert len(job["summary"]["observations"]) == 2
+    assert job["summary"]["observations"][0]["text"] == (
+        "A route is registered without an owner check.")
+    assert job["summary"]["observations"][0]["disposition"] == "unreviewed"
+    assert job["summary"]["inferences"] == [
+        "The route may expose another user's data."]
     assert job["summary"]["unknowns"], "unknowns are preserved, not dropped"
     assert job["summary"]["limitations"]
     # the evidence row is internal (our own analysis) at trust level 0
@@ -208,6 +298,75 @@ def test_service_rerun_deduplicates_evidence(session):
     assert len(rows) == 1
 
 
+def test_observation_review_is_append_only_and_does_not_change_job_outcome(session):
+    stub = _StubAdapter({"outcome": "completed", "ok": True,
+                         "evidence": _FAKE_EVIDENCE, "stdout_bytes": 10,
+                         "progress": []})
+    service = ReaService(
+        adapter=stub,
+        jobs=ReaJobRepository(session),
+        evidence=EvidencePlaneService(EvidenceRepository(session)),
+    )
+    job = service.investigate(
+        command="analyze-javascript-application",
+        target="C:/tmp/app",
+    )
+    observation_id = job["summary"]["observations"][0]["observation_id"]
+    first = service.review_observation(
+        job_id=job["job_id"],
+        observation_id=observation_id,
+        disposition="needs_verification",
+        rationale="Reproduce with a focused route test.",
+        reviewed_by="operator-1",
+    )
+    second = service.review_observation(
+        job_id=job["job_id"],
+        observation_id=observation_id,
+        disposition="dismissed",
+        rationale="The route is guarded by the shared principal dependency.",
+        reviewed_by="operator-2",
+    )
+
+    reviewed = service.get(job["job_id"])
+    observation = reviewed["summary"]["observations"][0]
+    assert first["review"]["disposition"] == "needs_verification"
+    assert second["review"]["disposition"] == "dismissed"
+    assert observation["disposition"] == "dismissed"
+    assert [item["disposition"] for item in observation["review_history"]] == [
+        "needs_verification", "dismissed"]
+    assert reviewed["status"] == "completed"
+    assert reviewed["outcome"] == "completed"
+
+
+def test_observation_review_rejects_missing_rationale_and_unknown_ids(session):
+    stub = _StubAdapter({"outcome": "completed", "ok": True,
+                         "evidence": _FAKE_EVIDENCE, "stdout_bytes": 10,
+                         "progress": []})
+    service = ReaService(adapter=stub, jobs=ReaJobRepository(session))
+    job = service.investigate(
+        command="analyze-javascript-application",
+        target="C:/tmp/app",
+    )
+    observation_id = job["summary"]["observations"][0]["observation_id"]
+
+    with pytest.raises(ValueError, match="needs a rationale"):
+        service.review_observation(
+            job_id=job["job_id"],
+            observation_id=observation_id,
+            disposition="dismissed",
+            rationale="",
+            reviewed_by="operator-1",
+        )
+    with pytest.raises(ValueError, match="unknown REA observation"):
+        service.review_observation(
+            job_id=job["job_id"],
+            observation_id="missing",
+            disposition="dismissed",
+            rationale="The note is not in this run.",
+            reviewed_by="operator-1",
+        )
+
+
 def test_service_without_feed_leaves_no_evidence(session):
     stub = _StubAdapter({"outcome": "completed", "ok": True,
                          "evidence": _FAKE_EVIDENCE, "stdout_bytes": 10,
@@ -221,6 +380,30 @@ def test_service_without_feed_leaves_no_evidence(session):
     assert job["evidence_id"] == ""
     assert job["fed_evidence"] is False
     assert session.execute(select(EvidenceRecord)).scalars().all() == []
+
+
+def test_observation_summary_uses_top_level_fallback_and_stays_bounded(session):
+    evidence = {
+        "observations": [
+            {"description": "x" * 1400} for _ in range(45)
+        ],
+        "inferences": ["top-level inference"],
+        "unknowns": ["top-level unknown"],
+        "normalized_result": {},
+    }
+    stub = _StubAdapter({"outcome": "completed", "ok": True,
+                         "evidence": evidence, "stdout_bytes": 10,
+                         "progress": []})
+    service = ReaService(adapter=stub, jobs=ReaJobRepository(session))
+    job = service.investigate(
+        command="analyze-javascript-application",
+        target="C:/tmp/app",
+    )
+
+    assert len(job["summary"]["observations"]) == 40
+    assert len(job["summary"]["observations"][0]["text"]) == 1200
+    assert job["summary"]["inferences"] == ["top-level inference"]
+    assert job["summary"]["unknowns"] == ["top-level unknown"]
 
 
 def test_service_summary_counts(session):

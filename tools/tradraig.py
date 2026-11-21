@@ -1912,7 +1912,8 @@ def cmd_backup(args: argparse.Namespace) -> int:
     from operations.dr import backup
 
     res = backup(Path(args.out or os.path.join(ROOT, "backups")),
-                 root=Path(ROOT), note=getattr(args, "note", ""))
+                 root=Path(getattr(args, "root", None) or ROOT),
+                 note=getattr(args, "note", ""))
     if args.json:
         print(json.dumps(res, default=str))
         return 0
@@ -2204,6 +2205,8 @@ def _parser() -> argparse.ArgumentParser:
 
     bk = sub.add_parser("backup", help="snapshot durable canonical state to a ZIP (M6.4)")
     bk.add_argument("--out", default=None, help="destination dir (default <root>/backups)")
+    bk.add_argument("--root", default=None,
+                    help="source root (default repository root)")
     bk.add_argument("--note", default="")
     bk.add_argument("--json", action="store_true")
     bk.set_defaults(fn=cmd_backup)

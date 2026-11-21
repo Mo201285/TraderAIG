@@ -40,6 +40,7 @@ from persistence.models_accounts import (  # noqa: E402
 )
 from persistence.repositories_accounts import (  # noqa: E402
     EvidenceRepository,
+    ResearchQueueOriginConflict,
     ResearchQueueRepository,
 )
 from research.evidence_plane import EvidencePlaneService  # noqa: E402
@@ -127,6 +128,12 @@ def test_out_of_range_dimension_is_refused(repo):
         repo.enqueue(**_problem(risk=-0.2))
 
 
+@pytest.mark.parametrize("value", [True, float("nan"), float("inf")])
+def test_non_finite_or_boolean_dimensions_are_refused(repo, value):
+    with pytest.raises(ValueError):
+        repo.enqueue(**_problem(expected_value=value))
+
+
 def test_ghost_evidence_id_refuses_the_item(repo, plane):
     plane.ingest(source_kind="arxiv", external_id="2401.00001",
                  headline="real", content_hash="a" * 64)
@@ -140,6 +147,15 @@ def test_ungrounded_problem_is_allowed(service):
     assert row["status"] == "queued"
     assert row["backed_trust"] is None
     assert row["evidence_ids_not_found"] == []
+
+
+def test_origin_reference_is_persisted_and_deduplicated(repo):
+    origin_ref = "rea-observation:job-1:observation-1"
+    first = repo.enqueue(**_problem(), origin_ref=origin_ref)
+    assert first["origin_ref"] == origin_ref
+    with pytest.raises(ResearchQueueOriginConflict) as exc_info:
+        repo.enqueue(**_problem(), origin_ref=origin_ref)
+    assert exc_info.value.item_id == first["item_id"]
 
 
 # -- priority is deterministic and bounded -----------------------------------
@@ -208,6 +224,37 @@ def test_enqueue_stores_score_and_label(repo):
     assert row["priority_score"] == ResearchPriorityScorer().score(
         expected_value=0.8, data_availability=0.7, research_cost=0.4,
         risk=0.3, novelty=0.6, reproducibility=0.7)
+
+
+@pytest.mark.parametrize("market_type,symbol", [
+    ("fx", "EURUSD"),
+    ("crypto", "BTC/USDT"),
+])
+def test_market_candidate_metadata_round_trips(service, market_type, symbol):
+    item = service.enqueue(
+        **_problem(market_type=market_type, candidate_type="price_context",
+                   symbol=symbol, timeframe="1h"))
+    assert (item["market_type"], item["candidate_type"], item["symbol"],
+            item["timeframe"]) == (
+                market_type, "price_context", symbol, "1h")
+    assert service.get(item["item_id"])["symbol"] == symbol
+    assert service.list_all()[0]["market_type"] == market_type
+
+
+@pytest.mark.parametrize("metadata", [
+    {"market_type": "stocks", "candidate_type": "price_context",
+     "symbol": "EURUSD", "timeframe": "1h"},
+    {"market_type": "fx", "candidate_type": "unknown",
+     "symbol": "EURUSD", "timeframe": "1h"},
+    {"market_type": "crypto", "candidate_type": "price_context",
+     "symbol": "BTC USDT", "timeframe": "1h"},
+    {"market_type": "fx", "candidate_type": "price_context",
+     "symbol": "EURUSD", "timeframe": "2h"},
+    {"market_type": "fx"},
+])
+def test_invalid_or_incomplete_market_candidate_is_refused(repo, metadata):
+    with pytest.raises(ValueError):
+        repo.enqueue(**_problem(**metadata))
 
 
 def test_summary_reports_known_statuses_and_averages(repo):
@@ -320,6 +367,18 @@ def test_burst_receipts_never_kill_the_rest(service, plane):
     assert by_problem[""]["accepted"] is False
     assert by_problem[""]["reason"] == "not_an_object"
     assert len(service.list_all()) == 1
+
+
+def test_burst_receipt_preserves_market_candidate_metadata(service):
+    candidate = _problem(
+        market_type="crypto", candidate_type="volatility_shift",
+        symbol="ETH/USDT", timeframe="15m")
+    result = service.enqueue_batch([candidate])
+    receipt = result["receipts"][0]
+    assert receipt["accepted"] is True
+    assert (receipt["market_type"], receipt["candidate_type"],
+            receipt["symbol"], receipt["timeframe"]) == (
+                "crypto", "volatility_shift", "ETH/USDT", "15m")
 
 
 def test_queue_service_payloads_are_never_a_permission(service):

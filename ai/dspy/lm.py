@@ -18,16 +18,26 @@ endpoint). ``configure_lm()`` imports dspy and calls ``dspy.configure(lm=...)``
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Any, Dict
+
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).resolve().parents[2] / ".env", override=False)
 
 LM_ENV = "TRADERAIG_DSPY_LM"
 LM_BASE_URL_ENV = "TRADERAIG_DSPY_LM_BASE_URL"
 LM_API_KEY_ENV = "TRADERAIG_DSPY_LM_API_KEY"
+GATEWAY_BASE_URL_ENV = "TRADERAIG_GATEWAY_BASE_URL"
+GATEWAY_API_KEY_ENV = "TRADERAIG_GATEWAY_API_KEY"
+GATEWAY_MODEL_ENV = "TRADERAIG_GATEWAY_MODEL"
 
-VALID_PROVIDERS = ("openai", "anthropic", "local", "dspy")
+VALID_PROVIDERS = ("openai", "anthropic", "local", "gateway", "dspy")
 
 
 def _provider() -> str:
+    if os.environ.get(GATEWAY_BASE_URL_ENV):
+        return "gateway"
     if os.environ.get(LM_BASE_URL_ENV):
         return "local"
     if os.environ.get("ANTHROPIC_API_KEY") and not os.environ.get("OPENAI_API_KEY"):
@@ -41,12 +51,20 @@ def lm_spec() -> Dict[str, Any]:
     """Read provider configuration from the environment (never imports dspy)."""
     model = os.environ.get(LM_ENV, "") or ""
     base_url = os.environ.get(LM_BASE_URL_ENV, "") or ""
+    gateway_url = os.environ.get(GATEWAY_BASE_URL_ENV, "") or ""
+    gateway_model = os.environ.get(GATEWAY_MODEL_ENV, "") or ""
+    gateway_api_key = os.environ.get(GATEWAY_API_KEY_ENV, "") or ""
     api_key = (os.environ.get(LM_API_KEY_ENV)
                or os.environ.get("OPENAI_API_KEY")
                or os.environ.get("ANTHROPIC_API_KEY") or "")
     provider = _provider()
 
     error = ""
+    if provider == "gateway" and not gateway_model:
+        error = (f"{GATEWAY_BASE_URL_ENV} requires "
+                 f"{GATEWAY_MODEL_ENV}=<provider/model>; got none")
+    if provider == "gateway" and not gateway_api_key:
+        error = error or f"no API key configured for OmniRoute ({GATEWAY_API_KEY_ENV})"
     if provider == "local" and not model:
         error = (f"{LM_BASE_URL_ENV} requires {LM_ENV}=<model id> "
                  "(e.g. llama3.1:8b for Ollama); got none")
@@ -56,14 +74,15 @@ def lm_spec() -> Dict[str, Any]:
         error = error or "no API key configured for provider"
     if not error and provider == "dspy":
         error = "no provider configured (set OPENAI_API_KEY / ANTHROPIC_API_KEY / " \
-                f"{LM_BASE_URL_ENV})"
+                f"{LM_BASE_URL_ENV} / {GATEWAY_BASE_URL_ENV})"
 
     return {
         "ok": error == "",
         "provider": provider,
-        "model": model or None,
-        "base_url": base_url or None,
-        "api_key_present": bool(api_key),
+        "model": (gateway_model if provider == "gateway" else model) or None,
+        "base_url": (gateway_url if provider == "gateway" else base_url) or None,
+        "api_key_present": bool(
+            gateway_api_key if provider == "gateway" else api_key),
         "error": error,
     }
 
@@ -78,13 +97,16 @@ def configure_lm(verbose: bool = False) -> Dict[str, Any]:
 
     provider = spec["provider"]
     try:
-        if provider == "local":
+        if provider in ("local", "gateway"):
             # litellm needs the provider prefix even for an OpenAI-compatible
-            # local endpoint (api_base supplies the routing host).
+            # endpoint (api_base supplies the routing host).
+            api_key = (os.environ.get(GATEWAY_API_KEY_ENV)
+                       if provider == "gateway"
+                       else os.environ.get(LM_API_KEY_ENV))
             lm = dspy.LM(
                 model=f"openai/{spec['model']}",
                 api_base=spec["base_url"],
-                api_key=os.environ.get(LM_API_KEY_ENV) or "not-needed",
+                api_key=api_key or "not-needed",
             )
         elif provider == "anthropic":
             lm = dspy.LM(model="anthropic/claude-sonnet-4-5",
@@ -102,4 +124,7 @@ def configure_lm(verbose: bool = False) -> Dict[str, Any]:
                                        else "anthropic/claude-sonnet-4-5")}
 
 
-__all__ = ["LM_ENV", "LM_BASE_URL_ENV", "LM_API_KEY_ENV", "lm_spec", "configure_lm"]
+__all__ = [
+    "LM_ENV", "LM_BASE_URL_ENV", "LM_API_KEY_ENV", "GATEWAY_BASE_URL_ENV",
+    "GATEWAY_API_KEY_ENV", "GATEWAY_MODEL_ENV", "lm_spec", "configure_lm",
+]

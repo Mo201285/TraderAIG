@@ -1,5 +1,9 @@
 import { useState } from "react";
-import type { Language, LearningExperience } from "../../types";
+import type {
+  Language,
+  LearningExperience,
+  LearningGenerationProposal,
+} from "../../types";
 import { Card, PageHeader, SectionLabel, StateChip, Btn, Tab, ff, fd, isRtl } from "../ui/shared";
 import { EmptyState, ErrorState, LoadingState } from "../../design";
 import { api, useData } from "../../lib/useData";
@@ -53,11 +57,20 @@ const QUALITY_COLOR: Record<string, string> = {
   error: "#ef4444",
 };
 
+type DraftActionState = {
+  busy?: "building" | "validating";
+  strategyId?: string;
+  stage?: string;
+  validation?: { passed: boolean; stage: string; trades: number };
+  error?: string;
+};
+
 const UI: Record<string, Record<string, string>> = {
   en: {
     recordsTab: "Experience Records",
     splitTab: "Learning Split",
     driftTab: "Register Drift",
+    autonomousTab: "Autonomous Ops",
     recommendationsTab: "Recommended Research",
     recordsCount: "Experience Records",
     researchCount: "Research Learnings",
@@ -92,14 +105,52 @@ const UI: Record<string, Record<string, string>> = {
     quarantineLabel: "Quarantine proposals",
     contractLabel: "Contract",
     signalsLabel: "Signals",
-    bannerTitle: "Recommended ≠ Automatically Applied",
+    bannerTitle: "Recommendation ≠ Authorization",
     bannerBody:
-      "Every recommendation enters the RESEARCH → VALIDATION → GOVERNANCE rail before anything changes.",
+      "Research drafts can be registered and tested here after confirmation. A passing test reaches Candidate only; governance controls later stages, and no action here places trades.",
     splitTitle: "Tracked learnings",
     driftTitle: "Market drift register",
     recommTitle: "Recommended research",
     splitHint:
       "Research learning reads the Strategy Lab observation corpus; execution learning reads the filled Experience Ledger. The two tracks are separate stores and are never merged.",
+    generationTitle: "Learning-driven experiment drafts",
+    generationHint:
+      "Draft variants are derived from qualified out-of-sample results. They are not registered or tradable and require fresh validation.",
+    generationNeedsEvidence:
+      "Draft generation requires MT5 data, modeled costs, and a passing source-strategy validation.",
+    generationUnavailableHint:
+      "This API server does not expose draft generation yet. Restart it with the current code to enable this panel.",
+    generationReasonMt5: "Run the source experiment on real MT5 data; synthetic and CSV runs cannot seed drafts.",
+    generationReasonCost: "The source run must include a positive modeled cost in R per trade.",
+    generationReasonCount: "The source run must include a positive candle count.",
+    generationReasonOffset: "The MT5 source offset must be zero or greater.",
+    generationReasonNoBuckets: "No positive, passing OOS session/regime bucket has enough samples yet.",
+    generationEmpty: "No qualified OOS session/regime buckets are ready to seed a draft.",
+    generationEmptyDetails:
+      "No draft: {qualified} qualified bucket(s); {small} below the sample minimum; {nonPositive} with non-positive OOS EV; {unsupported} observations in unsupported sessions.",
+    generationEligible: "DRAFTS ELIGIBLE",
+    generationBlocked: "NO QUALIFIED INPUT",
+    draftOnly: "DRAFT · NOT REGISTERED",
+    sourceStrategyLabel: "Source strategy",
+    bucketLabel: "OOS bucket",
+    oosSamplesLabel: "OOS samples",
+    oosEvLabel: "OOS EV",
+    registerResearch: "Register in Research",
+    registeringResearch: "Registering…",
+    testInResearch: "Test in Research",
+    testingInResearch: "Testing…",
+    registerConfirm:
+      "Register this draft in the Research registry and persist its factory spec? This does not place trades.",
+    validateConfirm:
+      "Run this draft through MT5 validation using {count} M1 bars starting at historical offset {start}, at {cost}R modeled cost? This writes validation observations and may move it from Research to Candidate. It sends no trades.",
+    validationOverlapWarning:
+      "This validation window is non-overlapping but precedes the source window; it is not a forward future holdout.",
+    registeredAtResearch: "Registered at Research",
+    validationResult: "Validation",
+    passed: "Passed",
+    notPassed: "Not passed",
+    tradeCount: "Trades",
+    actionFailed: "The research action failed.",
     loadingSplit: "Reading the learning split…",
     loadingDrift: "Reading the drift register…",
     loadingRecom: "Reading recommendations…",
@@ -130,7 +181,7 @@ const UI: Record<string, Record<string, string>> = {
     qualityHint:
       "Ledger integrity by area — every area status comes straight from the live /monitoring/quality check and nothing is inferred.",
     reviewHint:
-      "Promotions and quarantines awaiting a human decision; every item comes from the live /monitoring/review queue and nothing is applied automatically.",
+      "The live ReviewLoop queue. If the opt-in Autonomous Operations loop is running, it may apply eligible transitions; this page never triggers changes.",
     qualityStatusLabel: "Overall",
     generatedLabel: "Generated",
     areasLabel: "Areas",
@@ -155,14 +206,37 @@ const UI: Record<string, Record<string, string>> = {
     errorQualityHint: "The surface reads /monitoring/quality and it could not be reached.",
     errorReviewTitle: "Review queue unreachable",
     errorReviewHint: "The queue reads /monitoring/review and it could not be reached.",
+    autonomousTitle: "Autonomous review loop",
+    autonomousHint:
+      "Read-only status of the existing opt-in loop. It may apply eligible transitions through ReviewLoop; this page does not start, stop, or trigger a cycle.",
+    loadingAutonomous: "Reading autonomous status…",
+    errorAutonomousTitle: "Autonomous status unreachable",
+    errorAutonomousHint: "The surface reads /ops/autonomous/status and it could not be reached.",
+    enabledLabel: "Opt-in",
+    enabledState: "enabled",
+    disabledState: "disabled",
+    intervalLabel: "Interval",
+    cyclesLabel: "Cycles",
+    appliedTotalLabel: "Applied total",
+    lastCycleLabel: "Last cycle",
+    noCycleTitle: "No cycle recorded",
+    noCycleHint: "The status endpoint has not recorded a cycle yet.",
+    lastErrorLabel: "Last cycle error",
+    reportedErrorsLabel: "Recent loop errors",
+    noReportedErrors: "No recent loop errors reported.",
+    appliedLabel: "Applied",
+    deferredLabel: "Deferred",
+    refusedLabel: "Refused",
+    queueCountLabel: "Queued",
     authority:
-      "Read-only surface of the Learning Plane: every figure derives from a registered route and nothing here claims trade authority.",
-    accountsLabel: "/learning/split · /monitoring/drift · /monitoring/quality · /monitoring/review · /recommendations",
+      "Learning data is read-only until you explicitly register or test a draft. These actions never place trades or grant trade authority.",
+    accountsLabel: "/learning/split · /monitoring/drift · /monitoring/quality · /monitoring/review · /recommendations · /ops/autonomous/status",
   },
   ar: {
     recordsTab: "سجلات الخبرة",
     splitTab: "تقسيم التعلم",
     driftTab: "سجل الانجراف",
+    autonomousTab: "العمليات الذاتية",
     recommendationsTab: "البحث الموصى به",
     recordsCount: "سجلات الخبرة",
     researchCount: "تعلم البحث",
@@ -197,14 +271,52 @@ const UI: Record<string, Record<string, string>> = {
     quarantineLabel: "مقترحات العزل",
     contractLabel: "العقد",
     signalsLabel: "الإشارات",
-    bannerTitle: "التوصية لا تعني التطبيق التلقائي",
+    bannerTitle: "التوصية لا تمنح صلاحية",
     bannerBody:
-      "كل توصية تمر عبر RESEARCH → VALIDATION → GOVERNANCE قبل أي تغيير.",
+      "يمكن تسجيل مسودات البحث واختبارها هنا بعد التأكيد. الاختبار الناجح يصل إلى مرحلة المرشح فقط؛ الحوكمة تتحكم في المراحل اللاحقة، ولا يرسل أي إجراء هنا صفقات.",
     splitTitle: "التعلمات المتتبّعة",
     driftTitle: "سجل انجراف السوق",
     recommTitle: "البحث الموصى به",
     splitHint:
       "تعلم البحث يقرأ مستودع ملاحظات مختبر الاستراتيجية؛ وتعلم التنفيذ يقرأ سجل الخبرة المكتمل. المساران مخزنان منفصلان ولا يُدمجان أبداً.",
+    generationTitle: "مسودات تجارب من التعلّم",
+    generationHint:
+      "تُشتق النسخ المقترحة من نتائج مؤهلة خارج العينة. لا تُسجّل ولا تُتداول، وتتطلب تحققًا جديدًا.",
+    generationNeedsEvidence:
+      "يتطلب توليد المسودات بيانات MT5 وتكاليف محسوبة واجتياز تحقق الاستراتيجية المصدر.",
+    generationUnavailableHint:
+      "خادم API الحالي لا يعرض توليد المسودات بعد. أعد تشغيله بالنسخة الحالية لتفعيل هذا القسم.",
+    generationReasonMt5: "شغّل التجربة المصدرية على بيانات MT5 حقيقية؛ البيانات الاصطناعية وCSV لا تؤهل المسودات.",
+    generationReasonCost: "يجب أن تتضمن التجربة المصدرية تكلفة محسوبة موجبة بوحدة R لكل صفقة.",
+    generationReasonCount: "يجب أن تحتوي التجربة المصدرية على عدد شموع موجب.",
+    generationReasonOffset: "يجب أن تكون إزاحة مصدر MT5 صفرًا أو أكبر.",
+    generationReasonNoBuckets: "لا توجد بعد مجموعة جلسة/نظام سوق موجبة واجتازت التحقق خارج العينة وبها عينات كافية.",
+    generationEmpty: "لا توجد مجموعات جلسة/نظام سوق خارج العينة مؤهلة لبناء مسودة.",
+    generationEmptyDetails:
+      "لا توجد مسودة: {qualified} مجموعة مؤهلة؛ {small} دون الحد الأدنى للعينات؛ {nonPositive} بعائد OOS غير موجب؛ واستُبعدت {unsupported} ملاحظة لجلسات غير مدعومة.",
+    generationEligible: "مسودات مؤهلة",
+    generationBlocked: "مدخلات غير مؤهلة",
+    draftOnly: "مسودة · غير مسجّلة",
+    sourceStrategyLabel: "الاستراتيجية المصدر",
+    bucketLabel: "مجموعة خارج العينة",
+    oosSamplesLabel: "عينات خارج العينة",
+    oosEvLabel: "العائد المتوقع خارج العينة",
+    registerResearch: "تسجيل في البحث",
+    registeringResearch: "جارٍ التسجيل…",
+    testInResearch: "اختبار في البحث",
+    testingInResearch: "جارٍ الاختبار…",
+    registerConfirm:
+      "هل تريد تسجيل هذه المسودة في سجل البحث وحفظ مواصفتها؟ لن تُرسل أي صفقة.",
+    validateConfirm:
+      "تشغيل تحقق MT5 لهذه المسودة على {count} شمعة M1 بدءًا من الإزاحة التاريخية {start} وبتكلفة محسوبة {cost}R؟ سيكتب ملاحظات تحقق وقد ينقلها من البحث إلى المرشح. لن تُرسل أي صفقة.",
+    validationOverlapWarning:
+      "نافذة التحقق غير متداخلة لكنها أقدم من نافذة المصدر؛ لذلك ليست عينة مستقبلية مستقلة زمنيًا.",
+    registeredAtResearch: "مسجلة في البحث",
+    validationResult: "نتيجة التحقق",
+    passed: "اجتازت",
+    notPassed: "لم تجتز",
+    tradeCount: "الصفقات",
+    actionFailed: "فشل إجراء البحث.",
     loadingSplit: "جارٍ قراءة تقسيم التعلم…",
     loadingDrift: "جارٍ قراءة سجل الانجراف…",
     loadingRecom: "جارٍ قراءة التوصيات…",
@@ -231,7 +343,7 @@ const UI: Record<string, Record<string, string>> = {
     qualityHint:
       "سلامة السجل حسب المنطقة — كل حالة منطقة تأتي مباشرةً من فحص /monitoring/quality الحي ولا شيء يُستنتج.",
     reviewHint:
-      "ترقيات وعزل بانتظار قرار بشري؛ كل عنصر يأتي من طابور /monitoring/review الحي ولا يُطبَّق شيء تلقائياً.",
+      "طابور ReviewLoop الحي. إذا كانت حلقة العمليات الذاتية مفعّلة، فقد تطبّق الانتقالات المؤهلة؛ هذه الصفحة لا تطلق أي تغيير.",
     qualityStatusLabel: "الإجمالي",
     generatedLabel: "أُنشئ",
     areasLabel: "المناطق",
@@ -254,15 +366,38 @@ const UI: Record<string, Record<string, string>> = {
     errorQualityHint: "السطح يقرأ /monitoring/quality ويتعذر الوصول إليه.",
     errorReviewTitle: "طابور المراجعة غير متاح",
     errorReviewHint: "الطابور يقرأ /monitoring/review ويتعذر الوصول إليه.",
+    autonomousTitle: "حلقة المراجعة الذاتية",
+    autonomousHint:
+      "حالة للقراءة فقط للحلقة الحالية ذات التفعيل الاختياري. قد تطبّق الانتقالات المؤهلة عبر ReviewLoop؛ هذه الصفحة لا تبدأ الحلقة أو توقفها أو تطلق دورة.",
+    loadingAutonomous: "جارٍ قراءة حالة التشغيل الذاتي…",
+    errorAutonomousTitle: "حالة التشغيل الذاتي غير متاحة",
+    errorAutonomousHint: "السطح يقرأ /ops/autonomous/status ويتعذر الوصول إليه.",
+    enabledLabel: "التفعيل الاختياري",
+    enabledState: "مفعّل",
+    disabledState: "معطّل",
+    intervalLabel: "الفاصل",
+    cyclesLabel: "الدورات",
+    appliedTotalLabel: "إجمالي ما طُبّق",
+    lastCycleLabel: "آخر دورة",
+    noCycleTitle: "لا توجد دورة مسجّلة",
+    noCycleHint: "لم تسجّل نقطة الحالة دورةً بعد.",
+    lastErrorLabel: "خطأ آخر دورة",
+    reportedErrorsLabel: "أخطاء الحلقة الأخيرة",
+    noReportedErrors: "لا توجد أخطاء حديثة مُبلّغ عنها.",
+    appliedLabel: "طُبّق",
+    deferredLabel: "مؤجّل",
+    refusedLabel: "مرفوض",
+    queueCountLabel: "في الطابور",
     authority:
-      "سطح قراءة فقط لمستوى التعلم: كل رقم مشتق من مسار مسجّل ولا شيء هنا يدّعي سلطة تداول.",
-    accountsLabel: "/learning/split · /monitoring/drift · /monitoring/quality · /monitoring/review · /recommendations",
+      "بيانات التعلم للقراءة فقط حتى تسجل مسودة أو تختبرها صراحةً. هذه الإجراءات لا ترسل صفقات ولا تمنح صلاحية تداول.",
+    accountsLabel: "/learning/split · /monitoring/drift · /monitoring/quality · /monitoring/review · /recommendations · /ops/autonomous/status",
   },
 };
 
 export default function LearningPage({ lang }: { lang: Language }) {
   const [tab, setTab] = useState("records");
   const [version, setVersion] = useState(0);
+  const [draftActions, setDraftActions] = useState<Record<string, DraftActionState>>({});
   const rtl = isRtl(lang);
   const t = UI[lang];
   const { data: xps, source } = useData(() => api.getExperiences(), version);
@@ -277,6 +412,88 @@ export default function LearningPage({ lang }: { lang: Language }) {
   const qualityLive = qualitySource === "live";
   const { data: review, source: reviewSource } = useData(() => api.getMonitoringReview(), version);
   const reviewLive = reviewSource === "live";
+  const { data: autonomousStatus, source: autonomousSource } = useData(
+    () => api.getAutonomousOpsStatus(),
+    version,
+  );
+  const autonomousLive = autonomousSource === "live";
+
+  const buildDraft = async (proposal: LearningGenerationProposal) => {
+    if (!splitLive) return;
+    if (!window.confirm(t.registerConfirm)) return;
+    const key = proposal.spec.spec_id;
+    setDraftActions((current) => ({
+      ...current,
+      [key]: { ...current[key], busy: "building", error: undefined },
+    }));
+    const result = await api.buildLearningDraft(proposal.spec);
+    if (result.ok && result.data.ok && result.data.strategy_id) {
+      setDraftActions((current) => ({
+        ...current,
+        [key]: {
+          ...current[key],
+          busy: undefined,
+          strategyId: result.data.strategy_id,
+          stage: result.data.stage,
+        },
+      }));
+      setVersion((current) => current + 1);
+      return;
+    }
+    setDraftActions((current) => ({
+      ...current,
+      [key]: {
+        ...current[key],
+        busy: undefined,
+        error: result.error ?? t.actionFailed,
+      },
+    }));
+  };
+
+  const validateDraft = async (proposal: LearningGenerationProposal) => {
+    const key = proposal.spec.spec_id;
+    const strategyId = draftActions[key]?.strategyId;
+    if (!strategyId || !splitLive) return;
+    const confirmText = t.validateConfirm
+      .replace("{count}", String(proposal.source_count))
+      .replace("{start}", String(proposal.validation_start_pos))
+      .replace("{cost}", proposal.source_cost_r.toFixed(2));
+    if (!window.confirm(confirmText)) return;
+    setDraftActions((current) => ({
+      ...current,
+      [key]: { ...current[key], busy: "validating", error: undefined },
+    }));
+    const result = await api.validateLearningDraft(strategyId, {
+      source: "mt5",
+      count: proposal.source_count,
+      start_pos: proposal.validation_start_pos,
+      cost_r: proposal.source_cost_r,
+    });
+    if (result.ok && result.data.ok) {
+      setDraftActions((current) => ({
+        ...current,
+        [key]: {
+          ...current[key],
+          busy: undefined,
+          validation: {
+            passed: result.data.result.report.passed,
+            stage: result.data.result.stage,
+            trades: result.data.result.trades,
+          },
+        },
+      }));
+      setVersion((current) => current + 1);
+      return;
+    }
+    setDraftActions((current) => ({
+      ...current,
+      [key]: {
+        ...current[key],
+        busy: undefined,
+        error: result.error ?? t.actionFailed,
+      },
+    }));
+  };
 
   const tabs = [
     { id: "records", label: t.recordsTab },
@@ -284,6 +501,7 @@ export default function LearningPage({ lang }: { lang: Language }) {
     { id: "drift", label: t.driftTab },
     { id: "quality", label: t.qualityTab },
     { id: "review", label: t.reviewTab },
+    { id: "autonomous", label: t.autonomousTab },
     { id: "recommendations", label: t.recommendationsTab },
   ];
 
@@ -291,6 +509,25 @@ export default function LearningPage({ lang }: { lang: Language }) {
   const fmtPct = (x: unknown): string => `${(Number(x ?? 0) * 100).toFixed(0)}%`;
   const fmtMs = (x: unknown): string => (x == null ? "—" : `${Number(x).toFixed(0)} ms`);
   const field = (v: unknown): string => (v == null || v === "" ? "—" : String(v));
+  const generationReasonText = (reason: string | null): string => {
+    const labels: Record<string, string> = {
+      mt5_validation_source_required: t.generationReasonMt5,
+      positive_modeled_cost_required: t.generationReasonCost,
+      positive_source_count_required: t.generationReasonCount,
+      non_negative_source_start_pos_required: t.generationReasonOffset,
+      no_qualified_oos_buckets: t.generationReasonNoBuckets,
+    };
+    return (reason && labels[reason]) || field(reason);
+  };
+  const generationEmptyText = (): string => {
+    const diagnostics = generationDrafts?.diagnostics;
+    if (!diagnostics) return t.generationEmpty;
+    return t.generationEmptyDetails
+      .replace("{qualified}", String(diagnostics.qualified_buckets))
+      .replace("{small}", String(diagnostics.insufficient_sample_buckets))
+      .replace("{nonPositive}", String(diagnostics.non_positive_buckets))
+      .replace("{unsupported}", String(diagnostics.unsupported_session_observations));
+  };
   const kv = (o: unknown): Array<[string, number]> =>
     (o && typeof o === "object"
       ? Object.entries(o as Record<string, number>).sort((a, b) => b[1] - a[1])
@@ -300,12 +537,23 @@ export default function LearningPage({ lang }: { lang: Language }) {
 
   const research = splitLive ? split?.research : undefined;
   const execution = splitLive ? split?.execution : undefined;
+  const generationDrafts = splitLive
+    ? split?.generation_proposals ?? {
+        eligible: false,
+        reason: "api_upgrade_required",
+        proposals: [],
+        registered: false as const,
+      }
+    : undefined;
+  const generationApiUnavailable =
+    generationDrafts?.reason === "api_upgrade_required";
   const strategies = research?.strategies ?? [];
   const signals = driftLive ? (drift?.signals ?? []) : [];
   const proposals = driftLive ? (drift?.quarantine_proposals ?? []) : [];
   const recommendations = recomLive ? (recoms ?? []) : [];
   const qualityAreas = qualityLive ? Object.entries(quality?.areas ?? {}) : [];
   const reviewItems = reviewLive ? (review?.items ?? []) : [];
+  const autonomous = autonomousLive ? autonomousStatus : null;
 
   const cards = [
     { label: t.recordsCount, value: xpsLive ? String(xps?.length ?? 0) : "—", color: "var(--foreground)" },
@@ -524,6 +772,106 @@ export default function LearningPage({ lang }: { lang: Language }) {
                 </div>
               </div>
             )}
+            {generationDrafts && (
+              <div style={{ marginTop: "0.85rem", borderTop: "1px solid var(--border)", paddingTop: "0.75rem" }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginBottom: 5 }}>
+                  <span style={{ fontSize: "0.68rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)", textTransform: "uppercase", letterSpacing: "0.06em" }}>
+                    {t.generationTitle}
+                  </span>
+                  <StateChip
+                    label={generationDrafts.eligible ? t.generationEligible : t.generationBlocked}
+                    color={generationDrafts.eligible ? "#3b82f6" : "#f59e0b"}
+                  />
+                </div>
+                <div style={{ fontSize: "0.72rem", fontFamily: ff(lang), color: "var(--muted-foreground)", marginBottom: 8 }}>
+                  {generationApiUnavailable
+                    ? t.generationUnavailableHint
+                    : generationDrafts.eligible
+                      ? t.generationHint
+                      : t.generationNeedsEvidence}
+                </div>
+                {generationDrafts.proposals.length === 0 ? (
+                  !generationApiUnavailable && (
+                    <div style={{ fontSize: "0.7rem", fontFamily: ff(lang), color: "var(--muted-foreground)" }}>
+                      {generationDrafts.eligible ? generationEmptyText() : generationReasonText(generationDrafts.reason)}
+                    </div>
+                  )
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {generationDrafts.proposals.map((proposal) => (
+                      <div key={proposal.spec.spec_id} style={{ border: "1px solid var(--border)", borderRadius: 6, padding: "0.65rem", display: "flex", flexDirection: "column", gap: 5 }}>
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                          <span style={{ fontSize: "0.73rem", fontFamily: ff(lang), fontWeight: 600 }}>
+                            {proposal.spec.title}
+                          </span>
+                          <StateChip
+                            label={draftActions[proposal.spec.spec_id]?.validation
+                              ? `${t.validationResult}: ${draftActions[proposal.spec.spec_id].validation?.stage}`
+                              : draftActions[proposal.spec.spec_id]?.strategyId
+                                ? `${t.registeredAtResearch}: ${draftActions[proposal.spec.spec_id].stage ?? "research"}`
+                                : t.draftOnly}
+                            color={draftActions[proposal.spec.spec_id]?.validation
+                              ? (draftActions[proposal.spec.spec_id].validation?.passed ? "#22c55e" : "#f59e0b")
+                              : draftActions[proposal.spec.spec_id]?.strategyId ? "#3b82f6" : "#f59e0b"}
+                          />
+                        </div>
+                        <div style={{ fontSize: "0.67rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                          {t.sourceStrategyLabel}: {proposal.source_strategy_id} · {proposal.source_asset}
+                        </div>
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, fontSize: "0.67rem", fontFamily: "var(--font-mono)" }}>
+                          <span>{t.bucketLabel}: {proposal.bucket.session} / {proposal.bucket.regime}</span>
+                          <span>{t.oosSamplesLabel}: {proposal.bucket_oos_samples}</span>
+                          <span>{t.oosEvLabel}: {num2(proposal.bucket_oos_expected_value)}R</span>
+                        </div>
+                        {(() => {
+                          const action = draftActions[proposal.spec.spec_id];
+                          return (
+                            <>
+                              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 3 }}>
+                                {!action?.strategyId ? (
+                                  <Btn
+                                    variant="primary"
+                                    disabled={!splitLive || Boolean(action?.busy)}
+                                    onClick={() => void buildDraft(proposal)}
+                                  >
+                                    {action?.busy === "building" ? t.registeringResearch : t.registerResearch}
+                                  </Btn>
+                                ) : (
+                                  !action.validation && (
+                                    <Btn
+                                      disabled={!splitLive || Boolean(action.busy)}
+                                      onClick={() => void validateDraft(proposal)}
+                                    >
+                                      {action.busy === "validating" ? t.testingInResearch : t.testInResearch}
+                                    </Btn>
+                                  )
+                                )}
+                                {action?.validation && (
+                                  <StateChip
+                                    label={`${t.validationResult}: ${action.validation.passed ? t.passed : t.notPassed} · ${t.stage}: ${action.validation.stage} · ${t.tradeCount}: ${action.validation.trades}`}
+                                    color={action.validation.passed ? "#22c55e" : "#f59e0b"}
+                                  />
+                                )}
+                                {action?.error && (
+                                  <span style={{ fontSize: "0.68rem", fontFamily: ff(lang), color: "#ef4444" }}>
+                                    {action.error}
+                                  </span>
+                                )}
+                              </div>
+                              {action?.strategyId && !action.validation && (
+                                <div style={{ fontSize: "0.66rem", fontFamily: ff(lang), color: "var(--muted-foreground)" }}>
+                                  {t.validationOverlapWarning}
+                                </div>
+                              )}
+                            </>
+                          );
+                        })()}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
             {splitLive && (
               <div style={{ marginTop: "0.75rem", paddingTop: "0.6rem", borderTop: "1px solid var(--border)", fontSize: "0.72rem", fontFamily: ff(lang), color: "var(--muted-foreground)" }}>
                 <span style={{ textTransform: "uppercase", letterSpacing: "0.05em" }}>{t.noteLabel}: </span>
@@ -736,6 +1084,110 @@ export default function LearningPage({ lang }: { lang: Language }) {
                     ))}
                   </div>
                 )}
+              </div>
+            )}
+          </Card>
+        </div>
+      )}
+
+      {tab === "autonomous" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
+          <Card>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 4 }}>
+              <SectionLabel lang={lang}>{t.autonomousTitle}</SectionLabel>
+              <StateChip
+                label={autonomous
+                  ? (autonomous.running ? t.runningLabel : t.idleLabel)
+                  : autonomousSource === "loading"
+                    ? (rtl ? "جارٍ" : "LOADING")
+                    : (rtl ? "متوقف" : "DOWN")}
+                color={autonomous?.running ? "#22c55e" : "#f59e0b"}
+              />
+            </div>
+            <div style={{ fontSize: "0.72rem", fontFamily: ff(lang), color: "var(--muted-foreground)", marginBottom: 8 }}>
+              {t.autonomousHint}
+            </div>
+            {autonomousSource === "loading" ? (
+              <LoadingState label={t.loadingAutonomous} lang={lang} />
+            ) : autonomousSource === "mock" ? (
+              <ErrorState title={t.errorAutonomousTitle} hint={t.errorAutonomousHint} lang={lang} />
+            ) : !autonomous ? (
+              <EmptyState title={t.errorAutonomousTitle} hint={t.errorAutonomousHint} lang={lang} />
+            ) : (
+              <div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))", gap: "0.6rem", marginBottom: 12 }}>
+                  {[
+                    { label: t.enabledLabel, value: autonomous.enabled_by_env ? t.enabledState : t.disabledState },
+                    { label: t.intervalLabel, value: `${autonomous.interval_seconds} s` },
+                    { label: t.cyclesLabel, value: String(autonomous.cycles) },
+                    { label: t.appliedTotalLabel, value: String(autonomous.applied_total) },
+                  ].map((metric) => (
+                    <div key={metric.label} style={{ border: "1px solid var(--border)", borderRadius: 6, padding: "0.6rem" }}>
+                      <div style={{ fontSize: "0.6rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)", textTransform: "uppercase", marginBottom: 4 }}>
+                        {metric.label}
+                      </div>
+                      <div style={{ fontSize: "0.9rem", fontFamily: "var(--font-mono)", fontWeight: 600 }}>
+                        {metric.value}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                {autonomous.last ? (
+                  <div style={{ borderTop: "1px solid var(--border)", paddingTop: 10 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+                      <span style={{ fontSize: "0.72rem", fontFamily: "var(--font-mono)", fontWeight: 600 }}>
+                        {t.lastCycleLabel} #{autonomous.last.cycle}
+                      </span>
+                      <span style={{ fontSize: "0.65rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                        {Number.isFinite(autonomous.last.at)
+                          ? `${new Date(autonomous.last.at * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC`
+                          : "—"}
+                      </span>
+                    </div>
+                    {autonomous.last.error ? (
+                      <div style={{ color: "#ef4444", fontSize: "0.7rem", fontFamily: ff(lang), marginBottom: 8 }}>
+                        {t.lastErrorLabel}: {autonomous.last.error}
+                      </div>
+                    ) : null}
+                    <div style={{ display: "flex", gap: 10, flexWrap: "wrap", fontSize: "0.68rem", fontFamily: "var(--font-mono)", marginBottom: 8 }}>
+                      <span>{t.queueCountLabel}: {field(autonomous.last.queued)}</span>
+                      <span style={{ color: "#22c55e" }}>{t.appliedLabel}: {autonomous.last.applied?.length ?? 0}</span>
+                      <span style={{ color: "#f59e0b" }}>{t.deferredLabel}: {autonomous.last.deferred?.length ?? 0}</span>
+                      <span style={{ color: "#ef4444" }}>{t.refusedLabel}: {autonomous.last.refused?.length ?? 0}</span>
+                    </div>
+                    {[...(autonomous.last.applied ?? []), ...(autonomous.last.deferred ?? []), ...(autonomous.last.refused ?? [])].map((item, index) => (
+                      <div key={`${item.kind}-${item.strategy_id}-${index}`} style={{ borderTop: "1px solid var(--border)", padding: "6px 0", fontSize: "0.68rem", fontFamily: "var(--font-mono)" }}>
+                        <StateChip label={item.kind} color={item.kind === "quarantine" ? "#ef4444" : "#f59e0b"} />
+                        <span style={{ marginInlineStart: 8 }}>{field(item.strategy_id)}</span>
+                        {item.from_stage || item.to_stage
+                          ? <span style={{ marginInlineStart: 8, color: "var(--muted-foreground)" }}>{field(item.from_stage)} → {field(item.to_stage)}</span>
+                          : null}
+                        {item.reason ? <span style={{ display: "block", color: "var(--muted-foreground)", marginTop: 3 }}>{item.reason}</span> : null}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <EmptyState title={t.noCycleTitle} hint={t.noCycleHint} lang={lang} />
+                )}
+
+                <div style={{ borderTop: "1px solid var(--border)", paddingTop: 8, marginTop: 8 }}>
+                  <div style={{ fontSize: "0.62rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)", textTransform: "uppercase", marginBottom: 4 }}>
+                    {t.reportedErrorsLabel}
+                  </div>
+                  {autonomous.errors.length === 0 ? (
+                    <span style={{ fontSize: "0.7rem", fontFamily: ff(lang), color: "var(--muted-foreground)" }}>{t.noReportedErrors}</span>
+                  ) : autonomous.errors.map((error, index) => (
+                    <div key={`${index}-${error}`} style={{ color: "#ef4444", fontSize: "0.68rem", fontFamily: ff(lang), padding: "3px 0" }}>
+                      {error}
+                    </div>
+                  ))}
+                </div>
+                {autonomous.contract ? (
+                  <div style={{ fontSize: "0.66rem", fontFamily: ff(lang), color: "var(--muted-foreground)", marginTop: 8 }}>
+                    {t.contractLabel}: {autonomous.contract}
+                  </div>
+                ) : null}
               </div>
             )}
           </Card>

@@ -19,6 +19,7 @@ LM_ENV_KEYS = (
     "ANTHROPIC_API_KEY",
     "DSPY_LM_API_KEY",
     "TRADERAIG_DSPY_LM_API_KEY",
+    "TRADERAIG_GATEWAY_API_KEY",
 )
 
 
@@ -37,7 +38,9 @@ def _configured_lms() -> List[str]:
     mapping = (("OpenAI", "OPENAI_API_KEY"),
                ("Anthropic", "ANTHROPIC_API_KEY"),
                ("Custom(DSPy_LM_API_KEY)", "DSPY_LM_API_KEY"),
-               ("Local(TRADERAIG_DSPY_LM_API_KEY)", "TRADERAIG_DSPY_LM_API_KEY"))
+               ("Local(TRADERAIG_DSPY_LM_API_KEY)", "TRADERAIG_DSPY_LM_API_KEY"),
+               ("OmniRoute(TRADERAIG_GATEWAY_API_KEY)",
+                "TRADERAIG_GATEWAY_API_KEY"))
     return [name for name, key in mapping if os.environ.get(key)]
 
 
@@ -49,7 +52,13 @@ def disabled_reason() -> str:
     if not dspy_installed():
         return "dspy package not installed (pip install -r requirements-ai.txt)"
     if not _configured_lms():
-        return "no LLM provider key configured (OPENAI_API_KEY / ANTHROPIC_API_KEY / DSPY_LM_API_KEY)"
+        return ("no LLM provider key configured (OPENAI_API_KEY / "
+                "ANTHROPIC_API_KEY / DSPY_LM_API_KEY / "
+                "TRADERAIG_GATEWAY_API_KEY)")
+    from .lm import lm_spec
+    spec = lm_spec()
+    if not spec["ok"]:
+        return f"invalid LLM provider configuration: {spec['error']}"
     return ""
 
 

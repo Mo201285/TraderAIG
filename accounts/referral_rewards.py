@@ -215,6 +215,20 @@ class RewardsService:
         if not referred_user_id:
             return self._fail(event_id, referral_id, reward_product,
                               "no referred user is bound to this event")
+        # A referral is one person bringing in another. Without this check the
+        # whole console loop is self-serving: any authenticated user can issue a
+        # code, key in an "external registration" event against it, attribute an
+        # account they own, and verify it as the sponsor -- collecting the reward
+        # they promised themselves. The signed partner webhook is meant to prove
+        # a REAL signup; the console seam is an operator convenience, and neither
+        # should let a sponsor be the referred person. Refuse durably (and record
+        # why) even when an event and a purchase confirmation exist.
+        sponsor_user_id = str(referral.get("owner_user_id") or "").strip()
+        if sponsor_user_id and referred_user_id == sponsor_user_id:
+            return self._fail(
+                event_id, referral_id, reward_product,
+                "a referral cannot reward its own sponsor; self-referrals are "
+                "refused even with a recorded event and purchase confirmation")
         product = get_product(reward_product)
         if product is None:
             return self._fail(event_id, referral_id, reward_product,
@@ -225,7 +239,8 @@ class RewardsService:
             products.grant(
                 referred_user_id, reward_product,
                 charge_id=f"referral:{referral_id}", actor=REWARD_ACTOR,
-                price_usd=0.0, note="promotional referral reward (row 745)")
+                price_usd=0.0, note="promotional referral reward (row 745)",
+                source_event_key=f"referral:{referral_id}")
         except Exception as exc:  # noqa: BLE001
             return self._fail(event_id, referral_id, reward_product,
                               f"{type(exc).__name__}: {exc}")

@@ -17,12 +17,19 @@ import sys
 import threading
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts import account_worker as aw  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _lifecycle_to_tmp(monkeypatch, tmp_path):
+    """Keep lifecycle sidecar lines out of the real logs/ dir during tests."""
+    monkeypatch.setattr(aw.worker_lifecycle, "LOG_DIR", str(tmp_path))
 
 
 class _FakeAdapter:
@@ -90,6 +97,39 @@ def test_apply_account_env_fills_only_missing_keys(monkeypatch):
     assert aw.os.environ["MT5_LOGIN"] == "TEST-ACCT-1"
     # And the returned map carries keys, never values.
     assert "pw" not in str(result)
+
+
+# -- identity rehydrate (§55) ---------------------------------------------
+
+
+def test_worker_rehydrates_identity_mirror(monkeypatch):
+    """A fresh worker must see the same identity map as the main process.
+
+    The Risk Governor's challenge gate resolves the principal from that map;
+    without the boot step every candidate is vetoed `no_principal` (§54).
+    """
+    calls = []
+
+    class _Identity:
+        def rehydrate(self):
+            calls.append(1)
+            return 3
+
+    monkeypatch.setitem(sys.modules, "governance.identity",
+                        SimpleNamespace(identity=_Identity()))
+    assert aw._rehydrate_identity() == 3
+    assert calls == [1]
+
+
+def test_worker_identity_rehydrate_failure_is_fail_safe(monkeypatch):
+    """A missing/broken identity backend must not crash the worker."""
+    class _Identity:
+        def rehydrate(self):
+            raise RuntimeError("no persistence backend")
+
+    monkeypatch.setitem(sys.modules, "governance.identity",
+                        SimpleNamespace(identity=_Identity()))
+    assert aw._rehydrate_identity() == 0
 
 
 def test_apply_account_env_refuses_a_non_mt5_account(monkeypatch):
@@ -306,6 +346,44 @@ def test_handler_requires_the_token_when_set():
         httpd.server_close()
 
 
+def test_shutdown_requires_auth_and_stops_the_worker_state():
+    from http.server import ThreadingHTTPServer
+
+    state = aw.WorkerState("acct-1")
+    state.attach(_FakeAdapter(connect_ok=True))
+    shutdown_called = threading.Event()
+    handler = aw.build_handler(
+        state, token="worker-secret", shutdown=shutdown_called.set)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    httpd.daemon_threads = True
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{port}/worker/shutdown"
+    try:
+        request = urllib.request.Request(url, data=b"{}", method="POST")
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(request, timeout=5)
+        assert exc.value.code == 401
+        assert not state._stop.is_set()
+
+        request = urllib.request.Request(
+            url,
+            data=b"{}",
+            method="POST",
+            headers={"Authorization": "Bearer worker-secret"},
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            body = json.loads(response.read().decode())
+        assert response.status == 202
+        assert body["account_id"] == "acct-1"
+        assert body["stopping"] is True
+        assert state._stop.is_set()
+        assert shutdown_called.wait(timeout=2)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 # -- main -----------------------------------------------------------------
 
 
@@ -326,3 +404,24 @@ def test_main_rejects_an_unknown_account(monkeypatch, capsys):
     rc = aw.main(["--port", "8123", "--account-id", "ghost"])
     assert rc == 2
     assert "no account" in capsys.readouterr().err
+
+
+def test_main_records_exit_on_unknown_account(monkeypatch, capsys):
+    """The final cause survives to the sidecar even when attach never happens."""
+    for k in ("MT5_LOGIN", "MT5_PASSWORD", "MT5_SERVER"):
+        monkeypatch.delenv(k, raising=False)
+
+    class _Registry:
+        def by_id(self, account_id):
+            return None
+
+    recorded = []
+    monkeypatch.setattr("accounts.registry.AccountRegistry", _Registry)
+    monkeypatch.setattr(aw.worker_lifecycle, "record",
+                        lambda account_id, event, **fields: recorded.append(
+                            (account_id, event, fields)))
+    assert aw.main(["--port", "8123", "--account-id", "ghost"]) == 2
+    capsys.readouterr()
+    assert any(event == "exit" and fields.get("return_code") == 2
+               and "SystemExit" in fields.get("cause", "")
+               for _, event, fields in recorded)

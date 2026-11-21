@@ -14,7 +14,8 @@ failures guarded here are:
 - verification of a rewarding programme grants the product exactly once and
   the response reports it in an additive `reward` block; a programme without a
   reward contract still verifies with `reward.granted: False` and an empty
-  status;
+  status; a self-referral verifies but reports a failed reward and grants no
+  entitlement to the sponsor;
 - every event and reward payload carries `is_authorisation: False` and names
   the Risk Governor;
 - an unreachable store is `503`, not an empty result or a fake 200;
@@ -376,6 +377,35 @@ def _full_loop(client, monkeypatch):
                        headers=sponsor_h), referred
 
 
+def _self_referral_loop(client, monkeypatch):
+    """One user issues, registers, attributes and verifies their own code.
+
+    The signed provider webhook is the proof of a real external signup. This
+    seam only proves that an authenticated sponsor can drive the console loop,
+    so the reward must refuse to pay the sponsor for referring themselves.
+    """
+    from governance.identity import identity as identity_svc
+
+    user = identity_svc.create_user("rwr-self@x.co", "Self").user_id
+    headers = _session(user)
+    _as(monkeypatch, user)
+    code = _seed_code(client, code="FT-SELF", headers=headers)
+    event = _record_event(client, code="FT-SELF", reg="REG-SELF",
+                          headers=headers)
+    from persistence.repositories_accounts import AccountRegistryRepository
+
+    repo = AccountRegistryRepository()
+    mine = repo.register(venue="mt5", venue_login="EVT-SELF",
+                         venue_server="S", owner_user_id=user)
+    attributed = client.post(f"/referral-events/{event['event_id']}/attribute",
+                             json={"account_id": mine["account_id"]},
+                             headers=headers)
+    assert attributed.status_code == 200
+    assert attributed.json()["event"]["referred_user_id"] == user
+    return client.post(f"/referrals/{code['referral_id']}/verify",
+                       headers=headers), user
+
+
 def _session(user_id: str) -> dict:
     """A session for `user_id`, satisfying I4's multi-tenant enforcement."""
     from governance.auth import auth as auth_svc
@@ -400,6 +430,24 @@ def test_verify_grants_the_promised_product(client, referral_db,
     from governance.products import products
 
     assert products.has(referred, Entitlement.CHALLENGE_MANAGEMENT) is True
+
+
+def test_verify_refuses_to_pay_a_self_referral(client, referral_db,
+                                               seeded_provider, monkeypatch):
+    response, sponsor = _self_referral_loop(client, monkeypatch)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["action"] == "verified"
+    reward = body["reward"]
+    assert reward["granted"] is False
+    assert reward["reward_status"] == "failed"
+    assert "own sponsor" in reward["error_detail"]
+
+    from governance.identity import Entitlement
+    from governance.products import products
+
+    assert products.has(sponsor, Entitlement.CHALLENGE_MANAGEMENT) is False
 
 
 def test_verify_does_not_double_grant(client, referral_db, seeded_provider,

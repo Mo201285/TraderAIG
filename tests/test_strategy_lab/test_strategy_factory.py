@@ -165,11 +165,12 @@ def test_run_spec_delegates_to_the_one_shared_pipeline(tmp_path, monkeypatch):
     monkeypatch.setattr(factory_mod, "run_research_validation", fake)
     build = StrategyFactory().compile(_spec())
     out = run_spec(build, source="mt5", count=1000, cost_r=0.01,
-                   data_dir=tmp_path)
+                   data_dir=tmp_path, start_pos=1200)
     assert out["ok"] is True
     assert captured["proposal"].strategy_id == build.strategy_id
     assert captured["proposal"].package_id == "spec-000123"
     assert captured["kw"]["source"] == "mt5"
+    assert captured["kw"]["start_pos"] == 1200
     assert captured["kw"]["obs_prefix"] == "factory_obs"
 
 

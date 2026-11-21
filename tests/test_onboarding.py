@@ -28,6 +28,7 @@ from accounts.onboarding import (
     ProbeResult,
     SmartAccountOnboarding,
 )
+from accounts.tournament_templates import MONTHLY_FORTRADERS_TOURNAMENT_ID
 from persistence.db import bind_test_session
 from persistence.repositories import ChallengeRepository
 from persistence.repositories_accounts import (
@@ -360,24 +361,187 @@ def test_direct_challenge_registration_keeps_binding_and_policy_gate(
     with pytest.raises(OnboardingError) as exc:
         service.register_unverified(
             owner_user_id="u-1", source="mt5", venue="mt5",
-            venue_login=login, venue_server=server, account_kind="challenge")
+            venue_login=login, venue_server=server, account_kind="challenge",
+            provider="For Traders",
+            provider_product_type="tournament_free_entry")
     assert exc.value.reason == "challenge_requires_binding"
 
     _seed_challenge(session, login=login, server=server, with_policy=False)
     with pytest.raises(OnboardingError) as exc:
         service.register_unverified(
             owner_user_id="u-1", source="mt5", venue="mt5",
-            venue_login=login, venue_server=server, account_kind="challenge")
+            venue_login=login, venue_server=server, account_kind="challenge",
+            provider="For Traders",
+            provider_product_type="tournament_free_entry")
     assert exc.value.reason == "challenge_requires_policy"
 
     _seed_challenge(session, login=login, server=server, with_policy=True)
     result = service.register_unverified(
         owner_user_id="u-1", source="mt5", venue="mt5",
-        venue_login=login, venue_server=server, account_kind="challenge")
+        venue_login=login, venue_server=server, account_kind="challenge",
+        provider="For Traders",
+        provider_product_type="tournament_free_entry")
     assert result["kind_basis"] == "binding+policy"
     assert result["verification"] == "unverified"
     assert result["account"]["provider"] == "ForTraders"
     assert result["account"]["program"] == "FTMO-100K"
+    assert result["account"]["provider_product_type"] == "tournament_free_entry"
+
+
+def test_fortraders_product_label_does_not_infer_kind_or_require_policy(service):
+    result = service.register_unverified(
+        owner_user_id="u-1", source="mt5", venue="mt5",
+        venue_login="FORTRADERS-PRODUCT-1",
+        venue_server="ForTraders-Server", account_kind="real",
+        provider="For Traders", provider_product_type="forex_fast_1_step")
+
+    assert result["account_kind"] == "real"
+    assert result["kind_basis"] == "asserted"
+    assert result["account"]["provider_product_type"] == "forex_fast_1_step"
+    assert result["account"]["program"] == ""
+
+
+def test_monthly_tournament_template_persists_without_binding_or_baseline(service):
+    result = service.register_unverified(
+        owner_user_id="u-1", source="mt5", venue="mt5",
+        venue_login="MONTHLY-DEMO-1", venue_server="FTTrading-Server",
+        account_kind="demo", provider="For Traders",
+        tournament_template_id=MONTHLY_FORTRADERS_TOURNAMENT_ID,
+    )
+
+    account = result["account"]
+    assert account["tournament_template_id"] == MONTHLY_FORTRADERS_TOURNAMENT_ID
+    assert account["provider"] == "For Traders"
+    assert account["program"] == ""
+    assert account["binding_source"] == "direct:unverified_assertion"
+    assert result["verification"] == "unverified"
+    assert result["baseline_created"] is False
+    assert result["arms_trading"] is False
+
+
+def test_monthly_tournament_template_rejects_wrong_provider_or_account_kind(service):
+    with pytest.raises(OnboardingError) as exc:
+        service.register_unverified(
+            owner_user_id="u-1", source="mt5", venue="mt5",
+            venue_login="MONTHLY-WRONG-PROVIDER", venue_server="FTTrading-Server",
+            account_kind="demo", provider="Other Broker",
+            tournament_template_id=MONTHLY_FORTRADERS_TOURNAMENT_ID,
+        )
+    assert exc.value.reason == "tournament_template_provider_mismatch"
+
+    with pytest.raises(OnboardingError) as exc:
+        service.register_unverified(
+            owner_user_id="u-1", source="mt5", venue="mt5",
+            venue_login="MONTHLY-WRONG-KIND", venue_server="FTTrading-Server",
+            account_kind="real", provider="For Traders",
+            tournament_template_id=MONTHLY_FORTRADERS_TOURNAMENT_ID,
+        )
+    assert exc.value.reason == "tournament_template_requires_demo"
+
+
+def test_verified_monthly_template_scan_approves_only_account_record(service):
+    service._probes["mt5"] = FakeProbe(_verified_mt5(
+        login="MONTHLY-VERIFIED-1", trade_mode=MT5_TRADE_MODE_DEMO))
+    scan = service.scan(
+        owner_user_id="u-1", source="mt5", requested_kind="demo", venue="mt5",
+        provider="For Traders",
+        tournament_template_id=MONTHLY_FORTRADERS_TOURNAMENT_ID,
+        credentials={
+            "login": "MONTHLY-VERIFIED-1",
+            "password": "probe-only",
+            "server": "FTTrading-Server",
+        },
+    )
+
+    report = scan["report"]
+    assert report["kind_confirmed"] is True
+    assert report["identity"]["tournament_template_id"] == \
+        MONTHLY_FORTRADERS_TOURNAMENT_ID
+    assert report["risk_rules"]["known"] is False
+    assert report["approval"]["requires_acknowledgement"] is False
+
+    approved = service.approve(owner_user_id="u-1", scan_id=scan["scan_id"])
+    account = approved["account"]
+    assert account["tournament_template_id"] == MONTHLY_FORTRADERS_TOURNAMENT_ID
+    assert account["program"] == ""
+    assert account["binding_source"] == "onboarding:verified_scan"
+    assert approved["credentials_stored"] is False
+    assert approved["arms_trading"] is False
+
+
+def test_fortraders_product_selection_rejects_unknown_disabled_and_wrong_paths(
+        service):
+    with pytest.raises(OnboardingError) as exc:
+        service.register_unverified(
+            owner_user_id="u-1", source="mt5", venue="mt5",
+            venue_login="UNKNOWN-PRODUCT", venue_server="FT-Server",
+            provider="For Traders", provider_product_type="not-in-catalog")
+    assert exc.value.reason == "unknown_provider_product_type"
+
+    with pytest.raises(OnboardingError) as exc:
+        service.register_unverified(
+            owner_user_id="u-1", source="mt5", venue="mt5",
+            venue_login="NON-MT5-PRODUCT", venue_server="FT-Server",
+            provider="For Traders", provider_product_type="futures_fast_1_step")
+    assert exc.value.reason == "provider_product_not_mt5_selectable"
+
+    with pytest.raises(OnboardingError) as exc:
+        service.register_unverified(
+            owner_user_id="u-1", source="cex", venue="binance",
+            venue_login="CEX-PRODUCT", provider="For Traders",
+            provider_product_type="forex_fast_1_step")
+    assert exc.value.reason == "provider_product_requires_mt5"
+
+    with pytest.raises(OnboardingError) as exc:
+        service.register_unverified(
+            owner_user_id="u-1", source="mt5", venue="mt5",
+            venue_login="OTHER-PROVIDER", venue_server="Broker-Server",
+            provider="Other Broker",
+            provider_product_type="forex_fast_1_step")
+    assert exc.value.reason == "provider_product_provider_mismatch"
+
+
+def test_scan_approval_persists_unverified_product_label_without_changing_kind(
+        service):
+    scan = service.scan(
+        owner_user_id="u-1", source="mt5", requested_kind="real", venue="mt5",
+        provider="For Traders", provider_product_type="tournament_paid_entry",
+        credentials={
+            "login": "TEST-ACCT-ONBOARD",
+            "password": "x",
+            "server": "FTTrading-Server",
+        })
+
+    report = scan["report"]
+    assert report["account_kind"] == "real"
+    assert report["identity"]["provider"] == "For Traders"
+    assert report["identity"]["provider_basis"] == "probe"
+    assert report["identity"]["provider_observed"] == "ForTraders"
+    assert report["identity"]["provider_program_type"] == "tournament"
+    assert report["identity"]["provider_product_type"] == "tournament_paid_entry"
+    assert report["identity"]["provider_product_type_basis"] == "user_asserted"
+    approved = service.approve(
+        owner_user_id="u-1", scan_id=scan["scan_id"])
+    assert approved["account"]["provider_product_type"] == "tournament_paid_entry"
+
+
+def test_fortraders_product_scan_rejects_a_conflicting_verified_company(service):
+    service._probes["mt5"] = FakeProbe(ProbeResult(
+        ok=True, venue="mt5", login="OTHER-PROVIDER-1", server="Broker-Server",
+        provider="Other Broker", trade_mode=MT5_TRADE_MODE_REAL,
+        permissions={"read": "verified", "trade": "unknown",
+                     "withdraw": "unknown"}))
+
+    with pytest.raises(OnboardingError) as exc:
+        service.scan(
+            owner_user_id="u-1", source="mt5", requested_kind="real",
+            venue="mt5", provider="For Traders",
+            provider_product_type="forex_fast_1_step",
+            credentials={"login": "OTHER-PROVIDER-1", "password": "x",
+                         "server": "Broker-Server"})
+
+    assert exc.value.reason == "provider_product_provider_mismatch"
+    assert exc.value.status == 409
 
 
 def test_disabled_mt5_probe_does_not_require_or_store_a_password(service):

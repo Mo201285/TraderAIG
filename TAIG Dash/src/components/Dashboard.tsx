@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { Language, User } from "../types";
 import { useData, api } from "../lib/useData";
 import { EmptyState, LoadingState } from "../design";
-import { SourceBadge, type ProvenanceState } from "./ui/shared";
+import { Card, SourceBadge, type ProvenanceState } from "./ui/shared";
 import InvestmentIntelligence from "./InvestmentIntelligence";
 import ResearchLoopStrip from "./ResearchLoopStrip";
 
@@ -51,6 +51,8 @@ export default function Dashboard({ lang, user }: Props) {
   const vetoes = useData(() => api.getVetoes());
   const paper = useData(() => api.getPaperRequests());
   const health = useData(() => api.getSystemHealth());
+  const readiness = useData(() => api.getLaunchReadiness());
+  const pendingChanges = useData(() => api.getChangeRequests("pending"));
   const summary = useData(() => api.getResearchSummary());
   const gates = useData(() => api.getResearchGates());
   const promos = useData(() => api.getResearchPromotions());
@@ -166,16 +168,18 @@ export default function Dashboard({ lang, user }: Props) {
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "1.25rem" }}>
+    <div className="command-center" dir={isRtl ? "rtl" : "ltr"}>
       {/* Header */}
-      <div>
-        <h1 style={{ fontFamily: fd, fontSize: "1.35rem", fontWeight: 600, letterSpacing: isRtl ? 0 : "-0.02em", marginBottom: 4 }}>
-          {isRtl ? `${greeting}، ${user.nameAr}` : `${greeting}, ${user.name.split(" ")[0]}`}
-        </h1>
-        <p style={{ fontSize: "0.8rem", color: "var(--muted-foreground)", fontFamily: ff }}>
-          {isRtl ? "نظرة عامة على مساحة عملك المؤسسية" : "Your institutional workspace overview"}
-        </p>
-        <div style={{ marginTop: 8 }}>
+      <div className="command-center__header">
+        <div>
+          <h1 className="command-center__title" style={{ fontFamily: fd, letterSpacing: isRtl ? 0 : "-0.02em" }}>
+            {isRtl ? `${greeting}، ${user.nameAr}` : `${greeting}, ${user.name.split(" ")[0]}`}
+          </h1>
+          <p className="command-center__subtitle" style={{ fontFamily: ff }}>
+            {isRtl ? "نظرة عامة على مساحة عملك المؤسسية" : "Your institutional workspace overview"}
+          </p>
+        </div>
+        <div className="command-center__provenance">
           <SourceBadge
             state={backendState}
             overall={health.data?.overall}
@@ -184,14 +188,111 @@ export default function Dashboard({ lang, user }: Props) {
         </div>
       </div>
 
+      <div
+        style={{
+          display: "grid",
+          gap: "1rem",
+        }}
+        className="command-center__overview"
+      >
+        <Card className="command-center__portal">
+          <CardLabel ff={ff}>{isRtl ? "نظرة عامة على البوابة" : "Operational Portal"}</CardLabel>
+          <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "center" }}>
+              <span style={{ fontSize: "0.72rem", color: "var(--muted-foreground)", fontFamily: ff }}>{isRtl ? "حالة النظام" : "System state"}</span>
+              <StateChip
+                label={health.data?.overall ?? (isRtl ? "غير معروف" : "unknown")}
+                color={HEALTH_COLORS[health.data?.overall ?? "healthy"] ?? "#64748b"}
+              />
+            </div>
+            <div style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "center" }}>
+              <span style={{ fontSize: "0.72rem", color: "var(--muted-foreground)", fontFamily: ff }}>{isRtl ? "جاهزية التشغيل" : "Readiness"}</span>
+              <StateChip
+                label={
+                  readiness.source === "live" && readiness.data
+                    ? readiness.data.ready
+                      ? isRtl ? "جاهز" : "ready"
+                      : isRtl ? "محظور" : "blocked"
+                    : isRtl ? "غير معروف" : "unknown"
+                }
+                color={
+                  readiness.source === "live" && readiness.data
+                    ? readiness.data.ready
+                      ? "#22c55e"
+                      : "#ef4444"
+                    : "#64748b"
+                }
+              />
+            </div>
+            <div style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "center" }}>
+              <span style={{ fontSize: "0.72rem", color: "var(--muted-foreground)", fontFamily: ff }}>{isRtl ? "طلبات الحوكمة" : "Governance"}</span>
+              <StateChip
+                label={String(pendingChanges.data?.length ?? 0)}
+                color={pendingChanges.data && pendingChanges.data.length > 0 ? "#f59e0b" : "#22c55e"}
+              />
+            </div>
+            <div style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "center" }}>
+              <span style={{ fontSize: "0.72rem", color: "var(--muted-foreground)", fontFamily: ff }}>{isRtl ? "محاكاة ورقية" : "Paper desk"}</span>
+              <StateChip
+                label={
+                  paper.source === "live" && Array.isArray(paper.data)
+                    ? String(paper.data.length)
+                    : "—"
+                }
+                color={paper.source === "live" ? "#3b82f6" : "#64748b"}
+              />
+            </div>
+          </div>
+        </Card>
+        <Card className="command-center__flow">
+          <CardLabel ff={ff}>{isRtl ? "مخطط التحكم" : "Control flow"}</CardLabel>
+          <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 8, fontSize: "0.72rem", color: "var(--muted-foreground)", fontFamily: ff }}>
+            <div>{isRtl ? "١) جمع الأدلة" : "1) Collect evidence"}</div>
+            <div>{isRtl ? "٢) تقييم الجاهزية" : "2) Validate readiness"}</div>
+            <div>{isRtl ? "٣) فرض الحوكمة" : "3) Enforce governance"}</div>
+            <div>{isRtl ? "٤) محاكاة ورقية فقط" : "4) Paper simulation only"}</div>
+            <div>{isRtl ? "٥) تفويض بشري واضح" : "5) Human authorization"}</div>
+          </div>
+        </Card>
+      </div>
+
       {/* Your Investment Intelligence (row 755, UX-03) */}
       <InvestmentIntelligence lang={lang} />
+
+      <Card style={{ background: "rgba(59,130,246,0.04)", borderColor: "rgba(59,130,246,0.22)" }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+          <CardLabel ff={ff}>{isRtl ? "غلاف التحكم التشغيلي" : "Operational Control Envelope"}</CardLabel>
+          <StateChip label={isRtl ? "تدقيق مستمر" : "continuous review"} color="#3b82f6" />
+        </div>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: "0.75rem", marginTop: 12 }}>
+          {[
+            { title: isRtl ? "الأدلة" : "Evidence", value: isRtl ? "مجمعة" : "captured", tone: "#3b82f6" },
+            { title: isRtl ? "الجاهزية" : "Readiness", value: readiness.source === "live" && readiness.data?.ready ? (isRtl ? "مقبولة" : "accepted") : (isRtl ? "قيد التقييم" : "under review"), tone: readiness.source === "live" && readiness.data?.ready ? "#22c55e" : "#f59e0b" },
+            { title: isRtl ? "الحوكمة" : "Governance", value: pendingChanges.data && pendingChanges.data.length > 0 ? (isRtl ? "طلبات معلقة" : "pending requests") : (isRtl ? "مسموح" : "clear"), tone: pendingChanges.data && pendingChanges.data.length > 0 ? "#f59e0b" : "#22c55e" },
+            { title: isRtl ? "المحاكاة" : "Paper desk", value: isRtl ? "ورقي فقط" : "paper-only", tone: "#3b82f6" },
+            { title: isRtl ? "سلطة التنفيذ" : "Execution authority", value: isRtl ? "غير ممنوحة" : "not granted", tone: "#ef4444" },
+          ].map((item) => (
+            <div key={item.title} style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "10px 12px", background: "rgba(15,23,42,0.18)" }}>
+              <div style={{ fontSize: "0.62rem", letterSpacing: "0.08em", textTransform: "uppercase", color: "var(--muted-foreground)", fontFamily: "var(--font-mono)" }}>{item.title}</div>
+              <div style={{ marginTop: 8, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <span style={{ fontSize: "0.85rem", fontWeight: 600, color: "var(--foreground)" }}>{item.value}</span>
+                <span style={{ width: 9, height: 9, borderRadius: "50%", background: item.tone, display: "inline-block" }} />
+              </div>
+            </div>
+          ))}
+        </div>
+        <p style={{ margin: "12px 0 0", fontSize: "0.75rem", lineHeight: 1.6, color: "var(--muted-foreground)", fontFamily: ff }}>
+          {isRtl
+            ? "هذا الغلاف يضمن أن الصورة المتاحة للعمليات هي رؤية وتحليل وقرار حوكمة، بينما تبقى السلطة التنفيذية خارج الواجهة حتى يصدر تفويض بشري صريح."
+            : "This envelope keeps operational visibility, analysis, and governance decisions inside the control plane while execution authority remains outside the interface until explicit human authorization is granted."}
+        </p>
+      </Card>
 
       {/* Research Loop — no growth without measurement (row 768/749) */}
       <ResearchLoopStrip lang={lang} />
 
       {/* Top row */}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "1rem" }}>
+      <div className="command-center__market-grid" style={{ display: "grid", gap: "1rem" }}>
         {/* Market Regime */}
         <Card>
           <CardLabel ff={ff}>{isRtl ? "نظام السوق" : "Market Regime"}</CardLabel>
@@ -286,7 +387,7 @@ export default function Dashboard({ lang, user }: Props) {
       </div>
 
       {/* Middle row */}
-      <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: "1rem" }}>
+      <div className="command-center__main-grid" style={{ display: "grid", gap: "1rem" }}>
         {/* Active theses */}
         <Card>
           <CardLabel ff={ff}>{isRtl ? "الأطروحات النشطة" : "Active Theses"}</CardLabel>
@@ -508,12 +609,8 @@ export default function Dashboard({ lang, user }: Props) {
           {isRtl ? "ما الذي يستحق انتباهك الآن؟" : "What requires attention now?"}
         </div>
         <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))",
-            gap: "1rem",
-            marginTop: 8,
-          }}
+          className="command-center__attention-grid"
+          style={{ display: "grid", gap: "1rem", marginTop: 8 }}
         >
           {/* System Status */}
           <Card>
@@ -884,25 +981,9 @@ export default function Dashboard({ lang, user }: Props) {
   );
 }
 
-function Card({ children, style }: { children: React.ReactNode; style?: React.CSSProperties }) {
-  return (
-    <div
-      style={{
-        background: "var(--card)",
-        border: "1px solid var(--border)",
-        borderRadius: 8,
-        padding: "1.1rem",
-        ...style,
-      }}
-    >
-      {children}
-    </div>
-  );
-}
-
 function CardLabel({ children, ff }: { children: React.ReactNode; ff: string }) {
   return (
-    <div style={{ fontSize: "0.7rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)", letterSpacing: "0.06em", textTransform: "uppercase", marginBottom: 2 }}>
+    <div style={{ fontSize: "0.75rem", fontFamily: ff, color: "var(--foreground)", fontWeight: 600, marginBottom: 8 }}>
       {children}
     </div>
   );

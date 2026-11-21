@@ -51,8 +51,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from research.evidence_plane import IS_AUTHORISATION, TRADE_AUTHORITY
 from core.logging import get_logger
+from research.equities.daily_validation import OKX_DAILY_EVIDENCE_TOPIC
+from research.evidence_plane import IS_AUTHORISATION, TRADE_AUTHORITY
 
 from .contracts import (
     MATRIX_FAMILIES,
@@ -306,6 +307,15 @@ class ResearchStrategyCompiler:
             raise ResearchBridgeError(
                 "a research package may only compile into a strategy when it "
                 "cites existing evidence; it cites none (fail-closed)")
+        lineage = package.get("evidence_lineage")
+        if isinstance(lineage, list) and any(
+                isinstance(row, dict)
+                and row.get("topic") == OKX_DAILY_EVIDENCE_TOPIC
+                for row in lineage):
+            raise ResearchBridgeError(
+                "OKX tokenized-equity D1 evidence cannot enter the current "
+                "intraday strategy bridge; a dedicated daily-frequency "
+                "validation path is not available")
         text = " ".join(p for p in (title, hypothesis, method) if p)
 
         provenance = {
@@ -610,6 +620,7 @@ class ResearchStrategyBridge:
 
 def run_research_validation(proposal: ResearchStrategyProposal, *,
                             source: str, count: int, cost_r: float,
+                            start_pos: int = 0,
                             data_dir: Path,
                             registry_path: Optional[Path] = None,
                             obs_prefix: str = "research_obs") -> Dict:
@@ -637,6 +648,8 @@ def run_research_validation(proposal: ResearchStrategyProposal, *,
 
     if proposal.definition is None:
         raise ResearchBridgeError("proposal has no compiled definition to run")
+    if start_pos < 0:
+        raise ValueError("start_pos must be non-negative")
 
     strategy_id = proposal.strategy_id
     definition = proposal.definition
@@ -644,7 +657,8 @@ def run_research_validation(proposal: ResearchStrategyProposal, *,
     t0 = time.time()
 
     windows, minute_of_day = _get_pulse()
-    candles = load_candles(source, definition.asset.upper(), int(count))
+    candles = load_candles(
+        source, definition.asset.upper(), int(count), start_pos=start_pos)
     if not candles:
         raise ResearchBridgeError(
             f"{source} returned no candles for {definition.asset.upper()}")
@@ -713,6 +727,7 @@ def run_research_validation(proposal: ResearchStrategyProposal, *,
         "asset": definition.asset.upper(),
         "source": source,
         "count": len(candles),
+        "start_pos": start_pos,
         "feature_rows": len(rows),
         "trades": len(observations),
         "elapsed_seconds": round(time.time() - t0, 2),

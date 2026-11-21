@@ -1063,56 +1063,56 @@ class MarketPlane:
             self._appends = 0
 
     # -- honest snapshot (API + health) ---------------------------------
-    def snapshot(self, *, account_scope: str = "") -> Dict[str, Any]:
-        """Real feed truth for the operator surface: sources, freshness, ages."""
-        scope = str(account_scope or "").strip()
-        now = _now()
-        with self._lock:
-            windows = [w.as_dict() for (item_scope, _, _), w
-                       in self._windows.items() if item_scope == scope]
-            quotes: Dict[str, Any] = {}
-            for (item_scope, sym), meta in self._quote_meta.items():
-                if item_scope != scope:
-                    continue
-                key = (item_scope, sym)
-                q = self._quotes.get(key)
-                age = self._age_of(q, now)
-                if q is None:
-                    freshness = "missing"
-                elif age is None:
-                    freshness = "stale"
-                else:
-                    freshness = ("fresh" if age <= self._stale_quote_seconds
-                                 else "stale")
-                quotes[sym] = {
-                    "source": meta.get("source"),
-                    "bid": float(getattr(q, "bid", 0.0) or 0.0),
-                    "ask": float(getattr(q, "ask", 0.0) or 0.0),
-                    "last_price": float(getattr(q, "last_price", 0.0) or 0.0),
-                    "tick_time": meta.get("tick_time") or None,
-                    "age_seconds": None if age is None else round(age, 3),
-                    "freshness": freshness,
-                    "derived": bool(meta.get("derived")),
-                    "published_at": meta.get("published_at"),
-                    "shadowed": list(self._quote_shadow.get(key, [])),
-                }
-            windows.sort(key=lambda w: (w["symbol"], w["timeframe"]))
-            counters = {"publishes": self._publishes, "appends": self._appends,
-                        "reads": self._reads, "pulls": self._pulls,
-                        "windows": len(self._windows),
-                        "quotes": len(self._quotes)}
-            # `feeds` = sources the plane may *pull* from (registered
-            # fetchers). `sources` = sources that actually *published* the
-            # data in this snapshot. They are different things: a registered
-            # puller that never published must never be reported as the
-            # origin of a price, or the health line would name a source the
-            # data did not come from.
-            feeds = sorted(source for item_scope, source in self._feeds
-                           if item_scope == scope)
-            sources = sorted({w["source"] for w in windows if w.get("source")}
-                             | {q["source"] for q in quotes.values()
-                                if q.get("source")})
-            symbols = sorted(set(quotes) | {w["symbol"] for w in windows})
+    def _snapshot_scope(self, scope: str, now: float) -> Dict[str, Any]:
+        """One partition's feed truth. The caller holds the lock."""
+        windows = [w.as_dict() for (item_scope, _, _), w
+                   in self._windows.items() if item_scope == scope]
+        quotes: Dict[str, Any] = {}
+        for (item_scope, sym), meta in self._quote_meta.items():
+            if item_scope != scope:
+                continue
+            key = (item_scope, sym)
+            q = self._quotes.get(key)
+            age = self._age_of(q, now)
+            if q is None:
+                freshness = "missing"
+            elif age is None:
+                freshness = "stale"
+            else:
+                freshness = ("fresh" if age <= self._stale_quote_seconds
+                             else "stale")
+            quotes[sym] = {
+                "source": meta.get("source"),
+                "bid": float(getattr(q, "bid", 0.0) or 0.0),
+                "ask": float(getattr(q, "ask", 0.0) or 0.0),
+                "last_price": float(getattr(q, "last_price", 0.0) or 0.0),
+                "tick_time": meta.get("tick_time") or None,
+                "age_seconds": None if age is None else round(age, 3),
+                "freshness": freshness,
+                "derived": bool(meta.get("derived")),
+                "published_at": meta.get("published_at"),
+                "shadowed": list(self._quote_shadow.get(key, [])),
+            }
+        windows.sort(key=lambda w: (w["symbol"], w["timeframe"]))
+        # `windows`/`quotes` are gauges, so they describe this partition.
+        # `publishes`/`appends`/`reads`/`pulls` are process counters and stay
+        # global; a scoped read must not make them look like they restarted.
+        counters = {"publishes": self._publishes, "appends": self._appends,
+                    "reads": self._reads, "pulls": self._pulls,
+                    "windows": len(windows),
+                    "quotes": len(quotes)}
+        # `feeds` = sources the plane may *pull* from (registered
+        # fetchers). `sources` = sources that actually *published* the
+        # data in this snapshot. They are different things: a registered
+        # puller that never published must never be reported as the
+        # origin of a price, or the health line would name a source the
+        # data did not come from.
+        feeds = sorted(source for item_scope, source in self._feeds
+                       if item_scope == scope)
+        sources = sorted({w["source"] for w in windows if w.get("source")}
+                         | {q["source"] for q in quotes.values()
+                            if q.get("source")})
+        symbols = sorted(set(quotes) | {w["symbol"] for w in windows})
         return {
             "at": now,
             "feeds": feeds,
@@ -1132,6 +1132,77 @@ class MarketPlane:
                              or any(w["freshness"] == "fresh" for w in windows)),
             },
         }
+
+    def snapshot(self, *, account_scope: str = "",
+                 include_account_scopes: bool = False) -> Dict[str, Any]:
+        """Real feed truth for the operator surface: sources, freshness, ages.
+
+        A snapshot is scoped: by default it describes the shared partition,
+        which is what the pre-partition plane always held. With
+        `include_account_scopes=True` every partition is merged, because a
+        desk that publishes only into its own account scope is otherwise
+        invisible to `/system/health` and the operator reads "no market feed"
+        while the desks are running.
+
+        Merged quotes are keyed `scope/symbol` for account partitions (the
+        shared partition keeps the bare symbol): two accounts can hold the
+        same symbol at different prices, and collapsing them would invent a
+        quote that no feed published.
+        """
+        scope = str(account_scope or "").strip()
+        merge = bool(include_account_scopes) and not scope
+        now = _now()
+        with self._lock:
+            if merge:
+                present = sorted(
+                    {item for item, _, _ in self._windows}
+                    | {item for item, _ in self._quote_meta}
+                    | {item for item, _ in self._feeds})
+                scopes = present or [""]
+            else:
+                scopes = [scope]
+            parts = [self._snapshot_scope(item, now) for item in scopes]
+        if not merge:
+            return parts[0]
+        merged: Dict[str, Any] = {
+            "at": now,
+            "scopes": scopes,
+            "feeds": sorted({feed for part in parts for feed in part["feeds"]}),
+            "sources": sorted({source for part in parts
+                               for source in part["sources"]}),
+            "symbols": sorted({symbol for part in parts
+                               for symbol in part["symbols"]}),
+            "windows": [],
+            "quotes": {},
+            "counters": {},
+        }
+        for item, part in zip(scopes, parts):
+            for window in part["windows"]:
+                merged["windows"].append({**window, "account_scope": item})
+            for symbol, quote_row in part["quotes"].items():
+                key = f"{item}/{symbol}" if item else symbol
+                merged["quotes"][key] = {**quote_row, "account_scope": item}
+        merged["windows"].sort(key=lambda w: (w["account_scope"], w["symbol"],
+                                              w["timeframe"]))
+        # Every partition repeats these process-wide counters; retain one copy.
+        for counter in ("publishes", "appends", "reads", "pulls"):
+            merged["counters"][counter] = parts[0]["counters"][counter]
+        for counter in ("windows", "quotes"):
+            merged["counters"][counter] = sum(
+                part["counters"][counter] for part in parts)
+        merged["summary"] = {
+            "quotes_total": len(merged["quotes"]),
+            "quotes_fresh": sum(1 for q in merged["quotes"].values()
+                                if q["freshness"] == "fresh"),
+            "windows_total": len(merged["windows"]),
+            "windows_fresh": sum(1 for w in merged["windows"]
+                                 if w["freshness"] == "fresh"),
+            "live": bool(any(q["freshness"] == "fresh"
+                             for q in merged["quotes"].values())
+                         or any(w["freshness"] == "fresh"
+                                for w in merged["windows"])),
+        }
+        return merged
 
 
 @dataclass(frozen=True)

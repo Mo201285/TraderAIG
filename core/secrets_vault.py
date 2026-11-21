@@ -56,6 +56,9 @@ VAULT_SLOTS: Dict[str, str] = {
     # callers POST to the API and would otherwise be locked out of the rails
     # they are supposed to be supervising.
     "auth.service_token": "AUTH_SERVICE_TOKEN",
+    # Least-privilege credential for booting only the configured MT5 connection
+    # and its data watcher; never a substitute for the general service token.
+    "auth.mt5_boot_token": "AUTH_MT5_BOOT_TOKEN",
     # A human console session, written by `tradraig login` and read back by the
     # console when TRADERAIG_SESSION_TOKEN is not exported. Distinct from the
     # machine token above: this one carries the operator's entitlements, so it

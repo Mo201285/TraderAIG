@@ -107,6 +107,21 @@ def test_account_challenge_read_is_owner_scoped(client, registry, account,
     assert body["account_login"] == "71001"
     assert body["binding"] is None
     assert body["baseline"]["origin"] == "none"
+    assert body["execution_readiness"]["ready"] is False
+    assert body["execution_readiness"]["status"] == "BLOCKED"
+    blocker_codes = {
+        blocker["code"]
+        for blocker in body["execution_readiness"]["blockers"]
+    }
+    assert "challenge_binding_missing" in blocker_codes
+    assert "challenge_baseline_not_gradeable" in blocker_codes
+    assert "production_strategy_missing" in blocker_codes
+    production_blocker = next(
+        blocker for blocker in body["execution_readiness"]["blockers"]
+        if blocker["code"] == "production_strategy_missing"
+    )
+    assert "enabled_binding_count" in production_blocker
+    assert "paper_stage_count" in production_blocker
     assert body["isolation"]["ownership_verified"] is True
 
     theirs = registry.register(
@@ -133,6 +148,13 @@ def test_binding_replacement_requires_explicit_reason_and_is_audited(
     assert bound.status_code == 200
     assert bound.json()["bound"] is True
     assert identity._audit[-1].action == "account.challenge_binding.bind"
+
+    changed_source = client.post(url, json={
+        **initial, "source": "Different enrollment evidence",
+    })
+    assert changed_source.status_code == 409
+    assert changed_source.json()["detail"]["code"] == \
+        "challenge_binding_confirmation_required"
 
     refused = client.post(url, json={
         **initial, "program": "Weekend Crypto Clash",
@@ -184,6 +206,11 @@ def test_binding_write_refuses_ambiguous_legacy_rows(client, account,
 
     assert response.status_code == 409
     assert response.json()["detail"]["code"] == "challenge_binding_conflict"
+    cleared = client.post(
+        f"/accounts/{account['account_id']}/challenge-binding/unbind",
+        json={"reason": "Remove duplicate legacy claims before rebinding."},
+    )
+    assert cleared.status_code == 200
 
 
 def test_baseline_requires_unique_login_and_explicit_replacement(
@@ -244,3 +271,32 @@ def test_baseline_rejects_boolean_amounts(client, account, acting_as_owner,
 
     assert response.status_code == 400
     assert response.json()["detail"]["code"] == "invalid_challenge_baseline"
+
+
+def test_binding_source_cannot_be_an_operator_unverified_choice(
+        client, account, acting_as_owner):
+    """A self-declared unverified source cannot become a governing binding.
+
+    The binding is the per-account claim that decides which policy governs the
+    account. A source carrying the dashboard's manual-choice marker says in so
+    many words that it is not enrollment evidence, so it must not create a
+    binding — the same invariant the policy-registration route enforces.
+    """
+    from challenge.service import challenge_service
+
+    before = list(challenge_service._program_bindings)
+    audit_len = len(identity._audit)  # the fixture's product grant is audited
+    response = client.post(
+        f"/accounts/{account['account_id']}/challenge-binding",
+        json={
+            "provider": "For Traders",
+            "program": "November Clash",
+            "source": "Operator manual choice [operator:unverified]",
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == \
+        "operator_unverified_binding_source"
+    assert challenge_service._program_bindings == before
+    assert len(identity._audit) == audit_len

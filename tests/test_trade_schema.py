@@ -801,3 +801,764 @@ def test_cycles_are_listed_per_account(session):
     cycles.upsert_cycle(dict(account_id=OTHER, strategy_id="s1",
                              period_start=0.0, period_end=10.0))
     assert len(cycles.list_cycles(ACCOUNT)) == 1
+
+
+def _clean_live_trade_tables(db_session):
+    from sqlalchemy import delete
+
+    for model in (TradeCycleRecord, RoundTripRecord, TradePositionRecord,
+                  TradeDealRecord, TradeOrderRecord):
+        db_session.execute(delete(model))
+    db_session.commit()
+
+
+def test_persist_order_preserves_governed_lineage_and_is_idempotent():
+    """Best-effort persistence must keep governed lineage traceable (P0.1)."""
+    from types import SimpleNamespace
+    import time
+
+    from execution.trade_persistence import persist_order
+    from persistence.db import make_live_session
+
+    acct = "acct-live-1"
+    now = time.time()
+    db = make_live_session()
+    try:
+        _clean_live_trade_tables(db)
+
+        order = SimpleNamespace(
+            order_id="ord-1",
+            account_id=acct,
+            venue="mt5",
+            venue_order_ref="v-ord-1",
+            symbol="BTCUSD",
+            direction="long",
+            order_type="market",
+            status="filled",
+            volume=0.10,
+            price=50000.0,
+            filled_price=50001.0,
+            currency="USD",
+            commission=1.25,
+            candidate_id="cand-1",
+            thesis_id="th-1",
+            strategy_id="strat-1",
+            risk_decision_id="rd-1",
+            created_at=now,
+            updated_at=now,
+        )
+        assert persist_order(order, account_id=acct, venue="mt5") is True
+        # Idempotent upsert: a repeated write must not duplicate or drop lineage.
+        assert persist_order(order, account_id=acct, venue="mt5") is True
+
+        rows = TradeOrderRepository(db).list_orders(acct, limit=10)
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["order_id"] == "ord-1"
+        assert row["account_id"] == acct
+        assert row["candidate_id"] == "cand-1"
+        assert row["thesis_id"] == "th-1"
+        assert row["strategy_id"] == "strat-1"
+        assert row["risk_decision_id"] == "rd-1"
+        assert row["venue_order_ref"] == "v-ord-1"
+        assert row["status"] == "filled"
+    finally:
+        try:
+            _clean_live_trade_tables(db)
+        except Exception:  # noqa: BLE001
+            pass
+        db.close()
+
+
+def test_persist_position_links_to_canonical_order_and_strategy():
+    """Worker/main-process durability must preserve order/strategy linkage."""
+    from types import SimpleNamespace
+    import time
+
+    from execution.trade_persistence import persist_position
+    from persistence.db import make_live_session
+
+    acct = "acct-live-2"
+    now = time.time()
+    db = make_live_session()
+    try:
+        _clean_live_trade_tables(db)
+        pos = SimpleNamespace(
+            position_id="12345",
+            account_id=acct,
+            venue="mt5",
+            venue_position_ref="12345",
+            symbol="BTCUSD",
+            direction="long",
+            volume=0.10,
+            entry_price=50001.0,
+            current_price=50010.0,
+            sl=49900.0,
+            tp=50200.0,
+            status="open",
+            order_id="ord-canonical-1",
+            strategy_id="strat-1",
+            unrealized_pnl=0.9,
+            realized_pnl=None,
+            swap=0.0,
+            open_time=now,
+            close_time=None,
+        )
+        assert persist_position(pos, account_id=acct, venue="mt5") is True
+        assert persist_position(pos, account_id=acct, venue="mt5") is True
+
+        rows = TradePositionRepository(db).list_positions(acct, limit=10)
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["position_id"] == "12345"
+        assert row["order_id"] == "ord-canonical-1"
+        assert row["strategy_id"] == "strat-1"
+        assert row["venue_position_ref"] == "12345"
+        assert row["status"] == "open"
+    finally:
+        try:
+            _clean_live_trade_tables(db)
+        except Exception:  # noqa: BLE001
+            pass
+        db.close()
+
+
+def test_persist_position_does_not_invent_a_venue_ticket_for_paper_fills():
+    """A simulated position's system uuid is not a broker/exchange ticket.
+
+    The engine deliberately builds paper positions with venue_position_ref=None
+    ("simulated: no venue ticket") and a system uuid for position_id. The
+    persistence layer used to fall back to position_id, writing that uuid into
+    the venue column and making a reconciliation bug look like a valid venue
+    identifier -- exactly what the position_id/venue_position_ref split in
+    models_trades exists to prevent. Absence must round-trip as absence (NULL),
+    the same way persist_order already leaves an absent venue_order_ref as None.
+    MT5/worker positions arrive with a real ref and are unaffected.
+    """
+    from types import SimpleNamespace
+    import time
+
+    from execution.trade_persistence import persist_position
+    from persistence.db import make_live_session
+
+    acct = "acct-paper-venue-ref"
+    db = make_live_session()
+    try:
+        _clean_live_trade_tables(db)
+        paper_id = "paper-uuid-not-a-venue-ticket"
+        pos = SimpleNamespace(
+            position_id=paper_id,
+            account_id=acct,
+            venue="paper",
+            venue_position_ref=None,  # engine.py: "simulated: no venue ticket"
+            symbol="BTCUSD",
+            direction="long",
+            volume=0.1,
+            entry_price=50001.0,
+            current_price=50010.0,
+            sl=None,
+            tp=None,
+            status="open",
+            order_id="",
+            strategy_id="",
+            unrealized_pnl=0.9,
+            realized_pnl=None,
+            swap=0.0,
+            open_time=time.time(),
+            close_time=None,
+        )
+        assert persist_position(pos, account_id=acct, venue="paper") is True
+
+        rows = TradePositionRepository(db).list_positions(acct, limit=10)
+        assert len(rows) == 1
+        assert rows[0]["position_id"] == paper_id
+        assert rows[0]["venue_position_ref"] is None, (
+            "a simulated position's system uuid must not be stored as a venue ticket")
+    finally:
+        try:
+            _clean_live_trade_tables(db)
+        except Exception:  # noqa: BLE001
+            pass
+        db.close()
+
+
+def test_persist_mt5_deal_is_idempotent_and_rebuilds_round_trip():
+    """Venue deal ingest must be idempotent and support durable reconstruction."""
+    from types import SimpleNamespace
+    import time
+
+    from execution.trade_persistence import persist_mt5_deal, rebuild_round_trips_and_cycles
+    from persistence.db import make_live_session
+
+    acct = "acct-live-3"
+    base = time.time()
+    db = make_live_session()
+    try:
+        _clean_live_trade_tables(db)
+
+        entry = SimpleNamespace(
+            ticket=1001, deal=1001, type=0, entry=0, order=5001, position=7001,
+            symbol="BTCUSD", volume=0.10, price=50000.0, commission=1.0, swap=0.0,
+            profit=0.0, time=base, currency="USD",
+        )
+        exit_ = SimpleNamespace(
+            ticket=1002, deal=1002, type=1, entry=1, order=5002, position=7001,
+            symbol="BTCUSD", volume=0.10, price=50100.0, commission=1.0, swap=0.0,
+            profit=10.0, time=base + 60, currency="USD",
+        )
+
+        assert persist_mt5_deal(entry, account_id=acct, strategy_id="strat-1") is True
+        assert persist_mt5_deal(exit_, account_id=acct, strategy_id="strat-1") is True
+        # Re-ingest must not duplicate durable deal facts.
+        assert persist_mt5_deal(entry, account_id=acct, strategy_id="strat-1") is True
+        assert persist_mt5_deal(exit_, account_id=acct, strategy_id="strat-1") is True
+
+        deals_rows = TradeDealRepository(db).list_deals(acct, limit=10)
+        assert len(deals_rows) == 2
+
+        # Strategy attribution can be inferred from durable position/order linkage.
+        TradePositionRepository(db).save_position({
+            "position_id": "7001",
+            "account_id": acct,
+            "venue": "mt5",
+            "venue_position_ref": "7001",
+            "symbol": "BTCUSD",
+            "side": "long",
+            "volume": 0.10,
+            "entry_price": 50000.0,
+            "status": "closed",
+            "strategy_id": "strat-1",
+        })
+
+        result = rebuild_round_trips_and_cycles(acct)
+        assert result.get("ok") is True
+        assert result.get("round_trips_upserted", 0) >= 1
+
+        rts = RoundTripRepository(db).list_round_trips(acct, closed_only=True, limit=10)
+        assert len(rts) >= 1
+        assert rts[0]["strategy_id"] == "strat-1"
+        assert rts[0]["status"] == "closed"
+        assert rts[0]["quantity"] == pytest.approx(0.10)
+        assert rts[0]["entry_price"] == pytest.approx(50000.0)
+        assert rts[0]["exit_price"] == pytest.approx(50100.0)
+
+        # Rebuild is recomputable/idempotent in effect.
+        result2 = rebuild_round_trips_and_cycles(acct)
+        assert result2.get("ok") is True
+        rts2 = RoundTripRepository(db).list_round_trips(acct, closed_only=True, limit=10)
+        assert len(rts2) == len(rts)
+    finally:
+        try:
+            _clean_live_trade_tables(db)
+        except Exception:  # noqa: BLE001
+            pass
+        db.close()
+
+
+def test_rebuild_round_trips_handles_partial_closes_and_is_deterministic():
+    """Partial exits against one entry produce deterministic, recomputable round trips."""
+    from types import SimpleNamespace
+    import time
+
+    from execution.trade_persistence import persist_mt5_deal, rebuild_round_trips_and_cycles
+    from persistence.db import make_live_session
+
+    acct = "acct-live-4"
+    base = time.time()
+    db = make_live_session()
+    try:
+        _clean_live_trade_tables(db)
+
+        entry = SimpleNamespace(
+            ticket=2001, deal=2001, type=0, entry=0, order=6001, position=8001,
+            symbol="EURUSD", volume=1.00, price=1.1000, commission=2.0, swap=0.0,
+            profit=0.0, time=base, currency="USD",
+        )
+        exit1 = SimpleNamespace(
+            ticket=2002, deal=2002, type=1, entry=1, order=6002, position=8001,
+            symbol="EURUSD", volume=0.40, price=1.1010, commission=0.8, swap=0.0,
+            profit=4.0, time=base + 30, currency="USD",
+        )
+        exit2 = SimpleNamespace(
+            ticket=2003, deal=2003, type=1, entry=1, order=6003, position=8001,
+            symbol="EURUSD", volume=0.60, price=1.1020, commission=1.2, swap=0.0,
+            profit=12.0, time=base + 60, currency="USD",
+        )
+
+        assert persist_mt5_deal(entry, account_id=acct, strategy_id="strat-partial") is True
+        assert persist_mt5_deal(exit1, account_id=acct, strategy_id="strat-partial") is True
+        assert persist_mt5_deal(exit2, account_id=acct, strategy_id="strat-partial") is True
+
+        TradePositionRepository(db).save_position({
+            "position_id": "8001",
+            "account_id": acct,
+            "venue": "mt5",
+            "venue_position_ref": "8001",
+            "symbol": "EURUSD",
+            "side": "long",
+            "volume": 1.00,
+            "entry_price": 1.1000,
+            "status": "closed",
+            "strategy_id": "strat-partial",
+        })
+
+        result = rebuild_round_trips_and_cycles(acct)
+        assert result.get("ok") is True
+        assert result.get("round_trips_upserted", 0) == 2
+
+        rts = RoundTripRepository(db).list_round_trips(acct, closed_only=True, limit=10)
+        assert len(rts) == 2
+        qtys = sorted(round(float(r["quantity"]), 6) for r in rts)
+        exits = sorted(round(float(r["exit_price"]), 6) for r in rts)
+        assert qtys == [0.4, 0.6]
+        assert exits == [1.101, 1.102]
+        assert all(r["strategy_id"] == "strat-partial" for r in rts)
+        assert all(r["status"] == "closed" for r in rts)
+
+        # Rebuild remains deterministic/idempotent in effect.
+        result2 = rebuild_round_trips_and_cycles(acct)
+        assert result2.get("ok") is True
+        rts2 = RoundTripRepository(db).list_round_trips(acct, closed_only=True, limit=10)
+        assert len(rts2) == 2
+        assert {r["round_trip_id"] for r in rts2} == {r["round_trip_id"] for r in rts}
+    finally:
+        try:
+            _clean_live_trade_tables(db)
+        except Exception:  # noqa: BLE001
+            pass
+        db.close()
+
+
+def test_rebuild_round_trips_treats_inout_as_closing_leg():
+    """MT5 inout (reversal/close context) should pair as a closing leg for that position."""
+    from types import SimpleNamespace
+    import time
+
+    from execution.trade_persistence import persist_mt5_deal, rebuild_round_trips_and_cycles
+    from persistence.db import make_live_session
+
+    acct = "acct-live-5"
+    base = time.time()
+    db = make_live_session()
+    try:
+        _clean_live_trade_tables(db)
+
+        entry = SimpleNamespace(
+            ticket=3001, deal=3001, type=0, entry=0, order=7001, position=9001,
+            symbol="XAUUSD", volume=0.50, price=2000.0, commission=1.0, swap=0.0,
+            profit=0.0, time=base, currency="USD",
+        )
+        # DEAL_ENTRY_INOUT (entry=2) acts as closing leg for the existing position ref.
+        inout_close = SimpleNamespace(
+            ticket=3002, deal=3002, type=1, entry=2, order=7002, position=9001,
+            symbol="XAUUSD", volume=0.50, price=2005.0, commission=1.0, swap=0.0,
+            profit=2.5, time=base + 45, currency="USD",
+        )
+
+        assert persist_mt5_deal(entry, account_id=acct, strategy_id="strat-inout") is True
+        assert persist_mt5_deal(inout_close, account_id=acct, strategy_id="strat-inout") is True
+
+        TradePositionRepository(db).save_position({
+            "position_id": "9001",
+            "account_id": acct,
+            "venue": "mt5",
+            "venue_position_ref": "9001",
+            "symbol": "XAUUSD",
+            "side": "long",
+            "volume": 0.50,
+            "entry_price": 2000.0,
+            "status": "closed",
+            "strategy_id": "strat-inout",
+        })
+
+        result = rebuild_round_trips_and_cycles(acct)
+        assert result.get("ok") is True
+        assert result.get("round_trips_upserted", 0) >= 1
+
+        rts = RoundTripRepository(db).list_round_trips(acct, closed_only=True, limit=10)
+        assert len(rts) == 1
+        assert rts[0]["quantity"] == pytest.approx(0.50)
+        assert rts[0]["entry_price"] == pytest.approx(2000.0)
+        assert rts[0]["exit_price"] == pytest.approx(2005.0)
+        assert rts[0]["strategy_id"] == "strat-inout"
+        assert rts[0]["exit_deal_id"].endswith(":3002")
+    finally:
+        try:
+            _clean_live_trade_tables(db)
+        except Exception:  # noqa: BLE001
+            pass
+        db.close()
+
+def test_rebuild_round_trips_treats_out_by_as_closing_leg():
+    """MT5 out_by should pair as a closing leg for that position."""
+    from types import SimpleNamespace
+    import time
+
+    from execution.trade_persistence import persist_mt5_deal, rebuild_round_trips_and_cycles
+    from persistence.db import make_live_session
+
+    acct = "acct-live-6"
+    base = time.time()
+    db = make_live_session()
+    try:
+        _clean_live_trade_tables(db)
+
+        entry = SimpleNamespace(
+            ticket=4001, deal=4001, type=0, entry=0, order=8001, position=9101,
+            symbol="GBPUSD", volume=0.20, price=1.2500, commission=0.5, swap=0.0,
+            profit=0.0, time=base, currency="USD",
+        )
+        out_by = SimpleNamespace(
+            ticket=4002, deal=4002, type=1, entry=3, order=8002, position=9101,
+            symbol="GBPUSD", volume=0.20, price=1.2510, commission=0.5, swap=0.0,
+            profit=2.0, time=base + 40, currency="USD",
+        )
+
+        assert persist_mt5_deal(entry, account_id=acct, strategy_id="strat-outby") is True
+        assert persist_mt5_deal(out_by, account_id=acct, strategy_id="strat-outby") is True
+
+        TradePositionRepository(db).save_position({
+            "position_id": "9101",
+            "account_id": acct,
+            "venue": "mt5",
+            "venue_position_ref": "9101",
+            "symbol": "GBPUSD",
+            "side": "long",
+            "volume": 0.20,
+            "entry_price": 1.2500,
+            "status": "closed",
+            "strategy_id": "strat-outby",
+        })
+
+        result = rebuild_round_trips_and_cycles(acct)
+        assert result.get("ok") is True
+        assert result.get("round_trips_upserted", 0) >= 1
+
+        rts = RoundTripRepository(db).list_round_trips(acct, closed_only=True, limit=10)
+        assert len(rts) == 1
+        assert rts[0]["quantity"] == pytest.approx(0.20)
+        assert rts[0]["entry_price"] == pytest.approx(1.2500)
+        assert rts[0]["exit_price"] == pytest.approx(1.2510)
+        assert rts[0]["strategy_id"] == "strat-outby"
+        assert rts[0]["exit_deal_id"].endswith(":4002")
+    finally:
+        try:
+            _clean_live_trade_tables(db)
+        except Exception:  # noqa: BLE001
+            pass
+        db.close()
+
+def test_worker_routed_lineage_persists_and_rebuilds_round_trip():
+    """Simulate worker-routed durable persistence: canonical ids survive into rebuild."""
+    from types import SimpleNamespace
+    import time
+
+    from execution.trade_persistence import (
+        persist_order, persist_position, persist_mt5_deal, rebuild_round_trips_and_cycles,
+    )
+    from persistence.db import make_live_session
+
+    acct = "acct-worker-1"
+    base = time.time()
+    candidate_id = "cand-worker-1"
+    risk_decision_id = "risk-dec-1"
+    strategy_id = "strat-worker-1"
+    order_id = "ord-canonical-worker-1"
+    venue_order_ref = "5001"
+    venue_position_ref = "7001"
+
+    db = make_live_session()
+    try:
+        _clean_live_trade_tables(db)
+
+        order = SimpleNamespace(
+            order_id=order_id,
+            account_id=acct,
+            venue="mt5",
+            venue_order_ref=venue_order_ref,
+            symbol="BTCUSD",
+            direction="long",
+            order_type="market",
+            status="filled",
+            volume=0.10,
+            price=50000.0,
+            filled_price=50000.0,
+            currency="USD",
+            commission=1.0,
+            candidate_id=candidate_id,
+            thesis_id=candidate_id,
+            strategy_id=strategy_id,
+            risk_decision_id=risk_decision_id,
+            created_at=base,
+            updated_at=base,
+        )
+        pos = SimpleNamespace(
+            position_id=venue_position_ref,
+            account_id=acct,
+            venue="mt5",
+            venue_position_ref=venue_position_ref,
+            symbol="BTCUSD",
+            direction="long",
+            volume=0.10,
+            entry_price=50000.0,
+            current_price=50010.0,
+            sl=49900.0,
+            tp=50200.0,
+            status="closed",
+            order_id=order_id,
+            strategy_id=strategy_id,
+            unrealized_pnl=0.0,
+            realized_pnl=10.0,
+            swap=0.0,
+            open_time=base,
+            close_time=base + 60,
+        )
+
+        assert persist_order(order, account_id=acct, venue="mt5") is True
+        assert persist_position(pos, account_id=acct, venue="mt5") is True
+
+        entry = SimpleNamespace(
+            ticket=10001, deal=10001, type=0, entry=0, order=int(venue_order_ref), position=int(venue_position_ref),
+            symbol="BTCUSD", volume=0.10, price=50000.0, commission=1.0, swap=0.0,
+            profit=0.0, time=base, currency="USD",
+        )
+        exit_ = SimpleNamespace(
+            ticket=10002, deal=10002, type=1, entry=1, order=5002, position=int(venue_position_ref),
+            symbol="BTCUSD", volume=0.10, price=50100.0, commission=1.0, swap=0.0,
+            profit=10.0, time=base + 60, currency="USD",
+        )
+        assert persist_mt5_deal(entry, account_id=acct) is True
+        assert persist_mt5_deal(exit_, account_id=acct) is True
+
+        orders = TradeOrderRepository(db).list_orders(acct, limit=10)
+        assert len(orders) == 1
+        assert orders[0]["order_id"] == order_id
+        assert orders[0]["risk_decision_id"] == risk_decision_id
+        assert orders[0]["candidate_id"] == candidate_id
+        assert orders[0]["strategy_id"] == strategy_id
+        assert orders[0]["venue_order_ref"] == venue_order_ref
+
+        result = rebuild_round_trips_and_cycles(acct)
+        assert result.get("ok") is True
+        rts = RoundTripRepository(db).list_round_trips(acct, closed_only=True, limit=10)
+        assert len(rts) == 1
+        assert rts[0]["strategy_id"] == strategy_id
+        assert rts[0]["entry_deal_id"].endswith(":10001")
+        assert rts[0]["exit_deal_id"].endswith(":10002")
+
+        cycles = TradeCycleRepository(db).list_cycles(acct, strategy_id=strategy_id, limit=10)
+        assert len(cycles) >= 1
+        assert cycles[0]["strategy_id"] == strategy_id
+        assert cycles[0]["trades"] >= 1
+    finally:
+        try:
+            _clean_live_trade_tables(db)
+        except Exception:  # noqa: BLE001
+            pass
+        db.close()
+
+
+def test_persist_venue_deal_requires_stable_identity_and_keeps_nulls():
+    """A derived observation key is allowed; an unstable one is not."""
+    from execution.trade_persistence import persist_venue_deal
+    from persistence.db import make_live_session
+
+    acct = "acct-venue-1"
+    db = make_live_session()
+    try:
+        _clean_live_trade_tables(db)
+        assert persist_venue_deal({
+            "account_id": acct,
+            "venue": "binance",
+            "venue_deal_ref": "",
+            "symbol": "BTCUSDT",
+        }, source="test") is False
+
+        payload = {
+            "account_id": acct,
+            "venue": "binance",
+            "venue_deal_ref": "v-ord-1:entry:0.5",
+            "venue_order_ref": "v-ord-1",
+            "symbol": "BTCUSDT",
+            "side": "buy",
+            "deal_kind": "entry",
+            "qty": 0.5,
+            "price": 100.0,
+        }
+        assert persist_venue_deal(payload,
+                                  source="cex:binance:derived-observation") is True
+        assert persist_venue_deal(payload,
+                                  source="cex:binance:derived-observation") is True
+        rows = TradeDealRepository(db).list_deals(acct, limit=10)
+        assert len(rows) == 1
+        assert rows[0]["venue_deal_ref"] == "v-ord-1:entry:0.5"
+        assert rows[0]["deal_id"] == "binance:acct-venue-1:v-ord-1:entry:0.5"
+        for field in ("fee", "swap", "pnl", "executed_at"):
+            assert rows[0][field] is None
+        assert rows[0]["source"] == "cex:binance:derived-observation"
+    finally:
+        try:
+            _clean_live_trade_tables(db)
+        except Exception:  # noqa: BLE001
+            pass
+        db.close()
+
+
+def test_cex_observed_fill_persists_only_measured_increments():
+    """CEX deal rows must be grounded in venue-reported cumulative fills."""
+    from execution.cex.gateway import CexGateway
+    from persistence.db import make_live_session
+
+    class FakeVenue:
+        PAPER = "paper"
+        TESTNET = "testnet"
+        mode = "testnet"
+        name = "binance"
+
+    acct = "acct-cex-1"
+    db = make_live_session()
+    try:
+        _clean_live_trade_tables(db)
+        gw = CexGateway(venue=FakeVenue(), account_id=acct)
+        fill = dict(symbol="BTCUSDT", side="buy", deal_kind="entry",
+                    order_ref="v-ord-9", price=100.0)
+        gw._persist_venue_fill(qty=0.5, cumulative_qty=0.5, **fill)
+        gw._persist_venue_fill(qty=0.5, cumulative_qty=0.5, **fill)
+        gw._persist_venue_fill(qty=0.25, cumulative_qty=0.75, **fill)
+
+        rows = TradeDealRepository(db).list_deals(acct, limit=10)
+        assert len(rows) == 2
+        assert sorted(r["qty"] for r in rows) == pytest.approx([0.25, 0.5])
+        assert all(r["fee"] is None and r["pnl"] is None for r in rows)
+        assert all(r["source"] == "cex:binance:derived-observation" for r in rows)
+    finally:
+        try:
+            _clean_live_trade_tables(db)
+        except Exception:  # noqa: BLE001
+            pass
+        db.close()
+
+
+def test_paper_execution_persists_governed_lineage_when_account_supplied():
+    """Paper fills are durable when scoped, but never gain a venue ref/deal."""
+    import time
+
+    from core.contracts import TradeDirection
+    from core.state import MarketState, state
+    from decision.thesis import TradeCandidate
+    from execution.engine import ExecutionEngine
+    from persistence.db import make_live_session
+    from risk.governor import RiskDecision, RiskDecisionKind
+
+    acct = "acct-paper-1"
+    symbol = "EURUSD-test-paper"
+    previous_market = state.market.get(symbol)
+    db = make_live_session()
+    created_orders: list = []
+    created_positions: list = []
+    try:
+        _clean_live_trade_tables(db)
+        state.upsert_market(MarketState(
+            symbol=symbol, bid=1.10, ask=1.1001, spread=0.0001,
+            last_price=1.10005, last_tick_time=time.time(), tick_size=0.00001,
+            tick_value=1.0, volume_min=0.01, volume_step=0.01, volume_max=100.0))
+        candidate = TradeCandidate(
+            candidate_id="cand-paper-1", thesis_id="th-paper-1", symbol=symbol,
+            direction=TradeDirection.LONG, entry=1.10, stop_loss=1.09,
+            take_profit=1.12, size=0.10, risk_reward=2.0, confidence=0.8,
+            strategy_id="strat-paper-1")
+        decision = RiskDecision(
+            decision_id="risk-paper-1", candidate_id=candidate.candidate_id,
+            kind=RiskDecisionKind.APPROVED)
+        ticket = ExecutionEngine().execute(candidate, decision, account_id=acct)
+        assert ticket is not None
+        created_orders = [oid for oid, o in state.orders.items()
+                          if getattr(o, "account_id", "") == acct]
+        created_positions = [pid for pid, p in state.positions.items()
+                             if getattr(p, "account_id", "") == acct]
+        assert len(created_orders) == 1
+        assert len(created_positions) == 1
+
+        order = TradeOrderRepository(db).get_order(acct, created_orders[0])
+        assert order["venue"] == "paper"
+        assert order["risk_decision_id"] == "risk-paper-1"
+        assert order["candidate_id"] == "cand-paper-1"
+        assert order["strategy_id"] == "strat-paper-1"
+        assert order["venue_order_ref"] is None
+        positions = TradePositionRepository(db).list_positions(acct, limit=10)
+        pos = next(p for p in positions
+                   if p["position_id"] == created_positions[0])
+        assert pos["venue"] == "paper"
+        assert pos["order_id"] == created_orders[0]
+        assert TradeDealRepository(db).list_deals(acct, limit=10) == []
+    finally:
+        for oid in created_orders:
+            state.orders.pop(oid, None)
+        for pid in created_positions:
+            state.positions.pop(pid, None)
+        if previous_market is None:
+            state.market.pop(symbol, None)
+        else:
+            state.upsert_market(previous_market)
+        try:
+            _clean_live_trade_tables(db)
+        except Exception:  # noqa: BLE001
+            pass
+        db.close()
+
+
+def test_rebuild_is_reproducible_after_restart():
+    """A fresh process/session must derive the same truth, not append to it."""
+    import time
+    from types import SimpleNamespace
+
+    from execution.trade_persistence import (
+        persist_mt5_deal, rebuild_round_trips_and_cycles,
+    )
+    from persistence.db import make_live_session
+
+    acct = "acct-restart-1"
+    base = time.time()
+    db = make_live_session()
+    db2 = make_live_session()
+    try:
+        _clean_live_trade_tables(db)
+        entry = SimpleNamespace(
+            ticket=70001, deal=70001, type=0, entry=0, order=7001, position=7101,
+            symbol="ETHUSD", volume=1.0, price=2000.0, commission=0.5, swap=0.0,
+            profit=0.0, time=base, currency="USD")
+        exit_ = SimpleNamespace(
+            ticket=70002, deal=70002, type=1, entry=1, order=7002, position=7101,
+            symbol="ETHUSD", volume=1.0, price=2020.0, commission=0.5, swap=0.0,
+            profit=20.0, time=base + 30, currency="USD")
+        assert persist_mt5_deal(entry, account_id=acct, strategy_id="strat-restart") is True
+        assert persist_mt5_deal(exit_, account_id=acct, strategy_id="strat-restart") is True
+
+        first = rebuild_round_trips_and_cycles(acct)
+        assert first["ok"] is True
+        first_rts = RoundTripRepository(db).list_round_trips(acct, limit=10)
+        assert len(first_rts) == 1
+        first_cycles = TradeCycleRepository(db).list_cycles(acct, limit=10)
+        assert len(first_cycles) == 1
+
+        # No in-memory state is carried into the second rebuild.
+        second = rebuild_round_trips_and_cycles(acct)
+        assert second["ok"] is True
+        rts = RoundTripRepository(db2).list_round_trips(acct, limit=10)
+        cycles = TradeCycleRepository(db2).list_cycles(acct, limit=10)
+        assert len(rts) == 1
+        assert len(cycles) == 1
+        assert rts[0]["round_trip_id"] == first_rts[0]["round_trip_id"]
+        assert cycles[0]["trades"] == first_cycles[0]["trades"] == 1
+        assert cycles[0]["net_pnl"] == first_cycles[0]["net_pnl"] == pytest.approx(19.0)
+    finally:
+        try:
+            _clean_live_trade_tables(db2)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            _clean_live_trade_tables(db)
+        except Exception:  # noqa: BLE001
+            pass
+        db2.close()
+        db.close()

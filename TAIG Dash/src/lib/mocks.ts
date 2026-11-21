@@ -354,6 +354,12 @@ export const mockLearningSplit: LearningSplitView = {
     error_counts: {},
     storage: "experience_ledger (persistence DB)",
   },
+  generation_proposals: {
+    eligible: false,
+    reason: "live_learning_data_unavailable",
+    proposals: [],
+    registered: false,
+  },
   note:
     "research and execution learning are recorded in separate stores and must not be merged for edge attribution",
 };

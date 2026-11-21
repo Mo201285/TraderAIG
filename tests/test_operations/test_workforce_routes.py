@@ -102,6 +102,18 @@ def test_propose_requires_a_principal(client, monkeypatch):
     assert res.json()["reason"] == "no_principal"
 
 
+def test_propose_requires_the_risk_capability(client, monkeypatch):
+    """A free principal must not reach the seat journal through the cheaper
+    propose seam; the gateway sibling already refuses the same caller."""
+    uid = client.post("/users",
+                      json={"email": f"wf{time.time_ns()}@x.co"}).json()["user_id"]
+    client.post(f"/users/{uid}/subscription/activate", json={"plan": "free"})
+    monkeypatch.setattr("operations.api._acting_actor", lambda: uid)
+    res = client.post("/workforce/ceo/propose",
+                      json={"brief": "study the tariff regime"})
+    assert res.status_code == 403
+
+
 def test_propose_creates_a_proposal_never_execution(client, monkeypatch):
     _operator(client, monkeypatch)
     res = client.post("/workforce/quant_engineer/propose",

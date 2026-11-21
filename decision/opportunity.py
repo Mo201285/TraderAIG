@@ -209,10 +209,36 @@ class OpportunityBoard:
     #   * bounded entries (a full rewrite stays small), and
     #   * debounced persistence (screened setups batch their write; operator
     #     decisions flush immediately because they are governed decisions).
-    _MAX_ENTRIES = 250
+    _BASE_ENTRIES = 1000
+    _MAX_ENTRIES = 1000
+    _DYNAMIC_MAX_ENTRIES = 10000
     _MAX_EPISODES = 1000
     _SAVE_DEBOUNCE_S = 2.0
     _episodes: Dict[str, Dict] = field(default_factory=dict)
+
+    def _entry_limit(self) -> int:
+        """Dynamic observation window for all-rejected scans.
+
+        Start at 1000. When the board reaches a 1000-rejected batch, expand the
+        window by another 1000, up to 10000. If any entry is non-rejected, the
+        window returns to 1000 so qualified/approved/executed rows never inherit
+        an oversized observation window.
+        """
+        total = len(self._opportunities)
+        if total <= self._MAX_ENTRIES:
+            return self._MAX_ENTRIES
+        rejected = sum(
+            1 for opp in self._opportunities.values()
+            if opp.status == OpportunityStatus.REJECTED
+        )
+        if rejected != total:
+            return self._MAX_ENTRIES
+        completed_batches = max(1, (total + self._BASE_ENTRIES - 1)
+                                // self._BASE_ENTRIES)
+        return min(
+            self._DYNAMIC_MAX_ENTRIES,
+            completed_batches * self._BASE_ENTRIES,
+        )
 
     def __post_init__(self) -> None:
         self._dirty = False
@@ -251,7 +277,8 @@ class OpportunityBoard:
             log.error(f"opportunity board unreadable ({self.path}): {exc}")
 
     def _prune(self) -> None:
-        if len(self._opportunities) <= self._MAX_ENTRIES:
+        limit = self._entry_limit()
+        if len(self._opportunities) <= limit:
             return
         # Keep the newest MAX entries. Ties on `detected_at` (coarse clocks make
         # several records share one stamp) must break by insertion order, not by
@@ -261,7 +288,7 @@ class OpportunityBoard:
             enumerate(self._opportunities.values()),
             key=lambda pair: (pair[1].detected_at, pair[0]),
             reverse=True)
-        keep = {o.opportunity_id for _, o in newest_first[:self._MAX_ENTRIES]}
+        keep = {o.opportunity_id for _, o in newest_first[:limit]}
         self._opportunities = {
             k: v for k, v in self._opportunities.items() if k in keep}
         if len(self._episodes) > self._MAX_EPISODES:

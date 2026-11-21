@@ -50,6 +50,7 @@ def _entry(strategy_id, stage, ev=0.2, passed=True):
         "variant_hash": "h",
         "family": StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL.value,
         "asset": "XAUUSD",
+        "instrument_type": "commodity",
         "stage": stage.value,
         "validation": _report(strategy_id, ev=ev, passed=passed).as_dict(),
         "history": ["registered#research"],
@@ -63,6 +64,8 @@ def test_provider_exposes_only_eligible_stages(tmp_path):
         _entry("s:validated", PromotionStage.VALIDATED),
         _entry("s:paper", PromotionStage.PAPER),
         _entry("s:production", PromotionStage.PRODUCTION),
+        {**_entry("s:unknown", PromotionStage.PAPER),
+         "instrument_type": "unknown"},
         _entry("s:quarantined", PromotionStage.QUARANTINED),
     ])
     p = PriorProvider(path)
@@ -78,6 +81,28 @@ def test_failed_validation_never_becomes_prior(tmp_path):
     p = PriorProvider(path)
     assert p.load() == 0
     assert p.all() == []
+
+
+def test_tokenized_equity_never_becomes_prior_even_at_production_stage(tmp_path):
+    entry = _entry("s:tokenized", PromotionStage.PRODUCTION)
+    entry["instrument_type"] = "tokenized_equity"
+    path = _dump_entries(tmp_path, [entry])
+
+    provider = PriorProvider(path)
+
+    assert provider.load() == 0
+    assert provider.all() == []
+
+
+def test_unknown_instrument_never_becomes_prior(tmp_path):
+    entry = _entry("s:unknown", PromotionStage.PAPER)
+    entry.pop("instrument_type")
+    path = _dump_entries(tmp_path, [entry])
+
+    provider = PriorProvider(path)
+
+    assert provider.load() == 0
+    assert provider.all() == []
 
 
 def test_missing_registry_is_graceful(tmp_path):
@@ -216,6 +241,11 @@ def test_registry_stage_resolver_tracks_mid_cycle_quarantine(tmp_path):
     resolve = registry_stage_resolver(str(tmp_path))
     cand = SimpleNamespace(strategy_id="s:prod")
     assert resolve(cand) == "paper"
+
+    unknown_entry = _entry("s:unknown", PromotionStage.PAPER)
+    unknown_entry.pop("instrument_type")
+    path.write_text(json.dumps([unknown_entry]), encoding="utf-8")
+    assert resolve(SimpleNamespace(strategy_id="s:unknown")) == "research_only"
 
     # quarantine lands mid-cycle
     path.write_text(json.dumps([_entry("s:prod", PromotionStage.QUARANTINED)]),

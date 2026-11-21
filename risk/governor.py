@@ -155,7 +155,8 @@ class RiskGovernor:
 
     def __init__(self, state_ref: Optional[CanonicalState] = None,
                  stage_resolver=None,
-                 require_strategy_linkage: bool = False) -> None:
+                 require_strategy_linkage: bool = False,
+                 live_execution: bool = False) -> None:
         self._state = state_ref or state
         # stage_resolver(candidate) -> Optional[str] of the *current* registry
         # stage. When None, falls back to the stage recorded on the candidate.
@@ -163,6 +164,10 @@ class RiskGovernor:
         # Live-only. When True, a candidate with no strategy linkage is a
         # VETO rather than an inactive gate -- see `_check_strategy_gate`.
         self._require_strategy_linkage = bool(require_strategy_linkage)
+        # Live-only, like `require_strategy_linkage`: this governor sits on a
+        # path where an approval can reach a broker. It changes how an
+        # uninitialized equity baseline is treated (see `_check_daily_loss`).
+        self._live_execution = bool(live_execution)
         # The challenge verdict for the candidate most recently gated, with the
         # candidate_id it belongs to. Carries no verdict across candidates, so a
         # `compute_volume()` reached without a preceding `veto_reason()` reads
@@ -271,7 +276,27 @@ class RiskGovernor:
 
     def _check_daily_loss(self, limit: Dict, reasons: List[str]) -> Dict:
         rs = self._state.risk
-        limit_abs = rs.peak_equity * limit["max_daily_loss"] if rs.peak_equity else 0
+        if rs.peak_equity <= 0:
+            # No equity has ever been mirrored, so `peak_equity * ratio` is 0
+            # and `daily_pnl > -0` is false for a flat account. The old check
+            # therefore vetoed every candidate with "daily loss limit
+            # reached", which is a false statement about the account: no loss
+            # was taken. The honest answer is "unverified".
+            #
+            # Paper and backtest desks may proceed: their fills cannot reach a
+            # broker, and refusing there only hides every setup behind a
+            # missing baseline. A live gate must refuse, because it cannot
+            # prove the limit is intact and the next fill is real.
+            detail = {"daily_pnl": rs.daily_pnl, "limit": None,
+                      "status": "uninitialized"}
+            if self._live_execution:
+                reasons.append(
+                    "daily loss limit unverified: account equity is "
+                    "uninitialized")
+                return {"name": "daily_loss", "passed": False,
+                        "detail": detail}
+            return {"name": "daily_loss", "passed": True, "detail": detail}
+        limit_abs = rs.peak_equity * limit["max_daily_loss"]
         ok = rs.daily_pnl > -limit_abs
         if not ok:
             reasons.append("daily loss limit reached")
@@ -283,7 +308,10 @@ class RiskGovernor:
         if rs.peak_equity <= 0:
             return {"name": "drawdown", "passed": True, "detail": {"dd": 0.0}}
         dd = abs(rs.daily_pnl) / rs.peak_equity
-        ok = dd < limit["max_drawdown"] * 0.8  # stricter, action margin
+        # §70: the configured max_drawdown is the effective cap (10%).
+        # The former *0.8 action margin made the real cap 8%; removing it is a
+        # deliberate loosening, not a safety improvement.
+        ok = dd < limit["max_drawdown"]
         if not ok:
             reasons.append(f"drawdown too high ({dd:.2%})")
         return {"name": "drawdown", "passed": ok, "detail": {"dd": dd}}

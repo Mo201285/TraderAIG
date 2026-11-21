@@ -88,14 +88,18 @@ def test_valuation_from_passing_validation_is_bounded_and_explained(tmp_path):
 def test_stage_weight_lowers_a_research_valuation(tmp_path):
     layer, registry, _ = _layer(tmp_path)
     report = _passing_report("s1")
-    registry.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD")
+    registry.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
+                      instrument_type="commodity")
     registry.attach_validation("s1", report)
     research_val = layer.value(registry.get("s1")).score
 
-    registry.register("s2", "h", StrategyFamily.OB_MITIGATION, "XAUUSD")
-    registry.attach_validation("s2", report)
-    while registry.get("s2").stage is not PromotionStage.PRODUCTION:
-        registry.promote("s2", validation=report)
+    production_report = _passing_report("s2")
+    registry.register("s2", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
+                      instrument_type="commodity")
+    registry.attach_validation("s2", production_report)
+    for _ in range(4):
+        assert registry.promote("s2", validation=production_report)
+    assert registry.get("s2").stage is PromotionStage.PRODUCTION
     production_val = layer.value(registry.get("s2")).score
     assert production_val > research_val
 

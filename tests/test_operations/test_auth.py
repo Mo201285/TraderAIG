@@ -44,6 +44,7 @@ def _isolated(monkeypatch):
     # keeps the two postures distinguishable rather than relying on "unset".
     monkeypatch.setenv("TRADERAIG_AUTH", "0")
     monkeypatch.delenv("AUTH_SERVICE_TOKEN", raising=False)
+    monkeypatch.delenv("AUTH_MT5_BOOT_TOKEN", raising=False)
     # Durable revocation writes a file. Point it at a temp path so the suite
     # cannot append test logouts into the LIVE .data directory -- a test that
     # writes to production state is the same class of bug as a test that only
@@ -198,6 +199,7 @@ def test_the_open_path_list_is_pinned_and_no_longer_than_it_needs_to_be(client):
         "/auth/login",          # cannot authenticate with a session you lack
         "/auth/firebase",       # same: an ID token is exchanged for a session
         "/auth/firebase/policy",  # states whether Firebase is configured; no secret
+        "/auth/rate-limit",     # read-only failure budget; no secret; explains 429
         "/auth/session",        # must answer "who am I", including when: nobody
         "/auth/password",       # the credential bootstrap; the route decides
         "/auth/password/recover",  # fresh verified Firebase proof gates recovery
@@ -1078,6 +1080,7 @@ def test_every_route_is_covered_by_the_policy(client):
     """
     from governance.auth import (
         OPEN_PATHS,
+        PUBLIC_REDIRECT_PATHS,
         WEBHOOK_OPEN_EXCLUDES,
         WEBHOOK_PREFIX,
         _multi_tenant,
@@ -1086,8 +1089,9 @@ def test_every_route_is_covered_by_the_policy(client):
     from operations.api import app
 
     open_paths = {p.rstrip("/") for p in OPEN_PATHS}
+    public_redirect_paths = {p.rstrip("/") for p in PUBLIC_REDIRECT_PATHS}
 
-    def is_open(path: str) -> bool:
+    def is_open(method: str, path: str) -> bool:
         """Mirror the policy's exemptions exactly.
 
         `/docs/oauth2-redirect` is a FastAPI docs subpath that the policy
@@ -1102,8 +1106,13 @@ def test_every_route_is_covered_by_the_policy(client):
         G4 adds the partner webhook prefix, with one gated exclusion
         (`/webhooks/deliveries`), mirrored here so the walk tests the route table
         against the same rule the policy enforces.
+
+        The ForTraders redirect is public only for GET; its path must not exempt
+        any future mutating method added to the same route.
         """
         clean = path.rstrip("/")
+        if method.upper() == "GET" and clean in public_redirect_paths:
+            return True
         if (clean in open_paths or clean.startswith("/docs")
                 or clean.startswith("/redoc")):
             return True
@@ -1127,7 +1136,7 @@ def test_every_route_is_covered_by_the_policy(client):
             else:
                 mutating += 1
             needs = auth_svc.requires_session(method, path)
-            if is_open(path):
+            if is_open(method, path):
                 assert not needs, f"{method} {path} is open but policy disagrees"
             else:
                 assert needs, f"{method} {path} is not covered by policy"
@@ -1238,15 +1247,55 @@ def test_service_token_allowed_behaviour(client):
     assert auth_svc.service_token_allowed("POST", "/offers") is True
     assert auth_svc.service_token_allowed(
         "PUT", "/offers/abc") is True
-    # The REA machine rail: the unattended runner opens an investigation. It is
-    # the ONLY REA mutation, and a near-miss under `/rea` is refused.
+    # The REA machine rail can only open an investigation. Human observation
+    # review remains outside the service-token allowlist.
     assert auth_svc.service_token_allowed(
         "POST", "/rea/investigate") is True
     assert auth_svc.service_token_allowed(
         "POST", "/rea/investigate/") is True
+    assert auth_svc.service_token_allowed(
+        "POST", "/rea/jobs/job/observations/note/review") is False
+    assert auth_svc.service_token_allowed(
+        "POST", "/research/queue/from-rea-observation/job/observation") is False
     assert auth_svc.service_token_allowed("POST", "/rea") is False
     assert auth_svc.service_token_allowed(
         "POST", "/rea/investigatx") is False
+
+
+def test_mt5_boot_token_is_limited_to_connect_and_watcher(client, monkeypatch):
+    from governance.auth import auth as auth_svc, MT5_BOOT_TOKEN_PATHS
+
+    monkeypatch.setenv("AUTH_MT5_BOOT_TOKEN", "mt5-boot-only")
+    assert MT5_BOOT_TOKEN_PATHS == frozenset({"/mt5/connect", "/mt5/watcher"})
+    assert auth_svc.mt5_boot_token_configured() is True
+    assert auth_svc.check_mt5_boot_token("mt5-boot-only") is True
+    assert auth_svc.mt5_boot_token_allowed("POST", "/mt5/connect") is True
+    assert auth_svc.mt5_boot_token_allowed("POST", "/mt5/watcher/") is True
+    assert auth_svc.mt5_boot_token_allowed("GET", "/mt5/status") is False
+    assert auth_svc.mt5_boot_token_allowed("POST", "/mt5/engine/start") is False
+    assert auth_svc.mt5_boot_token_allowed("POST", "/mt5/connect/../sync") is False
+
+
+def test_mt5_boot_token_authenticates_only_its_two_rails(client, monkeypatch):
+    from operations import api
+
+    _operator(client, monkeypatch, plan="institutional")
+    monkeypatch.setenv("TRADERAIG_AUTH", "1")
+    monkeypatch.setenv("AUTH_MT5_BOOT_TOKEN", "mt5-boot-only")
+    monkeypatch.setattr(api.mt5_adapter, "connect", lambda: None)
+    monkeypatch.setattr(api.mt5_adapter, "status",
+                        lambda: {"connected": True, "login": 844,
+                                 "session_login": "844",
+                                 "server": "FTTrading-Server",
+                                 "account_id": "registered-mt5-account"})
+    monkeypatch.setattr(api.mt5_adapter, "start_watcher",
+                        lambda **_kwargs: True)
+    headers = {"X-MT5-Boot-Token": "mt5-boot-only"}
+
+    assert client.post("/mt5/connect", headers=headers).status_code == 200
+    assert client.post("/mt5/watcher", json={}, headers=headers).status_code == 200
+    assert client.get("/mt5/status", headers=headers).status_code == 401
+    assert client.post("/mt5/engine/start", headers=headers).status_code == 401
 
 
 def test_a_valid_service_token_is_refused_on_a_human_route(client, monkeypatch):
@@ -1268,6 +1317,13 @@ def test_a_valid_service_token_is_refused_on_a_human_route(client, monkeypatch):
 
     res = client.post("/payments/charge", json={"amount": 1},
                       headers={"X-Service-Token": "machine-token-value"})
+    assert res.status_code == 401
+
+    res = client.post(
+        "/rea/jobs/no-job/observations/no-observation/review",
+        json={"disposition": "dismissed", "rationale": "Not reproducible."},
+        headers={"X-Service-Token": "machine-token-value"},
+    )
     assert res.status_code == 401
 
 

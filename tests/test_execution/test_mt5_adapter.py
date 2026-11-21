@@ -36,6 +36,16 @@ def _live_creds(monkeypatch):
         terminal_path="D:\\One\\mt5-portable\\terminal64.exe")))
 
 
+def _authorize_live_orders(monkeypatch, fake):
+    monkeypatch.setenv("MT5_LIVE_TRADING", "1")
+    fake.account_info = lambda: SimpleNamespace(
+        login=123456, server="Broker-Demo", trade_mode=0, company="FakeBroker")
+    monkeypatch.setattr(
+        "accounts.live_authorization.account_live_authorizations.session_status",
+        lambda identity: {"authorized": True, "reason": "", "account_id": "test"},
+    )
+
+
 def _make_fake_mt5():
     mt5 = SimpleNamespace()
     mt5.TRADE_ACTION_DEAL = 1
@@ -116,6 +126,23 @@ def test_session_attach_without_credentials(monkeypatch, adapter):
     assert state.get_account().login == 1363114
 
 
+def test_credential_connect_uses_configured_terminal_path(monkeypatch, adapter):
+    _live_creds(monkeypatch)
+    fake = _make_fake_mt5()
+    calls = []
+    fake.initialize = lambda **kwargs: calls.append(kwargs) or True
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+
+    assert adapter.connect() is True
+    assert adapter.attach_mode is False
+    assert calls == [{
+        "login": 123456,
+        "password": "secret",
+        "server": "Broker-Demo",
+        "path": "D:\\One\\mt5-portable\\terminal64.exe",
+    }]
+
+
 def test_account_sync_mirrors_into_canonical_state(monkeypatch, adapter):
     _live_creds(monkeypatch)
     fake = _make_fake_mt5()
@@ -151,6 +178,30 @@ def test_fetch_candles_maps_real_rates(monkeypatch, adapter):
     assert candles[0].symbol == "XAUUSD"
     assert candles[0].timeframe == "M15"
     assert candles[-1].close == 2000.2
+
+
+def test_fetch_candles_uses_historical_start_position(monkeypatch, adapter):
+    _live_creds(monkeypatch)
+    fake = _make_fake_mt5()
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    seen = {}
+
+    def copy_rates(sym, tf, pos, count):
+        seen["pos"] = pos
+        seen["count"] = count
+        return [{"time": 1000, "open": 1.0, "high": 2.0, "low": 0.5,
+                 "close": 1.5, "tick_volume": 1, "real_volume": 0}]
+
+    fake.copy_rates_from_pos = copy_rates
+    candles = adapter.fetch_candles("XAUUSD", "M1", count=25, start_pos=400)
+
+    assert len(candles) == 1
+    assert seen == {"pos": 400, "count": 25}
+
+
+def test_fetch_candles_rejects_negative_start_position(adapter):
+    with pytest.raises(ValueError, match="start_pos must be non-negative"):
+        adapter.fetch_candles("XAUUSD", start_pos=-1)
 
 
 def test_fetch_candles_normalizes_venue_timeframe_spelling(monkeypatch, adapter):
@@ -510,6 +561,7 @@ def test_close_partial_books_daily_pnl_from_the_partial(monkeypatch, adapter):
     adapter._initialized = True  # `connected` is a derived property
     fake = _make_fake_mt5()
     monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    _authorize_live_orders(monkeypatch, fake)
     fake.symbol_info_tick = lambda sym: SimpleNamespace(bid=2010.0, ask=2010.2)
     dispatched = []
     fake.order_send = lambda req: dispatched.append(req) or SimpleNamespace(
@@ -570,6 +622,7 @@ def test_place_position_fills_when_approved_and_connected(monkeypatch, adapter):
     _live_creds(monkeypatch)
     fake = _make_fake_mt5()
     monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    _authorize_live_orders(monkeypatch, fake)
     adapter._initialized = True
     fake.symbol_info = lambda sym: SimpleNamespace(name=sym)
     fake.symbol_info_tick = lambda sym: SimpleNamespace(bid=1999.9, ask=2000.1,
@@ -609,6 +662,7 @@ def test_the_fill_log_reports_the_booked_price_not_zero(monkeypatch, adapter):
     _live_creds(monkeypatch)
     fake = _make_fake_mt5()
     monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    _authorize_live_orders(monkeypatch, fake)
     adapter._initialized = True
     fake.symbol_info = lambda sym: SimpleNamespace(name=sym)
     fake.symbol_info_tick = lambda sym: SimpleNamespace(bid=1999.9, ask=2000.1,
@@ -654,6 +708,7 @@ def test_place_position_falls_back_across_filling_modes(monkeypatch, adapter):
     _live_creds(monkeypatch)
     fake = _make_fake_mt5()
     monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    _authorize_live_orders(monkeypatch, fake)
     adapter._initialized = True
     fake.symbol_info = lambda sym: SimpleNamespace(name=sym)
     fake.symbol_info_tick = lambda sym: SimpleNamespace(bid=1999.9, ask=2000.1,
@@ -697,10 +752,36 @@ def _open_position(adapter, monkeypatch):
     _live_creds(monkeypatch)
     fake = _make_fake_mt5()
     monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    _authorize_live_orders(monkeypatch, fake)
     fake.TRADE_ACTION_SLTP = 6
     fake.ORDER_TYPE_SELL = 1
     fake.ORDER_TYPE_BUY = 0
     return fake
+
+
+def test_final_order_dispatch_refuses_without_live_account_authorization(
+        monkeypatch, adapter):
+    _live_creds(monkeypatch)
+    monkeypatch.setenv("MT5_LIVE_TRADING", "1")
+    fake = _make_fake_mt5()
+    fake.account_info = lambda: SimpleNamespace(
+        login=123456, server="Broker-Demo", trade_mode=0)
+    sent = []
+    fake.order_send = lambda request: sent.append(request)
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    monkeypatch.setattr(
+        "accounts.live_authorization.account_live_authorizations.session_status",
+        lambda identity: {
+            "authorized": False,
+            "reason": "explicit per-account live authorization is required",
+        },
+    )
+    adapter._initialized = True
+
+    result = adapter._dispatch({"action": 1})
+
+    assert result is None
+    assert sent == []
 
 
 def test_modify_position_sends_sltp_and_updates_state(monkeypatch, adapter):

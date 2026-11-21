@@ -38,7 +38,7 @@ import threading
 from dataclasses import dataclass
 from typing import Optional
 
-from governance import identity as identity_module
+from governance import firebase_auth, identity as identity_module
 from governance.firebase_auth import FirebaseIdentity
 from governance.identity import User
 from persistence.repositories_auth import (
@@ -123,6 +123,9 @@ def login(claims: FirebaseIdentity, *,
 
         user = identity.get_user_by_email(claims.email)
         if user is not None:
+            if not firebase_auth.link_by_email():
+                raise FirebaseLoginError(
+                    "firebase_email_linking_disabled", status_code=403)
             other = repo.get_by_user_id(user.user_id)
             if other is not None and other["firebase_uid"] != claims.uid:
                 raise FirebaseLoginError("user_already_has_firebase_identity")

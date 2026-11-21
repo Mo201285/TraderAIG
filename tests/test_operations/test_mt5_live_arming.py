@@ -58,18 +58,34 @@ def test_only_paper_and_production_are_order_eligible(registry):
         {"strategy_id": "a", "stage": "research"},
         {"strategy_id": "b", "stage": "candidate"},
         {"strategy_id": "c", "stage": "validated"},
-        {"strategy_id": "d", "stage": "paper"},
-        {"strategy_id": "e", "stage": "production"},
+        {"strategy_id": "d", "stage": "paper", "instrument_type": "fx"},
+        {"strategy_id": "e", "stage": "production",
+         "instrument_type": "crypto"},
         {"strategy_id": "f", "stage": "quarantined"},
+        {"strategy_id": "g", "stage": "paper"},
+        {"strategy_id": "h", "stage": "production",
+         "instrument_type": "tokenized_equity"},
     ])
     assert le.promotion_cleared_strategies() == ["d", "e"]
 
 
 def test_a_quarantined_strategy_stops_being_cleared_immediately(registry):
     """The registry on disk is current truth, so no restart is needed to notice."""
-    _write(registry, [{"strategy_id": "a", "stage": "paper"}])
+    _write(registry, [{"strategy_id": "a", "stage": "paper",
+                       "instrument_type": "fx"}])
     assert le.promotion_cleared_strategies() == ["a"]
-    _write(registry, [{"strategy_id": "a", "stage": "quarantined"}])
+    _write(registry, [{"strategy_id": "a", "stage": "quarantined",
+                       "instrument_type": "fx"}])
+    assert le.promotion_cleared_strategies() == []
+
+
+def test_unclassified_and_tokenized_strategies_are_not_cleared(registry):
+    _write(registry, [
+        {"strategy_id": "legacy", "stage": "paper"},
+        {"strategy_id": "okx", "stage": "production",
+         "instrument_type": "tokenized_equity"},
+    ])
+
     assert le.promotion_cleared_strategies() == []
 
 
@@ -180,7 +196,8 @@ def test_validated_alone_is_not_enough_to_trade_live(registry, monkeypatch):
 
 def test_live_start_proceeds_only_when_both_conditions_hold(registry, monkeypatch):
     monkeypatch.setenv("MT5_LIVE_TRADING", "1")
-    _write(registry, [{"strategy_id": "a", "stage": "paper"}])
+    _write(registry, [{"strategy_id": "a", "stage": "paper",
+                       "instrument_type": "fx"}])
     engine = _patched(monkeypatch, paper=False)
     assert engine.start() is True
     assert engine.connect_calls == 1
@@ -189,7 +206,8 @@ def test_live_start_proceeds_only_when_both_conditions_hold(registry, monkeypatc
 def test_real_live_engine_refuses_before_connect_without_launch_evidence(
         registry, monkeypatch):
     monkeypatch.setenv("MT5_LIVE_TRADING", "1")
-    _write(registry, [{"strategy_id": "a", "stage": "paper"}])
+    _write(registry, [{"strategy_id": "a", "stage": "paper",
+                       "instrument_type": "fx"}])
     monkeypatch.setattr(
         "operations.launch.collect_mt5_runtime_checks",
         lambda **kwargs: [{
@@ -206,10 +224,67 @@ def test_real_live_engine_refuses_before_connect_without_launch_evidence(
     assert "mt5_account_registered" in engine._errors[-1]
 
 
-def test_flat_account_still_records_a_real_reconciliation(monkeypatch):
+def test_real_live_engine_requires_saved_account_authorization_after_connect(
+        monkeypatch):
+    class _Adapter:
+        def __init__(self):
+            self.disconnected = False
+
+        def account_id(self):
+            return "account-1"
+
+        def connect(self):
+            return True
+
+        def live_identity(self):
+            return {"venue_login": "123", "venue_server": "Demo",
+                    "trade_mode": 0}
+
+        def status(self):
+            return {"session_login": "123"}
+
+        def fetch_candles(self, *args, **kwargs):
+            return []
+
+        def disconnect(self):
+            self.disconnected = True
+
+    from accounts.live_authorization import account_live_authorizations
+    from core.market_plane import MarketPlane
+
+    adapter = _Adapter()
+    engine = le.LiveEngine(
+        symbols=["EURUSD"],
+        adapter=adapter,
+        plane=MarketPlane(),
+        paper=False,
+        eligible_strategies_provider=lambda: ["strategy-1"],
+        launch_checks_provider=lambda *args: [],
+        stop_paper_engine_on_live=False,
+    )
+    monkeypatch.setattr(le, "mt5_live_armed", lambda: True)
+    monkeypatch.setattr(
+        account_live_authorizations, "session_status",
+        lambda identity: {
+            "authorized": False,
+            "reason": "explicit per-account live authorization is required",
+        },
+    )
+
+    assert engine.start() is False
+    assert adapter.disconnected is True
+    assert "explicit per-account live authorization is required" in (
+        engine._errors[-1])
+
+
+def test_initial_reconciliation_does_not_adopt_remote_positions(monkeypatch):
+    class _Position:
+        def as_dict(self):
+            return {"ticket": "remote-1", "symbol": "EURUSD", "volume": 0.1}
+
     class _Adapter:
         def sync_positions(self):
-            return []
+            return [_Position()]
 
     engine = object.__new__(le.LiveEngine)
     engine._account_id = "account-id"
@@ -226,7 +301,10 @@ def test_flat_account_still_records_a_real_reconciliation(monkeypatch):
 
     engine._reconcile()
 
-    assert recorded == {"remote": [], "baseline": {}}
+    assert recorded == {
+        "remote": [{"ticket": "remote-1", "symbol": "EURUSD", "volume": 0.1}],
+        "baseline": {},
+    }
 
 
 def test_running_live_engine_does_not_bypass_a_failed_gate(monkeypatch):
@@ -241,6 +319,7 @@ def test_running_live_engine_does_not_bypass_a_failed_gate(monkeypatch):
     engine._launch_checks_provider = None
     stopped = []
     monkeypatch.setattr(le, "mt5_live_armed", lambda: True)
+    monkeypatch.setattr(engine, "_require_live_authorization", lambda: None)
     monkeypatch.setattr(
         "operations.launch.collect_mt5_runtime_checks",
         lambda **kwargs: [{

@@ -117,7 +117,7 @@ def test_account_policy_cannot_exceed_institutional_cap(client, account,
                                                         acting_as_owner):
     response = client.put(
         f"/accounts/{account['account_id']}/risk-policy",
-        json={"max_risk_per_trade": 0.02},
+        json={"max_risk_per_trade": 0.03},
     )
 
     assert response.status_code == 400

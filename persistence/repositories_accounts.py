@@ -27,14 +27,17 @@ turns an exception into a denial rather than into an empty result.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 import hashlib
 import json
+import math
+import re
 import time
 import uuid
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from persistence.db import make_live_session
@@ -44,14 +47,18 @@ from persistence.models_accounts import (
     AccountRecord,
     EvidencePartnerRecord,
     EvidenceRecord,
+    EvidenceWebhookEventRecord,
     ExternalProviderRecord,
     ExternalReferralEvent,
     PartnerAttestationRecord,
+    PaymentWebhookEventRecord,
     ProviderWebhookDelivery,
     ReaJobRecord,
+    ReaObservationReviewRecord,
     ReferralRecord,
     UserLocaleRecord,
     ResearchMissionRecord,
+    ResearchMissionRunRecord,
     ResearchPackageRecord,
     ResearchQueueItemRecord,
     SourceRegistryRecord,
@@ -65,13 +72,13 @@ from persistence.models_accounts import (
 KNOWN_VENUES = ("mt5", "binance", "okx", "bybit")
 
 
-# The source families the Evidence Plane recognises (row 746; `news` joins
-# with the SSRN/News seams, row 750). Everything the
-# external world delivers enters through one of these; `internal` is a label the
-# Strategy Lab's own candidates can inherit later, kept honest as "came from
-# inside the lab, not from a provider".
-KNOWN_SOURCE_KINDS = ("arxiv", "ssrn", "github", "macro", "news", "sentiment",
-                      "internal")
+# The source families the Evidence Plane recognises (row 746; `market` is the
+# FX/crypto evidence family and `news` joins with the SSRN/News seams, row 750).
+# Everything the external world delivers enters through one of these; `internal`
+# is a label the Strategy Lab's own candidates can inherit later, kept honest as
+# "came from inside the lab, not from a provider".
+KNOWN_SOURCE_KINDS = ("arxiv", "ssrn", "github", "macro", "market", "news",
+                      "sentiment", "internal")
 
 # The trust ladder is 0..9 and only moves UP (evidence about the evidence, never
 # a permission). 0 = AI idea, 1 = external evidence, 2 = reproducible research,
@@ -117,6 +124,8 @@ def _row_to_account(row: AccountRecord) -> Dict[str, Any]:
         "status": row.status,
         "provider": row.provider,
         "program": row.program,
+        "provider_product_type": row.provider_product_type or "",
+        "tournament_template_id": row.tournament_template_id or "",
         "binding_source": row.binding_source,
         "created_at": row.created_at,
         "updated_at": row.updated_at,
@@ -173,7 +182,9 @@ class AccountRegistryRepository:
     def register(self, *, venue: str, venue_login: str, venue_server: str = "",
                  owner_user_id: str, display_name: str = "",
                  venue_currency: str = "USD", provider: str = "", program: str = "",
-                 binding_source: str = "") -> Dict[str, Any]:
+                 binding_source: str = "",
+                 provider_product_type: str = "",
+                 tournament_template_id: str = "") -> Dict[str, Any]:
         """Register an account, or correct the record for an existing one.
 
         Raises `ValueError` on an unusable input and `PermissionError` when a
@@ -226,6 +237,10 @@ class AccountRegistryRepository:
                 row.provider = str(provider)
             if program:
                 row.program = str(program)
+            if provider_product_type:
+                row.provider_product_type = str(provider_product_type)
+            if tournament_template_id:
+                row.tournament_template_id = str(tournament_template_id)
             if binding_source:
                 row.binding_source = str(binding_source)
             row.updated_at = now
@@ -310,9 +325,43 @@ class AccountRegistryRepository:
             session.commit()
         return True
 
+    def get_live_authorization(self, account_id: str) -> Optional[Dict[str, Any]]:
+        with self._db() as session:
+            row = session.get(AccountRecord, str(account_id or ""))
+            if row is None:
+                return None
+            raw = row.live_authorization_json or "{}"
+            try:
+                authorization = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(
+                    f"account {account_id!r} has malformed live authorization"
+                ) from exc
+        if not isinstance(authorization, dict):
+            raise RuntimeError(
+                f"account {account_id!r} live authorization must be an object")
+        return authorization
+
+    def set_live_authorization(self, account_id: str,
+                               authorization: Dict[str, Any]) -> bool:
+        if not isinstance(authorization, dict):
+            raise ValueError("account live authorization must be an object")
+        encoded = json.dumps(
+            authorization, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        with self._db() as session:
+            row = session.get(AccountRecord, str(account_id or ""))
+            if row is None:
+                return False
+            row.live_authorization_json = encoded
+            row.updated_at = datetime.now(timezone.utc).isoformat()
+            session.commit()
+        return True
+
     def delete(self, account_id: str) -> bool:
         """Forget an account's registration.
 
+        Remove operational connections and strategy bindings in the same
+        transaction so neither a stale runtime nor a stale permission survives.
         Does not cascade to orders, deals or round-trips, and does not delete
         challenge baselines or states. Those rows are an account's trading
         history and its challenge outcome; deleting them because somebody
@@ -324,6 +373,18 @@ class AccountRegistryRepository:
             row = session.get(AccountRecord, str(account_id or ""))
             if row is None:
                 return False
+            from persistence.models_trades import AccountStrategyBindingRecord
+
+            for connection in session.execute(
+                    select(AccountConnectionRecord).where(
+                        AccountConnectionRecord.account_id == row.account_id)
+                    ).scalars().all():
+                session.delete(connection)
+            for binding in session.execute(
+                    select(AccountStrategyBindingRecord).where(
+                        AccountStrategyBindingRecord.account_id == row.account_id)
+                    ).scalars().all():
+                session.delete(binding)
             session.delete(row)
             session.commit()
             return True
@@ -826,7 +887,8 @@ def _row_to_webhook_delivery(row: ProviderWebhookDelivery) -> Dict[str, Any]:
     }
 
 
-def _row_to_evidence(row: EvidenceRecord) -> Dict[str, Any]:
+def _row_to_evidence(row: EvidenceRecord, *,
+                     include_market_data: bool = True) -> Dict[str, Any]:
     def _loads(raw: str) -> List[str]:
         try:
             value = json.loads(raw or "[]")
@@ -834,7 +896,7 @@ def _row_to_evidence(row: EvidenceRecord) -> Dict[str, Any]:
             return []
         return value if isinstance(value, list) else []
 
-    return {
+    result = {
         "evidence_id": row.evidence_id,
         "source_kind": row.source_kind,
         "external_id": row.external_id,
@@ -855,6 +917,20 @@ def _row_to_evidence(row: EvidenceRecord) -> Dict[str, Any]:
         "created_at": row.created_at,
         "updated_at": row.updated_at,
     }
+    if include_market_data:
+        result["market_data"] = _load_market_data(row.market_data_json)
+    else:
+        result["market_data_available"] = bool(
+            row.market_data_json and row.market_data_json != "{}")
+    return result
+
+
+def _load_market_data(raw: Optional[str]) -> Dict[str, Any]:
+    try:
+        value = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
 
 
 def _row_to_package(row: ResearchPackageRecord) -> Dict[str, Any]:
@@ -1210,6 +1286,92 @@ class ProviderWebhookDeliveryRepository:
         return [_row_to_webhook_delivery(r) for r in rows]
 
 
+class PaymentWebhookEventRepository:
+    """Durable, cross-worker replay guard for payment provider event ids.
+
+    ``claim`` is an atomic insert of the event id as the primary key: one worker
+    commits and returns ``True``; a concurrent or later worker hits the unique
+    constraint and returns ``False``. That is the whole guarantee -- a definite
+    answer or raise, never a guessed "probably new". If the store is unreachable
+    it raises, so the payment service can fail closed instead of processing an
+    event whose delivery cannot be deduplicated.
+    """
+
+    def __init__(self, session: Optional[Session] = None) -> None:
+        self._session = session
+
+    @contextmanager
+    def _db(self):
+        if self._session is not None:
+            yield self._session
+            return
+        session = make_live_session()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    def claim(self, event_id: str, kind: str = "") -> bool:
+        """Atomically claim ``event_id``. True if new, False if already claimed.
+
+        The insert runs before any payment side effect; a duplicate therefore
+        reports ``False`` without granting or refunding anything. A store error
+        propagates so the caller can refuse the webhook rather than guess.
+        """
+        eid = str(event_id or "").strip()
+        if not eid:
+            raise ValueError("event_id is required")
+        with self._db() as session:
+            session.add(PaymentWebhookEventRecord(
+                event_id=eid[:128], kind=str(kind or "")[:64]))
+            try:
+                session.commit()
+                return True
+            except IntegrityError:
+                session.rollback()
+                return False
+
+
+class EvidenceWebhookEventRepository:
+    """Durable, cross-worker replay guard for signed evidence deliveries.
+
+    Same definite-answer-or-raise discipline as the payment event guard: the
+    primary-key insert is the claim, an existing id is a definite duplicate, and
+    a store error propagates so the route can fail closed without writing any
+    evidence. Kept separate from the payment table so the two trust boundaries
+    and their retention can be reasoned about independently.
+    """
+
+    def __init__(self, session: Optional[Session] = None) -> None:
+        self._session = session
+
+    @contextmanager
+    def _db(self):
+        if self._session is not None:
+            yield self._session
+            return
+        session = make_live_session()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    def claim(self, event_id: str, kind: str = "") -> bool:
+        """Atomically claim ``event_id``; True if new, False if already seen."""
+        eid = str(event_id or "").strip()
+        if not eid:
+            raise ValueError("event_id is required")
+        with self._db() as session:
+            session.add(EvidenceWebhookEventRecord(
+                event_id=eid[:128], kind=str(kind or "")[:32]))
+            try:
+                session.commit()
+                return True
+            except IntegrityError:
+                session.rollback()
+                return False
+
+
 class EvidenceRepository:
     """Durable Evidence Plane store (row 746, P1 slice).
 
@@ -1269,7 +1431,8 @@ class EvidenceRepository:
                timeframes: Optional[List[str]] = None,
                regimes: Optional[List[str]] = None,
                hypothesis: str = "", trust_ladder: int = MIN_TRUST_LEVEL,
-               partner_id: str = "", note: str = "") -> Dict[str, Any]:
+               partner_id: str = "", note: str = "",
+               market_data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Store one evidence item, or return the identical stored one.
 
         Returns ``{**row, "is_new": bool}``. Uniqueness is content-based, so a
@@ -1281,6 +1444,18 @@ class EvidenceRepository:
         kind = self._validate_kind(source_kind)
         level = self._validate_trust(trust_ladder)
         digest = _content_hash(content_hash)
+        if market_data is not None:
+            if kind != "market":
+                raise ValueError("market_data is only valid for market evidence")
+            if not isinstance(market_data, dict):
+                raise ValueError("market_data must be an object")
+            serialized_market_data = json.dumps(
+                market_data, ensure_ascii=False, sort_keys=True,
+                separators=(",", ":"), allow_nan=False)
+            if len(serialized_market_data.encode("utf-8")) > 262_144:
+                raise ValueError("market_data exceeds the 262144-byte limit")
+        else:
+            serialized_market_data = "{}"
         now = datetime.now(timezone.utc).isoformat()
         with self._db() as session:
             existing = session.execute(
@@ -1305,6 +1480,7 @@ class EvidenceRepository:
                 markets_json=json.dumps(list(markets or []), sort_keys=True),
                 timeframes_json=json.dumps(list(timeframes or []), sort_keys=True),
                 regimes_json=json.dumps(list(regimes or []), sort_keys=True),
+                market_data_json=serialized_market_data,
                 hypothesis=str(hypothesis or ""),
                 trust_ladder=level,
                 note=str(note or ""),
@@ -1343,13 +1519,37 @@ class EvidenceRepository:
             ).scalars().all()
         out = []
         for row in rows:
-            item = _row_to_evidence(row)
+            item = _row_to_evidence(row, include_market_data=False)
             if market and market not in item["markets"]:
                 continue
             if regime and regime not in item["regimes"]:
                 continue
             out.append(item)
         return out
+
+    def list_recent(self, *, source_kind: str,
+                    markets: Optional[List[str]] = None,
+                    limit: int = 20) -> List[Dict[str, Any]]:
+        kind = self._validate_kind(source_kind)
+        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 100:
+            raise ValueError("limit must be an integer in 1..100")
+        requested_markets = list(dict.fromkeys(
+            str(m).strip().upper() for m in (markets or []) if str(m).strip()))
+        with self._db() as session:
+            query = select(EvidenceRecord).where(
+                EvidenceRecord.source_kind == kind)
+            if requested_markets:
+                query = query.where(or_(*[
+                    EvidenceRecord.markets_json.like(f'%"{market}"%')
+                    for market in requested_markets
+                ]))
+            rows = session.execute(
+                query.order_by(EvidenceRecord.created_at.desc(),
+                               EvidenceRecord.evidence_id.desc())
+                .limit(limit)
+            ).scalars().all()
+        return [_row_to_evidence(row, include_market_data=False)
+                for row in rows]
 
     def classify(self, evidence_id: str, *, relevance: Optional[float],
                  confidence: Optional[float], source_quality: Optional[float],
@@ -2286,8 +2486,8 @@ class AccountConsistencyChecker:
 # grants_trade_permission column anywhere, is_authorisation rides every
 # outgoing payload (rows 741/746/748).
 
-SOURCE_TYPES = ("academic", "code", "macro", "market", "news", "sentiment",
-                "internal")
+SOURCE_TYPES = ("academic", "code", "macro", "market", "fx", "crypto",
+                "tokenized_equity", "news", "sentiment", "internal")
 RMI_REGISTRY_KINDS = ("arxiv", "ssrn", "github", "macro", "market", "news",
                       "sentiment", "internal")
 SOURCE_STATUSES = ("active", "retired")
@@ -2314,6 +2514,11 @@ QUEUE_FROM = {
 }
 QUEUE_DIMENSIONS = ("expected_value", "data_availability", "research_cost",
                     "risk", "novelty", "reproducibility")
+RESEARCH_MARKET_TYPES = ("fx", "crypto")
+RESEARCH_CANDIDATE_TYPES = (
+    "price_context", "event_driven", "volatility_shift", "session_structure")
+RESEARCH_TIMEFRAMES = ("1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w")
+_RESEARCH_SYMBOL_RE = re.compile(r"[A-Z0-9][A-Z0-9._/-]{0,31}")
 
 _SOURCE_ID_RE = None
 
@@ -2324,11 +2529,13 @@ def _source_id_ok(source_id: str) -> bool:
 
 
 def _validate_unit(v, name: str) -> float:
+    if isinstance(v, bool):
+        raise ValueError(f"{name} must be a number in 0..1")
     try:
         value = float(v)
-    except (TypeError, ValueError) as exc:
+    except (OverflowError, TypeError, ValueError) as exc:
         raise ValueError(f"{name} must be a number in 0..1") from exc
-    if value < 0.0 or value > 1.0:
+    if not math.isfinite(value) or value < 0.0 or value > 1.0:
         raise ValueError(f"{name} must be in 0..1, got {value!r}")
     return value
 
@@ -2552,11 +2759,11 @@ class SourceRegistryRepository:
     """Durable, validated ledger of every research source the factory may use.
 
     A source enters the ledger with a canonical slug `source_id`, one of the
-    operator's seven `source_type` categories, the plane family it feeds
-    (`kind`), a provider and a cost/license/reliability statement. Unknown
-    type/kind/status/cost, a malformed slug, an out-of-range reliability and a
-    duplicate source_id are all refused (fail-closed): the registry never
-    stores a row nobody can interpret.
+    operator's `source_type` categories (including FX and crypto), the plane
+    family it feeds (`kind`), a provider and a cost/license/reliability
+    statement. Unknown type/kind/status/cost, a malformed slug, an out-of-range
+    reliability and a duplicate source_id are all refused (fail-closed): the
+    registry never stores a row nobody can interpret.
     """
 
     def __init__(self, session: Optional[Session] = None) -> None:
@@ -2721,6 +2928,16 @@ class SourceRegistryRepository:
             return _row_to_source(row)
 
 
+class ResearchQueueOriginConflict(ValueError):
+    """A durable source reference is already represented in the queue."""
+
+    def __init__(self, origin_ref: str, item_id: str) -> None:
+        self.origin_ref = origin_ref
+        self.item_id = item_id
+        super().__init__(
+            f"origin_ref is already enqueued as item {item_id}")
+
+
 def _row_to_queue_item(row: ResearchQueueItemRecord) -> Dict[str, Any]:
     def _loads(raw: str) -> List[str]:
         try:
@@ -2740,7 +2957,12 @@ def _row_to_queue_item(row: ResearchQueueItemRecord) -> Dict[str, Any]:
         "reproducibility": row.reproducibility,
         "priority_score": row.priority_score,
         "priority_label": row.priority_label,
+        "market_type": row.market_type or "",
+        "candidate_type": row.candidate_type or "",
+        "symbol": row.symbol or "",
+        "timeframe": row.timeframe or "",
         "evidence_ids": _loads(row.evidence_ids_json),
+        "origin_ref": row.origin_ref,
         "status": row.status,
         "note": row.note,
         "created_at": row.created_at,
@@ -2760,7 +2982,11 @@ class ResearchQueueRepository:
     priority_label via `research.queue.priority.ResearchPriorityScorer`, and
     orders reads by score descending so the lab studies what is worth the cost
     of research first. Transitions follow `QUEUE_FROM`; terminal rows
-    (completed / superseded) stay as provenance and are never re-opened.
+    (completed / superseded) stay as provenance and are never re-opened. FX and
+    crypto candidates may carry a fully validated market type, candidate type,
+    symbol and timeframe; partial context is refused, while legacy/general
+    research remains unclassified. Optional `origin_ref` values are unique, so
+    a source observation admitted explicitly cannot create duplicate queue rows.
     """
 
     def __init__(self, session: Optional[Session] = None) -> None:
@@ -2783,11 +3009,42 @@ class ResearchQueueRepository:
                 data_availability: float = 0.0,
                 research_cost: float = 0.0, risk: float = 0.0,
                 novelty: float = 0.0, reproducibility: float = 0.0,
+                market_type: str = "", candidate_type: str = "",
+                symbol: str = "", timeframe: str = "",
                 evidence_ids: Optional[List[str]] = None,
-                note: str = "") -> Dict[str, Any]:
+                note: str = "", origin_ref: Optional[str] = None) -> Dict[str, Any]:
         value = str(problem or "").strip()
         if not value:
             raise ValueError("a research queue problem needs a problem")
+        market = str(market_type or "").strip().lower()
+        candidate = str(candidate_type or "").strip().lower()
+        instrument = str(symbol or "").strip().upper()
+        frame = str(timeframe or "").strip().lower()
+        origin = str(origin_ref or "").strip() or None
+        if origin is not None and len(origin) > 256:
+            raise ValueError("origin_ref must be at most 256 characters")
+        if market and market not in RESEARCH_MARKET_TYPES:
+            raise ValueError(
+                f"unknown market_type; known types are "
+                f"{', '.join(RESEARCH_MARKET_TYPES)}")
+        if candidate and candidate not in RESEARCH_CANDIDATE_TYPES:
+            raise ValueError(
+                f"unknown candidate_type; known types are "
+                f"{', '.join(RESEARCH_CANDIDATE_TYPES)}")
+        if frame and frame not in RESEARCH_TIMEFRAMES:
+            raise ValueError(
+                f"unknown timeframe; known timeframes are "
+                f"{', '.join(RESEARCH_TIMEFRAMES)}")
+        has_market_metadata = bool(market or candidate or instrument or frame)
+        if has_market_metadata and not (
+                market and candidate and instrument and frame):
+            raise ValueError(
+                "market research items require market_type, candidate_type, "
+                "symbol and timeframe")
+        if instrument and not _RESEARCH_SYMBOL_RE.fullmatch(instrument):
+            raise ValueError(
+                "symbol must be uppercase and contain only letters, digits, "
+                "periods, underscores, slashes or hyphens")
         dims = {}
         for name in QUEUE_DIMENSIONS:
             dims[name] = _validate_unit(locals().get(name), name)
@@ -2799,6 +3056,13 @@ class ResearchQueueRepository:
         with self._db() as session:
             if cited:
                 _validate_evidence_ids(session, cited)
+            if origin is not None:
+                existing_id = session.execute(
+                    select(ResearchQueueItemRecord.item_id).where(
+                        ResearchQueueItemRecord.origin_ref == origin)
+                ).scalar_one_or_none()
+                if existing_id is not None:
+                    raise ResearchQueueOriginConflict(origin, existing_id)
             row = ResearchQueueItemRecord(
                 item_id=uuid.uuid4().hex,
                 problem=value,
@@ -2810,13 +3074,30 @@ class ResearchQueueRepository:
                 reproducibility=dims["reproducibility"],
                 priority_score=score,
                 priority_label=scorer.label_for(score),
+                market_type=market,
+                candidate_type=candidate,
+                symbol=instrument,
+                timeframe=frame,
                 evidence_ids_json=json.dumps(sorted(set(cited))),
+                origin_ref=origin,
                 status="queued",
                 note=str(note or "").strip(),
                 created_at=now,
             )
             session.add(row)
-            session.commit()
+            try:
+                session.commit()
+            except IntegrityError as exc:
+                session.rollback()
+                if origin is not None:
+                    existing_id = session.execute(
+                        select(ResearchQueueItemRecord.item_id).where(
+                            ResearchQueueItemRecord.origin_ref == origin)
+                    ).scalar_one_or_none()
+                    if existing_id is not None:
+                        raise ResearchQueueOriginConflict(
+                            origin, existing_id) from exc
+                raise
             return _row_to_queue_item(row)
 
     def get(self, item_id: str) -> Optional[Dict[str, Any]]:
@@ -2898,6 +3179,8 @@ MISSION_FROM = {
     "delivered": ("running",),
     "failed": ("assigned", "running"),
 }
+MISSION_RUN_STATUSES = ("queued", "running", "completed", "failed",
+                        "interrupted")
 
 
 def _row_to_mission(row: ResearchMissionRecord) -> Dict[str, Any]:
@@ -2917,6 +3200,31 @@ def _row_to_mission(row: ResearchMissionRecord) -> Dict[str, Any]:
         "status": row.status,
         "output_package_id": row.output_package_id,
         "note": row.note,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+        "started_at": row.started_at,
+        "finished_at": row.finished_at,
+    }
+
+
+def _row_to_mission_run(row: ResearchMissionRunRecord) -> Dict[str, Any]:
+    def _loads(raw: str, fallback: Any) -> Any:
+        try:
+            return json.loads(raw or "")
+        except (TypeError, ValueError):
+            return fallback
+
+    return {
+        "run_id": row.run_id,
+        "mission_id": row.mission_id,
+        "requested_by": row.requested_by,
+        "status": row.status,
+        "provider": row.provider,
+        "model": row.model,
+        "steps": _loads(row.steps_json, []),
+        "result": _loads(row.result_json, {}),
+        "error_code": row.error_code,
+        "error_detail": row.error_detail,
         "created_at": row.created_at,
         "updated_at": row.updated_at,
         "started_at": row.started_at,
@@ -3090,6 +3398,208 @@ class ResearchMissionRepository:
         }
 
 
+class ResearchMissionRunRepository:
+    """Durable, idempotent queue and result store for mission runs."""
+
+    def __init__(self, session: Optional[Session] = None) -> None:
+        self._injected = session
+
+    @contextmanager
+    def _db(self):
+        if self._injected is not None:
+            yield self._injected
+            return
+        session = make_live_session()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    @staticmethod
+    def _existing(session: Session, mission_id: str):
+        return session.execute(
+            select(ResearchMissionRunRecord).where(
+                ResearchMissionRunRecord.mission_id == mission_id)
+        ).scalars().first()
+
+    def enqueue(self, mission_id: str, requested_by: str) -> Dict[str, Any]:
+        wanted = str(mission_id or "").strip()
+        if not wanted:
+            raise ValueError("a mission id is required")
+        with self._db() as session:
+            existing = self._existing(session, wanted)
+            if existing is not None:
+                return {"run": _row_to_mission_run(existing), "created": False}
+
+            mission = session.get(ResearchMissionRecord, wanted)
+            if mission is None:
+                raise ValueError(f"no mission {wanted!r}")
+            if mission.status not in ("assigned", "running"):
+                raise ValueError(
+                    f"mission is {mission.status}; only an open mission runs")
+            queue_row = session.get(ResearchQueueItemRecord,
+                                    mission.queue_item_id)
+            if queue_row is None:
+                raise ValueError("the mission queue item no longer exists")
+            if queue_row.status in ("completed", "superseded"):
+                raise ValueError(
+                    f"queue item is {queue_row.status}; a terminal item "
+                    "never runs")
+            if queue_row.status not in ("queued", "active"):
+                raise ValueError(
+                    f"queue item has unsupported status {queue_row.status!r}")
+
+            now = datetime.now(timezone.utc).isoformat()
+            if mission.status == "assigned":
+                mission.status = "running"
+                mission.started_at = now
+                mission.updated_at = now
+            if queue_row.status == "queued":
+                queue_row.status = "active"
+                queue_row.started_at = now
+                queue_row.updated_at = now
+
+            row = ResearchMissionRunRecord(
+                run_id=uuid.uuid4().hex,
+                mission_id=wanted,
+                requested_by=str(requested_by or "").strip(),
+                status="queued",
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(row)
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()
+                existing = self._existing(session, wanted)
+                if existing is None:
+                    raise
+                return {"run": _row_to_mission_run(existing), "created": False}
+            return {"run": _row_to_mission_run(row), "created": True}
+
+    def claim_next(self) -> Optional[Dict[str, Any]]:
+        with self._db() as session:
+            candidate = session.execute(
+                select(ResearchMissionRunRecord).where(
+                    ResearchMissionRunRecord.status == "queued"
+                ).order_by(ResearchMissionRunRecord.created_at)
+                .limit(1)
+            ).scalars().first()
+            if candidate is None:
+                return None
+            now = datetime.now(timezone.utc).isoformat()
+            claimed = session.execute(
+                update(ResearchMissionRunRecord)
+                .where(
+                    ResearchMissionRunRecord.run_id == candidate.run_id,
+                    ResearchMissionRunRecord.status == "queued",
+                )
+                .values(status="running", started_at=now, updated_at=now)
+            )
+            if claimed.rowcount != 1:
+                session.rollback()
+                return None
+            session.commit()
+            row = session.execute(
+                select(ResearchMissionRunRecord).where(
+                    ResearchMissionRunRecord.run_id == candidate.run_id
+                ).execution_options(populate_existing=True)
+            ).scalars().one()
+            return _row_to_mission_run(row)
+
+    def get_for_mission(self, mission_id: str) -> Optional[Dict[str, Any]]:
+        with self._db() as session:
+            row = self._existing(session, str(mission_id or "").strip())
+        return _row_to_mission_run(row) if row is not None else None
+
+    def save_steps(self, run_id: str,
+                   steps: List[Dict[str, Any]]) -> Dict[str, Any]:
+        with self._db() as session:
+            row = session.get(ResearchMissionRunRecord, str(run_id or ""))
+            if row is None:
+                raise ValueError(f"no mission run {run_id!r}")
+            if row.status != "running":
+                raise ValueError(
+                    f"mission run is {row.status}; only a running run updates")
+            row.steps_json = json.dumps(steps, sort_keys=True)
+            row.updated_at = datetime.now(timezone.utc).isoformat()
+            session.commit()
+            return _row_to_mission_run(row)
+
+    def set_provider(self, run_id: str, provider: str,
+                     model: str) -> Dict[str, Any]:
+        with self._db() as session:
+            row = session.get(ResearchMissionRunRecord, str(run_id or ""))
+            if row is None:
+                raise ValueError(f"no mission run {run_id!r}")
+            if row.status != "running":
+                raise ValueError(
+                    f"mission run is {row.status}; only a running run sets its route")
+            row.provider = str(provider or "").strip()
+            row.model = str(model or "").strip()
+            row.updated_at = datetime.now(timezone.utc).isoformat()
+            session.commit()
+            return _row_to_mission_run(row)
+
+    def finish(self, run_id: str, *, status: str,
+               result: Optional[Dict[str, Any]] = None,
+               error_code: str = "", error_detail: str = "",
+               mission_failure_note: str = "") -> Dict[str, Any]:
+        if status not in ("completed", "failed", "interrupted"):
+            raise ValueError("a mission run must finish with a terminal status")
+        with self._db() as session:
+            row = session.get(ResearchMissionRunRecord, str(run_id or ""))
+            if row is None:
+                raise ValueError(f"no mission run {run_id!r}")
+            if row.status != "running":
+                raise ValueError(
+                    f"mission run is {row.status}; only a running run finishes")
+            now = datetime.now(timezone.utc).isoformat()
+            row.status = status
+            if result is not None:
+                row.result_json = json.dumps(result, sort_keys=True)
+            row.error_code = str(error_code or "")
+            row.error_detail = str(error_detail or "")
+            row.updated_at = now
+            row.finished_at = now
+            if status == "failed" and mission_failure_note:
+                mission = session.get(ResearchMissionRecord, row.mission_id)
+                if mission is not None and mission.status == "running":
+                    mission.status = "failed"
+                    mission.note = str(mission_failure_note)
+                    mission.updated_at = now
+                    mission.finished_at = now
+            session.commit()
+            return _row_to_mission_run(row)
+
+    def interrupt_stale(self, older_than_seconds: float = 180.0) -> int:
+        """Close runs whose worker stopped updating beyond its hard timeout."""
+        cutoff = (datetime.now(timezone.utc)
+                  - timedelta(seconds=max(1.0, older_than_seconds))).isoformat()
+        with self._db() as session:
+            rows = session.execute(
+                select(ResearchMissionRunRecord).where(
+                    ResearchMissionRunRecord.status == "running",
+                    ResearchMissionRunRecord.updated_at < cutoff)
+            ).scalars().all()
+            now = datetime.now(timezone.utc).isoformat()
+            for row in rows:
+                row.status = "interrupted"
+                row.error_code = "worker_interrupted"
+                row.error_detail = "The API process stopped during execution."
+                row.updated_at = now
+                row.finished_at = now
+                mission = session.get(ResearchMissionRecord, row.mission_id)
+                if mission is not None and mission.status == "running":
+                    mission.status = "failed"
+                    mission.note = "Research mission run interrupted by shutdown."
+                    mission.updated_at = now
+                    mission.finished_at = now
+            session.commit()
+            return len(rows)
+
+
 # The REA investigation lifecycle (research/rea). `requested -> running ->
 # completed` records a run that the engine answered; `requested|running ->
 # failed` records one that could not start or could not be read. completed/failed
@@ -3108,6 +3618,11 @@ REA_OUTCOMES = (
     "invalid_output",
     "unavailable",
     "invalid_request",
+)
+REA_OBSERVATION_DISPOSITIONS = (
+    "needs_verification",
+    "needs_external_research",
+    "dismissed",
 )
 REA_JOB_FROM = {
     "running": ("requested",),
@@ -3140,6 +3655,19 @@ def _row_to_rea_job(row: ReaJobRecord) -> Dict[str, Any]:
         "updated_at": row.updated_at,
         "started_at": row.started_at,
         "finished_at": row.finished_at,
+    }
+
+
+def _row_to_rea_observation_review(
+        row: ReaObservationReviewRecord) -> Dict[str, Any]:
+    return {
+        "review_id": row.review_id,
+        "job_id": row.job_id,
+        "observation_id": row.observation_id,
+        "disposition": row.disposition,
+        "rationale": row.rationale,
+        "reviewed_by": row.reviewed_by,
+        "created_at": row.created_at,
     }
 
 
@@ -3205,6 +3733,64 @@ class ReaJobRepository:
         with self._db() as session:
             row = session.get(ReaJobRecord, str(job_id or ""))
         return _row_to_rea_job(row) if row is not None else None
+
+    def review_observation(self, *, job_id: str, observation_id: str,
+                           disposition: str, rationale: str,
+                           reviewed_by: str) -> Optional[Dict[str, Any]]:
+        clean_disposition = str(disposition or "").strip()
+        if clean_disposition not in REA_OBSERVATION_DISPOSITIONS:
+            raise ValueError(
+                "unknown REA observation disposition; known dispositions are "
+                f"{', '.join(REA_OBSERVATION_DISPOSITIONS)}")
+        clean_rationale = str(rationale or "").strip()
+        if not clean_rationale:
+            raise ValueError("a REA observation review needs a rationale")
+        if len(clean_rationale) > 2000:
+            raise ValueError("a REA observation rationale exceeds 2000 characters")
+        clean_reviewer = str(reviewed_by or "").strip()
+        if not clean_reviewer:
+            raise ValueError("a REA observation review needs an operator")
+
+        with self._db() as session:
+            job = session.get(ReaJobRecord, str(job_id or ""))
+            if job is None:
+                return None
+            if job.status != "completed":
+                raise ValueError(
+                    "only observations from a completed REA job can be reviewed")
+            try:
+                summary = json.loads(job.summary_json or "{}")
+            except (TypeError, ValueError) as exc:
+                raise ValueError("the REA job summary is unreadable") from exc
+            observations = summary.get("observations") if isinstance(summary, dict) else None
+            if not isinstance(observations, list) or not any(
+                    isinstance(item, dict)
+                    and item.get("observation_id") == observation_id
+                    for item in observations):
+                raise ValueError("unknown REA observation")
+
+            row = ReaObservationReviewRecord(
+                review_id=uuid.uuid4().hex,
+                job_id=job.job_id,
+                observation_id=str(observation_id),
+                disposition=clean_disposition,
+                rationale=clean_rationale,
+                reviewed_by=clean_reviewer,
+                created_at=datetime.now(timezone.utc).isoformat(),
+            )
+            session.add(row)
+            session.commit()
+            return _row_to_rea_observation_review(row)
+
+    def observation_reviews(self, job_id: str) -> List[Dict[str, Any]]:
+        with self._db() as session:
+            rows = session.execute(
+                select(ReaObservationReviewRecord)
+                .where(ReaObservationReviewRecord.job_id == str(job_id or ""))
+                .order_by(ReaObservationReviewRecord.created_at,
+                          ReaObservationReviewRecord.review_id)
+            ).scalars().all()
+        return [_row_to_rea_observation_review(row) for row in rows]
 
     def count(self, *, status: str = "", command: str = "",
               outcome: str = "") -> int:

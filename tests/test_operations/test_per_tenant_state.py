@@ -169,8 +169,12 @@ def test_a_peer_state_never_hydrates_the_operator_veto_history(
         def list(self, limit=300):
             return [{"decision_id": "operator-row", "checks": []}]
 
+    class _StubSession:
+        def close(self):
+            pass
+
     monkeypatch.setattr(db_mod, "persistence_enabled", lambda: True)
-    monkeypatch.setattr(db_mod, "make_live_session", lambda: None)
+    monkeypatch.setattr(db_mod, "make_live_session", _StubSession)
     monkeypatch.setattr(repos_mod, "RiskVetoRepository", _StubRepository)
 
     default_owned = core_state.CanonicalState()

@@ -68,9 +68,7 @@ def _observation(pnl=0.7):
 
 
 def _expected_research(corpus):
-    # The route builds observations by extending recorder.all() once per asset,
-    # so each corpus row appears twice in the research track.
-    return research_learning(corpus + corpus)
+    return research_learning(corpus)
 
 
 def _staged_count():
@@ -124,6 +122,8 @@ def test_the_three_routes_are_registered_read_only_and_stable(client):
     right.pop("generated_at", None)
     assert left == right
     assert left["note"] == SPLIT_NOTE
+    assert left["generation_proposals"]["registered"] is False
+    assert isinstance(left["generation_proposals"]["proposals"], list)
 
     for route in ("/monitoring/drift", "/recommendations"):
         a = client.get(route)
@@ -165,7 +165,7 @@ def test_every_figure_equals_a_fresh_derivation_of_the_canonical_stores(
     # research track is stored separately: it mirrors the lab corpus untouched.
     corpus = _corpus()
     assert split["research"] == _expected_research(corpus)
-    assert split["research"]["count"] == 2 * len(corpus)
+    assert split["research"]["count"] == len(corpus)
 
     drift = client.get("/monitoring/drift").json()
     monitor = DriftMonitor(thresholds=DriftThresholds())
@@ -215,7 +215,7 @@ def test_an_empty_ledger_reports_empty_execution_while_research_stays_honest(
 
     corpus = _corpus()
     assert split["research"] == _expected_research(corpus)
-    assert split["research"]["count"] == 2 * len(corpus)
+    assert split["research"]["count"] == len(corpus)
     assert split["research"]["strategies"]  # corpus is real, not invented
 
     drift = client.get("/monitoring/drift").json()
@@ -228,3 +228,40 @@ def test_an_empty_ledger_reports_empty_execution_while_research_stays_honest(
     recommend = client.get("/recommendations").json()
     # No risk veto is active, so no R-risk row is ever invented.
     assert not any(r["id"] == "R-risk" for r in recommend)
+
+
+def test_learning_split_generates_drafts_from_qualified_mt5_oos(
+        client, monkeypatch):
+    from types import SimpleNamespace
+
+    observations = [_observation() for _ in range(8)]
+    monkeypatch.setattr(
+        api_module, "_lab_recorder",
+        lambda: SimpleNamespace(all=lambda: observations))
+    monkeypatch.setattr(
+        api_module, "_lab_results",
+        lambda: {
+            "source": "mt5",
+            "count": 20000,
+            "start_pos": 300,
+            "cost_r": 0.1,
+            "run_id": "learning-split-route-test",
+            "validation_reports": [{
+                "strategy_id": "corpus:demo",
+                "asset": "XAUUSD",
+                "passed": True,
+                "oos_ev": 0.25,
+            }],
+        })
+
+    response = client.get("/learning/split")
+
+    assert response.status_code == 200
+    generation = response.json()["generation_proposals"]
+    assert generation["eligible"] is True
+    assert generation["registered"] is False
+    assert len(generation["proposals"]) == 1
+    proposal = generation["proposals"][0]
+    assert proposal["source_start_pos"] == 300
+    assert proposal["validation_start_pos"] == 20300
+    assert proposal["registered"] is False

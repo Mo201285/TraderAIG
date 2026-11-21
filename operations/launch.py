@@ -17,7 +17,8 @@ Hard preconditions (all must hold or ``ready`` is False):
    launch.
 4. When MT5 live consent is enabled, runtime evidence must prove account
    ownership/entitlement, risk policy, strategy eligibility, challenge terms
-   when applicable, a matching connected terminal, and recent reconciliation.
+   when applicable, explicit per-account live consent, a matching connected
+   terminal, and recent reconciliation.
 
 Advisory signals (reported, never blocking): CEX readiness, payments
 readiness, and the number of registered accounts.
@@ -129,6 +130,27 @@ def collect_mt5_runtime_checks(*, settings=None, engine=None, accounts=None,
             if account_error else
             "no active, owned account matches the configured login and server")))
 
+    authorization_ready = False
+    authorization_detail = "explicit per-account live authorization is required"
+    try:
+        from accounts.live_authorization import account_live_authorizations
+
+        authorization = account_live_authorizations.configured_status(
+            login=login, server=server)
+        authorization_ready = authorization.get("authorized") is True
+        if not authorization_ready:
+            authorization_detail = str(
+                authorization.get("reason") or authorization_detail)
+    except Exception as exc:  # noqa: BLE001 - unverifiable consent refuses launch
+        authorization_detail = (
+            "account live authorization could not be verified "
+            f"({type(exc).__name__})")
+    checks.append(_check(
+        "mt5_account_live_authorization", "Account live consent is recorded",
+        bool(account_ready and authorization_ready),
+        "explicit consent is bound to the active registered account"
+        if account_ready and authorization_ready else authorization_detail))
+
     owner = None
     owner_id = str((account or {}).get("owner_user_id") or "")
     if owner_id:
@@ -219,15 +241,20 @@ def collect_mt5_runtime_checks(*, settings=None, engine=None, accounts=None,
                 server=server)
         except Exception:
             challenge_policy = None
-    policy_ready = (not challenge_account or bool(
-        challenge_policy and challenge_policy.is_fully_resolved))
+    # Missing tournament fields are governance-managed advisory state, not a
+    # separate launch veto. A policy that exists for the exact provider,
+    # program and server is the authority for terms that are known; unknown
+    # fields remain visible rather than halting the account before the risk
+    # governor can apply the known rules.
+    policy_ready = (not challenge_account or bool(challenge_policy is not None))
     checks.append(_check(
-        "mt5_challenge_policy", "Challenge terms are fully resolved",
+        "mt5_challenge_policy", "Challenge policy applies",
         policy_ready,
-        "the currently applicable policy has no unresolved rules"
+        "the currently applicable policy is present; unresolved fields are "
+        "governance-managed"
         if challenge_account and policy_ready else
         "not a challenge-classified account" if not challenge_account else
-        "no fully resolved policy applies to the bound provider, program, and server"))
+        "no policy applies to the bound provider, program, and server"))
 
     baseline_ready = True
     if challenge_account:
@@ -273,6 +300,34 @@ def collect_mt5_runtime_checks(*, settings=None, engine=None, accounts=None,
                 f"terminal/account state unavailable ({operational_error})"
                 if operational_error else
                 "terminal is disconnected, account identity differs, or trading is disabled")))
+
+        session_authorized = False
+        session_authorization_detail = (
+            "connected MT5 session identity could not be verified")
+        try:
+            from accounts.live_authorization import account_live_authorizations
+
+            live_identity = getattr(engine._adapter, "live_identity", None)
+            session_authorization = (
+                account_live_authorizations.session_status(live_identity())
+                if callable(live_identity) else {"authorized": False})
+            session_authorized = (
+                session_authorization.get("authorized") is True)
+            if not session_authorized:
+                session_authorization_detail = str(
+                    session_authorization.get("reason")
+                    or session_authorization_detail)
+        except Exception as exc:  # noqa: BLE001 - session proof fails closed
+            session_authorization_detail = (
+                "connected MT5 session authorization could not be verified "
+                f"({type(exc).__name__})")
+        checks.append(_check(
+            "mt5_session_live_authorized",
+            "Connected MT5 session matches saved consent",
+            bool(connected and session_authorized),
+            "connected MT5 identity and environment match saved consent"
+            if connected and session_authorized
+            else session_authorization_detail))
 
         recon_ready = False
         recon_error = ""

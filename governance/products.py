@@ -29,6 +29,33 @@ from governance.identity import Entitlement, identity
 log = get_logger("governance")
 
 
+# P1.4 Phase A (D1): the five approved event namespaces. `source_event_key` is
+# computed here in Backend from trusted source data, never accepted as a free
+# value from a client; a key without an approved namespace is refused rather
+# than silently stored. Phase C callers derive and supply their trusted keys.
+_SOURCE_EVENT_NAMESPACES = frozenset({
+    "payment", "referral", "ft_affiliate", "offer-review", "offer",
+})
+
+
+def _normalize_source_event_key(value: str) -> str:
+    """Validate/normalise a Backend-supplied event identity (namespace:key).
+
+    Empty remains allowed for legacy rows and sources without a stable event id
+    (D5). Phase C callers with stable identities supply a key. A non-empty value
+    must carry one of the approved namespaces and a non-empty key.
+    """
+    key = str(value or "").strip()
+    if not key:
+        return ""
+    namespace, sep, event = key.partition(":")
+    if not sep or not event.strip() or namespace not in _SOURCE_EVENT_NAMESPACES:
+        raise ValueError(f"invalid source_event_key: {key!r}")
+    if len(key) > 128:
+        raise ValueError("source_event_key exceeds 128 characters")
+    return key
+
+
 class ProductState(str, Enum):
     """§34.20 lifecycle. Deliberately not the subscription statuses."""
 
@@ -121,6 +148,7 @@ class ProductEntitlement:
     grace_until: float = 0.0
     entitlement_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     note: str = ""
+    source_event_key: str = ""  # Blank when the source has no stable event id.
 
     def is_effective(self, now: Optional[float] = None) -> bool:
         return self.state in (s.value for s in EFFECTIVE_STATES)
@@ -135,6 +163,7 @@ class ProductEntitlement:
             "price_usd": self.price_usd,
             "currency": self.currency,
             "charge_id": self.charge_id,
+            "source_event_key": self.source_event_key,
             "started_at": self.started_at,
             "expires_at": self.expires_at,
             "grace_until": self.grace_until,
@@ -151,6 +180,7 @@ class ProductEntitlement:
             price_usd=float(row.get("price_usd") or 0.0),
             currency=str(row.get("currency") or "USD"),
             charge_id=str(row.get("charge_id") or ""),
+            source_event_key=str(row.get("source_event_key") or ""),
             started_at=float(row.get("started_at") or 0.0),
             expires_at=float(row.get("expires_at") or 0.0),
             grace_until=float(row.get("grace_until") or 0.0),
@@ -198,6 +228,27 @@ def _load_all() -> List[ProductEntitlement]:
     except Exception:  # noqa: BLE001
         log.debug("Product entitlement load skipped")
         return []
+
+
+def _reserve(ent: ProductEntitlement) -> Optional[Dict[str, Any]]:
+    """Atomically claim the durable row (P1.4 Phase A, D4 fail-closed).
+
+    Returns ``None`` when persistence is disabled (in-memory mode, e.g. tests),
+    otherwise the repository's conflict classification. A storage failure or an
+    unsupported dialect propagates: a grant that cannot be deduplicated durably
+    must never be announced in memory. Unlike ``_persist`` this helper does not
+    swallow exceptions — that is the intended fail-closed change of D4.
+    """
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import ProductRepository
+
+    if not persistence_enabled():
+        return None
+    session = make_live_session()
+    try:
+        return ProductRepository(session).reserve(ent)
+    finally:
+        session.close()
 
 
 class ProductService:
@@ -291,13 +342,24 @@ class ProductService:
     def grant(self, user_id: str, product_id: str, *, charge_id: str,
               actor: str = "billing", price_usd: Optional[float] = None,
               duration_days: Optional[int] = None,
-              note: str = "") -> ProductEntitlement:
+              note: str = "",
+              source_event_key: str = "") -> ProductEntitlement:
         """Activate a product from a confirmed charge or governed promotion.
 
         `price_usd` and `duration_days` are recorded, not trusted: the catalogue
         decides. They are parameters so a *promotion* (a longer free trial) can
         be recorded faithfully in the ledger, but an unknown value cannot
         shorten or cheapen what the server says the product costs.
+
+        P1.4: `source_event_key` is the event identity (D1), derived by trusted
+        Backend callers when the source has a stable event id. It remains optional
+        for paths without one; the legacy `charge_id` comparison is preserved. A
+        repeated grant never overwrites an existing record: the same identity
+        returns it silently, any other is audited as a duplicate/conflict and
+        returned unchanged. A different event is never an implicit renewal (D3).
+        With durable storage the claim is written first and the in-memory cache
+        is updated only after it succeeds (D4); a storage failure propagates
+        instead of announcing a grant that cannot be deduplicated.
         """
         product = get_product(product_id)
         if product is None:
@@ -312,10 +374,35 @@ class ProductService:
         if identity.get_user(user_id) is None:
             raise ValueError(f"unknown user: {user_id!r}")
 
+        sek = _normalize_source_event_key(source_event_key)
+
         self._roll(user_id, product.product_id)
-        existing = self._entitlements.get(self._key(user_id, product.product_id))
-        if (charge_id and existing is not None
-                and existing.charge_id == str(charge_id)):
+        key = self._key(user_id, product.product_id)
+        existing = self._entitlements.get(key)
+        if existing is not None:
+            # The event key is authoritative when present (DD-P1.3-05); without
+            # one, keep the legacy charge_id comparison for paths without a
+            # stable event id.
+            if sek:
+                same = str(existing.source_event_key or "") == sek
+            else:
+                same = bool(charge_id) and existing.charge_id == str(charge_id)
+            if same:
+                return existing
+            # A different event/charge is a signal, not a renewal decision.
+            # Returning the untouched record and auditing the conflict keeps the
+            # one row per (user, product) contract intact; silently replacing it
+            # would rewrite started_at/expires_at/state on a duplicate delivery.
+            self._audit(actor, "product.grant.duplicate", existing, {
+                "requested_charge_id": str(charge_id or ""),
+                "existing_charge_id": str(existing.charge_id or ""),
+                "requested_source_event_key": sek,
+                "existing_source_event_key": str(existing.source_event_key or ""),
+            })
+            log.warning(
+                "Product grant duplicate ignored: user=%s product=%s "
+                "requested_charge=%s existing_charge=%s",
+                user_id, product.product_id, charge_id, existing.charge_id)
             return existing
 
         now = time.time()
@@ -329,13 +416,39 @@ class ProductService:
             price_usd=float(product.price_usd if price_usd is None else price_usd),
             currency="USD",
             charge_id=str(charge_id or ""),
+            source_event_key=sek,
             started_at=now,
             expires_at=now + days * 86400.0,
             grace_until=now + (days + product.grace_days) * 86400.0,
             note=note,
         )
-        self._entitlements[self._key(user_id, product.product_id)] = ent
-        _persist(ent)
+
+        # Durable claim before any in-memory publication (D4). In memory-only
+        # mode `_reserve` returns None and the legacy best-effort path is kept.
+        result = _reserve(ent)
+        if result is None:
+            self._entitlements[key] = ent
+            _persist(ent)
+        elif result["created"]:
+            # The write succeeded — only now is the grant visible in-process.
+            self._entitlements[key] = ent
+        else:
+            # A durable claim already exists (replay / concurrent worker). Load
+            # and return the original unchanged; never treat a different event
+            # as an implicit renewal (D3).
+            original = ProductEntitlement.from_row(result["record"])
+            self._entitlements[key] = original
+            self._audit(actor, "product.grant.conflict", original, {
+                "requested_charge_id": str(charge_id or ""),
+                "requested_source_event_key": sek,
+                "conflict": result["conflict"],
+            })
+            log.warning(
+                "Product grant conflict ignored: user=%s product=%s "
+                "source_event_key=%s conflict=%s",
+                user_id, product.product_id, sek, result["conflict"])
+            return original
+
         self._audit(actor, "product.grant", ent)
         log.info(f"Product granted: {user_id} {product.product_id} "
                  f"({ent.entitlement}) charge={ent.charge_id} "

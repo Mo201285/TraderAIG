@@ -37,6 +37,18 @@ def test_system_health_shape(client):
     assert "single authority" in body["governance"]
 
 
+def test_system_health_ai_probe_skips_full_dspy_status(monkeypatch, client):
+    from ai.dspy import runtime
+
+    def fail_if_expanded():
+        pytest.fail("system health must not build the full DSPy status payload")
+
+    monkeypatch.setattr(runtime, "status", fail_if_expanded)
+    response = client.get("/system/health")
+    assert response.status_code == 200
+    assert "dspy " in response.json()["components"]["ai"]["detail"]
+
+
 def test_system_health_every_component_is_consistent(client):
     body = client.get("/system/health").json()
     for label, comp in body["components"].items():

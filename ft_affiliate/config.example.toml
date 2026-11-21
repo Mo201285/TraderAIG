@@ -1,0 +1,21 @@
+[affiliate]
+database_path = ".data/ft_affiliate.sqlite3"
+enabled = false
+dry_run = true
+
+[browser]
+endpoint = "http://127.0.0.1:9222"
+
+[delivery]
+api_url = "https://api.example.invalid"
+max_attempts = 5
+timeout_seconds = 15
+
+[[rule]]
+name = "first-purchase-challenge"
+commission_type = "first"
+product = "*"
+product_id = "challenge_basic"
+plan = ""
+service = ""
+minimum_commission = "0.01"

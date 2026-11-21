@@ -187,6 +187,52 @@ def test_public_plan_never_leaks_the_password(stack):
     assert "MT5_PASSWORD" in public["env_keys"]
 
 
+def test_plan_inherits_the_parent_terminal_path_by_default(stack):
+    """Backward compatibility: no opt-in, no per-worker path in the env."""
+    registry, connections, credentials = stack
+    account = _mt5_account(registry, None, credentials)
+    sup = AccountSupervisor(registry=registry, connections=connections,
+                            credentials=credentials)
+    plan = sup.plan(account["account_id"])
+    assert "MT5_TERMINAL_PATH" not in plan.env
+    assert "MT5_TERMINAL_PATH" not in plan.as_public()["env_keys"]
+
+
+def test_plan_can_assign_a_distinct_terminal_path_to_the_worker(stack):
+    """The opt-in lives in the child env only; argv and .env stay untouched."""
+    registry, connections, credentials = stack
+    account = _mt5_account(registry, None, credentials)
+    dev = r"C:\projac\TraderAIG\mt5-dev\terminal64.exe"
+    sup = AccountSupervisor(registry=registry, connections=connections,
+                            credentials=credentials, worker_terminal_path=dev)
+    plan = sup.plan(account["account_id"])
+    assert plan.env["MT5_TERMINAL_PATH"] == dev
+    assert "--port" in plan.command
+    assert dev not in plan.command  # never expose a path in a process listing
+    public = plan.as_public()
+    assert "MT5_TERMINAL_PATH" in public["env_keys"]
+    assert dev not in str(public)  # env_keys carries names, not values
+
+
+def test_assigned_path_gives_the_worker_a_separate_ownership_key(stack):
+    """A second terminal means a separate lock key, not a contender."""
+    from execution.terminal_ownership import key_for, lock_path
+
+    registry, connections, credentials = stack
+    account = _mt5_account(registry, None, credentials)
+    portable = r"C:\projac\TraderAIG\mt5-portable\terminal64.exe"
+    dev = r"C:\projac\TraderAIG\mt5-dev\terminal64.exe"
+    parent = AccountSupervisor(registry=registry, connections=connections,
+                               credentials=credentials)
+    worker = AccountSupervisor(registry=registry, connections=connections,
+                               credentials=credentials, worker_terminal_path=dev)
+    inherited = parent.plan(account["account_id"]).env.get(
+        "MT5_TERMINAL_PATH", portable)
+    assigned = worker.plan(account["account_id"]).env["MT5_TERMINAL_PATH"]
+    assert key_for(inherited) != key_for(assigned)
+    assert lock_path(inherited) != lock_path(assigned)
+
+
 # -- port allocation ------------------------------------------------------
 
 
@@ -297,6 +343,94 @@ def test_stop_forgets_the_pid_and_reports_it(stack):
     assert after["status"] == "disconnected"
 
 
+def test_stop_retains_runtime_when_live_worker_identity_cannot_be_verified(
+        stack, monkeypatch):
+    registry, connections, credentials = stack
+    account = _mt5_account(registry, None, credentials)
+    connections.set_runtime(account["account_id"], MT5_TERMINAL, pid=6101,
+                            port=8161, status="connected")
+    sup = AccountSupervisor(registry=registry, connections=connections,
+                            credentials=credentials, worker_stop_timeout=0)
+    monkeypatch.setattr("accounts.supervisor.pid_alive", lambda pid: True)
+    monkeypatch.setattr("accounts.supervisor.port_in_use", lambda port: False)
+
+    def reject_shutdown(*args, **kwargs):
+        raise SupervisorError("worker identity did not match")
+
+    monkeypatch.setattr(sup, "_request_worker_shutdown", reject_shutdown)
+    with pytest.raises(SupervisorError, match="identity did not match"):
+        sup.stop(account["account_id"])
+    assert sup.runtime(account["account_id"])["pid"] == 6101
+
+
+def test_stop_waits_for_both_process_and_worker_port_to_exit(
+        stack, monkeypatch):
+    registry, connections, credentials = stack
+    account = _mt5_account(registry, None, credentials)
+    connections.set_runtime(account["account_id"], MT5_TERMINAL, pid=6202,
+                            port=8162, status="connected")
+    sup = AccountSupervisor(registry=registry, connections=connections,
+                            credentials=credentials, worker_stop_timeout=0)
+    alive_checks = {"count": 0}
+
+    def pid_is_alive(pid):
+        alive_checks["count"] += 1
+        return alive_checks["count"] <= 3
+
+    shutdown_requests = []
+    monkeypatch.setattr("accounts.supervisor.pid_alive", pid_is_alive)
+    monkeypatch.setattr("accounts.supervisor.port_in_use", lambda port: False)
+    monkeypatch.setattr(
+        sup,
+        "_request_worker_shutdown",
+        lambda account_id, port, reason="": shutdown_requests.append(
+            (account_id, port, reason)),
+    )
+
+    result = sup.stop(account["account_id"], reason="operator stop")
+
+    assert shutdown_requests == [(account["account_id"], 8162, "operator stop")]
+    assert result["shutdown_requested"] is True
+    assert result["process_alive_after"] is False
+    assert sup.runtime(account["account_id"])["pid"] is None
+
+
+def test_stop_refuses_to_clear_an_occupied_port_without_a_live_pid(
+        stack, monkeypatch):
+    registry, connections, credentials = stack
+    account = _mt5_account(registry, None, credentials)
+    connections.set_runtime(account["account_id"], MT5_TERMINAL, pid=None,
+                            port=8163, status="connected")
+    sup = AccountSupervisor(registry=registry, connections=connections,
+                            credentials=credentials)
+    monkeypatch.setattr("accounts.supervisor.port_in_use", lambda port: True)
+
+    with pytest.raises(SupervisorError, match="port is still occupied"):
+        sup.stop(account["account_id"])
+    assert sup.runtime(account["account_id"])["port"] == 8163
+
+
+def test_account_delete_clears_operational_references(stack):
+    registry, connections, credentials = stack
+    account = _mt5_account(registry, None, credentials)
+    from persistence.models_trades import AccountStrategyBindingRecord
+
+    session = registry._repo._session
+    binding = AccountStrategyBindingRecord(
+        binding_id="binding-before-delete",
+        account_id=account["account_id"],
+        strategy_id="strategy-v1",
+        variant_hash="variant-hash",
+    )
+    session.add(binding)
+    session.commit()
+
+    assert connections.get(account["account_id"], MT5_TERMINAL) is not None
+    assert registry._repo.delete(account["account_id"]) is True
+    assert connections.get(account["account_id"], MT5_TERMINAL) is None
+    assert session.get(AccountStrategyBindingRecord, "binding-before-delete") is None
+
+
 def test_runtime_reports_no_connection_honestly(stack):
     registry, connections, credentials = stack
     sup = AccountSupervisor(registry=registry, connections=connections,
@@ -389,4 +523,8 @@ def test_default_spawn_uses_the_project_detached_launcher(monkeypatch, tmp_path)
     assert "pw" not in captured["log_name"]
     assert captured["env"]["MT5_PASSWORD"] == "pw"
     assert captured["env"]["TRADERAIG_ACCOUNT_PORT"] == "8150"
+    # Unbuffered stderr is an observability fix: a detached worker's shutdown
+    # prints must land in the .err.log immediately, not sit in a buffer that is
+    # lost when the process dies natively. It is a Python runtime var only.
+    assert captured["env"]["PYTHONUNBUFFERED"] == "1"
     assert captured["log_name"] == "account-acct-abcdef1"

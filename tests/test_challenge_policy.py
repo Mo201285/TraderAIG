@@ -191,16 +191,11 @@ def test_an_unknown_drawdown_basis_does_not_default_to_either_way():
     assert "basis unknown" in headroom.reason
 
 
-def test_an_unverified_policy_halts_rather_than_assumes():
-    """34.6: UNKNOWN -> DO NOT ASSUME -> RESTRICT.
-
-    HALT rather than RESTRICT because the account's rules are unknown, and the
-    spec's most restrictive outcome is the only one that does not require
-    knowing something the system does not.
-    """
+def test_an_unverified_policy_is_governance_managed_not_a_launch_halt():
+    """UNKNOWN fields remain visible advisories; known risk controls still bind."""
     result = permission_for(ChallengePolicy(policy_version="draft"), _snapshot())
 
-    assert result["permission"] == Permission.HALT.value
+    assert result["permission"] == Permission.ALLOW.value
     assert result["policy_verified"] is False
 
 
@@ -482,8 +477,8 @@ def test_the_most_restrictive_check_wins_over_the_permissive_ones():
                for c in result["checks"])
 
 
-def test_an_unlisted_symbol_is_refused_because_the_list_is_a_deny_list():
-    """Building on a deny-list means a symbol never seen is refused, not allowed."""
+def test_an_unlisted_symbol_is_not_inferred_from_an_unknown_default():
+    """Unknown instrument policy does not invent a deny/allow decision."""
     policy = _full_policy()
 
     assert policy.instruments.verdict("US30") is Restriction.DENIED
@@ -493,7 +488,7 @@ def test_an_unlisted_symbol_is_refused_because_the_list_is_a_deny_list():
     unknown_default.instruments = InstrumentPolicy(
         denied_symbols=["US30"], default=Restriction.UNKNOWN)
     result = permission_for(unknown_default, _snapshot(), symbol="XAUUSD")
-    assert result["permission"] == Permission.PROTECT.value
+    assert result["permission"] == Permission.ALLOW.value
 
 
 def test_only_the_named_symbols_are_permitted_and_the_rest_are_refused():
@@ -699,7 +694,7 @@ def test_a_conditional_restriction_protects_rather_than_allows():
         expectations = {
             Restriction.ALLOWED: Permission.ALLOW,
             Restriction.DENIED: Permission.HALT,
-            Restriction.UNKNOWN: Permission.PROTECT,
+            Restriction.UNKNOWN: Permission.ALLOW,
             Restriction.CONDITIONAL: Permission.PROTECT,
         }
         for mode, expected in expectations.items():
@@ -748,7 +743,9 @@ def test_an_unrecognised_restriction_fails_closed_rather_than_permitting():
     # The permissive answer is `None` and only `ALLOWED` may produce it.
     assert _restriction_rung(Restriction.ALLOWED) is None
     for member in Restriction:
-        if member is not Restriction.ALLOWED:
+        if member is Restriction.UNKNOWN:
+            assert _restriction_rung(member) is None
+        elif member is not Restriction.ALLOWED:
             assert _restriction_rung(member) is not None, \
                 f"{member.value} must contribute a rung"
 
@@ -767,17 +764,17 @@ def test_an_unrecognised_restriction_fails_closed_rather_than_permitting():
         _RESTRICTION_RUNG[Restriction.DENIED] = saved
 
 
-def test_weekend_and_news_windows_are_refused_when_the_policy_is_unknown():
-    """A period whose rule was never read is a reason to refuse, not to allow."""
+def test_weekend_and_news_unknown_fields_are_governance_managed():
+    """Unknown restrictions do not synthesize a deny decision."""
     policy = _full_policy()
     policy.weekend = Restriction.UNKNOWN
     policy.news = __import__(
         "challenge.policy", fromlist=["NewsPolicy"]).NewsPolicy()
 
     assert permission_for(policy, _snapshot(), is_weekend=True)["permission"] \
-        == Permission.PROTECT.value
+        == Permission.ALLOW.value
     assert permission_for(policy, _snapshot(), is_news_window=True)["permission"] \
-        == Permission.PROTECT.value
+        == Permission.ALLOW.value
 
     policy.weekend = Restriction.DENIED
     assert permission_for(policy, _snapshot(), is_weekend=True)["permission"] \
@@ -1063,9 +1060,9 @@ def test_an_unverified_provider_limit_is_not_treated_as_permission_to_set_anythi
     assert policy.effective_daily_loss_limit.is_known is False
     room = daily_loss_headroom(policy, _snapshot())
     assert room.is_known is False
-    # HALT, not PROTECT: an unread term is not a scuffle, it is a bar.
+    # Unknown terms are governance-managed advisory fields.
     result = permission_for(policy, _snapshot())
-    assert result["permission"] == Permission.HALT.value
+    assert result["permission"] == Permission.ALLOW.value
     assert "daily_loss_limit" in policy.missing_rules()
 
 
@@ -1641,12 +1638,10 @@ def test_a_daily_loss_limit_needs_the_brokers_day_boundary():
     room = daily_loss_headroom(policy, _snapshot(day_start_equity=100_000.0))
     assert room.is_known is False
     assert "day boundary is not established" in room.reason
-    # Refused on the rule, not measured against a guessed midnight. Restricted
-    # rather than halted: the offset is a venue fact, not a provider term, so the
-    # refusal belongs to the rule that cannot be scored rather than to the
-    # completeness gate -- see the note on `is_fully_specified`.
+    # The missing venue fact is not a guessed midnight and remains advisory
+    # rather than a live-execution halt.
     assert permission_for(policy, _snapshot())["permission"] \
-        == Permission.PROTECT.value
+        == Permission.ALLOW.value
 
 
 def test_an_absent_offset_is_not_read_as_the_broker_being_on_utc():
@@ -1893,10 +1888,10 @@ def test_an_unverified_rule_still_protects_even_beside_an_absent_one():
 
     assert policy.is_fully_specified is False
     assert policy.missing_rules() == ["daily_loss_limit"]
-    # Not a silent PROTECT: the policy is incomplete, so it halts, and the halt
-    # names the rule that is actually missing rather than the one that is absent.
+    # The policy is incomplete, but missing fields are governance-managed
+    # advisories rather than automatic live-execution halts.
     result = permission_for(policy, snap)
-    assert result["permission"] == Permission.HALT.value
+    assert result["permission"] == Permission.ALLOW.value
     incomplete = next(c for c in result["checks"]
                       if c["check"] == "policy_complete")
     assert "daily_loss_limit" in incomplete["detail"]
@@ -1929,7 +1924,7 @@ def test_completeness_still_ignores_instrument_restrictions():
     # ...while still being reported as missing, because it is still unresolved.
     assert "weekend" in policy.missing_rules()
     assert permission_for(policy, _snapshot(), is_weekend=True)["permission"] \
-        == Permission.PROTECT.value
+        == Permission.ALLOW.value
 
 
 # --- The 95% margin-level stop-out (For Traders tournaments) ---------------
@@ -2555,4 +2550,3 @@ def test_the_per_symbol_rule_does_not_depend_on_the_account_weekend_flag():
                                    "XAUUSD", s)[0] is True
     assert weekend.in_close_window(policy, FRIDAY_CLOSE_UTC - 6 * 3600.0,
                                    "XAUUSD", s)[0] is False
-

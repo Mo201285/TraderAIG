@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import Float, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Float, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .db import Base
@@ -41,6 +41,41 @@ class OfferAttributionRecord(Base):
     granted_at: Mapped[float] = mapped_column(Float, default=0.0)
     created_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
     updated_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
+
+
+class ReferralEmailConsentRecord(Base):
+    __tablename__ = "referral_email_consents"
+
+    attribution_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64), index=True)
+    provider_id: Mapped[str] = mapped_column(String(32), default="")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    consented_at: Mapped[float] = mapped_column(Float, default=0.0)
+    revoked_at: Mapped[float] = mapped_column(Float, default=0.0)
+    updated_at: Mapped[float] = mapped_column(Float, default=_now_ts)
+
+
+class ReferralEmailOutboxRecord(Base):
+    __tablename__ = "referral_email_outbox"
+
+    message_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    event_key: Mapped[str] = mapped_column(String(160), index=True)
+    message_type: Mapped[str] = mapped_column(String(32), index=True)
+    user_id: Mapped[str] = mapped_column(String(64), index=True)
+    recipient: Mapped[str] = mapped_column(String(255))
+    attribution_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    provider_id: Mapped[str] = mapped_column(String(32), default="")
+    status: Mapped[str] = mapped_column(String(16), default="queued", index=True)
+    send_after: Mapped[float] = mapped_column(Float, default=_now_ts)
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[float] = mapped_column(Float, default=_now_ts)
+    updated_at: Mapped[float] = mapped_column(Float, default=_now_ts)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "event_key", "message_type",
+            name="uq_referral_email_outbox_event_type"),
+    )
 
 
 class OfferConversionRecord(Base):
@@ -77,4 +112,48 @@ class OfferEntitlementGrantRecord(Base):
 
     __table_args__ = (
         UniqueConstraint("attribution_id", "offer_id", name="uq_offer_grant_attr_offer"),
+    )
+
+
+class ForTradersAffiliateClickDailyRecord(Base):
+    __tablename__ = "fortraders_affiliate_click_daily"
+
+    provider_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    click_date: Mapped[str] = mapped_column(String(10), primary_key=True)
+    redirect_requests: Mapped[int] = mapped_column(Integer, default=0)
+    last_redirect_at: Mapped[float] = mapped_column(Float, default=0.0)
+
+
+class ForTradersAffiliateEntitlementRecord(Base):
+    __tablename__ = "fortraders_affiliate_entitlements"
+
+    entitlement_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    commission_id: Mapped[str] = mapped_column(String(64))
+    customer_id: Mapped[str] = mapped_column(String(128), index=True)
+    user_id: Mapped[str] = mapped_column(String(64), index=True)
+    product_id: Mapped[str] = mapped_column(String(64), index=True)
+    fortraders_product: Mapped[str] = mapped_column(String(255), default="")
+    commission_type: Mapped[str] = mapped_column(String(24), default="")
+    commission_amount: Mapped[float] = mapped_column(Float, default=0.0)
+    purchase_price: Mapped[float] = mapped_column(Float, default=0.0)
+    commission_occurred_at: Mapped[float] = mapped_column(Float, default=0.0)
+    plan: Mapped[str] = mapped_column(String(64), default="")
+    service: Mapped[str] = mapped_column(String(64), default="")
+    payload_hash: Mapped[str] = mapped_column(String(64), default="")
+    charge_id: Mapped[str] = mapped_column(String(64), default="")
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
+    expires_at: Mapped[float] = mapped_column(Float, default=0.0)
+    error_detail: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
+    updated_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "commission_id", name="uq_ft_affiliate_entitlement_commission"),
+        UniqueConstraint(
+            "customer_id", "product_id", "commission_type",
+            name="uq_ft_affiliate_customer_product_kind"),
+        UniqueConstraint(
+            "user_id", "product_id", "commission_type",
+            name="uq_ft_affiliate_user_product_kind"),
     )

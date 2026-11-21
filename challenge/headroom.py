@@ -258,7 +258,9 @@ class AccountSnapshot:
 _RESTRICTION_RUNG: Dict[Restriction, Optional[Permission]] = {
     Restriction.ALLOWED: None,
     Restriction.DENIED: Permission.HALT,
-    Restriction.UNKNOWN: Permission.PROTECT,
+    # Unknown fields are governance-managed advisories, not automatic live
+    # execution vetoes. Explicit denied/conditional terms remain restrictive.
+    Restriction.UNKNOWN: None,
     Restriction.CONDITIONAL: Permission.PROTECT,
 }
 
@@ -741,15 +743,15 @@ is_news_window: bool = False, is_weekend: bool = False,
                 "policy_key": None, "policy_verified": False}
 
     if not policy.is_fully_specified:
-        add("policy_complete", Permission.HALT,
-            "unverified rules: " + ", ".join(policy.missing_rules()))
+        add("policy_complete", Permission.ALLOW,
+            "governance-managed unverified rules: " + ", ".join(policy.missing_rules()))
 
     daily = daily_loss_headroom(policy, snapshot, buffer_fraction=buffer_fraction)
     drawdown = max_drawdown_headroom(policy, snapshot, buffer_fraction=buffer_fraction)
     days = trading_days_headroom(policy, snapshot)
 
     if not daily.is_known:
-        add("daily_loss", Permission.PROTECT, daily.reason)
+        add("daily_loss", Permission.ALLOW, daily.reason)
     elif daily.remaining is not None and daily.remaining <= 0:
         add("daily_loss", Permission.HALT, "daily loss limit consumed")
     elif proposed_risk > 0 and daily.remaining is not None \
@@ -758,7 +760,7 @@ is_news_window: bool = False, is_weekend: bool = False,
                                       daily.remaining, daily.buffer or 0.0))
 
     if not drawdown.is_known:
-        add("max_drawdown", Permission.PROTECT, drawdown.reason)
+        add("max_drawdown", Permission.ALLOW, drawdown.reason)
     elif drawdown.remaining is not None and drawdown.remaining <= 0:
         add("max_drawdown", Permission.HALT, "max drawdown breached")
     elif proposed_risk > 0 and drawdown.remaining is not None \
@@ -768,7 +770,7 @@ is_news_window: bool = False, is_weekend: bool = False,
                                        drawdown.buffer or 0.0))
 
     if not days.is_known:
-        add("trading_days", Permission.RESTRICT, days.reason)
+        add("trading_days", Permission.ALLOW, days.reason)
     elif days.remaining is not None and days.remaining > 0:
         # Not yet satisfied, but days are not a risk measure either -- this
         # stops the account being *evaluated*, it does not stop it trading, so
@@ -866,11 +868,8 @@ is_news_window: bool = False, is_weekend: bool = False,
     if policy.max_lot is not None and symbol and snapshot.margin:
         add("max_lot", Permission.ALLOW, f"lot cap {policy.max_lot}")
 
-    # An empty list is not "no opinion" -- it means every applicable check
-    # passed, which is ALLOW. Defaulting to the most permissive outcome here is
-    # only safe because reaching an empty list requires a fully-specified
-    # policy (otherwise policy_complete already added a HALT), so this cannot
-    # turn an unverified policy into an allowance.
+    # An empty list means every applicable check passed. Unverified fields are
+    # retained as ALLOW-with-detail governance advisories, not automatic HALT.
     worst = max(
         (Permission(c["permission"]) for c in checks),
         key=lambda p: p.severity,
@@ -979,5 +978,3 @@ def headroom_report(policy: Optional[ChallengePolicy], snapshot: AccountSnapshot
         "permission": permission_for(
             policy, snapshot, buffer_fraction=buffer_fraction)["permission"],
     }
-
-

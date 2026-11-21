@@ -89,11 +89,30 @@ class TournamentStatus:
         return "tournament_window_closed"
 
     def as_dict(self) -> Dict[str, Any]:
+        # Clock basis is reported, not inferred by the caller. An operator must
+        # be able to see *why* a window is unknowable, and which offset produced
+        # the day boundary a daily-loss cap was measured against.
+        policy = self.policy
+        drift: Optional[Dict[str, Any]] = None
+        if policy is not None:
+            try:
+                drift = offset_drift(policy)
+            except Exception:  # noqa: BLE001 - reporting must never fail a read
+                drift = None
         return {"applies": self.applies, "managed": self.managed,
                 "program": self.program, "reason": self.reason,
                 "detail": self.detail, "window_open": self.window_open,
                 "clock_known": self.clock_known, "opens_at": self.opens_at,
                 "closes_at": self.closes_at,
+                "server_utc_offset_hours": getattr(
+                    policy, "server_utc_offset_hours", None),
+                "server_utc_offset_source": getattr(
+                    policy, "server_utc_offset_source", None),
+                "window_utc_offset_hours": getattr(
+                    policy, "window_utc_offset_hours", None),
+                "window_utc_offset_source": getattr(
+                    policy, "window_utc_offset_source", None),
+                "offset_drift": drift,
                 "can_open_new_position": self.can_open_new_position,
                 "refusal_reason": self.refusal_reason()}
 
@@ -204,10 +223,22 @@ def tournament_status(state_ref: Optional[CanonicalState] = None) -> TournamentS
             detail="program resolution raised, so whether a tournament governs "
                    "this account is unknown; entries are refused")
 
+    if decision.reason in {"ambiguous", "binding_without_program"}:
+        # An operator binding that names no program, or two programs in force
+        # at once, is an UNRESOLVED tournament context -- not an account that
+        # was never declared a tournament. Reading it as unmanaged would switch
+        # every cap off at exactly the moment the governing terms are unknown.
+        # Force the fail-closed shape: applies, but no gradeable terms and no
+        # provable window/clock, so entries are refused with `policy_unknown`.
+        return TournamentStatus(
+            applies=True, policy=None, program=decision.program or "",
+            reason=decision.reason, detail=decision.detail,
+            window_open=False, clock_known=False)
+
     if decision.reason not in _EXPLICIT_REASONS:
-        # window / ambiguous / unresolved / binding_without_program: either the
-        # window is open (and the registry already proved it), or nothing names
-        # this account deliberately.
+        # window / unresolved: either the window is open (and the registry
+        # already proved it), or nothing names this account deliberately.
+        # ambiguous / binding_without_program are handled fail-closed above.
         try:
             from challenge.service import challenge_service as svc
 
@@ -410,8 +441,26 @@ def measured_server_utc_offset_hours(
     return None
 
 
+def day_boundary_offset(policy: Any = None) -> Optional[float]:
+    """The offset for the daily-loss day boundary, or None when unknowable.
+
+    Registered value first (the audited term), then a live broker-clock
+    measurement (what survives a DST change). When neither exists there is no
+    known day boundary. Unlike `server_utc_offset_hours`, this deliberately does
+    NOT collapse that into 0.0: persisting a `day_epoch` derived from a default
+    UTC midnight would claim a broker day nobody registered, and that claim
+    would survive a restart looking authoritative. Callers that must not invent
+    a boundary use this; callers that only need a display float use the other.
+    """
+    offset = getattr(policy, "server_utc_offset_hours", None)
+    if offset is not None:
+        return float(offset)
+    measured = measured_server_utc_offset_hours()
+    return float(measured) if measured is not None else None
+
+
 def server_utc_offset_hours(policy: Any = None) -> float:
-    """The broker's UTC offset in hours, for the daily-loss day boundary.
+    """The broker's UTC offset in hours, for callers that require a float.
 
     Prefers the registered policy value, and falls back to measuring the broker's
     current offset live. The order matters: the policy is the recorded term with
@@ -420,21 +469,16 @@ def server_utc_offset_hours(policy: Any = None) -> float:
     policy wins here and `offset_drift` reports the gap, so the correction is
     visible rather than silent in either direction.
 
-    Falls back to 0.0 only for an *unmanaged* account, where no daily limit
-    applies and so no day boundary is being claimed. A managed account whose
-    policy has no offset is a different case and does not fall back: it goes
-    through with 0.0 and `daily_loss_headroom` scores it UNKNOWN, so the
-    account is refused on the rule rather than quietly measured against the
-    wrong midnight.
-
-    The default is written out rather than defaulted in the signature so that
-    reading any call site shows the decision at the point it is made.
+    The 0.0 fallback is a *display/legacy* value for an offset that cannot be
+    established. It is not knowledge of a UTC broker day: the day-boundary write
+    path uses `day_boundary_offset()` (None when unknowable) so no phantom epoch
+    is persisted, and `headroom.daily_loss_headroom` still scores a managed
+    account with no registered offset UNKNOWN and refuses it. The default is
+    written out rather than defaulted in the signature so that reading any call
+    site shows the decision at the point it is made.
     """
-    offset = getattr(policy, "server_utc_offset_hours", None)
-    if offset is not None:
-        return float(offset)
-    measured = measured_server_utc_offset_hours()
-    return float(measured) if measured is not None else 0.0
+    known = day_boundary_offset(policy)
+    return 0.0 if known is None else known
 
 
 def offset_drift(policy: Any = None) -> Optional[Dict[str, Any]]:
@@ -488,11 +532,18 @@ def verdict(symbol: Optional[str] = None, proposed_risk: float = 0.0,
     account_id = connected_account_id(state_ref)
     policy = status.policy
     inputs = account_inputs(state_ref)
+    # The day boundary is only written from an offset that was actually
+    # established. A default UTC midnight is a display fallback, not a fact to
+    # persist as a broker day (see `day_boundary_offset`).
+    day_offset = day_boundary_offset(policy)
+    registered_offset = getattr(policy, "server_utc_offset_hours", None)
+    day_source = ("registered" if registered_offset is not None
+                  else "measured" if day_offset is not None else "unknown")
     if observe:
         svc.observe(account_id, equity=inputs["equity"],
                     balance=inputs["balance"], margin=inputs["margin"],
                     open_risk=inputs["open_risk"],
-                    server_utc_offset_hours=server_utc_offset_hours(policy))
+                    server_utc_offset_hours=day_offset)
     result = svc.evaluate(
         account_id, policy,
         equity=inputs["equity"], balance=inputs["balance"],
@@ -503,6 +554,11 @@ def verdict(symbol: Optional[str] = None, proposed_risk: float = 0.0,
     result["managed"] = status.managed
     result["applies"] = status.applies
     result["program"] = status.program
+    # Whether today's daily-loss allowance has a real broker day to belong to.
+    # False is a reported fact, not a downgrade of the window clock: the window
+    # can be known while the day boundary behind a daily-loss limit is not.
+    result["day_boundary_known"] = day_offset is not None
+    result["day_boundary_source"] = day_source
     result.update(status.as_dict())
     return result
 

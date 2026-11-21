@@ -57,8 +57,48 @@ def research_db(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _principal(monkeypatch):
+    """A real ACTIVE institutional principal, not just a principal string.
+
+    The mutation routes use `_guard(CAN_MANAGE_RISK)`, which resolves the acting
+    principal through the identity service. A bare monkeypatched id produced 404
+    "user not found" before any route domain logic ran, so the operator has to
+    exist in the identity map as well as being named as the acting principal.
+    """
+    import time
+
+    import governance.identity as gov
+    from governance.identity import (
+        Subscription,
+        SubscriptionPlan,
+        SubscriptionStatus,
+        User,
+    )
+
+    idents = gov.identity
+    saved = (idents._users, idents._subscriptions, idents._audit)
+    idents._users = {}
+    idents._subscriptions = {}
+    idents._audit = []
+
+    user = User(user_id=OPERATOR, email=f"{OPERATOR}@x.co",
+                display_name="Research route operator",
+                plan=SubscriptionPlan.INSTITUTIONAL,
+                subscription_status=SubscriptionStatus.ACTIVE)
+    user.grant_plan_entitlements()
+    idents._users[OPERATOR] = user
+    idents._subscriptions[OPERATOR] = Subscription(
+        subscription_id=f"test-sub-{OPERATOR}",
+        user_id=OPERATOR,
+        plan=SubscriptionPlan.INSTITUTIONAL,
+        status=SubscriptionStatus.ACTIVE,
+        started_at=time.time(),
+        expires_at=time.time() + 3600,
+    )
+
     monkeypatch.setattr("operations.api.identity.principal_user_id",
                         lambda: OPERATOR)
+    yield OPERATOR
+    idents._users, idents._subscriptions, idents._audit = saved
 
 
 def _seed_evidence(source_kind: str, external_id: str, *,
@@ -95,6 +135,22 @@ def test_all_factory_routes_need_a_principal(client, research_db, monkeypatch):
             raise AssertionError(kwargs)
         assert r.status_code == 409, route
         assert r.json()["reason"] == "no_principal"
+
+
+def test_strategy_lab_run_requires_a_principal(client, research_db, monkeypatch):
+    monkeypatch.setenv("TRADERAIG_AUTH", "0")
+    monkeypatch.setattr("operations.api.identity.principal_user_id",
+                        lambda: None)
+    import scripts.strategy_lab_run as runner
+    calls = []
+    monkeypatch.setattr(runner, "run_all",
+                        lambda **kwargs: calls.append(kwargs) or {})
+
+    response = client.post("/research/run", json={})
+
+    assert response.status_code == 409
+    assert response.json()["reason"] == "no_principal"
+    assert calls == []
 
 
 def test_record_package_citing_existing_evidence(client):

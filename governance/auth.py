@@ -68,6 +68,8 @@ TOKEN_VERSION = "v1"
 #   /system/health - a watchdog or a human must be able to see WHY it is denied
 #   /payments/webhook - a payment provider calls this signed callback, has no
 #                       session and never will; it is verified by HMAC instead
+#   GET /r/fortraders - a fixed public affiliate redirect; only an aggregate
+#                       request counter is stored, never visitor data
 #   /site          - the public product surface (28.2.A): curated to carry no
 #                       tenant data, so it must answer an anonymous visitor on
 #                       any deployment, single-tenant included
@@ -75,6 +77,7 @@ OPEN_PATHS = frozenset({
     "/auth/login",
     "/auth/firebase",
     "/auth/firebase/policy",
+    "/auth/rate-limit",
     "/auth/session",
     "/auth/password",
     "/auth/password/recover",
@@ -85,6 +88,10 @@ OPEN_PATHS = frozenset({
     "/openapi.json",
     "/redoc",
 })
+
+# This exact redirect is public for GET only. Unsupported methods remain
+# session-gated rather than inheriting the broader OPEN_PATHS exception.
+PUBLIC_REDIRECT_PATHS = frozenset({"/r/fortraders"})
 # NOTE: `/auth/logout` is deliberately NOT in this list. It is the one auth route
 # that requires a session, because its whole job is to revoke the session it is
 # given — an earlier version excluded the entire `/auth/` prefix for convenience
@@ -129,6 +136,13 @@ SERVICE_TOKEN_PATHS = frozenset({
     "/paper/engine/stop",
     "/cex/engine/start",
     "/cex/engine/stop",
+})
+
+# A separate boot credential for attaching the configured MT5 account and
+# starting its in-process data watcher. It cannot read status or control engines.
+MT5_BOOT_TOKEN_PATHS = frozenset({
+    "/mt5/connect",
+    "/mt5/watcher",
 })
 
 # Mutating rails whose path carries a dynamic id, so an exact set cannot name
@@ -536,6 +550,34 @@ class AuthService:
             return False
         return hmac.compare_digest(expected, supplied)
 
+    def mt5_boot_token_configured(self) -> bool:
+        token = os.getenv("AUTH_MT5_BOOT_TOKEN", "").strip()
+        if token:
+            return True
+        try:
+            from core.secrets_vault import vault
+            return bool(vault.resolve("auth.mt5_boot_token").strip())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def check_mt5_boot_token(self, supplied: Optional[str]) -> bool:
+        expected = os.getenv("AUTH_MT5_BOOT_TOKEN", "").strip()
+        if not expected:
+            try:
+                from core.secrets_vault import vault
+                expected = vault.resolve("auth.mt5_boot_token").strip()
+            except Exception:  # noqa: BLE001
+                expected = ""
+        if not expected or not supplied:
+            return False
+        return hmac.compare_digest(expected, supplied)
+
+    @staticmethod
+    def mt5_boot_token_allowed(method: str, path: str) -> bool:
+        clean = path.split("?")[0].rstrip("/") or "/"
+        return (method.upper() == "POST"
+                and clean in MT5_BOOT_TOKEN_PATHS)
+
     # -- policy -------------------------------------------------------------
     @staticmethod
     def enforcement_enabled() -> bool:
@@ -605,6 +647,9 @@ class AuthService:
         if method.upper() == "OPTIONS":
             return False
         clean = path.split("?")[0].rstrip("/") or "/"
+        if (method.upper() == "GET"
+                and clean in PUBLIC_REDIRECT_PATHS):
+            return False
         if clean in {p.rstrip("/") for p in OPEN_PATHS}:
             return False
         if clean == WEBHOOK_PREFIX or (
@@ -662,11 +707,15 @@ class AuthService:
                     "open paths — reads included; the machine token may read "
                     "anything but may mutate only its rails",
             "open_paths": sorted(OPEN_PATHS),
+            "public_redirect_paths": sorted(PUBLIC_REDIRECT_PATHS),
             "reference_paths": list(REFERENCE_PATHS),
             "reads_gated": self.enforcement_enabled(),
             "service_token_configured": self.service_token_configured(),
             "service_token_scoped": True,
             "service_token_paths": sorted(SERVICE_TOKEN_PATHS),
+            "mt5_boot_token_configured": self.mt5_boot_token_configured(),
+            "mt5_boot_token_scoped": True,
+            "mt5_boot_token_paths": sorted(MT5_BOOT_TOKEN_PATHS),
             "token_ttl_seconds": TOKEN_TTL_SECONDS,
             "signing_secret_persistent": self._secret_persistent
             if self._secret is not None else vault_will_persist(),

@@ -5,6 +5,12 @@ state. This client is the seam between them: it resolves the account's recorded
 runtime to an endpoint, authenticates with the per-account derived bearer, and
 returns the worker's JSON verbatim.
 
+"Owning the terminal" means holding one process-bound `MetaTrader5.initialize()`
+session as the account's data/execution rail. It does not create a second
+`MarketPlane`, canonical state or opportunity board, and it is not a second
+decision engine (ratified `PROJECT_MAP.md` row 866; `AGENTS.md` "One process,
+one canonical state").
+
 Failure is never "fall back to the local terminal". An account that has a
 recorded worker has it because its own login is bound there; executing on the
 main process's terminal instead would send the order to a different account.
@@ -60,8 +66,11 @@ def endpoint_for(account_id: str) -> Optional[WorkerEndpoint]:
     try:
         view = AccountSupervisor().runtime(account_id)
     except Exception as exc:  # noqa: BLE001 - do not route to another terminal
+        # Observability only: keep the old prefix for callers/tests, but carry
+        # the original failure so the generic message no longer hides it.
         raise WorkerError(
-            f"worker lookup failed for account {account_id}") from exc
+            f"worker lookup failed for account {account_id} "
+            f"({type(exc).__name__}: {exc})") from exc
     if not view.get("known_connection"):
         return None
 

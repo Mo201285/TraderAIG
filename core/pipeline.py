@@ -330,6 +330,7 @@ class TradingLoop:
 
         prior = self._resolve_prior(self.symbol, regime=delib.regime_key)
         candidate = self._candidates.add_candidate(thesis, prior=prior)
+        candidate = self._attach_governed_prior(candidate, prior)
         self._state_update(delib)
         if self._executor is not None:
             _fm = dict(delib.selected.meta)
@@ -470,6 +471,30 @@ class TradingLoop:
             return prior
         except Exception:  # noqa: BLE001 - prior lookup must never break live
             return None
+
+    def _attach_governed_prior(self, candidate: TradeCandidate,
+                               prior: Any) -> TradeCandidate:
+        """Attach a live prior only when it is production-cleared.
+
+        An `candidate.strategy_id` from a school or thesis is never inferred
+        from the asset name or UI. PriorEdge resolution is the only writer:
+        it must already be live-only and, here, Production-stage.
+        """
+        if prior is None:
+            candidate.strategy_id = None
+            candidate.strategy_stage = None
+            return candidate
+        stage = str(getattr(prior, "stage", "") or "").strip().lower()
+        sid = str(getattr(prior, "strategy_id", "") or "").strip()
+        if stage != "production" or not sid:
+            candidate.strategy_id = None
+            candidate.strategy_stage = None
+            return candidate
+        candidate.strategy_id = sid
+        candidate.strategy_stage = stage
+        candidate.strategy_edge = (
+            prior.as_dict() if hasattr(prior, "as_dict") else None)
+        return candidate
 
     # -- School helpers ------------------------------------------------
     def _state_update(self, delib: Deliberation) -> None:

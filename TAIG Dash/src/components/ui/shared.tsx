@@ -25,9 +25,10 @@ export function Card({
       onClick={onClick}
       onMouseDown={onMouseDown}
       style={{
+        minWidth: 0,
         background: "var(--card)",
         border: "1px solid var(--border)",
-        borderRadius: 8,
+        borderRadius: 6,
         padding: "1.1rem",
         ...style,
       }}
@@ -289,7 +290,7 @@ export function MetricTile({
       style={{
         background: "var(--card)",
         border: "1px solid var(--border)",
-        borderRadius: 8,
+        borderRadius: 6,
         padding: "1rem 1.1rem",
         display: "flex",
         flexDirection: "column",

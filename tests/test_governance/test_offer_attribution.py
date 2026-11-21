@@ -53,11 +53,17 @@ def store(monkeypatch):
         OfferAttributionRecord,
         OfferConversionRecord,
         OfferEntitlementGrantRecord,
+        ReferralEmailConsentRecord,
+        ReferralEmailOutboxRecord,
     )
+    from persistence.models_auth import FirebaseIdentityRecord
     from persistence.models_offers import CommercialOfferRecord
 
     session = bind_test_session()
     for model in (
+        ReferralEmailOutboxRecord,
+        ReferralEmailConsentRecord,
+        FirebaseIdentityRecord,
         OfferEntitlementGrantRecord,
         OfferConversionRecord,
         OfferAttributionRecord,
@@ -70,6 +76,8 @@ def store(monkeypatch):
     monkeypatch.setattr(accounts_repo, "make_live_session", lambda: session)
     monkeypatch.setattr(attribution_repo, "make_live_session", lambda: session)
     monkeypatch.setattr(offers_repo, "make_live_session", lambda: session)
+    import persistence.repositories_auth as auth_repo
+    monkeypatch.setattr(auth_repo, "make_live_session", lambda: session)
     return session
 
 
@@ -129,6 +137,17 @@ def _post_signed(client, payload, secret="testsecret", signature=None):
     )
 
 
+def _link_verified_email(user_id):
+    from persistence.repositories_auth import FirebaseIdentityRepository
+
+    return FirebaseIdentityRepository().link(
+        firebase_uid=f"firebase-{user_id}",
+        user_id=user_id,
+        email=f"{user_id}@verified.test",
+        email_verified=True,
+    )
+
+
 def test_create_referral_link_does_not_grant(client, acting_user, offer_fixture):
     from governance.products import products
 
@@ -145,6 +164,82 @@ def test_my_attributions_lists_it(client, acting_user, offer_fixture):
     r = client.get("/offers/attributions/me")
     assert r.status_code == 200
     assert len(r.json()["attributions"]) >= 1
+    assert r.json()["attributions"][0]["reminder_opt_in"] is False
+
+
+def test_reminder_requires_verified_email_and_explicit_consent(
+        client, acting_user, offer_fixture):
+    link = client.post(f"/offers/{offer_fixture}/referral-link")
+    aid = link.json()["attribution"]["attribution_id"]
+
+    refused = client.put(
+        f"/offers/attributions/{aid}/reminder-consent",
+        json={"enabled": True})
+    assert refused.status_code == 409
+    assert refused.json()["reason"] == "verified_email_required"
+    from persistence.repositories_attribution import ReferralEmailRepository
+
+    assert ReferralEmailRepository().get_by_event(
+        f"referral-reminder:{aid}", "referral_reminder") is None
+    assert client.get("/offers/attributions/me").json()["attributions"][0][
+        "reminder_opt_in"] is False
+
+    _link_verified_email(acting_user)
+    enabled = client.put(
+        f"/offers/attributions/{aid}/reminder-consent",
+        json={"enabled": True})
+    assert enabled.status_code == 200
+    assert enabled.json()["reminder"]["enabled"] is True
+    assert enabled.json()["reminder"]["status"] == "queued"
+    assert enabled.json()["reminder"]["send_after"] >= time.time() + 86390
+    assert "recipient" not in enabled.json()["reminder"]
+
+    from persistence.repositories_attribution import ReferralEmailRepository
+
+    queued = ReferralEmailRepository().get_by_event(
+        f"referral-reminder:{aid}", "referral_reminder")
+    assert queued is not None
+    assert queued["status"] == "queued"
+    assert queued["recipient"] == f"{acting_user}@verified.test"
+
+    revoked = client.put(
+        f"/offers/attributions/{aid}/reminder-consent",
+        json={"enabled": False})
+    assert revoked.status_code == 200
+    assert revoked.json()["reminder"]["enabled"] is False
+    assert revoked.json()["reminder"]["status"] == "cancelled"
+    assert client.get("/offers/attributions/me").json()["attributions"][0][
+        "reminder_opt_in"] is False
+
+    cancelled = ReferralEmailRepository().get_by_event(
+        f"referral-reminder:{aid}", "referral_reminder")
+    assert cancelled["status"] == "cancelled"
+    assert cancelled["recipient"] == ""
+    assert cancelled["payload"] == {}
+
+
+def test_reminder_consent_is_owner_scoped_and_expiry_bounded(
+        client, acting_user, offer_fixture, store, monkeypatch):
+    from persistence.repositories_attribution import OfferAttributionRepository
+
+    link = client.post(f"/offers/{offer_fixture}/referral-link")
+    aid = link.json()["attribution"]["attribution_id"]
+    _link_verified_email(acting_user)
+
+    monkeypatch.setattr("operations.api.owner_scope", lambda: "another-user")
+    foreign = client.put(
+        f"/offers/attributions/{aid}/reminder-consent",
+        json={"enabled": True})
+    assert foreign.status_code == 404
+
+    monkeypatch.setattr("operations.api.owner_scope", lambda: acting_user)
+    OfferAttributionRepository().update_status(
+        aid, "pending", expires_at=time.time() + 23 * 60 * 60)
+    too_late = client.put(
+        f"/offers/attributions/{aid}/reminder-consent",
+        json={"enabled": True})
+    assert too_late.status_code == 409
+    assert too_late.json()["reason"] == "reminder_window_too_short"
 
 
 def test_webhook_never_grants_without_manual_review(client, acting_user,
@@ -158,6 +253,11 @@ def test_webhook_never_grants_without_manual_review(client, acting_user,
     aid = link.json()["attribution"]["attribution_id"]
     assert link.json()["attribution"]["tracking_url"] == (
         "https://provider.test/new?affiliateCode=TEST-CODE")
+    _link_verified_email(acting_user)
+    consent = client.put(
+        f"/offers/attributions/{aid}/reminder-consent",
+        json={"enabled": True})
+    assert consent.status_code == 200
     payload = {"conversion_id": "conv-1", "click_id": "click-1", "sub1": acting_user, "sub2": offer_fixture, "sub3": aid, "event": "signup_success"}
     r = _post_signed(client, payload)
     assert r.status_code == 200
@@ -197,8 +297,11 @@ def test_webhook_never_grants_without_manual_review(client, acting_user,
         headers=headers)
     assert approved.status_code == 200
     assert approved.json()["attribution"]["status"] == "granted"
+    assert approved.json()["notification"]["queued"] is True
+    assert approved.json()["reminder_cancelled"] is True
     entitlement = products.get(acting_user, "challenge_basic")
     assert entitlement is not None
+    assert entitlement.source_event_key == f"offer-review:{aid}"
     assert entitlement.expires_at - entitlement.started_at == pytest.approx(
         30 * 86400)
     assert entitlement.grace_until == pytest.approx(entitlement.expires_at)
@@ -211,6 +314,17 @@ def test_webhook_never_grants_without_manual_review(client, acting_user,
     assert repeated.json()["existing"] is True
     assert products.get(acting_user, "challenge_basic").expires_at == (
         entitlement.expires_at)
+    from persistence.repositories_attribution import ReferralEmailRepository
+
+    congratulation = ReferralEmailRepository().get_by_event(
+        f"offer-attribution:{aid}", "referral_congratulation")
+    assert congratulation is not None
+    assert congratulation["recipient"] == f"{acting_user}@verified.test"
+    reminder = ReferralEmailRepository().get_by_event(
+        f"referral-reminder:{aid}", "referral_reminder")
+    assert reminder is not None
+    assert reminder["status"] == "cancelled"
+    assert reminder["recipient"] == ""
 
     r2 = _post_signed(client, payload)
     assert r2.status_code == 200

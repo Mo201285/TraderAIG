@@ -37,6 +37,7 @@ from core.state import (
     state,
 )
 from decision.candidate import TradeCandidate
+from execution import terminal_ownership
 from governance.identity import RiskPolicy
 from risk.governor import (
     RiskDecision, RiskDecisionKind, RiskGovernor, live_stage_resolver)
@@ -102,10 +103,11 @@ class MT5Adapter:
         # problem is never recorded as a broken idea.
         self._last_rejection: Optional[RejectionReason] = None
         self._connected_at: Optional[float] = None
-        self._sync_stats: Dict[str, int] = {}
+        self._sync_stats: Dict[str, Any] = {}
         self._stop = threading.Event()
         self._watcher_active = False
         self._attach_mode = False
+        self._last_durable_reconcile_at: float = 0.0
         self._recent_closed_ids: List[int] = []
         # Deal ids already replayed into the ledger. `sync_history` runs every
         # few seconds and the terminal returns the same closed deals each time;
@@ -140,7 +142,8 @@ class MT5Adapter:
         # other check here can be satisfied by a good-looking signal; this one
         # can only be satisfied by a strategy that actually earned its stage.
         self._gate = RiskGovernor(stage_resolver=live_stage_resolver,
-                                  require_strategy_linkage=True)
+                                  require_strategy_linkage=True,
+                                  live_execution=True)
 
     # ------------------------------------------------------------------
     # Connection
@@ -202,10 +205,23 @@ class MT5Adapter:
             return False
 
     def connect(self) -> bool:
-        """Connect using credentials if set, else attach to a running terminal."""
+        """Connect using credentials if set, else attach to a running terminal.
+
+        Arbitration happens BEFORE initialize(): that call binds this whole
+        process to one terminal/login, so two processes (backend and a worker)
+        doing it on one profile is the race documented in acceptance report
+        §112. The lock is held until disconnect() or process exit. Contenders
+        fail closed instead of silently competing for the same terminal.
+        """
         mt5 = _mt5()
         if self._initialized and self.connected:
             return True
+
+        verdict = terminal_ownership.acquire(settings.mt5.terminal_path)
+        if not verdict["ok"]:
+            self._last_error = f"MT5_OWNERSHIP: {verdict['reason']}"
+            log.error(f"{self._last_error}; refusing mt5.initialize()")
+            return False
 
         if self.available:
             args = {
@@ -223,12 +239,14 @@ class MT5Adapter:
             ok = mt5.initialize(path=settings.mt5.terminal_path, timeout=15000)
             mode = "session-attach"
         else:
+            terminal_ownership.release(settings.mt5.terminal_path)
             self._last_error = ("MT5_LOCKED: no credentials (MT5_LOGIN/MT5_PASSWORD/"
                                 "MT5_SERVER) and no running terminal to attach to")
             log.warning(self._last_error)
             return False
 
         if not ok:
+            terminal_ownership.release(settings.mt5.terminal_path)
             self._last_error = str(mt5.last_error())
             log.error(f"MT5 initialize failed ({mode}): {self._last_error}")
             return False
@@ -248,6 +266,9 @@ class MT5Adapter:
                 _shutdown_with_timeout()
             finally:
                 self._initialized = False
+                # Release only after shutdown: until then this process is still
+                # bound to the terminal and no other process may take the lock.
+                terminal_ownership.release(settings.mt5.terminal_path)
             log.info("MT5 disconnected")
 
     # ------------------------------------------------------------------
@@ -394,17 +415,28 @@ class MT5Adapter:
                 setattr(pos, "strategy_id", sid)
             remote[str(p.ticket)] = pos
             state.update_position(pos)
+            try:
+                from execution.trade_persistence import persist_position as _persist_position
+                _persist_position(pos, account_id=acct, venue="mt5")
+            except Exception:  # noqa: BLE001
+                pass
 
         # Close canonically any position no longer present remotely -- but only
         # ones this terminal owns. A bridged position on another account is not
         # missing from its own venue just because this login cannot see it;
         # closing it here would report a live trade as closed. An untagged
         # position is legacy single-account state and is treated as ours.
-        for local in state.open_positions():
+        for local in list(state.open_positions()):
             if local.account_id and acct and local.account_id != acct:
                 continue
             if local.position_id not in remote:
                 state.close_position(local.position_id, local.current_price)
+                closed = state.get_position(local.position_id)
+                try:
+                    from execution.trade_persistence import persist_position as _persist_position
+                    _persist_position(closed or local, account_id=acct, venue="mt5")
+                except Exception:  # noqa: BLE001
+                    pass
 
         self._sync_stats["positions"] = len(remote)
         return list(remote.values())
@@ -476,6 +508,18 @@ class MT5Adapter:
 
         result = self._dispatch(request)
         if result is None or result.retcode != mt5.TRADE_RETCODE_DONE:
+            if (result is None and self._last_rejection
+                    and self._last_rejection.rejection_class
+                    == RejectionClass.GOVERNANCE):
+                self._record_execution(candidate, self._last_rejection.reason)
+                bus.emit(Event(
+                    type=EventType.ORDER_REJECTED,
+                    source="execution.mt5",
+                    payload={"candidate": candidate.as_dict(),
+                             "error": self._last_rejection.reason,
+                             "rejection": self._last_rejection.as_dict()},
+                ))
+                return None
             err = mt5.last_error() if result is None else result.comment
             log.error(f"order_send failed: {err}")
             # The broker answered and refused: this is a venue refusal, not a
@@ -521,6 +565,7 @@ class MT5Adapter:
         """Send an order/close request, walking the filling-mode chain
         and only switching mode when the broker rejects the current one."""
         mt5 = _mt5()
+        self._last_rejection = None
         chain = (
             getattr(mt5, "ORDER_FILLING_FOK", 0),
             getattr(mt5, "ORDER_FILLING_IOC", 1),
@@ -529,6 +574,13 @@ class MT5Adapter:
         )
         result = None
         for filling in chain:
+            refusal = self._live_execution_refusal()
+            if refusal:
+                self._last_error = refusal[1]
+                self._last_rejection = RejectionReason.governance(
+                    refusal[1], code=refusal[0])
+                log.warning("live MT5 order refused: %s", refusal[1])
+                return None
             request["type_filling"] = filling
             result = mt5.order_send(request)
             if result is not None and result.retcode == mt5.TRADE_RETCODE_DONE:
@@ -541,6 +593,29 @@ class MT5Adapter:
         if result is None:
             return None
         return result
+
+    def _live_execution_refusal(self) -> Optional[tuple[str, str]]:
+        """Return the reason a live MT5 order is not currently authorized."""
+        from operations.live_engine import mt5_live_armed
+
+        if not mt5_live_armed():
+            return "mt5_live_consent_off", "MT5 live consent is not enabled"
+        try:
+            from accounts.live_authorization import account_live_authorizations
+
+            authorization = account_live_authorizations.session_status(
+                self.live_identity())
+        except Exception as exc:  # noqa: BLE001 - authorization must fail closed
+            log.error("account live authorization check failed: %s", exc)
+            return ("account_live_authorization_unavailable",
+                    "account live authorization could not be verified")
+        if not authorization.get("authorized"):
+            return (
+                "account_live_authorization_required",
+                str(authorization.get("reason")
+                    or "account live authorization is required"),
+            )
+        return None
 
     def _gate_enable(self, candidate: TradeCandidate, policy) -> bool:
         d = self._gate.veto_reason(candidate, policy)
@@ -591,7 +666,11 @@ class MT5Adapter:
             ))
             log.info(f"MT5 closed position {position_id}")
         else:
-            self._last_error = str(result.comment if result else mt5.last_error())
+            self._last_error = (
+                self._last_rejection.reason
+                if self._last_rejection
+                and self._last_rejection.rejection_class == RejectionClass.GOVERNANCE
+                else str(result.comment if result else mt5.last_error()))
             log.error(f"close failed: {self._last_error}")
         return ok
 
@@ -624,7 +703,12 @@ class MT5Adapter:
             state.update_position(pos)
             log.debug(f"MT5 modified {position_id}: sl={pos.sl} tp={pos.tp}")
         else:
-            log.warning(f"MT5 modify failed: {getattr(result, 'comment', '')}")
+            reason = (self._last_rejection.reason
+                      if self._last_rejection
+                      and self._last_rejection.rejection_class
+                      == RejectionClass.GOVERNANCE
+                      else getattr(result, "comment", ""))
+            log.warning(f"MT5 modify failed: {reason}")
         return ok
 
     def close_partial(self, position_id: str,
@@ -671,7 +755,12 @@ class MT5Adapter:
                 state.update_position(pos)
             log.info(f"MT5 partial close {position_id}: {volume} @ {req['price']}")
         else:
-            log.warning(f"MT5 partial close failed: {getattr(result, 'comment', '')}")
+            reason = (self._last_rejection.reason
+                      if self._last_rejection
+                      and self._last_rejection.rejection_class
+                      == RejectionClass.GOVERNANCE
+                      else getattr(result, "comment", ""))
+            log.warning(f"MT5 partial close failed: {reason}")
         return ok
 
     def _find_position_by_ticket(self, ticket: int) -> Optional[PositionState]:
@@ -899,6 +988,13 @@ class MT5Adapter:
         if ledger.record(record):
             self._sync_stats["experienced"] = (
                 self._sync_stats.get("experienced", 0) + 1)
+        try:
+            acct = str(self._account_scope_id or "").strip()
+            if acct:
+                from execution.trade_persistence import persist_mt5_deal
+                persist_mt5_deal(d, account_id=acct, strategy_id=str(sid or ""))
+        except Exception:  # noqa: BLE001
+            pass
         return record.as_dict()
 
     def _order_to_record(self, o: Any) -> Dict[str, Any]:
@@ -968,17 +1064,20 @@ class MT5Adapter:
             return False
 
     def fetch_candles(self, symbol: str, timeframe: str = "M15",
-                      count: int = 300) -> List[Candle]:
+                      count: int = 300, start_pos: int = 0) -> List[Candle]:
         """Pull real candles from the terminal into canonical Candle objects.
 
         Accepts any timeframe spelling (`15m`, `TIMEFRAME_M15`) and returns the
         canonical vocabulary, so a window can never mix MT5 constants with venue
-        interval strings.
+        interval strings. `start_pos` selects a historical MT5 bar offset.
         """
+        start_pos = int(start_pos)
+        if start_pos < 0:
+            raise ValueError("start_pos must be non-negative")
         tf_name = canonical_timeframe(timeframe)
         mt5 = _mt5()
         tf = getattr(mt5, f"TIMEFRAME_{tf_name}", mt5.TIMEFRAME_M15)
-        rates = mt5.copy_rates_from_pos(symbol, tf, 0, count)
+        rates = mt5.copy_rates_from_pos(symbol, tf, start_pos, count)
         if rates is None or len(rates) == 0:
             if self._symbol_missing_from_venue(mt5, symbol):
                 if symbol not in self._unoffered_symbols:
@@ -1014,7 +1113,40 @@ class MT5Adapter:
             self.sync_market_all(symbols[:100])
         self.sync_positions()
         self.sync_history()
+        self._durable_sync_best_effort()
         return self._sync_stats
+
+    def _durable_sync_best_effort(self) -> None:
+        """Persist canonical in-memory state and derive round trips/cycles.
+
+        Best-effort and throttled: never breaks the live sync cycle. This closes
+        part of the execution-truth gap by ensuring orders/positions/deals have a
+        durable footprint and recomputable performance artifacts.
+        """
+        acct = str(getattr(self, "_account_scope_id", "") or "").strip()
+        if not acct:
+            return
+        now = time.time()
+        last = float(getattr(self, "_last_durable_reconcile_at", 0.0) or 0.0)
+        try:
+            from execution.trade_persistence import persist_account_state
+            persisted = persist_account_state(acct)
+            self._sync_stats["durable_orders"] = persisted.get("orders", 0)
+            self._sync_stats["durable_positions"] = persisted.get("positions", 0)
+        except Exception:  # noqa: BLE001
+            pass
+        # Rebuild round trips/cycles periodically to bound cost.
+        if now - last < 60.0:
+            return
+        try:
+            from execution.trade_persistence import rebuild_round_trips_and_cycles
+            result = rebuild_round_trips_and_cycles(acct)
+            self._last_durable_reconcile_at = now
+            if isinstance(result, dict):
+                self._sync_stats["round_trips_upserted"] = result.get("round_trips_upserted", 0)
+                self._sync_stats["cycles_upserted"] = result.get("cycles_upserted", 0)
+        except Exception:  # noqa: BLE001
+            self._last_durable_reconcile_at = now
 
     def start_watcher(self, interval_seconds: float = 5.0,
                       symbols: Optional[List[str]] = None) -> bool:
@@ -1075,6 +1207,32 @@ class MT5Adapter:
             return bool(ti and ti.trade_allowed)
         except Exception:  # noqa: BLE001
             return None
+
+    def live_identity(self) -> Optional[Dict[str, Any]]:
+        """Return the connected MT5 identity used to authorize each order."""
+        if not self.connected:
+            return None
+        try:
+            mt5 = _mt5()
+            account = mt5.account_info()
+            terminal = mt5.terminal_info()
+        except Exception as exc:  # noqa: BLE001
+            log.error("could not read current MT5 identity: %s", exc)
+            return None
+        if account is None:
+            return None
+        try:
+            trade_mode = int(getattr(account, "trade_mode"))
+        except (AttributeError, TypeError, ValueError):
+            trade_mode = None
+        return {
+            "venue_login": str(getattr(account, "login", "") or "").strip(),
+            "venue_server": str(getattr(account, "server", "") or "").strip(),
+            "trade_mode": trade_mode,
+            "terminal_company": str(
+                getattr(terminal, "company", "")
+                or getattr(account, "company", "") or "").strip(),
+        }
 
     def _session_login(self) -> Optional[str]:
         """Read the authorized login persisted in the portable config."""
@@ -1170,8 +1328,16 @@ class LiveMT5Executor:
             strategy_id=getattr(candidate, "strategy_id", None),
             venue="mt5",  # the broker rail (see execution/venue_score.MT5_VENUE)
             status=OrderStatus.SUBMITTED,
+            account_id=self.account_id(),
+            risk_decision_id=str(getattr(decision, "decision_id", "") or ""),
         )
         self._state.add_order(order)
+        try:
+            from execution.trade_persistence import persist_order as _persist_order
+            _persist_order(order, decision=decision, account_id=self.account_id(),
+                           venue="mt5")
+        except Exception:  # noqa: BLE001
+            pass
         bus.emit(Event(
             type=EventType.ORDER_SUBMITTED,
             source="execution.mt5",
@@ -1190,7 +1356,7 @@ class LiveMT5Executor:
             log.error(f"MT5 order refused: {note}")
             return ticket
         if endpoint is not None:
-            return self._execute_via_worker(endpoint, order, candidate)
+            return self._execute_via_worker(endpoint, order, candidate, decision)
         if self._require_worker:
             note = f"no worker is recorded for account {self.account_id()}"
             ticket = OrderTicket(str(uuid.uuid4()), order.order_id,
@@ -1234,7 +1400,23 @@ class LiveMT5Executor:
         self._adapter.sync_positions()
         order.status = OrderStatus.FILLED
         order.filled_price = pos.entry_price
+        order.venue_order_ref = str(getattr(pos, "position_id", "") or order.venue_order_ref or "")
         self._state.update_order(order)
+        try:
+            from execution.trade_persistence import persist_order as _persist_order
+            from execution.trade_persistence import persist_position as _persist_position
+            acct = self.account_id()
+            _persist_order(order, decision=decision, account_id=acct, venue="mt5")
+            if pos is not None:
+                if not getattr(pos, "account_id", "") and acct:
+                    pos.account_id = acct
+                if not getattr(pos, "order_id", None):
+                    pos.order_id = order.order_id
+                if not getattr(pos, "strategy_id", None):
+                    pos.strategy_id = getattr(order, "strategy_id", None)
+                _persist_position(pos, account_id=acct, venue="mt5")
+        except Exception:  # noqa: BLE001
+            pass
         bus.emit(Event(
             type=EventType.POSITION_OPENED,
             source="execution.mt5",
@@ -1247,7 +1429,8 @@ class LiveMT5Executor:
         return ticket
 
     def _execute_via_worker(self, endpoint: Any, order: Any,
-                            candidate: TradeCandidate) -> Optional[Any]:
+                            candidate: TradeCandidate,
+                            decision: Optional[RiskDecision] = None) -> Optional[Any]:
         """Send an already-approved candidate to the account's own worker.
 
         The worker holds the terminal for `endpoint.account_id`; this process
@@ -1259,7 +1442,8 @@ class LiveMT5Executor:
         from execution.worker_client import WorkerClient, WorkerError
 
         try:
-            result = WorkerClient(endpoint).place_order(self._order_frame(candidate))
+            result = WorkerClient(endpoint).place_order(
+                self._order_frame(candidate, decision=decision, order=order))
         except WorkerError as exc:
             ticket = OrderTicket(str(uuid.uuid4()), order.order_id,
                                  ExecutionStatus.ERROR, note=str(exc))
@@ -1303,7 +1487,24 @@ class LiveMT5Executor:
 
         order.status = OrderStatus.FILLED
         order.filled_price = pos.entry_price
+        order.venue_order_ref = str(getattr(pos, "position_id", "") or order.venue_order_ref or "")
         self._state.update_order(order)
+        try:
+            from execution.trade_persistence import persist_order as _persist_order
+            from execution.trade_persistence import persist_position as _persist_position
+            acct = str(endpoint.account_id or self.account_id() or "")
+            _persist_order(order, decision=decision, account_id=acct, venue="mt5")
+            # Preserve canonical governed lineage on the filled position.
+            pos.account_id = acct or getattr(pos, "account_id", "")
+            pos.order_id = getattr(order, "order_id", None) or getattr(pos, "order_id", None)
+            if not getattr(pos, "strategy_id", None):
+                pos.strategy_id = getattr(order, "strategy_id", None)
+            pos.venue = "mt5"
+            if not getattr(pos, "venue_position_ref", None):
+                pos.venue_position_ref = str(getattr(pos, "position_id", "") or "")
+            _persist_position(pos, account_id=acct, venue="mt5")
+        except Exception:  # noqa: BLE001
+            pass
         bus.emit(Event(
             type=EventType.POSITION_OPENED,
             source="execution.mt5.worker",
@@ -1318,7 +1519,14 @@ class LiveMT5Executor:
         self._tickets[order.order_id] = ticket
         return ticket
 
-    def _order_frame(self, candidate: TradeCandidate) -> Dict[str, Any]:
+    def _order_frame(self, candidate: TradeCandidate,
+                     decision: Optional[RiskDecision] = None,
+                     order: Any = None) -> Dict[str, Any]:
+        risk_decision_id = ""
+        if decision is not None:
+            risk_decision_id = str(getattr(decision, "decision_id", "") or "")
+        if not risk_decision_id and order is not None:
+            risk_decision_id = str(getattr(order, "risk_decision_id", "") or "")
         return {
             "candidate_id": candidate.candidate_id,
             "thesis_id": candidate.thesis_id,
@@ -1333,6 +1541,8 @@ class LiveMT5Executor:
             "priority": int(candidate.priority or 0),
             "strategy_id": candidate.strategy_id,
             "account_id": self.account_id(),
+            "order_id": str(getattr(order, "order_id", "") or "") if order is not None else "",
+            "risk_decision_id": risk_decision_id,
         }
 
     def _position_from_row(self, row: Dict[str, Any], *,
@@ -1420,6 +1630,12 @@ class LiveMT5Executor:
             except AttributeError:  # pragma: no cover - exotic ticket types
                 pass
         self._state.update_order(order)
+        try:
+            from execution.trade_persistence import persist_order as _persist_order
+            _persist_order(order, decision=None, account_id=self.account_id(),
+                           venue="mt5")
+        except Exception:  # noqa: BLE001
+            pass
         self._tickets[order.order_id] = ticket
 
     def last(self, order_id: str) -> Optional[Any]:

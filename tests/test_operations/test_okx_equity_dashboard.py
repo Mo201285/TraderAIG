@@ -8,7 +8,7 @@ def _read(relative: str) -> str:
     return (DASH / relative).read_text(encoding="utf-8")
 
 
-def test_okx_research_surface_uses_registered_read_only_routes():
+def test_okx_research_surface_uses_registered_api_routes():
     api = (REPO / "operations" / "api.py").read_text(encoding="utf-8")
     service = _read("lib/api.ts")
     page = _read("components/pages/StrategyBuilderPage.tsx")
@@ -17,10 +17,15 @@ def test_okx_research_surface_uses_registered_read_only_routes():
 
     assert '@app.get("/research/equities/okx/instruments")' in api
     assert '@app.get("/research/equities/okx/candles")' in api
+    assert '@app.get("/research/equities/okx/daily-validation")' in api
+    assert '@app.post("/research/equities/okx/daily-capture")' in api
     assert '"/research/equities/okx/instruments"' in service
     assert "`/research/equities/okx/candles?" in service
+    assert "`/research/equities/okx/daily-validation?" in service
+    assert "`/research/equities/okx/daily-capture?" in service
     assert "getOkxEquityInstruments" in panel
-    assert "getOkxEquityCandles" in panel
+    assert "getOkxEquityDailyValidation" in panel
+    assert "captureOkxEquityDaily" in panel
     assert 'from "./OKXEquityResearchPanel"' in page
     assert '<OKXEquityResearchPanel lang={lang} />' in page
     assert 'from "./OKXEquityResearchPanel"' in lab
@@ -35,8 +40,8 @@ def test_okx_research_surface_is_bilingual_and_discloses_limits():
 
     assert 'en: {' in panel
     assert 'ar: {' in panel
-    assert "not connected to the Strategy Lab validation runner" in panel
-    assert "غير موصولة بمحرك التحقق" in panel
+    assert "Explicit capture stores validated D1 data in the Evidence Plane" in panel
+    assert "الحفظ الصريح يسجل بيانات D1 المتحققة في Evidence Plane" in panel
     assert 'marketDataTab: "OKX data"' in page
     assert 'marketDataTab: "بيانات OKX"' in page
     assert 'marketDataTab: "OKX data"' in lab

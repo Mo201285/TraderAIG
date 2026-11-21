@@ -103,6 +103,9 @@ class AccountDecisionDeskManager:
             entry = registry_variant(strategy_id)
             if not strategy_id or entry is None:
                 continue
+            instrument_type = str(entry.get("instrument_type") or "").strip().lower()
+            if instrument_type in ("", "unknown", "tokenized_equity"):
+                continue
             stage = str(entry.get("stage") or "").strip().lower()
             current_variant = str(entry.get("variant_hash") or "").strip()
             bound_variant = str(row.get("variant_hash") or "").strip()
@@ -141,8 +144,21 @@ class AccountDecisionDeskManager:
         return resolve
 
     def start(self, account_id: str, *, symbols: Sequence[str],
-              timeframe: str = "M15", interval: float = 30.0) -> Dict[str, Any]:
+              timeframe: str = "M15", interval: float = 30.0,
+              paper: bool = False) -> Dict[str, Any]:
         account = self._account(account_id)
+        if not paper:
+            from accounts.live_authorization import (
+                AccountLiveAuthorizationService,
+                LiveAuthorizationError,
+            )
+
+            try:
+                AccountLiveAuthorizationService().require_for_account(
+                    account_id, str(account["owner_user_id"]))
+            except LiveAuthorizationError as exc:
+                raise AccountDeskError(
+                    exc.code, str(exc), exc.status_code) from exc
         symbols = self._safe_symbols(symbols)
         timeframe = str(timeframe or "M15").strip().upper()
         if not is_known_timeframe(timeframe):
@@ -193,6 +209,7 @@ class AccountDecisionDeskManager:
                 state_ref,
                 stage_resolver=self._stage_resolver(account_id),
                 require_strategy_linkage=True,
+                live_execution=True,
             )
 
             def launch_checks(engine, include_operational: bool):
@@ -222,6 +239,7 @@ class AccountDecisionDeskManager:
             engine = self._engine_factory(
                 symbols=symbols,
                 timeframe=timeframe,
+                paper=bool(paper),
                 adapter=adapter,
                 plane=plane,
                 risk_policy_resolver=_account_policy,
@@ -324,11 +342,152 @@ class AccountDecisionDeskManager:
         from accounts.supervisor import AccountSupervisor
 
         runtime = self._desks.get(account_id)
-        worker = (runtime["adapter"].status() if runtime else
-                  AccountSupervisor().runtime(account_id))
+        if runtime:
+            worker = runtime["adapter"].status()
+        else:
+            worker = AccountSupervisor().runtime(account_id)
+            if worker.get("process_alive") is True and worker.get("port"):
+                from execution.worker_client import (
+                    WorkerClient,
+                    WorkerError,
+                    endpoint_for,
+                )
+
+                try:
+                    endpoint = endpoint_for(account_id)
+                    if endpoint is None:
+                        raise WorkerError("worker endpoint is unavailable")
+                    health = WorkerClient(endpoint, timeout=1.0).health()
+                except WorkerError as exc:
+                    worker["health_error"] = str(exc)
+                else:
+                    if (not isinstance(health, dict)
+                            or health.get("account_id") != account_id
+                            or health.get("ok") is not True
+                            or not isinstance(health.get("attached"), bool)):
+                        worker["health_error"] = (
+                            "worker health did not confirm this account")
+                    else:
+                        worker["connected"] = health["attached"]
+                        worker["cycles"] = health.get("cycles")
+                        if health.get("last_error"):
+                            worker["worker_error"] = str(health["last_error"])
         engine_status = runtime["engine"].status() if runtime else None
         bindings = AccountStrategyBindings.summary(account_id)
         errors = (engine_status or {}).get("errors") or []
+        eligible = self.eligible_strategies(account_id)
+        blockers: List[Dict[str, Any]] = []
+
+        if not eligible:
+            bound_rows = bindings.get("bindings") or []
+            enabled_count = sum(
+                1 for row in bound_rows
+                if str(row.get("status") or "").strip().lower() == "enabled"
+            )
+            paper_count = sum(
+                1 for row in bound_rows
+                if str(row.get("registry_stage") or "").strip().lower() == "paper"
+            )
+            blockers.append({
+                "code": "production_strategy_missing",
+                "status": "blocked",
+                "detail": "no enabled account binding matches a paper/production "
+                           "strategy variant with a known instrument type",
+                "enabled_binding_count": enabled_count,
+                "paper_stage_count": paper_count,
+            })
+
+        if runtime and not bool(getattr(runtime["engine"], "_paper", False)):
+            try:
+                from accounts.live_authorization import (
+                    AccountLiveAuthorizationService,
+                )
+
+                authorization = AccountLiveAuthorizationService().status(
+                    account_id,
+                    owner_user_id=str(runtime["account"]["owner_user_id"]),
+                )
+                if not authorization["authorized"]:
+                    blockers.append({
+                        "code": "account_live_authorization_missing",
+                        "status": "blocked",
+                        "detail": "explicit per-account live authorization is required",
+                    })
+            except Exception as exc:  # noqa: BLE001 - readiness fails closed
+                log.error("account live authorization status failed for %s: %s",
+                          account_id, exc)
+                blockers.append({
+                    "code": "account_live_authorization_unavailable",
+                    "status": "blocked",
+                    "detail": "account live authorization could not be verified",
+                })
+
+        if runtime is None and not worker.get("process_alive"):
+            blockers.append({
+                "code": "account_worker_unavailable",
+                "status": "blocked",
+                "detail": "no live account worker is currently recorded as running",
+            })
+        elif worker.get("process_alive") is True and not worker.get("connected"):
+            blockers.append({
+                "code": "account_worker_disconnected",
+                "status": "blocked",
+                "detail": "the account worker is running but not attached",
+            })
+
+        from operations.live_engine import mt5_live_armed
+        if not mt5_live_armed():
+            blockers.append({
+                "code": "mt5_live_consent_off",
+                "status": "blocked",
+                "detail": "MT5_LIVE_TRADING is off",
+            })
+
+        account = self._account(account_id)
+        login = str(account.get("venue_login") or "").strip()
+        server = str(account.get("venue_server") or "").strip()
+        try:
+            from challenge.service import challenge_service
+            from challenge.programs import find_binding
+
+            binding = find_binding(
+                challenge_service.program_bindings(),
+                login,
+                server,
+            )
+            if binding is not None:
+                provider = str(binding.get("provider") or "").strip()
+                program = str(binding.get("program") or "").strip()
+                baseline = challenge_service.baseline_status(login)
+                policy = (
+                    challenge_service.resolve_provider_policy(
+                        provider,
+                        program,
+                        server=server,
+                    )
+                    if provider and program
+                    else None
+                )
+                if policy is None:
+                    blockers.append({
+                        "code": "challenge_policy_missing",
+                        "status": "blocked",
+                        "detail": "no in-force challenge policy matches this binding",
+                    })
+                if not baseline.get("gradeable"):
+                    blockers.append({
+                        "code": "challenge_baseline_not_gradeable",
+                        "status": "blocked",
+                        "detail": str(baseline.get("reason") or ""),
+                        "origin": baseline.get("origin"),
+                    })
+        except Exception:  # noqa: BLE001 - readiness is fail closed
+            blockers.append({
+                "code": "challenge_readiness_unavailable",
+                "status": "blocked",
+                "detail": "challenge readiness could not be verified",
+            })
+
         return {
             "ok": True,
             "account_id": account_id,
@@ -340,12 +499,23 @@ class AccountDecisionDeskManager:
             "cycles": engine_status.get("cycles", 0) if engine_status else 0,
             "worker": worker,
             "bindings": bindings,
+            "execution_readiness": {
+                "ready": not blockers,
+                "status": "LIVE" if not blockers else "BLOCKED",
+                "blockers": blockers,
+                "eligible_strategies": eligible,
+                "is_authorisation": False,
+            },
             "positions_open": (
                 len(runtime["state"].open_positions()) if runtime else None),
             "market": runtime["plane"].snapshot() if runtime else None,
             "last_error": (
                 self._last_errors.get(account_id)
                 or (errors[-1] if errors else None)
+                or (worker.get("worker_error") if isinstance(worker, dict)
+                    else None)
+                or (worker.get("health_error") if isinstance(worker, dict)
+                    else None)
                 or (worker.get("last_error") if isinstance(worker, dict) else None)),
             "is_authorisation": False,
             "trade_authority": "risk/governor.py",

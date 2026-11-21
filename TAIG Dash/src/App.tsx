@@ -1,11 +1,12 @@
-import { useEffect, useState } from "react";
-import LoginPage from "./components/LoginPage";
+import { lazy, Suspense, useEffect, useState } from "react";
 import AppShell from "./components/AppShell";
 import LandingPage from "./components/pages/LandingPage";
-import OnboardingPage from "./components/pages/OnboardingPage";
 import { getApiBaseUrl, getSession, probeBackend, restoreSession, setSession } from "./lib/api";
-import { signOutFirebase } from "./lib/firebase";
+import { LoadingState } from "./design";
 import type { Language, User, UserMode } from "./types";
+
+const LoginPage = lazy(() => import("./components/LoginPage"));
+const OnboardingPage = lazy(() => import("./components/pages/OnboardingPage"));
 
 type Screen = "landing" | "login" | "onboarding" | "shell";
 
@@ -115,16 +116,30 @@ export default function App() {
       );
     case "login":
       return (
-        <LoginPage lang={lang} onLangToggle={toggleLang} onLogin={handleLogin} />
+        <Suspense
+          fallback={<LoadingState
+            label={lang === "ar" ? "جارٍ تحميل تسجيل الدخول…" : "Loading sign in…"}
+            lang={lang}
+          />}
+        >
+          <LoginPage lang={lang} onLangToggle={toggleLang} onLogin={handleLogin} />
+        </Suspense>
       );
     case "onboarding":
       return (
-        <OnboardingPage
-          lang={lang}
-          user={user}
-          onLaunch={handleLaunch}
-          onBack={() => setScreen("login")}
-        />
+        <Suspense
+          fallback={<LoadingState
+            label={lang === "ar" ? "جارٍ تحميل التهيئة…" : "Loading onboarding…"}
+            lang={lang}
+          />}
+        >
+          <OnboardingPage
+            lang={lang}
+            user={user}
+            onLaunch={handleLaunch}
+            onBack={() => setScreen("login")}
+          />
+        </Suspense>
       );
     default:
       if (!probed) {
@@ -172,7 +187,9 @@ export default function App() {
           setUser(null);
           // Firebase keeps its own persistent auth. Sign out of it as well so the
           // next sign-in cannot silently reuse the account that just left.
-          void signOutFirebase();
+          void import("./lib/firebase").then(({ signOutFirebase }) =>
+            signOutFirebase(),
+          );
           setScreen("landing");
         }}
         />

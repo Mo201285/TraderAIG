@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -43,6 +43,15 @@ def temp_vault(tmp_path, monkeypatch):
     test_vault = sv.SecretsVault(data_dir=tmp_path / "secrets")
     monkeypatch.setattr(sv, "vault", test_vault)
     monkeypatch.setattr("accounts.registry.vault", test_vault)
+    monkeypatch.setattr(
+        "accounts.live_authorization.verify_mt5_credentials",
+        lambda account, credentials, **kwargs: {
+            "venue_login": str(credentials["login"]),
+            "venue_server": str(credentials["server"]),
+            "account_environment": "contest",
+            "terminal_identity": "verified-test-terminal",
+        },
+    )
     return test_vault
 
 
@@ -207,6 +216,93 @@ def test_stop_without_a_started_engine_reports_no_pid(
     assert r.json()["stopped"] is True
 
 
+def test_worker_stop_is_refused_while_decision_desk_is_running(
+        client, registry, supervisor, acting_as_operator, monkeypatch):
+    acct = _register_mt5(client).json()["account"]
+
+    class _Desk:
+        def status(self, account_id):
+            return {"account_id": account_id, "running": True}
+
+    monkeypatch.setattr("operations.api._account_decision_desk_manager",
+                        lambda: _Desk())
+    response = client.post(
+        f"/accounts/{acct['account_id']}/runtime/stop", json={})
+    assert response.status_code == 409
+    assert response.json()["reason"] == "account_decision_desk_running"
+
+
+def test_account_delete_is_refused_while_worker_is_alive(
+        client, registry, supervisor, acting_as_operator):
+    acct = _register_mt5(client).json()["account"]
+    supervisor["factory"]().runtime = lambda account_id: {
+        "account_id": account_id, "process_alive": True,
+    }
+
+    response = client.delete(f"/accounts/{acct['account_id']}")
+
+    assert response.status_code == 409
+    assert response.json()["reason"] == "account_worker_running"
+    assert client.get(f"/accounts/{acct['account_id']}").status_code == 200
+
+
+def test_account_delete_is_refused_while_decision_desk_is_running(
+        client, registry, supervisor, acting_as_operator, monkeypatch):
+    acct = _register_mt5(client).json()["account"]
+
+    class _Desk:
+        def status(self, account_id):
+            return {"account_id": account_id, "running": True}
+
+    monkeypatch.setattr("operations.api._account_decision_desk_manager",
+                        lambda: _Desk())
+    response = client.delete(f"/accounts/{acct['account_id']}")
+    assert response.status_code == 409
+    assert response.json()["reason"] == "account_decision_desk_running"
+    assert client.get(f"/accounts/{acct['account_id']}").status_code == 200
+
+
+def test_account_delete_is_refused_when_worker_port_is_occupied_but_pid_unknown(
+        client, registry, supervisor, acting_as_operator, monkeypatch):
+    acct = _register_mt5(client).json()["account"]
+    supervisor["factory"]().runtime = lambda account_id: {
+        "account_id": account_id, "process_alive": None, "port": 8164,
+    }
+    monkeypatch.setattr("accounts.supervisor.port_in_use", lambda port: True)
+
+    response = client.delete(f"/accounts/{acct['account_id']}")
+
+    assert response.status_code == 409
+    assert response.json()["reason"] == "account_worker_state_unknown"
+    assert client.get(f"/accounts/{acct['account_id']}").status_code == 200
+
+
+def test_account_delete_clears_credentials_and_operational_connection(
+        client, registry, supervisor, temp_vault, acting_as_operator,
+        monkeypatch):
+    acct = _register_mt5(client).json()["account"]
+    _enroll(client, acct["account_id"])
+
+    class _Desk:
+        def status(self, account_id):
+            return {"account_id": account_id, "running": False}
+
+    monkeypatch.setattr("operations.api._account_decision_desk_manager",
+                        lambda: _Desk())
+    response = client.delete(f"/accounts/{acct['account_id']}")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["deleted"] is True
+    assert body["credentials_cleared"] == 3
+    assert registry.get(AccountRecord, acct["account_id"]) is None
+    connections = registry.execute(
+        select(AccountConnectionRecord).where(
+            AccountConnectionRecord.account_id == acct["account_id"])
+    ).scalars().all()
+    assert connections == []
+
+
 def test_start_refuses_when_no_launcher_is_configured(
         client, registry, temp_vault, acting_as_operator, monkeypatch):
     """No spawn configured is a refusal, never a recorded 'starting' runtime."""
@@ -240,3 +336,65 @@ def test_default_runtime_route_uses_the_configured_launcher(
     assert response.json()["started"] is True
     assert response.json()["pid"] == 4242
     assert len(spawned) == 1
+
+
+def test_default_runtime_route_passes_the_worker_terminal_override(
+        monkeypatch):
+    import accounts.supervisor as sup
+
+    captured = {}
+
+    class _Supervisor:
+        @classmethod
+        def with_launcher(cls, **kwargs):
+            captured.update(kwargs)
+            return cls()
+
+    monkeypatch.setenv(
+        "TRADERAIG_WORKER_MT5_TERMINAL_PATH",
+        r"C:\projac\TraderAIG\mt5-portable\terminal64.exe",
+    )
+    monkeypatch.setattr(sup, "AccountSupervisor", _Supervisor)
+
+    import operations.api as api
+    api._account_supervisor()
+
+    assert captured["worker_terminal_path"] == (
+        r"C:\projac\TraderAIG\mt5-portable\terminal64.exe"
+    )
+
+
+def test_account_mutations_attribute_the_authenticated_principal(
+        client, registry, supervisor, acting_as_operator):
+    """Owner-scoped account writes must name the operator in the audit ledger.
+
+    These four handlers resolve `principal` for ownership, but used to write the
+    literal `"api"` as the audit actor. A durable audit entry that cannot name
+    the decision-maker is not an audit trail; it only says which process handled
+    the request.
+    """
+    import governance.identity as gov
+
+    expected = {
+        "account.credentials.set",
+        "account.runtime.start",
+        "account.runtime.stop",
+        "account.delete",
+    }
+    acct = _register_mt5(client).json()["account"]
+    account_id = acct["account_id"]
+
+    assert _enroll(client, account_id).status_code == 200
+    assert client.post(f"/accounts/{account_id}/runtime/start",
+                       json={}).status_code == 200
+    assert client.post(f"/accounts/{account_id}/runtime/stop",
+                       json={}).status_code == 200
+    assert client.delete(f"/accounts/{account_id}").status_code == 200
+
+    actors = {
+        entry.action: entry.actor
+        for entry in gov.identity.audit_log(limit=100)
+        if entry.action in expected
+    }
+    assert set(actors) == expected
+    assert all(actor == OPERATOR for actor in actors.values())

@@ -2,8 +2,12 @@ import { useEffect, useState } from "react";
 import type {
   AccountChallengeView,
   AccountRow,
+  EntitlementsStatus,
   ChallengePolicyRecord,
   ChallengeRuleValue,
+  ChallengeStatusView,
+  ChallengeWindowView,
+  ForTradersPublicReference,
   Language,
 } from "../../types";
 import { api } from "../../lib/useData";
@@ -18,6 +22,7 @@ import {
   fd,
   ff,
 } from "../ui/shared";
+import { statusLabel, toneColors } from "../../design/tokens";
 
 type Props = {
   lang: Language;
@@ -49,6 +54,29 @@ const numericRules = [
 ] as const;
 
 const restrictionOptions = ["unknown", "allowed", "denied", "conditional"] as const;
+const accountTypeOptions = ["challenge", "tournament", "funded"] as const;
+
+// A stable machine marker carried in every operator-prefill source string. It
+// lets registration force those fields back to `unknown` so an operator's
+// manual choice can never be stored (or shown) as a provider-verified fact.
+const OPERATOR_MANUAL_MARKER = "[operator:unverified]";
+const isOperatorManualSource = (source: string) => source.includes(OPERATOR_MANUAL_MARKER);
+
+function accountTypeLabel(type: string, en: boolean) {
+  if (type === "tournament") return en ? "Tournament / competition" : "?????? / ??????";
+  if (type === "funded") return en ? "Funded / live account" : "???? ???? / ????";
+  return en ? "Challenge / evaluation" : "???? / ?????";
+}
+
+function extractOperatorProfile(data: Record<string, unknown> | null | undefined, accountType: string) {
+  if (!data) return {} as Record<string, unknown>;
+  const profiles = (data.profiles as Record<string, Record<string, unknown>> | undefined) || {};
+  const direct = (data.defaults as Record<string, unknown> | undefined) || {};
+  const hasProfileShape = typeof direct === "object" && direct && (
+    "profit_target" in direct || "drawdown_type" in direct || "allowed_instruments" in direct
+  );
+  return profiles[accountType] || (hasProfileShape ? direct : {}) || {};
+}
 const initialRules = (): Record<string, RuleDraft> =>
   Object.fromEntries(numericRules.map(({ key }) => [
     key,
@@ -78,16 +106,34 @@ const labelStyle: React.CSSProperties = {
 
 function ruleDescription(rule: ChallengeRuleValue | undefined, percent = false) {
   if (!rule || rule.status === "unknown" || rule.status === "conflicted") {
-    return { value: rule?.note || "Unknown", source: rule?.source || "" };
+    return { value: rule?.note || "Unknown", source: rule?.source || "",
+      status: rule?.status === "conflicted" ? "conflicted" : "unknown" };
   }
   if (rule.status === "not_applicable") {
-    return { value: "Not applicable", source: rule.source || "" };
+    return { value: "Not applicable", source: rule.source || "", status: "not_applicable" };
   }
   const raw = typeof rule.value === "number" ? rule.value : null;
   return {
     value: raw === null ? "Unknown" : `${percent ? `${raw * 100}%` : raw}`,
     source: rule.source || "",
+    status: raw === null ? "unknown" : "known",
   };
+}
+
+function policyHasOperatorSource(policy: ChallengePolicyRecord): boolean {
+  const sources: unknown[] = [
+    policy.account_size_source, policy.server_source, policy.effective_window_source,
+    policy.drawdown_type_source, policy.consistency_rule_source, policy.max_lot_source,
+    policy.margin_level_stop_out_source, policy.internal_margin_floor_source,
+    policy.weekend_close_lead_source, policy.weekend_risk_multiplier_source,
+    policy.server_utc_offset_source, policy.window_utc_offset_source,
+    policy.overnight_source, policy.weekend_source, policy.instruments?.source,
+    policy.news?.source,
+    ...Object.values(policy).filter((v): v is ChallengeRuleValue =>
+      v !== null && typeof v === "object" && "status" in v)
+      .map((v) => v.source),
+  ];
+  return sources.some((value) => typeof value === "string" && isOperatorManualSource(value));
 }
 
 function Field({
@@ -181,12 +227,41 @@ export default function ChallengeManager({
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [policies, setPolicies] = useState<ChallengePolicyRecord[] | null>(null);
   const [policyError, setPolicyError] = useState<string | null>(null);
+  const [operatorDefaults, setOperatorDefaults] =
+    useState<Record<string, unknown> | null>(null);
+  const [operatorDefaultsError, setOperatorDefaultsError] = useState<string | null>(null);
+  const [operatorDefaultsBusy, setOperatorDefaultsBusy] = useState(false);
+  const [operatorAccountType, setOperatorAccountType] = useState("challenge");
+  const [operatorAccountTypes, setOperatorAccountTypes] =
+    useState<string[]>([...accountTypeOptions]);
+  const [policyAccountType, setPolicyAccountType] = useState("challenge");
+  const [operatorSource, setOperatorSource] = useState("operator supplied");
+  const [operatorProfit, setOperatorProfit] = useState("5");
+  const [operatorDailyLoss, setOperatorDailyLoss] = useState("5");
+  const [operatorDays, setOperatorDays] = useState("5");
+  const [operatorLeverage, setOperatorLeverage] = useState("1500");
+  const [operatorDrawdown, setOperatorDrawdown] = useState("trailing");
+  const [operatorInstruments, setOperatorInstruments] =
+    useState("EURUSD,GBPUSD,BTCUSD,ETHUSD,XAUUSD");
+  const [operatorOvernight, setOperatorOvernight] = useState("crypto_only");
+  const [operatorWeekend, setOperatorWeekend] = useState("crypto_only");
+  const [referenceVersion, setReferenceVersion] = useState(0);
+  const [publicReference, setPublicReference] =
+    useState<ForTradersPublicReference | null>(null);
+  const [referenceError, setReferenceError] = useState<string | null>(null);
+  const [loadingReference, setLoadingReference] = useState(false);
   const [accountStates, setAccountStates] = useState<AccountState[]>([]);
   const [loadingAccounts, setLoadingAccounts] = useState(false);
   const [selectedAccountId, setSelectedAccountId] = useState("");
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionNote, setActionNote] = useState<string | null>(null);
+  const [actionWarning, setActionWarning] = useState<string | null>(null);
+  const [challengeWindow, setChallengeWindow] = useState<ChallengeWindowView | null>(null);
+  const [challengeWindowError, setChallengeWindowError] = useState<string | null>(null);
+  const [challengeStatus, setChallengeStatus] = useState<ChallengeStatusView | null>(null);
+  const [challengeStatusError, setChallengeStatusError] = useState<string | null>(null);
+  const [entitlements, setEntitlements] = useState<EntitlementsStatus | null>(null);
 
   const [bindingProvider, setBindingProvider] = useState("");
   const [bindingProgram, setBindingProgram] = useState("");
@@ -282,6 +357,97 @@ export default function ChallengeManager({
     return () => { active = false; };
   }, [accountKey, accountsSource, en, refreshVersion]);
 
+  useEffect(() => {
+    let active = true;
+    if (accountsSource !== "live") return () => { active = false; };
+    api.getChallengeOperatorDefaults(operatorAccountType).then((result) => {
+      if (!active) return;
+      if (!result.ok) {
+        setOperatorDefaultsError(result.error || (en
+          ? "Operator MT5 defaults are unavailable."
+          : "إعدادات مشغل MT5 غير متاحة."));
+        return;
+      }
+      const data = (result.data || {}) as Record<string, unknown>;
+      const types = Array.isArray(data.account_types)
+        ? (data.account_types as string[]).filter(Boolean)
+        : [...accountTypeOptions];
+      const resolvedType = String(data.account_type || operatorAccountType || "challenge");
+      const defaults = extractOperatorProfile(data, resolvedType);
+      setOperatorAccountTypes(types.length ? types : [...accountTypeOptions]);
+      setOperatorDefaults(data);
+      setOperatorDefaultsError(null);
+      setOperatorSource(String(defaults.source || "operator supplied"));
+      setOperatorProfit(String(defaults.profit_target ?? 5));
+      setOperatorDailyLoss(String(
+        typeof defaults.daily_loss_limit === "number"
+          ? Number(defaults.daily_loss_limit) * 100
+          : 5,
+      ));
+      setOperatorDays(String(defaults.minimum_trading_days ?? 5));
+      setOperatorLeverage(String(defaults.max_leverage ?? 1500));
+      setOperatorDrawdown(String(defaults.drawdown_type || "trailing"));
+      setOperatorInstruments(
+        Array.isArray(defaults.allowed_instruments)
+          ? (defaults.allowed_instruments as string[]).join(",")
+          : "EURUSD,GBPUSD,BTCUSD,ETHUSD",
+      );
+      setOperatorOvernight(String(defaults.overnight || "crypto_only"));
+      setOperatorWeekend(String(defaults.weekend || "crypto_only"));
+    });
+    return () => { active = false; };
+  }, [accountsSource, en, refreshVersion, operatorAccountType]);
+
+  useEffect(() => {
+    let active = true;
+    setPublicReference(null);
+    setReferenceError(null);
+    if (accountsSource !== "live") return () => { active = false; };
+    setLoadingReference(true);
+    api.getForTradersPublicReference().then((result) => {
+      if (!active) return;
+      if (result.ok && result.source === "live") {
+        setPublicReference(result.data);
+      } else {
+        setReferenceError(result.error || (en
+          ? "The public tournament reference is unavailable."
+          : "المرجع العام للمسابقات غير متاح."));
+      }
+      setLoadingReference(false);
+    });
+    return () => { active = false; };
+  }, [accountsSource, en, referenceVersion]);
+
+  // Read-only tournament truth. These endpoints observe the connected account;
+  // an offline or refused read must never be rendered as an open/known window.
+  useEffect(() => {
+    let active = true;
+    setChallengeWindow(null);
+    setChallengeWindowError(null);
+    setChallengeStatus(null);
+    setChallengeStatusError(null);
+    setEntitlements(null);
+    if (accountsSource !== "live") return () => { active = false; };
+    api.getChallengeWindow().then((result) => {
+      if (!active) return;
+      if (result.ok && result.source === "live") setChallengeWindow(result.data);
+      else setChallengeWindowError(result.error || (en
+        ? "Challenge window is unknown — fail-closed."
+        : "نافذة المسابقة غير معروفة — إيقاف آمن."));
+    });
+    api.getChallengeStatus().then((result) => {
+      if (!active) return;
+      if (result.ok && result.source === "live") setChallengeStatus(result.data);
+      else setChallengeStatusError(result.error || (en
+        ? "Challenge status was not observed."
+        : "لم تتم مراقبة حالة المسابقة."));
+    });
+    api.getEntitlementsStatus().then((result) => {
+      if (active && result.ok && result.source === "live") setEntitlements(result.data);
+    });
+    return () => { active = false; };
+  }, [accountsSource, en, refreshVersion]);
+
   const selected = accountStates.find((row) => row.account.account_id === selectedAccountId);
   const selectedData = selected?.data;
 
@@ -318,6 +484,7 @@ export default function ChallengeManager({
     setBusy(true);
     setActionError(null);
     setActionNote(null);
+    setActionWarning(null);
     const result = await action();
     setBusy(false);
     if (!result.ok) {
@@ -327,6 +494,95 @@ export default function ChallengeManager({
     setActionNote(success);
     refresh();
     return true;
+  };
+
+  const saveOperatorDefaults = async () => {
+    const profit = Number(operatorProfit);
+    const dailyLoss = Number(operatorDailyLoss);
+    const days = Number(operatorDays);
+    const leverage = Number(operatorLeverage);
+    if (!Number.isFinite(profit) || profit < 0
+      || !Number.isFinite(dailyLoss) || dailyLoss <= 0 || dailyLoss > 100
+      || !Number.isInteger(days) || days < 0
+      || !Number.isFinite(leverage) || leverage <= 0
+      || !operatorSource.trim()) {
+      setOperatorDefaultsError(en
+        ? "Enter valid operator values and a source."
+        : "أدخل قيماً صالحة ومصدراً لإعدادات المشغل.");
+      return;
+    }
+    const instruments = operatorInstruments
+      .split(",")
+      .map((value) => value.trim().toUpperCase())
+      .filter(Boolean);
+    setOperatorDefaultsBusy(true);
+    setOperatorDefaultsError(null);
+    const result = await api.updateChallengeOperatorDefaults({
+      account_type: operatorAccountType,
+      profit_target: profit,
+      daily_loss_limit: dailyLoss / 100,
+      minimum_trading_days: days,
+      max_leverage: leverage,
+      drawdown_type: operatorDrawdown,
+      allowed_instruments: instruments,
+      overnight: operatorOvernight,
+      weekend: operatorWeekend,
+      source: operatorSource.trim(),
+    });
+    setOperatorDefaultsBusy(false);
+    if (!result.ok) {
+      setOperatorDefaultsError(result.error || (en
+        ? "Could not update operator defaults."
+        : "تعذر تحديث إعدادات المشغل."));
+      return;
+    }
+    const data = (result.data || {}) as Record<string, unknown>;
+    setOperatorDefaults(data);
+    setActionNote(en
+      ? `Operator MT5 defaults updated for ${accountTypeLabel(operatorAccountType, true)}.`
+      : `تم تحديث إعدادات مشغل MT5 لنوع الحساب: ${accountTypeLabel(operatorAccountType, false)}.`);
+    refresh();
+  };
+
+  const applyOperatorChoicesToPolicy = () => {
+    const profile = extractOperatorProfile(operatorDefaults, operatorAccountType);
+    const typeLabel = accountTypeLabel(operatorAccountType, en);
+    const manualSource = en
+      ? `Operator manual choice (${operatorAccountType}) - not provider-verified ${OPERATOR_MANUAL_MARKER}`
+      : `اختيار يدوي للمشغل (${operatorAccountType}) - غير موثق من المزود ${OPERATOR_MANUAL_MARKER}`;
+    setPolicyAccountType(operatorAccountType);
+    setDrawdownType(String(profile.drawdown_type || ""));
+    setDrawdownTypeSource(profile.drawdown_type ? manualSource : "");
+    setOperatorDefaultsError(null);
+    setActionError(null);
+    setActionNote(en
+      ? `Manual choices for ${typeLabel} were applied to the policy form. Review each field and provide authoritative sources before registering provider policy facts.`
+      : `تم تطبيق الاختيارات اليدوية لنوع ${typeLabel} على نموذج السياسة. راجع كل حقل وقدم مصادر موثوقة قبل تسجيل حقائق سياسة المزود.`);
+    setRules((current) => {
+      const next = { ...current };
+      const setKnown = (key: string, value: unknown) => {
+        if (typeof value !== "number" || !Number.isFinite(value)) return;
+        next[key] = {
+          status: "known",
+          value: String(key === "daily_loss_limit" ? value * 100 : value),
+          source: manualSource,
+          note: "",
+        };
+      };
+      setKnown("profit_target", profile.profit_target);
+      setKnown("daily_loss_limit", profile.daily_loss_limit);
+      setKnown("minimum_trading_days", profile.minimum_trading_days);
+      setKnown("max_leverage", profile.max_leverage);
+      return next;
+    });
+    if (Array.isArray(profile.allowed_instruments)) {
+      const instruments = profile.allowed_instruments as string[];
+      setAllowedSymbols(instruments.join(","));
+      if (instruments.length > 0) {
+        setInstrumentDefault("allowed");
+        setInstrumentSource(manualSource);
+      }
+    }
   };
 
   const bindAccount = async () => {
@@ -380,20 +636,71 @@ export default function ChallengeManager({
         : "أدخل رصيد بداية موجباً ومصدره.");
       return;
     }
-    await mutate(
-      () => api.declareAccountChallengeBaseline({
-        account_id: selected.account.account_id,
-        start_equity: amount,
-        source: baselineSource.trim(),
-        verified: baselineVerified,
-        replace_existing: replaceBaseline,
-        reason: baselineReason.trim(),
-      }),
-      en ? "Challenge baseline saved." : "حُفظ خط أساس المسابقة.",
-    );
+    setBusy(true);
+    setActionError(null);
+    setActionNote(null);
+    setActionWarning(null);
+    const result = await api.declareAccountChallengeBaseline({
+      account_id: selected.account.account_id,
+      start_equity: amount,
+      source: baselineSource.trim(),
+      verified: baselineVerified,
+      replace_existing: replaceBaseline,
+      reason: baselineReason.trim(),
+    });
+    setBusy(false);
+    if (!result.ok || result.source !== "live") {
+      setActionError(result.error || (en
+        ? "The API refused the baseline declaration."
+        : "رفضت الواجهة تسجيل خط الأساس."));
+      return;
+    }
+    const data = (result.data || {}) as Record<string, unknown>;
+    const baseline = (data.baseline || {}) as Record<string, unknown>;
+    const gradeable = data.graded === true && baseline.gradeable === true;
+    if (!gradeable) {
+      // An ASSERTED baseline is a record, not a gradeable account. Say so in
+      // amber instead of reporting a plain success the operator would trust.
+      setActionWarning(typeof data.warning === "string" && data.warning.trim()
+        ? data.warning
+        : (en
+          ? "Recorded as ASSERTED — the account remains NOT GRADEABLE until the balance is re-entered with verified evidence."
+          : "سُجّل كإقرار — يظل الحساب غير قابل للتقييم حتى يُعاد إدخال الرصيد بدليل موثق."));
+    } else {
+      setActionNote(en ? "Challenge baseline saved and gradeable." : "حُفظ خط أساس المسابقة وهو قابل للتقييم.");
+    }
+    refresh();
   };
 
   const registerPolicy = async () => {
+    // Operator manual choices are a form-filling convenience, never provider
+    // evidence. Force every field whose source still carries the operator
+    // marker back to `unknown` before validation/payload so it cannot be stored
+    // as a resolved provider fact (notably drawdown basis and instruments).
+    const operatorDrawdown = isOperatorManualSource(drawdownTypeSource);
+    const safeDrawdownType = operatorDrawdown ? "" : drawdownType;
+    const safeDrawdownSource = operatorDrawdown ? "" : drawdownTypeSource;
+    const operatorInstruments = isOperatorManualSource(instrumentSource);
+    const safeInstrumentDefault = operatorInstruments ? "unknown" : instrumentDefault;
+    const safeInstrumentSource = operatorInstruments ? "" : instrumentSource;
+    const safeAllowedSymbols = operatorInstruments
+      ? [] : allowedSymbols.split(",").map((item) => item.trim()).filter(Boolean);
+    const safeDeniedSymbols = operatorInstruments
+      ? [] : deniedSymbols.split(",").map((item) => item.trim()).filter(Boolean);
+    const safeRules: Record<string, RuleDraft> = { ...rules };
+    for (const { key } of numericRules) {
+      const draft = safeRules[key];
+      if (draft && isOperatorManualSource(draft.source)) {
+        safeRules[key] = {
+          status: "unknown",
+          value: "",
+          source: "",
+          note: draft.note || (en
+            ? "Operator-sourced value is not provider-verified"
+            : "القيمة من المشغل غير موثقة من المزود"),
+        };
+      }
+    }
     const size = Number(accountSize);
     if (!provider.trim() || !program.trim() || !policyVersion.trim()
       || !policyServer.trim() || !policyServerSource.trim()
@@ -419,7 +726,7 @@ export default function ChallengeManager({
     }
     const numericPayload: Record<string, unknown> = {};
     for (const { key, percent } of numericRules) {
-      const draft = rules[key];
+      const draft = safeRules[key];
       if (draft.status === "known") {
         const value = Number(draft.value);
         if (!Number.isFinite(value) || !draft.source.trim()) {
@@ -453,9 +760,9 @@ export default function ChallengeManager({
     }
     for (const [label, mode, source] of [
       ["instrument restrictions",
-        instrumentDefault !== "unknown" || allowedSymbols.trim() || deniedSymbols.trim()
+        safeInstrumentDefault !== "unknown" || safeAllowedSymbols.length || safeDeniedSymbols.length
           ? "known" : "unknown",
-        instrumentSource],
+        safeInstrumentSource],
       ["news restriction", newsMode, newsSource],
       ["overnight restriction", overnight, overnightSource],
       ["weekend restriction", weekend, weekendSource],
@@ -467,7 +774,7 @@ export default function ChallengeManager({
         return;
       }
     }
-    if ((drawdownType && !drawdownTypeSource.trim())
+    if ((safeDrawdownType && !safeDrawdownSource.trim())
       || (consistencyRule && !consistencyRuleSource.trim())
       || (maxLot && !maxLotSource.trim())
       || (stopOut && !stopOutSource.trim())
@@ -523,6 +830,7 @@ export default function ChallengeManager({
     const input = {
       provider: provider.trim(),
       program: program.trim(),
+      account_type: policyAccountType,
       policy_version: policyVersion.trim(),
       account_size: size,
       account_size_source: accountSizeSource.trim(),
@@ -532,8 +840,8 @@ export default function ChallengeManager({
       effective_until: effectiveUntil || undefined,
       effective_window_source: effectiveWindowSource.trim() || undefined,
       ...numericPayload,
-      drawdown_type: drawdownType || undefined,
-      drawdown_type_source: drawdownTypeSource.trim() || undefined,
+      drawdown_type: safeDrawdownType || undefined,
+      drawdown_type_source: safeDrawdownSource.trim() || undefined,
       consistency_rule: extraNumbers.consistency_rule,
       consistency_rule_source: consistencyRuleSource.trim() || undefined,
       max_lot: extraNumbers.max_lot,
@@ -545,10 +853,10 @@ export default function ChallengeManager({
       ...extraNumbers,
       symbol_schedules: parsedSchedules,
       instruments: {
-        default: instrumentDefault,
-        source: instrumentSource.trim() || undefined,
-        allowed_symbols: allowedSymbols.split(",").map((item) => item.trim()).filter(Boolean),
-        denied_symbols: deniedSymbols.split(",").map((item) => item.trim()).filter(Boolean),
+        default: safeInstrumentDefault,
+        source: safeInstrumentSource.trim() || undefined,
+        allowed_symbols: safeAllowedSymbols,
+        denied_symbols: safeDeniedSymbols,
       },
       news: {
         mode: newsMode,
@@ -630,18 +938,29 @@ export default function ChallengeManager({
       label: en ? enLabel : arLabel,
       ...ruleDescription(policy[key] as ChallengeRuleValue | undefined, percent),
     }));
+    const operatorSourced = policyHasOperatorSource(policy);
+    const unresolved = (policy.missing_rules?.length || 0) > 0;
+    const showResolved = Boolean(policy.is_fully_resolved) && !operatorSourced && !unresolved;
     return (
       <div key={`${policy.policy_version}:${policy.server || ""}`} style={{ borderTop: "1px solid var(--border)", paddingTop: 10, marginTop: 10 }}>
         <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
           <strong style={{ fontFamily: fd(lang) }}>
             {en ? "Version" : "الإصدار"} {policy.policy_version}
           </strong>
-          <StateChip
-            label={policy.is_fully_resolved
-              ? (en ? "RESOLVED" : "مكتمل")
-              : (en ? "INCOMPLETE · RESTRICTIVE" : "ناقص · مقيّد")}
-            color={policy.is_fully_resolved ? "#22c55e" : "#f59e0b"}
-          />
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <StateChip
+              label={showResolved
+                ? (en ? "RESOLVED · PROVIDER-SOURCED" : "مكتمل · موثق من المزود")
+                : (en ? "INCOMPLETE · RESTRICTIVE" : "ناقص · مقيّد")}
+              color={showResolved ? "#22c55e" : "#f59e0b"}
+            />
+            {operatorSourced && (
+              <StateChip
+                label={en ? "OPERATOR-SOURCED · NOT PROVIDER-VERIFIED" : "من المشغل · غير موثق من المزود"}
+                color="#f59e0b"
+              />
+            )}
+          </div>
         </div>
         <div style={{ display: "grid", gap: 5, marginTop: 8 }}>
           <div>{en ? "Account size" : "حجم الحساب"}: {policy.account_size ?? "—"}</div>
@@ -650,20 +969,51 @@ export default function ChallengeManager({
           {sourceLine(en ? "Server source" : "مصدر الخادم", policy.server_source)}
           <div>{en ? "Effective window" : "فترة السريان"}: {policy.effective_from || "—"} → {policy.effective_until || "—"}</div>
           {sourceLine(en ? "Window source" : "مصدر الفترة", policy.effective_window_source)}
-          <div>{en ? "Drawdown basis" : "طريقة قياس التراجع"}: {policy.drawdown_type || (en ? "unknown" : "غير معروف")}</div>
+          <div>
+            {en ? "Drawdown basis" : "طريقة قياس التراجع"}: {policy.drawdown_type || (en ? "unknown" : "غير معروف")}
+            {" "}
+            <StateChip
+              label={policy.drawdown_type
+                ? (en ? "KNOWN" : "معروف")
+                : (en ? "UNKNOWN · FAIL-CLOSED" : "غير معروف · إيقاف آمن")}
+              color={policy.drawdown_type ? "#22c55e" : "#f59e0b"}
+            />
+          </div>
           {sourceLine(en ? "Drawdown source" : "مصدر التراجع", policy.drawdown_type_source)}
           {primaryRules.map((item) => (
             <div key={item.label}>
-              <strong>{item.label}:</strong> {item.value}
-              {item.source && <div style={{ marginInlineStart: 10 }}>{sourceLine(en ? "Source" : "المصدر", item.source)}</div>}
+              <strong>{item.label}:</strong>
+              {" "}
+              <StateChip
+                label={item.status === "known"
+                  ? (en ? "KNOWN" : "معروف")
+                  : item.status === "not_applicable"
+                    ? (en ? "NOT APPLICABLE (SOURCED)" : "لا ينطبق (بمصدر)")
+                    : item.status === "conflicted"
+                      ? (en ? "CONFLICTED · FAIL-CLOSED" : "متعارض · إيقاف آمن")
+                      : (en ? "UNKNOWN · FAIL-CLOSED" : "غير معروف · إيقاف آمن")}
+                color={item.status === "known" ? "#22c55e" : item.status === "not_applicable" ? "#38bdf8" : "#f59e0b"}
+              />
+              {" "}{item.value}
+              <div style={{ marginInlineStart: 10 }}>{sourceLine(en ? "Source" : "المصدر", item.source)}</div>
             </div>
           ))}
           <div>{en ? "Consistency rule" : "قاعدة الاتساق"}: {policy.consistency_rule == null ? (en ? "unknown" : "غير معروف") : `${policy.consistency_rule * 100}%`}</div>
           {sourceLine(en ? "Consistency source" : "مصدر الاتساق", policy.consistency_rule_source)}
-          <div>{en ? "Instruments" : "الأدوات"}: {policy.instruments?.default || "unknown"} · {[
-            ...(policy.instruments?.allowed_symbols || []).map((symbol) => `+${symbol}`),
-            ...(policy.instruments?.denied_symbols || []).map((symbol) => `−${symbol}`),
-          ].join(", ") || (en ? "no symbol list" : "لا توجد قائمة رموز")}</div>
+          <div>
+            {en ? "Instruments" : "الأدوات"}: {policy.instruments?.default || "unknown"}
+            {" "}
+            <StateChip
+              label={policy.instruments?.default && policy.instruments.default !== "unknown"
+                ? (en ? "KNOWN" : "معروف")
+                : (en ? "UNKNOWN · FAIL-CLOSED" : "غير معروف · إيقاف آمن")}
+              color={policy.instruments?.default && policy.instruments.default !== "unknown" ? "#22c55e" : "#f59e0b"}
+            />
+            {" · "}{[
+              ...(policy.instruments?.allowed_symbols || []).map((symbol) => `+${symbol}`),
+              ...(policy.instruments?.denied_symbols || []).map((symbol) => `−${symbol}`),
+            ].join(", ") || (en ? "no symbol list" : "لا توجد قائمة رموز")}
+          </div>
           {sourceLine(en ? "Instrument source" : "مصدر الأدوات", policy.instruments?.source)}
           <div>{en ? "News / overnight / weekend" : "الأخبار / التبييت / نهاية الأسبوع"}: {policy.news?.mode || "unknown"} / {policy.overnight || "unknown"} / {policy.weekend || "unknown"}</div>
           <div>{en ? "News window (minutes before / after)" : "نافذة الأخبار (دقائق قبل / بعد)"}: {policy.news?.minutes_before ?? "—"} / {policy.news?.minutes_after ?? "—"}</div>
@@ -719,6 +1069,8 @@ export default function ChallengeManager({
   const selectedBindingDiffers = Boolean(selectedData?.binding && (
     selectedData.binding.provider !== bindingProvider.trim()
     || selectedData.binding.program !== bindingProgram.trim()
+    || (bindingSource.trim() !== ""
+      && selectedData.binding.source !== bindingSource.trim())
   ));
 
   return (
@@ -732,6 +1084,20 @@ export default function ChallengeManager({
             ? "Policies are immutable versions; each competition remains separate. Only owned MT5 accounts appear here. Unknown terms stay unknown, sources are visible, and registering or binding never starts a worker or authorizes a trade."
             : "السياسات إصدارات غير قابلة للاستبدال، وتبقى كل مسابقة منفصلة. تظهر هنا حسابات MT5 المملوكة فقط. تظل الشروط المجهولة مجهولة وتظهر مصادرها؛ ولا يؤدي التسجيل أو الربط إلى تشغيل عامل أو تفويض صفقة."}
         </p>
+        <div style={{ fontSize: "0.72rem", lineHeight: 1.6, marginBottom: 10 }}>
+          <a
+            href="https://www.fortraders.com/our-rules"
+            target="_blank"
+            rel="noreferrer"
+            style={{ color: "var(--primary)", textDecoration: "underline" }}
+          >
+            {en ? "Open ForTraders' published rules" : "فتح شروط ForTraders المنشورة"}
+          </a>
+          {" · "}
+          {en
+            ? "Public reference only: ForTraders says challenges can be customized. These terms are not imported as a specific account policy or proof of enrollment."
+            : "مرجع عام فقط: تذكر ForTraders أن التحديات قابلة للتخصيص. لا تُستورد هذه الشروط كسياسة لحساب بعينه ولا كإثبات تسجيل."}
+        </div>
         {accountsSource === "loading" ? (
           <LoadingState lang={lang} label={en ? "Loading accounts…" : "جارٍ تحميل الحسابات…"} />
         ) : accountsSource !== "live" ? (
@@ -748,6 +1114,265 @@ export default function ChallengeManager({
             hint={en ? "Register an MT5 account before binding it to a competition." : "سجّل حساب MT5 قبل ربطه بمسابقة."}
           />
         ) : null}
+      </Card>
+
+      <Card>
+        <SectionLabel lang={lang}>
+          {en ? "MT5 OPERATOR DEFAULTS" : "افتراضات مشغّل MT5"}
+        </SectionLabel>
+        <p style={{ ...labelStyle, display: "block", maxWidth: 900, lineHeight: 1.6 }}>
+          {en
+            ? "Operator-authored defaults for MT5 accounts. They are not provider terms and never grant live trading authority."
+            : "افتراضات مشغّل MT5 قابلة للتغيير. ليست شروط مزوّد ولا تمنح سلطة تداول حيّة."}
+        </p>
+        {operatorDefaultsError && (
+          <div style={{ color: "#f87171", fontSize: "0.72rem", marginBottom: 8 }}>
+            {operatorDefaultsError}
+          </div>
+        )}
+        {operatorDefaults?.provider_verified === false && (
+          <div style={{ fontSize: "0.72rem", marginBottom: 10 }}>
+            <StateChip
+              label={en ? "OPERATOR ONLY · NOT PROVIDER VERIFIED" : "للمشغل فقط · غير موثق كمزوّد"}
+              color="#f59e0b"
+            />
+          </div>
+        )}
+        <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+          <Field label={en ? "Profit target (%)" : "هدف الربح (%)"} value={operatorProfit} onChange={setOperatorProfit} type="number" step="0.1" />
+          <Field label={en ? "Daily loss (%)" : "الخسارة اليومية (%)"} value={operatorDailyLoss} onChange={setOperatorDailyLoss} type="number" step="0.1" />
+          <Field label={en ? "Minimum trading days" : "أقل أيام التداول"} value={operatorDays} onChange={setOperatorDays} type="number" step="1" />
+          <Field label={en ? "Maximum leverage" : "أقصى رافعة"} value={operatorLeverage} onChange={setOperatorLeverage} type="number" step="1" />
+          <SelectField
+            label={en ? "Drawdown basis" : "طريقة التراجع"}
+            value={operatorDrawdown}
+            options={["static", "floating", "trailing"]}
+            onChange={setOperatorDrawdown}
+          />
+          <Field label={en ? "Allowed instruments" : "الأدوات المسموحة"} value={operatorInstruments} onChange={setOperatorInstruments} />
+          <SelectField
+            label={en ? "Overnight" : "التبييت"}
+            value={operatorOvernight}
+            options={["allowed", "denied", "crypto_only"]}
+            onChange={setOperatorOvernight}
+          />
+          <SelectField
+            label={en ? "Weekend" : "نهاية الأسبوع"}
+            value={operatorWeekend}
+            options={["allowed", "denied", "crypto_only"]}
+            onChange={setOperatorWeekend}
+          />
+          <Field label={en ? "Source" : "المصدر"} value={operatorSource} onChange={setOperatorSource} />
+        </div>
+        <div style={{ marginTop: 12, display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <Btn variant="primary" onClick={saveOperatorDefaults} disabled={operatorDefaultsBusy}>
+            {operatorDefaultsBusy
+              ? en ? "Saving…" : "جارٍ الحفظ…"
+              : en ? "Save operator defaults" : "حفظ إعدادات المشغّل"}
+          </Btn>
+          <Btn variant="ghost" onClick={applyOperatorChoicesToPolicy} disabled={accountsSource !== "live"}>
+            {en ? "Apply to policy form" : "تطبيق على نموذج السياسة"}
+          </Btn>
+        </div>
+        <div style={{ marginTop: 8, fontSize: "0.7rem", color: "var(--muted-foreground)", lineHeight: 1.6 }}>
+          {en
+            ? "Manual choices are stored per account type as operator preferences (not provider-verified). Applying them prefills the policy form; authoritative provider sources are still required for provider policy facts."
+            : "تُحفظ الاختيارات اليدوية لكل نوع حساب كتفضيلات مشغّل (غير موثقة من المزود). تطبيقها يعبئ نموذج السياسة مسبقاً؛ ولا تزال مصادر المزود الموثوقة مطلوبة لحقائق سياسة المزود."}
+        </div>
+      </Card>
+
+      <Card>
+        <SectionLabel lang={lang}>
+          {en ? "PUBLIC FORTRADERS TOURNAMENT REFERENCE" : "مرجع مسابقات FORTRADERS العام"}
+        </SectionLabel>
+        <p style={{ ...labelStyle, display: "block", maxWidth: 900, lineHeight: 1.6 }}>
+          {en
+            ? "This public article gives generic guidance only. ForTraders says event settings and rules are shown in its dashboard; this reader cannot access those signed-in details and never imports this text into an account policy."
+            : "تعرض المقالة العامة إرشادات عامة فقط. تذكر ForTraders أن إعدادات المسابقة وشروطها تظهر في لوحة الحساب؛ لا يستطيع هذا القارئ الوصول إلى التفاصيل التي تتطلب تسجيل الدخول، ولا يستورد النص إلى سياسة حساب."}
+        </p>
+        <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginBottom: 10, fontSize: "0.72rem" }}>
+          <a
+            href="https://help.fortraders.com/en/articles/10066978-tournaments-for-traders"
+            target="_blank"
+            rel="noreferrer"
+            style={{ color: "var(--primary)", textDecoration: "underline" }}
+          >
+            {en ? "Open public tournament guide" : "فتح دليل المسابقات العام"}
+          </a>
+          <a
+            href="https://fortraders.com/tournaments-terms-conditions"
+            target="_blank"
+            rel="noreferrer"
+            style={{ color: "var(--primary)", textDecoration: "underline" }}
+          >
+            {en ? "Open Tournament Terms & Conditions" : "فتح شروط وأحكام المسابقات"}
+          </a>
+          <a
+            href="https://app.fortraders.com/trading/challenges"
+            target="_blank"
+            rel="noreferrer"
+            style={{ color: "var(--primary)", textDecoration: "underline" }}
+          >
+            {en ? "Open signed-in challenge dashboard" : "فتح لوحة المسابقات بعد تسجيل الدخول"}
+          </a>
+          <button
+            type="button"
+            disabled={loadingReference || accountsSource !== "live"}
+            onClick={() => setReferenceVersion((current) => current + 1)}
+            style={{ ...inputStyle, width: "auto", minWidth: 0, cursor: "pointer" }}
+          >
+            {loadingReference
+              ? (en ? "Reading…" : "جارٍ القراءة…")
+              : (en ? "Refresh public reference" : "تحديث المرجع العام")}
+          </button>
+        </div>
+        {loadingReference && (
+          <LoadingState lang={lang} label={en ? "Reading the public guide…" : "جارٍ قراءة الدليل العام…"} />
+        )}
+        {referenceError && <div role="alert" style={{ color: "#f87171" }}>{referenceError}</div>}
+        {publicReference && (
+          <details>
+            <summary style={{ cursor: "pointer" }}>
+              {en ? "Fetched generic guidance" : "الإرشادات العامة التي جُلبت"}
+              {" · "}
+              {publicReference.fetched_at}
+            </summary>
+            <div style={{ marginTop: 8, fontSize: "0.72rem", lineHeight: 1.6 }}>
+              <a
+                href={publicReference.source_url}
+                target="_blank"
+                rel="noreferrer"
+                style={{ color: "var(--primary)", overflowWrap: "anywhere" }}
+              >
+                {publicReference.source_url}
+              </a>
+              <pre style={{
+                whiteSpace: "pre-wrap",
+                overflowWrap: "anywhere",
+                font: "inherit",
+                marginTop: 8,
+              }}>
+                {publicReference.content}
+              </pre>
+              <div style={{ color: "var(--muted-foreground)" }}>
+                {en
+                  ? "Generic reference only · not imported into policy · no enrollment or trade authorization"
+                  : "مرجع عام فقط · لم يُستورد إلى السياسة · لا يثبت التسجيل ولا يفوض التداول"}
+              </div>
+            </div>
+          </details>
+        )}
+      </Card>
+
+      <Card>
+        <SectionLabel lang={lang}>
+          {en ? "CHALLENGE WINDOW & CLOCK (CONNECTED ACCOUNT)" : "نافذة المسابقة والساعة (الحساب المتصل)"}
+        </SectionLabel>
+        <div style={{ fontSize: "0.7rem", color: "var(--muted-foreground)", margin: "6px 0 10px" }}>
+          {en
+            ? "Read-only observations. A closed window, an unknown broker clock, or an unreachable API all block new entries; none of them authorizes a trade."
+            : "ملاحظات للقراءة فقط. إغلاق النافذة أو جهل ساعة الخادم أو تعذر الوصول للواجهة يمنع فتح مراكز جديدة، ولا أي منها يفوض صفقة."}
+        </div>
+        {challengeWindowError && <div style={{ color: "#f87171", fontSize: "0.72rem" }}>{challengeWindowError}</div>}
+        {challengeStatusError && <div style={{ color: "#f87171", fontSize: "0.72rem" }}>{challengeStatusError}</div>}
+        {challengeWindow ? (
+          <div style={{ display: "grid", gap: 8, fontSize: "0.72rem" }}>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <StateChip
+                label={challengeWindow.window_open
+                  ? (en ? "WINDOW OPEN" : "النافذة مفتوحة")
+                  : (en ? "WINDOW CLOSED / UNKNOWN" : "النافذة مغلقة / غير معروفة")}
+                color={challengeWindow.window_open ? toneColors.ok : toneColors.danger}
+              />
+              <StateChip
+                label={challengeWindow.clock_known
+                  ? (en ? "CLOCK KNOWN" : "الساعة معروفة")
+                  : (en ? "CLOCK UNKNOWN · FAIL-CLOSED" : "الساعة غير معروفة · إيقاف آمن")}
+                color={challengeWindow.clock_known ? toneColors.ok : "#f59e0b"}
+              />
+              <StateChip
+                label={challengeWindow.can_open_new_position
+                  ? (en ? "ENTRIES PERMITTED BY WINDOW" : "فتح المراكز مسموح حسب النافذة")
+                  : (en ? "ENTRIES BLOCKED" : "فتح المراكز ممنوع")}
+                color={challengeWindow.can_open_new_position ? toneColors.ok : toneColors.danger}
+              />
+              {challengeWindow.applies !== undefined && (
+                <StateChip
+                  label={challengeWindow.applies
+                    ? (en ? "TOURNAMENT APPLIES" : "المسابقة تنطبق")
+                    : (en ? "NOT A TOURNAMENT ACCOUNT" : "ليس حساب مسابقة")}
+                  color={challengeWindow.applies ? toneColors.ok : "var(--muted-foreground)"}
+                />
+              )}
+              <StateChip label={en ? "OBSERVATION ONLY · NOT AUTHORISATION" : "ملاحظة فقط · ليست تفويضاً"} color="var(--muted-foreground)" />
+            </div>
+            {(challengeWindow.opens_at || challengeWindow.closes_at) && (
+              <div>
+                {en ? "Window" : "الفترة"}: {challengeWindow.opens_at || "—"} → {challengeWindow.closes_at || "—"}
+              </div>
+            )}
+            {(challengeWindow.refusal_reason || challengeWindow.reason || challengeWindow.detail) && (
+              <div style={{ color: "#f59e0b" }}>
+                {en ? "Refusal" : "السبب"}: {challengeWindow.refusal_reason || challengeWindow.reason}
+                {challengeWindow.detail ? ` — ${challengeWindow.detail}` : ""}
+              </div>
+            )}
+            {(challengeWindow.server_utc_offset_hours !== undefined
+              || challengeWindow.window_utc_offset_hours !== undefined) && (
+              <div style={{ color: "var(--muted-foreground)" }}>
+                {en ? "Clock basis" : "أساس الساعة"}: {en ? "broker" : "الخادم"} {" "}
+                {challengeWindow.server_utc_offset_hours ?? "?"} (
+                {challengeWindow.server_utc_offset_source || (en ? "unsourced" : "بدون مصدر")}) · {" "}
+                {en ? "event" : "الفعالية"} {challengeWindow.window_utc_offset_hours ?? "?"} (
+                {challengeWindow.window_utc_offset_source || (en ? "unsourced" : "بدون مصدر")})
+              </div>
+            )}
+          </div>
+        ) : accountsSource === "live" && !challengeWindowError ? (
+          <LoadingState lang={lang} label={en ? "Reading challenge window…" : "جارٍ قراءة نافذة المسابقة…"} />
+        ) : null}
+        {challengeStatus && (
+          <div style={{ marginTop: 10, borderTop: "1px solid var(--border)", paddingTop: 10, fontSize: "0.72rem" }}>
+            <strong>{en ? "Connected-account status" : "حالة الحساب المتصل"}:</strong>{" "}
+            {challengeStatus.observed
+              ? (en ? "observed" : "تمت المراقبة")
+              : (en ? "NOT OBSERVED / UNAVAILABLE" : "لم تتم المراقبة / غير متاح")}
+            {challengeStatus.decision?.permission ? ` · ${challengeStatus.decision.permission}` : ""}
+            {challengeStatus.headroom?.policy_known !== undefined
+              ? ` · ${en ? "policy known" : "السياسة معروفة"}: ${challengeStatus.headroom.policy_known}`
+              : ""}
+            {challengeStatus.refusal_reason ? ` · ${challengeStatus.refusal_reason}` : ""}
+          </div>
+        )}
+        {entitlements && (
+          <div style={{ marginTop: 10, borderTop: "1px solid var(--border)", paddingTop: 10, fontSize: "0.72rem" }}>
+            <strong>{en ? "Effective entitlements" : "الصلاحيات الفعّالة"}:</strong>{" "}
+            {Object.entries(entitlements.entitlements || {})
+              .filter(([, granted]) => granted === true)
+              .map(([name]) => name).join(", ")
+              || (en ? "none" : "لا شيء")}
+            <div style={{ color: "var(--muted-foreground)" }}>
+              {en ? "Commercial product record" : "سجل المنتجات التجاري"}: {" "}
+              {(entitlements.product_entitlements || []).join(", ")
+                || (en ? "none" : "لا شيء")}
+              {entitlements.owner_override ? ` · ${en ? "owner override" : "تجاوز المالك"}` : ""}
+            </div>
+            {(() => {
+              const effective = new Set(Object.entries(entitlements.entitlements || {})
+                .filter(([, granted]) => granted === true).map(([name]) => name));
+              const product = new Set(entitlements.product_entitlements || []);
+              const differs = effective.size !== product.size
+                || [...effective].some((name) => !product.has(name));
+              return differs ? (
+                <div style={{ color: "#f59e0b" }}>
+                  {en
+                    ? "Effective authority differs from the product record. The server's effective set is what governs refusals here."
+                    : "الصلاحية الفعّالة تختلف عن سجل المنتج. المجموعة الفعّالة على الخادم هي التي تحدد الرفض هنا."}
+                </div>
+              ) : null;
+            })()}
+          </div>
+        )}
       </Card>
 
       {policyError && (
@@ -831,6 +1456,43 @@ export default function ChallengeManager({
                       {selectedData.baseline.reason && <div>{selectedData.baseline.reason}</div>}
                       {sourceLine(en ? "Baseline source" : "مصدر خط الأساس", selectedData.baseline.source)}
                     </div>
+                    <div style={{ margin: "10px 0", padding: 10, borderTop: "1px solid var(--border)", fontSize: "0.72rem" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
+                        <SectionLabel lang={lang}>{en ? "LIVE EXECUTION READINESS" : "جاهزية التنفيذ الحي"}</SectionLabel>
+                        <StateChip
+                          label={statusLabel(
+                            selectedData.execution_readiness.ready ? "LIVE" : "BLOCKED",
+                            lang,
+                          )}
+                          color={selectedData.execution_readiness.ready
+                            ? toneColors.ok
+                            : toneColors.danger}
+                        />
+                      </div>
+                      {selectedData.execution_readiness.blockers.length === 0 ? (
+                        <div>{en ? "No readiness blocker is reported." : "لا توجد عوائق جاهزية معلن عنها."}</div>
+                      ) : (
+                        <div style={{ display: "grid", gap: 6 }}>
+                          {selectedData.execution_readiness.blockers.map((blocker) => (
+                            <div key={blocker.code} style={{ color: "var(--muted-foreground)" }}>
+                              <strong>{blocker.code}</strong>
+                              {blocker.detail ? ` — ${blocker.detail}` : ""}
+                              {blocker.missing_rules?.length
+                                ? `: ${blocker.missing_rules.join(", ")}`
+                                : ""}
+                                  {typeof blocker.enabled_binding_count === "number"
+                                    ? ` (${en ? "enabled bindings" : "الربطات المفعلة"}: ${blocker.enabled_binding_count}`
+                                    : ""}
+                                  {typeof blocker.paper_stage_count === "number"
+                                    ? `, ${en ? "paper" : "ورقي"}: ${blocker.paper_stage_count})`
+                                    : typeof blocker.enabled_binding_count === "number"
+                                      ? ")"
+                                      : ""}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   </>
                 )}
               </>
@@ -854,7 +1516,7 @@ export default function ChallengeManager({
                 <Btn variant="primary" onClick={bindAccount} disabled={busy || !selected || selectedData?.binding_conflict}>
                   {en ? "Save binding" : "حفظ الربط"}
                 </Btn>
-                {selectedData?.binding && (
+                {(selectedData?.binding || selectedData?.binding_conflict) && (
                   <>
                     <Field label={en ? "Removal reason" : "سبب الإزالة"} value={unbindReason} onChange={setUnbindReason} />
                     <Btn variant="danger" onClick={unbindAccount} disabled={busy || !selected}>
@@ -901,12 +1563,28 @@ export default function ChallengeManager({
           {en ? "A version is append-only. Every known number or restriction needs its own source; use Unknown when evidence is absent and Not applicable only when the cited terms establish absence. No clock offset is prefilled." : "الإصدار يُضاف ولا يُستبدل. يحتاج كل رقم أو قيد معلوم إلى مصدره؛ استخدم «غير معروف» عند غياب الدليل و«لا ينطبق» فقط إذا أثبتت الشروط ذلك. لا توجد إزاحة ساعة معبأة مسبقاً."}
         </div>
         <div style={{ display: "grid", gap: 8 }}>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "end" }}>
+            <SelectField
+              label={en ? "Account type" : "نوع الحساب"}
+              value={policyAccountType}
+              options={operatorAccountTypes.length ? operatorAccountTypes : [...accountTypeOptions]}
+              onChange={setPolicyAccountType}
+            />
             <Field label={en ? "Provider" : "المزوّد"} value={provider} onChange={setProvider} />
             <Field label={en ? "Competition / program" : "المسابقة / البرنامج"} value={program} onChange={setProgram} />
-            <Field label={en ? "Immutable version label" : "معرّف الإصدار غير القابل للاستبدال"} value={policyVersion} onChange={setPolicyVersion} />
+            <Field label={en ? "Immutable version label" : "مُعرّف النسخة غير القابل للتغيير"} value={policyVersion} onChange={setPolicyVersion} />
             <Field label={en ? "MT5 server" : "خادم MT5"} value={policyServer} onChange={setPolicyServer} />
             <Field label={en ? "Server source" : "مصدر الخادم"} value={policyServerSource} onChange={setPolicyServerSource} />
+          </div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <Btn variant="ghost" onClick={applyOperatorChoicesToPolicy} disabled={accountsSource !== "live"}>
+              {en ? "Load manual choices for selected account type" : "تحميل الاختيارات اليدوية لنوع الحساب المحدد"}
+            </Btn>
+            <div style={{ fontSize: "0.7rem", color: "var(--muted-foreground)" }}>
+              {en
+                ? "Manual choices prefill the form by account type. They do not replace provider-verified evidence."
+                : "الاختيارات اليدوية تعبئ النموذج مسبقاً بحسب نوع الحساب، ولا تُغني عن أدلة المزود الموثوقة."}
+            </div>
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <Field label={en ? "Account size" : "حجم الحساب"} type="number" step="any" value={accountSize} onChange={setAccountSize} />
@@ -999,9 +1677,10 @@ export default function ChallengeManager({
         </div>
       </Card>
 
-      {(actionError || actionNote) && (
+      {(actionError || actionNote || actionWarning) && (
         <Card>
           {actionError && <div style={{ color: "#f87171" }}>{actionError}</div>}
+          {actionWarning && <div style={{ color: "#f59e0b" }}>{actionWarning}</div>}
           {actionNote && <div style={{ color: "#22c55e" }}>{actionNote}</div>}
         </Card>
       )}

@@ -7,6 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import math
 
+import pytest
 
 from core.contracts import Candle, TrendDirection
 from intelligence.market_reader import (
@@ -18,6 +19,7 @@ from intelligence.market_reader import (
     _volatility_bucket,
     build_market_context,
 )
+from intelligence.technical_indicators import compute_technical_indicators
 
 
 def _candle(time: int, o: float, h: float, l: float, c: float) -> Candle:
@@ -213,3 +215,53 @@ def test_as_dict_roundtrip():
     assert isinstance(d["candles"], int)
     assert isinstance(d["support_zones"], list)
     assert isinstance(d["score_breakdown"], dict)
+    assert d["technical_indicators"]["method"] == "technical_indicators_v1"
+    assert d["technical_indicators"]["as_of"] == 299.0
+
+
+def test_technical_indicators_handle_trends_and_flat_prices():
+    rising = compute_technical_indicators(_uptrend(60)).as_dict()
+    falling = compute_technical_indicators(_downtrend(60)).as_dict()
+    flat = compute_technical_indicators(
+        [_candle(i, 100, 101, 99, 100) for i in range(60)]
+    ).as_dict()
+
+    assert rising["rsi_14"] == 100.0
+    assert falling["rsi_14"] == 0.0
+    assert flat["rsi_14"] == 50.0
+    assert rising["macd_12_26_9"]["line"] > 0
+    assert falling["macd_12_26_9"]["line"] < 0
+    assert flat["macd_12_26_9"]["line"] == 0.0
+    assert flat["bollinger_20_2"]["upper"] == 100.0
+    assert flat["bollinger_20_2"]["percent_b"] is None
+    assert flat["stochastic_14_3"] == {"percent_k": 50.0, "percent_d": 50.0}
+
+
+def test_technical_indicators_are_explicit_when_history_is_insufficient():
+    result = compute_technical_indicators(_uptrend(10)).as_dict()
+    assert result["as_of"] == 9.0
+    assert result["rsi_14"] is None
+    assert result["macd_12_26_9"] is None
+    assert result["bollinger_20_2"] is None
+    assert result["stochastic_14_3"] is None
+
+
+def test_technical_indicators_report_bollinger_and_stochastic_values():
+    candles = [
+        _candle(i, float(i), float(i + 1), float(i - 1), float(i))
+        for i in range(20)
+    ]
+    result = compute_technical_indicators(candles).as_dict()
+
+    bands = result["bollinger_20_2"]
+    assert bands["upper"] > bands["middle"] > bands["lower"]
+    assert 0.9 < bands["percent_b"] < 1.0
+    stochastic = result["stochastic_14_3"]
+    assert stochastic["percent_k"] == pytest.approx(93.3333333333)
+    assert stochastic["percent_d"] == pytest.approx(93.3333333333)
+
+
+def test_technical_indicators_reject_invalid_ohlc():
+    invalid = _candle(1, 100, 99, 101, 100)
+    with pytest.raises(ValueError, match="high must not be below"):
+        compute_technical_indicators([invalid])

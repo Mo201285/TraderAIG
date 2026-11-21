@@ -84,6 +84,11 @@ const UI: Record<string, Record<string, string>> = {
     auditEmptyHint: "/audit",
     actor: "Actor",
     detail: "Detail",
+    refusalExpander: "Structured refusal",
+    refusalCode: "Code",
+    refusalReason: "Reason",
+    refusalMessage: "Message",
+    refusalFields: "Fields",
     gatesEmpty: "No validation reports yet",
     gatesEmptyHint: "/research/gates",
     samples: "Samples",
@@ -133,6 +138,11 @@ const UI: Record<string, Record<string, string>> = {
     auditEmptyHint: "/audit",
     actor: "الفاعل",
     detail: "التفصيل",
+    refusalExpander: "الرفض المُهيكل",
+    refusalCode: "الرمز",
+    refusalReason: "السبب",
+    refusalMessage: "الرسالة",
+    refusalFields: "الحقول",
     gatesEmpty: "لا تقارير تحقق بعد",
     gatesEmptyHint: "/research/gates",
     samples: "العينات",
@@ -174,6 +184,31 @@ export default function GovernancePage({ lang }: { lang: Language }) {
   const rows = sub === "pending" ? all.filter((c) => c.status === "pending") : all;
   const active =
     tab === "audit" ? audit : tab === "gates" ? gates : tab === "promotions" ? promos : changes;
+
+  const summaryCards = [
+    {
+      label: rtl ? "قيد المراجعة" : "Pending",
+      value: String(all.filter((c) => c.status === "pending").length),
+      color: "#f59e0b",
+    },
+    {
+      label: rtl ? "موافق عليها" : "Approved",
+      value: String(all.filter((c) => c.status === "approved").length),
+      color: "#22c55e",
+    },
+    {
+      label: rtl ? "مرفوضة" : "Denied",
+      value: String(all.filter((c) => c.status === "denied").length),
+      color: "#ef4444",
+    },
+    {
+      label: rtl ? "بوابات فاشلة" : "Failing gates",
+      value: String(
+        (gates.source === "live" && gates.data ? gates.data.filter((r) => r.passed === false).length : 0),
+      ),
+      color: "#8b5cf6",
+    },
+  ];
 
   const act = async (id: string, action: "approve" | "deny") => {
     setBusyId(id);
@@ -232,6 +267,18 @@ export default function GovernancePage({ lang }: { lang: Language }) {
         }
       />
 
+      <Card style={{ marginBottom: "1rem", background: "rgba(245,158,11,0.04)", borderColor: "rgba(245,158,11,0.25)" }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+          <SectionLabel lang={lang}>{rtl ? "سلطة القرار" : "Decision Authority"}</SectionLabel>
+          <StateChip label={rtl ? "حالة حوكمة" : "governance state"} color="#f59e0b" />
+        </div>
+        <p style={{ fontSize: "0.75rem", color: "var(--muted-foreground)", lineHeight: 1.6, margin: "8px 0 0", fontFamily: ff(lang) }}>
+          {rtl
+            ? "كل قرار تنفيذ أو ترقية أو حظر يمر عبر GOVERNANCE OS؛ لا توجد صلاحية تنفيذ ضمن البوابة نفسها."
+            : "Every execution, promotion, or veto decision passes through GOVERNANCE OS; no execution authority exists inside the portal itself."}
+        </p>
+      </Card>
+
       <div
         style={{
           marginBottom: "1rem",
@@ -246,6 +293,27 @@ export default function GovernancePage({ lang }: { lang: Language }) {
         }}
       >
         {t.chain}
+      </div>
+
+      <div
+        style={{
+          display: "grid",
+          gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))",
+          gap: "0.75rem",
+          marginBottom: "1rem",
+        }}
+      >
+        {summaryCards.map((card) => (
+          <Card key={card.label} style={{ padding: "0.85rem 0.9rem", borderColor: `${card.color}33` }}>
+            <div style={{ fontSize: "0.62rem", fontFamily: "var(--font-mono)", letterSpacing: "0.08em", color: "var(--muted-foreground)", textTransform: "uppercase" }}>
+              {card.label}
+            </div>
+            <div style={{ marginTop: 8, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <span style={{ fontSize: "1.45rem", fontWeight: 600, fontFamily: "var(--font-display)", color: card.color }}>{card.value}</span>
+              <span style={{ width: 10, height: 10, borderRadius: "50%", background: card.color, display: "inline-block" }} />
+            </div>
+          </Card>
+        ))}
       </div>
 
       <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: "1rem", flexWrap: "wrap" }}>
@@ -392,6 +460,39 @@ export default function GovernancePage({ lang }: { lang: Language }) {
                   <span>{t.actor}: <b style={{ color: "var(--foreground)" }}>{entry.actor}</b></span>
                   <span>{t.detail}: {entry.detail}</span>
                 </div>
+                {/* A governed refusal carries code/reason/fields in the audit
+                    details. Show them verbatim when present; an entry with no
+                    structured refusal renders no expander and invents nothing. */}
+                {entry.refusal && (
+                  <details style={{ marginTop: 8, fontSize: "0.72rem", fontFamily: ff(lang) }}>
+                    <summary style={{ cursor: "pointer", color: "var(--muted-foreground)" }}>
+                      {t.refusalExpander}
+                    </summary>
+                    <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 4, paddingInlineStart: 8 }}>
+                      {entry.refusal.code && (
+                        <div><strong>{t.refusalCode}:</strong> <code>{entry.refusal.code}</code></div>
+                      )}
+                      {entry.refusal.reason && (
+                        <div><strong>{t.refusalReason}:</strong> {entry.refusal.reason}</div>
+                      )}
+                      {(entry.refusal.detail || entry.refusal.message) && (
+                        <div><strong>{t.refusalMessage}:</strong> {entry.refusal.detail || entry.refusal.message}</div>
+                      )}
+                      {entry.refusal.fields && Object.keys(entry.refusal.fields).length > 0 && (
+                        <div>
+                          <strong>{t.refusalFields}:</strong>
+                          <div style={{ marginTop: 2, display: "flex", flexWrap: "wrap", gap: 4 }}>
+                            {Object.entries(entry.refusal.fields).map(([k, v]) => (
+                              <code key={k} style={{ padding: "1px 4px", border: "1px solid var(--border)", borderRadius: 4 }}>
+                                {k}: {typeof v === "string" ? v : JSON.stringify(v)}
+                              </code>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </details>
+                )}
               </Card>
             ))}
           </div>

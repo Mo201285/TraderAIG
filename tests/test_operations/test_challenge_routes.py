@@ -28,6 +28,36 @@ from operations.api import app, state  # noqa: E402
 SOURCE = "provider-terms-2026-09.pdf"
 
 
+def test_operator_mt5_defaults_routes_are_dynamic(client, tmp_path, monkeypatch):
+    from challenge.operator_defaults import OperatorDefaultsStore
+
+    store = OperatorDefaultsStore(tmp_path / "operator-defaults.json")
+    monkeypatch.setattr(
+        "challenge.operator_defaults.operator_mt5_defaults",
+        store,
+    )
+
+    read = client.get("/challenge/operator-defaults")
+    assert read.status_code == 200
+    assert read.json()["defaults"]["origin"] == "operator"
+    assert read.json()["defaults"]["provider_verified"] is False
+
+    update = client.post("/challenge/operator-defaults", json={
+        "profit_target": 5.0,
+        "daily_loss_limit": 0.05,
+        "minimum_trading_days": 5,
+        "max_leverage": 1500.0,
+        "drawdown_type": "trailing",
+        "allowed_instruments": ["BTCUSD", "ETHUSD"],
+        "overnight": "crypto_only",
+        "weekend": "crypto_only",
+        "source": "operator supplied",
+    })
+    assert update.status_code == 200
+    assert update.json()["defaults"]["drawdown_type"] == "trailing"
+    assert update.json()["provider_verified"] is False
+
+
 @pytest.fixture()
 def client():
     return TestClient(app)
@@ -124,8 +154,10 @@ def _full_policy_payload(**overrides) -> dict:
     return payload
 
 
-def _operator(client, monkeypatch) -> None:
+def _operator(client, monkeypatch) -> str:
     """Give the caller everything every challenge route requires.
+
+    Returns the acting principal's user id so tests can seed owned records.
 
     Two separate authorities, because §34.15 requires both and they are granted
     by different subsystems: the institutional plan supplies `can_manage_risk`,
@@ -138,9 +170,35 @@ def _operator(client, monkeypatch) -> None:
 
     email = f"chal{time.time_ns()}@x.co"
     uid = client.post("/users", json={"email": email}).json()["user_id"]
-    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", "unmatched-owner@example.com")
+    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", email)
     client.post(f"/users/{uid}/subscription/activate", json={"plan": "institutional"})
     products.grant(uid, "challenge_basic", charge_id="ch_test", actor="test")
+    return uid
+
+
+def _owned_mt5_account(owner_uid: str, login: str = "",
+                       server: str = "S") -> str:
+    """Register an owned MT5 account and return its registry account_id.
+
+    Challenge account routes enforce ownership and MT5 venue; tests that reach
+    them must target a real registry record owned by the acting principal.
+    The login defaults to a value derived from the unique owner so repeated tests
+    cannot collide on a persisted account-registry identity.
+    """
+    from persistence.repositories_accounts import AccountRegistryRepository
+
+    login = login or f"chal-{owner_uid}"
+    account = AccountRegistryRepository().register(
+        venue="mt5", venue_login=login, venue_server=server,
+        owner_user_id=owner_uid, display_name=f"MT5 {login}",
+    )
+    return str(account["account_id"])
+
+
+def _mt5_login_for_account(account_id: str) -> str:
+    from persistence.repositories_accounts import AccountRegistryRepository
+    account = AccountRegistryRepository().get(account_id)
+    return str((account or {}).get("venue_login") or "").strip()
 
 
 def _unentitled(client, monkeypatch) -> dict:
@@ -151,10 +209,11 @@ def _unentitled(client, monkeypatch) -> dict:
     allowance), so testing a refusal against an empty identity store would
     assert the opposite of what it means.
 
-    Returns the acting principal's session headers. A second user is created (to
-    make the store non-trivial), which means slice I4 turns enforcement on, so
-    the caller must authenticate to reach the entitlement gate -- and the 403 it
-    then sees is the entitlement refusal, not an auth one.
+    ``IDENTITY_PRIMARY_EMAIL`` is left unmatched so the acting principal falls
+    back to the first user without becoming the explicitly configured primary
+    owner (who would receive institutional entitlements regardless of plan).
+    Returns session headers for the plain user; with TRADERAIG_AUTH=0 in tests
+    the principal env is what the guards resolve against.
     """
     from governance.identity import SubscriptionPlan
 
@@ -391,27 +450,32 @@ def test_declaring_the_opening_balance_makes_the_account_gradable():
 
 def test_an_opening_balance_with_no_source_is_refused(client, monkeypatch):
     """The route will not accept a number it cannot trace to a document."""
-    _operator(client, monkeypatch)
+    uid = _operator(client, monkeypatch)
+    aid = _owned_mt5_account(uid)
 
-    missing_source = client.post("/challenge/accounts/a1/baseline",
+    missing_source = client.post(f"/challenge/accounts/{aid}/baseline",
                                  json={"start_equity": 100_000})
     assert missing_source.status_code == 400
     assert "source is required" in missing_source.json()["detail"]
 
-    missing_amount = client.post("/challenge/accounts/a1/baseline",
+    missing_amount = client.post(f"/challenge/accounts/{aid}/baseline",
                                  json={"source": "terms"})
     assert missing_amount.status_code == 400
 
-    impossible = client.post("/challenge/accounts/a1/baseline",
+    impossible = client.post(f"/challenge/accounts/{aid}/baseline",
                              json={"start_equity": -5, "source": "terms"})
     assert impossible.status_code == 400
 
 
 def test_a_declared_baseline_needs_the_risk_entitlement(client, monkeypatch):
-    """It is the one route that can make an account gradable."""
+    """It is the one route that can make an account gradable.
+
+    The account id is arbitrary: a caller without risk entitlement must be
+    refused before any ownership or existence lookup (no existence leak).
+    """
     headers = _unentitled(client, monkeypatch)
 
-    assert client.post("/challenge/accounts/a1/baseline",
+    assert client.post("/challenge/accounts/nonexistent-account/baseline",
                        json={"start_equity": 100_000,
                              "source": "terms"}, headers=headers).status_code == 403
 
@@ -467,10 +531,12 @@ def test_an_unverified_declaration_is_recorded_but_never_graded(client, monkeypa
     """
     from challenge.service import challenge_service as svc
 
-    _operator(client, monkeypatch)
-    svc.observe("a1", equity=95_975.13, balance=95_975.13)
+    uid = _operator(client, monkeypatch)
+    aid = _owned_mt5_account(uid)
+    login = _mt5_login_for_account(aid)
+    svc.observe(login, equity=95_975.13, balance=95_975.13)
 
-    response = client.post("/challenge/accounts/a1/baseline",
+    response = client.post(f"/challenge/accounts/{aid}/baseline",
                            json={"start_equity": 100_000,
                                  "source": "FTTrading competition terms",
                                  "verified": False})
@@ -481,14 +547,14 @@ def test_an_unverified_declaration_is_recorded_but_never_graded(client, monkeypa
     assert body["gradeable"] is False
     assert "ASSERTED" in body["warning"]
 
-    status = svc.baseline_status("a1")
+    status = svc.baseline_status(login)
     assert status["has_baseline"] is True      # the figure is remembered
     assert status["gradeable"] is False        # but it earns nothing
     assert "asserted" in status["reason"]
 
     # Omitting `verified` is the same as asserting it is false. Silence must
     # never be read as consent.
-    default = client.post("/challenge/accounts/a1/baseline",
+    default = client.post(f"/challenge/accounts/{aid}/baseline",
                           json={"start_equity": 100_000,
                                 "source": "FTTrading competition terms"})
     assert default.json()["origin"] == "asserted"
@@ -496,7 +562,7 @@ def test_an_unverified_declaration_is_recorded_but_never_graded(client, monkeypa
 
     # And an asserted baseline still blocks a real decision, it does not just
     # annotate one.
-    payload = svc.evaluate("a1", _policy(), equity=95_975.13, balance=95_975.13)
+    payload = svc.evaluate(login, _policy(), equity=95_975.13, balance=95_975.13)
     assert payload["counts"] is False
     assert payload["decision"]["permission"] == "halt"
 
@@ -504,17 +570,50 @@ def test_an_unverified_declaration_is_recorded_but_never_graded(client, monkeypa
 def test_a_verified_declaration_is_graded(client, monkeypatch):
     from challenge.service import challenge_service as svc
 
-    _operator(client, monkeypatch)
-    svc.observe("a1", equity=100_000, balance=100_000)
+    uid = _operator(client, monkeypatch)
+    aid = _owned_mt5_account(uid)
+    login = _mt5_login_for_account(aid)
+    svc.observe(login, equity=100_000, balance=100_000)
 
-    response = client.post("/challenge/accounts/a1/baseline",
+    response = client.post(f"/challenge/accounts/{aid}/baseline",
                            json={"start_equity": 100_000,
                                  "source": "DemoProp terms 2026-09 p.1",
                                  "verified": True})
 
     assert response.json()["origin"] == "declared"
     assert response.json()["graded"] is True
-    assert svc.baseline_status("a1")["gradeable"] is True
+    assert svc.baseline_status(login)["gradeable"] is True
+
+
+def test_baseline_routes_use_the_mt5_login_key_not_the_registry_uuid(
+        client, monkeypatch):
+    """A registry UUID and the broker login are different identities."""
+    from challenge.service import challenge_service as svc
+    from persistence.repositories_accounts import AccountRegistryRepository
+
+    uid = _operator(client, monkeypatch)
+    aid = _owned_mt5_account(uid)
+    account = AccountRegistryRepository().get(aid)
+    login = str(account.get("venue_login") or "").strip()
+    assert login
+
+    response = client.post(
+        f"/challenge/accounts/{aid}/baseline",
+        json={"start_equity": 100_000,
+              "source": "Verified competition terms",
+              "verified": True},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["account_id"] == aid
+    assert svc.baseline_status(login)["gradeable"] is True
+    assert svc.baseline_status(login)["has_baseline"] is True
+    assert svc.baseline_status(aid)["has_baseline"] is False
+
+    read = client.get(f"/challenge/accounts/{aid}/baseline")
+    assert read.status_code == 200
+    assert read.json()["baseline"]["gradeable"] is True
+    assert read.json()["baseline"]["start_equity"] == 100_000.0
 
 
 def test_a_wrong_declaration_can_be_withdrawn_without_a_restart(client, monkeypatch):
@@ -526,17 +625,19 @@ def test_a_wrong_declaration_can_be_withdrawn_without_a_restart(client, monkeypa
     """
     from challenge.service import challenge_service as svc
 
-    _operator(client, monkeypatch)
-    svc.observe("a1", equity=95_975.13, balance=95_975.13)
-    client.post("/challenge/accounts/a1/baseline",
+    uid = _operator(client, monkeypatch)
+    aid = _owned_mt5_account(uid)
+    login = _mt5_login_for_account(aid)
+    svc.observe(login, equity=95_975.13, balance=95_975.13)
+    client.post(f"/challenge/accounts/{aid}/baseline",
                 json={"start_equity": 100_000, "source": "terms", "verified": True})
-    assert svc.baseline_status("a1")["gradeable"] is True
-    low_before = svc.baseline_status("a1")["equity_low"]
+    assert svc.baseline_status(login)["gradeable"] is True
+    low_before = svc.baseline_status(login)["equity_low"]
 
-    refused = client.post("/challenge/accounts/a1/baseline/withdraw", json={})
+    refused = client.post(f"/challenge/accounts/{aid}/baseline/withdraw", json={})
     assert refused.status_code == 400
 
-    response = client.post("/challenge/accounts/a1/baseline/withdraw",
+    response = client.post(f"/challenge/accounts/{aid}/baseline/withdraw",
                            json={"reason": "account size was 50,000, not 100,000"})
     assert response.status_code == 200
     body = response.json()
@@ -545,15 +646,15 @@ def test_a_wrong_declaration_can_be_withdrawn_without_a_restart(client, monkeypa
     assert body["was_origin"] == "declared"
 
     # Untrusted again, and the measured history is still there.
-    status = svc.baseline_status("a1")
+    status = svc.baseline_status(login)
     assert status["gradeable"] is False
     assert status["equity_low"] == low_before
 
     # Re-seeding correctly afterwards works, and the wrong figure is gone.
-    client.post("/challenge/accounts/a1/baseline",
+    client.post(f"/challenge/accounts/{aid}/baseline",
                 json={"start_equity": 50_000, "source": "corrected terms",
                       "verified": True})
-    reseeded = svc.baseline_status("a1")
+    reseeded = svc.baseline_status(login)
     assert reseeded["gradeable"] is True
     assert reseeded["start_equity"] == 50_000.0
 
@@ -561,7 +662,7 @@ def test_a_wrong_declaration_can_be_withdrawn_without_a_restart(client, monkeypa
 def test_withdrawing_needs_the_risk_entitlement(client, monkeypatch):
     headers = _unentitled(client, monkeypatch)
 
-    assert client.post("/challenge/accounts/a1/baseline/withdraw",
+    assert client.post("/challenge/accounts/nonexistent-account/baseline/withdraw",
                        json={"reason": "x"}, headers=headers).status_code == 403
 
 
@@ -605,6 +706,100 @@ def test_a_completed_baseline_against_a_real_policy_is_allowed(client, monkeypat
     assert payload["decision"]["permission"] == "allow"
     assert payload["headroom"]["dimensions"]["max_drawdown"]["remaining"] \
         == pytest.approx(4_000.0)
+
+
+def test_program_binding_requires_an_owned_registered_account(client, monkeypatch):
+    """The MT5 login is no longer caller-supplied text."""
+    uid = _operator(client, monkeypatch)
+    headers = _session(uid)
+    payload = {
+        "account_login": "caller-supplied-login",
+        "server": "caller-supplied-server",
+        "provider": "For Traders",
+        "program": "November Clash",
+        "source": SOURCE,
+    }
+
+    missing = client.post("/challenge/programs/bind", json=payload,
+                          headers=headers)
+    assert missing.status_code == 400
+    assert "account_id is required" in missing.json()["detail"]
+
+    other_email = f"foreign{time.time_ns()}@x.co"
+    other_uid = client.post("/users", json={"email": other_email}).json()["user_id"]
+    foreign_id = _owned_mt5_account(other_uid)
+    refused = client.post("/challenge/programs/bind",
+                          json={**payload, "account_id": foreign_id},
+                          headers=headers)
+    assert refused.status_code == 403
+
+
+def test_program_binding_derives_login_and_server_from_the_owned_record(
+        client, monkeypatch):
+    """A binding cannot be aimed at a login the operator does not own."""
+    from challenge.service import challenge_service as svc
+    from governance.identity import identity
+    from persistence.repositories_accounts import AccountRegistryRepository
+
+    uid = _operator(client, monkeypatch)
+    aid = _owned_mt5_account(uid)
+    account = AccountRegistryRepository().get(aid)
+
+    response = client.post("/challenge/programs/bind", json={
+        "account_id": aid,
+        "account_login": "spoofed-login",
+        "server": "spoofed-server",
+        "provider": "For Traders",
+        "program": "November Clash",
+        "source": SOURCE,
+    })
+    assert response.status_code == 200
+    assert response.json()["account_id"] == aid
+
+    login = str(account["venue_login"])
+    bindings = svc.program_bindings()
+    matching = [row for row in bindings
+                if str(row.get("account_login") or "").strip() == login]
+    assert matching, "no binding was stored for the registered login"
+    assert matching[-1]["server"] == str(account["venue_server"])
+    assert matching[-1]["program"] == "November Clash"
+    assert not any(str(row.get("account_login") or "").strip()
+                   == "spoofed-login" for row in bindings)
+    assert "challenge.program.bound" in [
+        entry.action for entry in identity.audit_log(limit=50)]
+
+
+def test_program_unbind_uses_the_owned_record_and_needs_no_source(
+        client, monkeypatch):
+    from challenge.service import challenge_service as svc
+    from governance.identity import identity
+    from persistence.repositories_accounts import AccountRegistryRepository
+
+    uid = _operator(client, monkeypatch)
+    aid = _owned_mt5_account(uid)
+    account = AccountRegistryRepository().get(aid)
+    login = str(account["venue_login"])
+    assert client.post("/challenge/programs/bind", json={
+        "account_id": aid,
+        "provider": "For Traders",
+        "program": "November Clash",
+        "source": SOURCE,
+    }).status_code == 200
+
+    response = client.post("/challenge/programs/bind", json={
+        "account_id": aid,
+        "account_login": "spoofed-login",
+        "server": "spoofed-server",
+        "provider": "For Traders",
+        "program": "November Clash",
+        "unbind": True,
+    })
+    assert response.status_code == 200
+    assert response.json()["unbound"] is True
+    assert not any(str(row.get("account_login") or "").strip() == login
+                   for row in svc.program_bindings())
+    assert "challenge.program.unbound" in [
+        entry.action for entry in identity.audit_log(limit=50)]
 
 
 # ---------------------------------------------------------------------------
@@ -832,21 +1027,22 @@ def test_two_accounts_do_not_share_a_baseline():
 def test_transitioning_without_the_risk_entitlement_is_refused(client, monkeypatch):
     headers = _unentitled(client, monkeypatch)
 
-    assert client.post("/challenge/accounts/a1/state",
+    assert client.post("/challenge/accounts/nonexistent-account/state",
                        json={"state": "active", "reason": "x"},
                        headers=headers).status_code == 403
 
 
 def test_a_halted_account_cannot_be_resumed_through_the_route(client, monkeypatch):
     """The wire-level version of 34.10's prohibition."""
-    _operator(client, monkeypatch)
+    uid = _operator(client, monkeypatch)
+    aid = _owned_mt5_account(uid)
     base = {"reason": "connected"}
-    assert client.post("/challenge/accounts/a1/state",
+    assert client.post(f"/challenge/accounts/{aid}/state",
                        json={"state": "active", **base}).status_code == 200
-    assert client.post("/challenge/accounts/a1/state",
+    assert client.post(f"/challenge/accounts/{aid}/state",
                        json={"state": "halted", "reason": "breached"}).status_code == 200
 
-    response = client.post("/challenge/accounts/a1/state",
+    response = client.post(f"/challenge/accounts/{aid}/state",
                            json={"state": "active", "reason": "feels better"})
 
     assert response.status_code == 409
@@ -854,13 +1050,14 @@ def test_a_halted_account_cannot_be_resumed_through_the_route(client, monkeypatc
 
 
 def test_recovery_without_a_named_authorizer_is_refused(client, monkeypatch):
-    _operator(client, monkeypatch)
-    client.post("/challenge/accounts/a2/state",
+    uid = _operator(client, monkeypatch)
+    aid = _owned_mt5_account(uid)
+    client.post(f"/challenge/accounts/{aid}/state",
                 json={"state": "active", "reason": "connected"})
-    client.post("/challenge/accounts/a2/state",
+    client.post(f"/challenge/accounts/{aid}/state",
                 json={"state": "halted", "reason": "breached"})
 
-    response = client.post("/challenge/accounts/a2/recover",
+    response = client.post(f"/challenge/accounts/{aid}/recover",
                            json={"reason": "re-verified"})
 
     assert response.status_code == 400
@@ -870,13 +1067,14 @@ def test_recovery_without_a_named_authorizer_is_refused(client, monkeypatch):
 def test_a_named_recovery_resumes_the_account_and_is_audited(client, monkeypatch):
     from governance.identity import identity
 
-    _operator(client, monkeypatch)
-    client.post("/challenge/accounts/a3/state",
+    uid = _operator(client, monkeypatch)
+    aid = _owned_mt5_account(uid)
+    client.post(f"/challenge/accounts/{aid}/state",
                 json={"state": "active", "reason": "connected"})
-    client.post("/challenge/accounts/a3/state",
+    client.post(f"/challenge/accounts/{aid}/state",
                 json={"state": "halted", "reason": "breached"})
 
-    response = client.post("/challenge/accounts/a3/recover", json={
+    response = client.post(f"/challenge/accounts/{aid}/recover", json={
         "reason": "policy re-verified after a terms change",
         "authorized_by": "operator@x.co", "conditions_met": {"policy": "v2"}})
 
@@ -887,9 +1085,10 @@ def test_a_named_recovery_resumes_the_account_and_is_audited(client, monkeypatch
 
 
 def test_an_unknown_state_name_is_a_400_naming_the_legal_values(client, monkeypatch):
-    _operator(client, monkeypatch)
+    uid = _operator(client, monkeypatch)
+    aid = _owned_mt5_account(uid)
 
-    response = client.post("/challenge/accounts/a4/state",
+    response = client.post(f"/challenge/accounts/{aid}/state",
                            json={"state": "yolo", "reason": "x"})
 
     assert response.status_code == 400
@@ -1216,3 +1415,47 @@ def test_the_stopout_source_is_what_makes_it_confirmable(client, monkeypatch):
     assert client.post("/challenge/policies", json=_full_policy_payload(
         policy_version="2026.10",
         margin_level_stop_out={"value": 95.0})).status_code == 400
+
+
+def test_operator_unverified_marker_cannot_be_registered_as_provider_evidence(
+        client, monkeypatch):
+    """The dashboard's honesty check is not merely cosmetic.
+
+    `ChallengeManager` stamps every operator-prefilled field with this marker and
+    forces it back to `unknown` before posting. A direct API caller used to be
+    able to skip that step and register the very same text as a *known* provider
+    rule. The backend now refuses the marker wherever a source is claimed,
+    including inside nested `{value, source}` objects, and registers nothing.
+    """
+    from challenge.service import challenge_service as svc
+
+    _operator(client, monkeypatch)
+    before = len(svc._registry.all_policies())
+    marker = "[operator:unverified]"
+
+    for payload, field in (
+        (_full_policy_payload(
+            drawdown_type_source=f"Operator manual choice {marker}"),
+         "drawdown_type_source"),
+        (_full_policy_payload(
+            profit_target={"value": 0.08, "source": f"manual {marker}"}),
+         "profit_target.source"),
+        (_full_policy_payload(
+            instruments={"source": SOURCE,
+                         "allowed_symbols": ["XAUUSD"],
+                         "detail": [{"source": f"manual {marker}"}]}),
+         "instruments.detail[0].source"),
+    ):
+        resp = client.post("/challenge/policies", json=payload)
+        assert resp.status_code == 400
+        detail = resp.json()["detail"]
+        assert field in detail, f"refusal did not name the source field: {detail}"
+        assert "operator-unverified" in detail
+
+    assert len(svc._registry.all_policies()) == before
+
+    # A genuine document source is still accepted: the check refuses only a
+    # source that declares itself unverified, not sources that lack a familiar
+    # shape (which would be an invented provider rule).
+    assert client.post("/challenge/policies",
+                       json=_full_policy_payload()).status_code == 200

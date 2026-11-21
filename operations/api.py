@@ -12,12 +12,13 @@ from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 if TYPE_CHECKING:
+    from research.market_data import ResearchMarketWindow
     from research.strategy_lab.registry import StrategyRegistry
 
 import contextlib
 from fastapi import Body, FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 
 from core.logging import get_logger
 # `state` is re-exported for callers that bind the process singleton directly
@@ -50,6 +51,21 @@ log = get_logger("operations.api")
 _SUBSCRIPTION_EXPIRY_CHECK_INTERVAL_SECONDS = 60.0
 _FIREBASE_PASSWORD_RECOVERY_MAX_AUTH_AGE_SECONDS = 600.0
 
+# Evidence webhooks are external ingestion seams: the URL pins the source kind,
+# and the signature authenticates the sender. They are not user sessions and do
+# not carry trade authority, but an unsigned body must never enter the trust
+# plane -- a planted macro print or news story is still an attack on research.
+EVIDENCE_WEBHOOK_KINDS = ("macro", "sentiment", "ssrn", "news")
+EVIDENCE_WEBHOOK_SIGNATURE_HEADER = "X-TAIG-Signature"
+EVIDENCE_WEBHOOK_TIMESTAMP_HEADER = "X-TAIG-Timestamp"
+# Optional provider event id. It travels on a delivery whose body is already
+# signed, so it is authenticated by that signature; it is not a trust input on
+# its own. Supplying it opts the delivery into a durable cross-worker replay
+# guard beyond the bus's per-item content-hash dedupe.
+EVIDENCE_WEBHOOK_EVENT_HEADER = "X-TAIG-Event"
+EVIDENCE_WEBHOOK_SIGNATURE_SCHEME = (
+    "sha256=HMAC_SHA256(secret, unix_timestamp + '.' + raw_body)")
+
 
 async def _subscription_expiry_loop() -> None:
     while True:
@@ -76,6 +92,19 @@ async def _lifespan(_app: FastAPI):
     is started. Never raises — a market poller must not block the boot, and the
     poller is a daemon thread so it never delays shutdown either.
     """
+    mission_runner = None
+    try:
+        from research.missions.runner import (
+            enabled_by_env as mission_runner_enabled_by_env,
+            mission_runner as configured_mission_runner,
+        )
+
+        mission_runner = configured_mission_runner
+        if mission_runner_enabled_by_env():
+            mission_runner.start()
+            log.info("research mission runner started")
+    except Exception:  # noqa: BLE001
+        log.exception("research mission runner failed to start")
     try:
         from operations.market_bridge import MarketBridge, market_bridge
 
@@ -138,6 +167,48 @@ async def _lifespan(_app: FastAPI):
             log.info(f"autonomous ops loop started: {autonomous_ops.status()}")
     except Exception:  # noqa: BLE001
         log.exception("autonomous ops loop failed to start")
+    rea_auto_scanner = None
+    try:
+        from research.rea.auto import enabled_by_env as rea_auto_enabled_by_env
+        from research.rea.auto import rea_auto_scanner as configured_rea_auto_scanner
+
+        rea_auto_scanner = configured_rea_auto_scanner
+        if rea_auto_enabled_by_env():
+            rea_auto_scanner.start(float(os.getenv(
+                "TRADERAIG_REA_AUTO_INTERVAL", "3600")))
+            log.info("REA automatic scanner started")
+    except Exception:  # noqa: BLE001
+        log.exception("REA automatic scanner failed to start")
+    account_desk_auto_recovery = None
+    try:
+        from accounts.auto import enabled_by_env as account_desk_auto_enabled
+        from accounts.auto import account_desk_auto_recovery as configured_desk_recovery
+
+        account_desk_auto_recovery = configured_desk_recovery
+        if account_desk_auto_enabled():
+            configured_desk_recovery.start(float(os.getenv(
+                "TRADERAIG_ACCOUNT_DESK_AUTO_INTERVAL", "300")))
+            log.info("account desk auto-recovery started")
+    except Exception:  # noqa: BLE001
+        log.exception("account desk auto-recovery failed to start")
+    market_exercise_auto = None
+    try:
+        from operations.market_exercise import (
+            enabled_by_env as market_exercise_enabled,
+            market_exercise_auto as configured_market_exercise,
+        )
+
+        market_exercise_auto = configured_market_exercise
+        if market_exercise_enabled():
+            configured_market_exercise.start(
+                interval_seconds=float(os.getenv(
+                    "TRADERAIG_MARKET_EXERCISE_AUTO_INTERVAL", "900")),
+                duration_seconds=float(os.getenv(
+                    "TRADERAIG_MARKET_EXERCISE_AUTO_DURATION", "15")),
+            )
+            log.info("synthetic market exercise loop started")
+    except Exception:  # noqa: BLE001
+        log.exception("synthetic market exercise loop failed to start")
     expiry_task = asyncio.create_task(
         _subscription_expiry_loop(), name="subscription-expiry-check")
     log.info(
@@ -146,8 +217,16 @@ async def _lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        if mission_runner is not None:
+            mission_runner.stop()
         if history_sync is not None:
             history_sync.stop()
+        if rea_auto_scanner is not None:
+            rea_auto_scanner.stop()
+        if account_desk_auto_recovery is not None:
+            account_desk_auto_recovery.stop()
+        if market_exercise_auto is not None:
+            market_exercise_auto.stop()
         expiry_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await expiry_task
@@ -499,6 +578,14 @@ def _identify_caller(request: Request) -> None:
     """
     supplied = _presented_token(request)
     if not supplied:
+        boot_token = request.headers.get("x-mt5-boot-token")
+        if boot_token:
+            if (auth.check_mt5_boot_token(boot_token)
+                    and auth.mt5_boot_token_allowed(
+                        request.method, request.url.path)):
+                request.state.auth_kind = "mt5_boot"
+            else:
+                request.state.auth_kind = "invalid"
         return
     if auth.check_service_token(supplied):
         request.state.auth_kind = "service"
@@ -539,7 +626,13 @@ def _reject_without_session(request: Request):
     """
     supplied = _presented_token(request)
     try:
-        if (supplied and auth.check_service_token(supplied)
+        boot_token = request.headers.get("x-mt5-boot-token")
+        if (not supplied and boot_token
+                and auth.check_mt5_boot_token(boot_token)
+                and auth.mt5_boot_token_allowed(
+                    request.method, request.url.path)):
+            request.state.auth_kind = "mt5_boot"
+        elif (supplied and auth.check_service_token(supplied)
                 and auth.service_token_allowed(request.method,
                                                request.url.path)):
             request.state.auth_kind = "service"
@@ -631,7 +724,7 @@ def system_health() -> Dict:
     # which was a research artifact presented as a live feed.
     try:
         from core.market_plane import market_plane
-        _snap = market_plane.snapshot()
+        _snap = market_plane.snapshot(include_account_scopes=True)
         _summary = _snap["summary"]
         # `_snap["sources"]` = the sources that actually published these
         # values. `_snap["feeds"]` is the pull registry and can contain an
@@ -658,12 +751,11 @@ def system_health() -> Dict:
     _comp("market_data", _md_ok, _md_detail, _md_status)
 
     try:
-        from ai.dspy.runtime import status as _dspy_status
-        dspy_status = _dspy_status()
-        enabled = bool(dspy_status["enabled"])
+        from ai.dspy.runtime import disabled_reason, dspy_version
+        reason = disabled_reason()
+        enabled = not reason
         _comp("ai", enabled,
-              f"dspy {dspy_status['dspy_version']} "
-              f"({dspy_status['reason'] or 'enabled'})",
+              f"dspy {dspy_version()} ({reason or 'enabled'})",
               "Healthy" if enabled else "Degraded")
     except Exception as exc:
         _comp("ai", False, f"probe failed: {exc}")
@@ -963,6 +1055,11 @@ def _tenancy_report() -> Dict:
             "POST /evidence/{id}/trust + GET /evidence + GET /evidence/{id} + "
             "GET /research/trust (every evidence route needs an acting "
             "principal)",
+            "POST /research/market-data/intake + "
+            "POST /research/market-data/capture (registered FX/Crypto market "
+            "evidence writes also require an acting principal)",
+            "POST /research/equities/okx/daily-capture (active registered "
+            "tokenized-equity source and an acting principal required)",
             "POST /webhooks/macro + POST /webhooks/sentiment (delivery seams "
             "for external feeds; they need an acting principal too, row 747) "
             "+ POST /webhooks/ssrn + POST /webhooks/news (the SSRN/News "
@@ -973,7 +1070,11 @@ def _tenancy_report() -> Dict:
             "acting principal too, row 748)",
             "POST /research/sources + GET /research/sources + "
             "GET /research/sources/{id} + POST /research/sources/{id}/sync + "
-            "POST /research/queue + GET /research/queue + "
+            "POST /research/queue + "
+            "POST /research/queue/from-market-evidence/{evidence_id} + "
+            "POST /research/queue/from-rea-observation/{job_id}/"
+            "{observation_id} + "
+            "GET /research/queue + "
             "GET /research/queue/{id} + its start/complete/supersede "
             "transitions + GET /research/queue/summary (the RMI source ledger "
             "and the scored research queue need an acting principal too, "
@@ -1084,8 +1185,8 @@ def _tenancy_report() -> Dict:
             "(row 639 declarations)"
         ),
         "evidence_plane": (
-            "POST /evidence/intake (the ONE seam the external world feeds -- "
-            "n8n and any channel deliver by POSTing here and NEVER write the "
+            "POST /evidence/intake (normalized external text/events; n8n and "
+            "other channels POST here and NEVER write the "
             "database; source_kind is validated, and the same inbound matter "
             "with the same digest returns the stored row with is_new=False) + "
             "POST /evidence/{id}/classify (structured reading; absent fields "
@@ -1103,7 +1204,17 @@ def _tenancy_report() -> Dict:
             "so a sentiment snapshot cannot be mislabelled as a macro print, "
             "and a news story cannot be delivered as an SSRN paper; every "
             "delivery returns a receipt of accepted/duplicates/rejected with "
-            "is_authorisation: False)"
+            "is_authorisation: False) + "
+            "POST /research/market-data/intake + "
+            "POST /research/market-data/capture (registered FX/Crypto bars; "
+            "active source and declared symbol coverage; capture reads only "
+            "the MarketPlane cache with allow_pull=False and stores "
+            "source/version/freshness alongside bounded OHLC in this same "
+            "Evidence Plane; no MarketPlane write or trade authority) + "
+            "POST /research/equities/okx/daily-capture (active registered "
+            "tokenized-equity source, confirmed UTC-D1 bars and structural "
+            "fingerprint stored in the same Evidence Plane; no M1, MarketPlane, "
+            "or execution path)"
         ),
         "research_knowledge_factory": (
             "POST /research/packages (a Research Package that Paperclip/"
@@ -1124,8 +1235,9 @@ def _tenancy_report() -> Dict:
         ),
         "research_sources": (
             "POST /research/sources (a registered RMI source enters a "
-            "durable ledger with a canonical slug, one of seven source "
-            "categories and a plane family; unknown type/kind/status/cost, "
+            "durable ledger with a canonical slug, a supported source "
+            "category (including FX/Crypto) and a plane family; unknown "
+            "type/kind/status/cost, "
             "malformed slug and duplicate id are 400, so no agent invents a "
             "source on the fly) + GET /research/sources (filters) + "
             "GET /research/sources/{id} (distinct 404) + "
@@ -1138,6 +1250,13 @@ def _tenancy_report() -> Dict:
             "POST /research/queue (a list enqueues a burst with per-candidate "
             "receipts -- one bad candidate is refused with its reason and "
             "never kills the rest; a dict enqueues one scored problem; "
+            "POST /research/queue/from-market-evidence/{evidence_id} creates "
+            "one operator-scored item from stored market bars, deriving "
+            "market type, symbol and timeframe from the evidence; "
+            "POST /research/queue/from-rea-observation/{job_id}/"
+            "{observation_id} admits a completed, trust-0 REA finding only "
+            "after the latest human review requests external research, with "
+            "an operator-authored question and six explicit score dimensions; "
             "dimensions are validated 0..1, cited evidence must exist, and "
             "priority_score + priority_label come from "
             "research.queue.priority.ResearchPriorityScorer so the lab works "
@@ -1689,6 +1808,8 @@ def register_account(payload: Dict) -> Dict:
             venue_server=venue_server,
             account_kind=payload.get("account_kind") or "",
             provider=payload.get("provider") or "",
+            provider_product_type=payload.get("provider_product_type") or "",
+            tournament_template_id=payload.get("tournament_template_id") or "",
             display_name=payload.get("display_name") or "",
             venue_currency=payload.get("venue_currency") or "USD",
         )
@@ -1701,6 +1822,7 @@ def register_account(payload: Dict) -> Dict:
         "api", "account.register", "Account", account["account_id"],
         {"venue": venue, "owner_user_id": principal,
          "account_kind": result["account_kind"],
+         "provider_product_type": account.get("provider_product_type") or "",
          "verification": result["verification"]})
     return result
 
@@ -1799,6 +1921,8 @@ def onboarding_scan(payload: Dict) -> Any:
             venue=payload.get("venue") or "",
             credentials=credentials,
             provider=payload.get("provider") or "",
+            provider_product_type=payload.get("provider_product_type") or "",
+            tournament_template_id=payload.get("tournament_template_id") or "",
             server=payload.get("server") or payload.get("venue_server") or "",
             login=payload.get("login") or payload.get("venue_login") or "",
             display_name=payload.get("display_name") or "",
@@ -1812,6 +1936,8 @@ def onboarding_scan(payload: Dict) -> Any:
         {"source": report.get("source"),
          "venue": (report.get("identity") or {}).get("venue"),
          "account_kind": report.get("account_kind"),
+         "provider_product_type": (
+             (report.get("identity") or {}).get("provider_product_type") or ""),
          "verification": (report.get("verification") or {}).get("status")})
     return result
 
@@ -1917,16 +2043,35 @@ def set_account_credentials(account_id: str, payload: Dict) -> Dict:
     account = AccountRegistryRepository().get(account_id) or {}
     venue = str(account.get("venue") or "").strip().lower()
     service = CredentialService()
+    credential_values = payload or {}
+    if venue == "mt5":
+        required = service.required_fields(venue)
+        missing = [field for field in required
+                   if not str(credential_values.get(field) or "").strip()]
+        if missing:
+            raise HTTPException(
+                status_code=400,
+                detail=f"credentials are incomplete: missing {', '.join(missing)}")
+        from accounts.live_authorization import (
+            LiveAuthorizationError,
+            verify_mt5_credentials,
+        )
+
+        try:
+            verify_mt5_credentials(account, credential_values)
+        except LiveAuthorizationError as exc:
+            raise HTTPException(status_code=exc.status_code, detail={
+                "code": exc.code, "message": str(exc)}) from exc
     try:
-        result = service.set_credentials(venue, account_id, payload or {})
+        result = service.set_credentials(venue, account_id, credential_values)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
 
-    identity.record_audit("api", "account.credentials.set", "Account",
-                          account_id, {"venue": venue,
-                                       "fields": result["fields"]})
+    identity.record_audit(principal or "api", "account.credentials.set",
+                          "Account", account_id,
+                          {"venue": venue, "fields": result["fields"]})
     return {"ok": True, "account_id": account_id, "venue": venue,
             "set": True, "fields": result["fields"],
             "status": service.status(venue, account_id),
@@ -1967,15 +2112,93 @@ def get_account_credential_status(account_id: str) -> Dict:
             "credentials": CredentialService().status(venue, account_id)}
 
 
+@app.get("/accounts/{account_id}/live-authorization")
+def get_account_live_authorization(account_id: str) -> Dict:
+    from accounts.live_authorization import (
+        AccountLiveAuthorizationService,
+        LiveAuthorizationError,
+    )
+
+    principal, access = _account_risk_policy_access(account_id)
+    try:
+        result = AccountLiveAuthorizationService().status(
+            account_id, owner_user_id=principal)
+    except LiveAuthorizationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    result["isolation"] = {
+        "caller_authenticated": access["caller_authenticated"],
+        "ownership_verified": access["ownership_verified"],
+    }
+    return result
+
+
+@app.put("/accounts/{account_id}/live-authorization")
+def grant_account_live_authorization(account_id: str, payload: Dict) -> Dict:
+    from accounts.live_authorization import (
+        AccountLiveAuthorizationService,
+        LiveAuthorizationError,
+    )
+
+    principal, access = _account_risk_policy_access(account_id)
+    _guard(Entitlement.CAN_TRADE, owner_user_id=principal)
+    if (payload or {}).get("consent") is not True:
+        raise HTTPException(
+            status_code=400,
+            detail="explicit consent=true is required to authorize live trading")
+    try:
+        result = AccountLiveAuthorizationService().grant(
+            account_id, owner_user_id=principal)
+    except LiveAuthorizationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    identity.record_audit(
+        principal, "account.live_authorization.grant",
+        "Account", account_id,
+        {"account_environment": result.get("account_environment"),
+         "consented_at": result.get("consented_at")},
+        account_id=account_id)
+    result["isolation"] = {
+        "caller_authenticated": access["caller_authenticated"],
+        "ownership_verified": access["ownership_verified"],
+    }
+    return result
+
+
+@app.delete("/accounts/{account_id}/live-authorization")
+def revoke_account_live_authorization(account_id: str) -> Dict:
+    from accounts.live_authorization import (
+        AccountLiveAuthorizationService,
+        LiveAuthorizationError,
+    )
+
+    principal, access = _account_risk_policy_access(account_id)
+    try:
+        result = AccountLiveAuthorizationService().revoke(
+            account_id, owner_user_id=principal)
+    except LiveAuthorizationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    identity.record_audit(
+        principal, "account.live_authorization.revoke",
+        "Account", account_id, {}, account_id=account_id)
+    result["isolation"] = {
+        "caller_authenticated": access["caller_authenticated"],
+        "ownership_verified": access["ownership_verified"],
+    }
+    return result
+
+
 @app.delete("/accounts/{account_id}")
 def delete_account(account_id: str) -> Dict:
     """Delete one account the caller owns, and its stored credentials.
 
     Credentials are cleared first: a registry row can be deleted by anyone with
     database access, and leaving a decryptable secret in the vault for an id no
-    longer reachable is exactly the residue this project refuses to leave. The
-    registry `delete()` removes only the registration; the vault delete here is
-    what makes the pair safe.
+    longer reachable is exactly the residue this project refuses to leave.
+    Operational connections and current strategy bindings are removed with the
+    registration; trade and challenge history is retained. A running desk or
+    worker must be stopped and verified first.
     """
     from accounts import isolation
     from accounts.registry import CredentialService
@@ -1998,12 +2221,55 @@ def delete_account(account_id: str) -> Dict:
                                      "caller_authenticated":
                                          access["caller_authenticated"]})
 
+    try:
+        supervisor = _account_supervisor()
+        runtime = supervisor.runtime(account_id)
+        if runtime.get("process_alive") is True:
+            return JSONResponse(status_code=409, content={
+                "ok": False, "account_id": account_id,
+                "reason": "account_worker_running",
+                "detail": "stop and verify the account worker before deleting it",
+            })
+        port = runtime.get("port")
+        if port is not None:
+            from accounts.supervisor import port_in_use
+
+            if port_in_use(int(port)):
+                return JSONResponse(status_code=409, content={
+                    "ok": False, "account_id": account_id,
+                    "reason": "account_worker_state_unknown",
+                    "detail": "the recorded worker port is occupied; verify runtime before deleting it",
+                })
+    except Exception as exc:  # noqa: BLE001 - deletion fails closed
+        return JSONResponse(status_code=503, content={
+            "ok": False, "account_id": account_id,
+            "reason": "account_worker_status_unavailable",
+            "detail": "the account worker could not be verified",
+            "error": str(exc),
+        })
+    try:
+        desk = _account_decision_desk_manager().status(account_id)
+    except Exception as exc:  # noqa: BLE001 - deletion fails closed
+        return JSONResponse(status_code=503, content={
+            "ok": False, "account_id": account_id,
+            "reason": "account_desk_status_unavailable",
+            "detail": "the account decision desk could not be verified",
+            "error": str(exc),
+        })
+    if desk.get("running") is True:
+        return JSONResponse(status_code=409, content={
+            "ok": False, "account_id": account_id,
+            "reason": "account_decision_desk_running",
+            "detail": "stop the account decision desk before deleting it",
+        })
+
     repo = AccountRegistryRepository()
     account = repo.get(account_id) or {}
     venue = str(account.get("venue") or "").strip().lower()
     cleared = CredentialService().clear(venue, account_id)
     repo.delete(account_id)
-    identity.record_audit("api", "account.delete", "Account", account_id,
+    identity.record_audit(principal or "api", "account.delete", "Account",
+                          account_id,
                           {"venue": venue, "credentials_cleared": cleared})
     return {"ok": True, "account_id": account_id, "deleted": True,
             "credentials_cleared": cleared}
@@ -2028,7 +2294,9 @@ def delete_account(account_id: str) -> Dict:
 
 def _account_supervisor():
     from accounts.supervisor import AccountSupervisor
-    return AccountSupervisor.with_launcher()
+    return AccountSupervisor.with_launcher(
+        worker_terminal_path=os.getenv("TRADERAIG_WORKER_MT5_TERMINAL_PATH", ""),
+    )
 
 
 @app.get("/accounts/{account_id}/runtime")
@@ -2106,19 +2374,21 @@ def account_runtime_start(account_id: str, payload: Dict | None = None) -> Dict:
         return JSONResponse(status_code=503, content={
             "ok": False, "reason": "store_unavailable",
             "detail": "the engine could not be started", "error": str(exc)})
-    identity.record_audit("api", "account.runtime.start", "Account", account_id,
+    identity.record_audit(principal or "api", "account.runtime.start",
+                          "Account", account_id,
                           {"pid": result.get("pid"), "port": result.get("port")})
     return {"ok": True, **result}
 
 
 @app.post("/accounts/{account_id}/runtime/stop")
 def account_runtime_stop(account_id: str, payload: Dict | None = None) -> Dict:
-    """Forget an account's recorded engine process (machine rail).
+    """Request a verified worker shutdown and clear its runtime record.
 
-    Clears the durable runtime so a stopped account stops advertising a worker,
-    and reports the `forgot_pid` it forgot so a caller *can* terminate it --
-    signaling the OS process is the launcher's job. An account with no recorded
-    connection is a 409, not a silent success. Never a trade authority.
+    The supervisor probes the worker identity, requests shutdown using the
+    account-scoped bearer, waits for process exit, and only then clears the
+    durable runtime. A running decision desk must be stopped first. If the
+    worker cannot be verified or does not exit, the runtime record is retained.
+    Never a trade authority.
     """
     from accounts.supervisor import SupervisorError
 
@@ -2139,6 +2409,21 @@ def account_runtime_stop(account_id: str, payload: Dict | None = None) -> Dict:
                                      "detail": access["detail"],
                                      "caller_authenticated":
                                          access["caller_authenticated"]})
+    try:
+        desk = _account_decision_desk_manager().status(account_id)
+    except Exception as exc:  # noqa: BLE001 - stopping fails closed
+        return JSONResponse(status_code=503, content={
+            "ok": False, "account_id": account_id,
+            "reason": "account_desk_status_unavailable",
+            "detail": "the account decision desk could not be verified",
+            "error": str(exc),
+        })
+    if desk.get("running") is True:
+        return JSONResponse(status_code=409, content={
+            "ok": False, "account_id": account_id,
+            "reason": "account_decision_desk_running",
+            "detail": "stop the account decision desk before its worker",
+        })
     payload = payload or {}
     reason = str(payload.get("reason") or "")
     try:
@@ -2151,8 +2436,13 @@ def account_runtime_stop(account_id: str, payload: Dict | None = None) -> Dict:
         return JSONResponse(status_code=503, content={
             "ok": False, "reason": "store_unavailable",
             "detail": "the engine could not be stopped", "error": str(exc)})
-    identity.record_audit("api", "account.runtime.stop", "Account", account_id,
-                          {"forgot_pid": result.get("forgot_pid")})
+    identity.record_audit(principal or "api", "account.runtime.stop",
+                          "Account", account_id,
+                          {"forgot_pid": result.get("forgot_pid"),
+                           "shutdown_requested":
+                               result.get("shutdown_requested"),
+                           "process_alive_after":
+                               result.get("process_alive_after")})
     return {"ok": True, **result}
 
 
@@ -2169,6 +2459,43 @@ def _account_desk_error(exc: Exception) -> HTTPException:
         return HTTPException(status_code=exc.status_code, detail={
             "code": exc.code, "message": str(exc)})
     raise exc
+
+
+@app.get("/accounts/desk-auto/status")
+def account_desk_auto_status() -> Dict:
+    """Read opt-in account-desk recovery state; never starts an account."""
+    try:
+        from accounts.auto import account_desk_auto_recovery
+        report = account_desk_auto_recovery.status()
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False,
+            "reason": "store_unavailable",
+            "detail": "account desk auto-recovery status could not be read",
+            "error": str(exc),
+        })
+    return {"ok": True, "recovery": report, "read_only": True,
+            "is_authorisation": False,
+            "trade_authority": "risk/governor.py"}
+
+
+@app.post("/accounts/desk-auto/cycle")
+def account_desk_auto_cycle() -> Dict:
+    """Run one opt-in readiness-and-recovery cycle."""
+    _guard(Entitlement.CAN_MANAGE_RISK)
+    try:
+        from accounts.auto import account_desk_auto_recovery
+        report = account_desk_auto_recovery.cycle()
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False,
+            "reason": "store_unavailable",
+            "detail": "account desk auto-recovery cycle could not be recorded",
+            "error": str(exc),
+        })
+    return {"ok": True, "recovery": report, "action": "desk_auto_cycle",
+            "is_authorisation": False,
+            "trade_authority": "risk/governor.py"}
 
 
 @app.get("/accounts/{account_id}/decision-desk")
@@ -2193,7 +2520,7 @@ def account_decision_desk_start(account_id: str,
     _guard(Entitlement.MULTI_ACCOUNT, owner_user_id=principal)
     _guard(Entitlement.CAN_TRADE, owner_user_id=principal)
     payload = payload or {}
-    unknown = set(payload) - {"symbols", "timeframe", "interval"}
+    unknown = set(payload) - {"symbols", "timeframe", "interval", "paper"}
     if unknown:
         raise HTTPException(status_code=400, detail={
             "code": "unknown_decision_desk_fields",
@@ -2205,6 +2532,7 @@ def account_decision_desk_start(account_id: str,
             symbols=payload.get("symbols"),
             timeframe=payload.get("timeframe", "M15"),
             interval=payload.get("interval", 30.0),
+            paper=bool(payload.get("paper", False)),
         )
     except Exception as exc:
         raise _account_desk_error(exc)
@@ -2406,6 +2734,107 @@ def list_external_providers() -> Dict:
             "read_only": True}
 
 
+@app.get("/challenge/providers/fortraders/public-reference")
+def fortraders_public_tournament_reference() -> Dict:
+    """Fetch generic public tournament guidance for operator review only."""
+    from providers.fortraders_reference import (
+        fetch_public_tournament_reference,
+    )
+
+    try:
+        return fetch_public_tournament_reference()
+    except (OSError, TimeoutError, ValueError) as exc:
+        log.warning("ForTraders public tournament reference unavailable: %s",
+                    exc)
+        return JSONResponse(status_code=503, content={
+            "ok": False,
+            "reason": "public_reference_unavailable",
+            "detail": "the public tournament reference could not be read",
+            "source_url": (
+                "https://help.fortraders.com/en/articles/"
+                "10066978-tournaments-for-traders"
+            ),
+            "is_authorisation": False,
+            "policy_imported": False,
+        })
+
+
+@app.get("/r/fortraders", name="fortraders_affiliate_redirect")
+def fortraders_affiliate_redirect():
+    """Record a redirect request locally, then send the visitor to ForTraders."""
+    from providers.fortraders_affiliate_tracking import (
+        ForTradersAffiliateTrackingError,
+        fortraders_affiliate_tracking,
+    )
+
+    try:
+        destination = fortraders_affiliate_tracking.record_redirect()
+    except ForTradersAffiliateTrackingError as exc:
+        return JSONResponse(status_code=503, content={
+            "ok": False,
+            "reason": str(exc),
+            "detail": "the ForTraders affiliate destination is unavailable",
+        })
+    except Exception:  # noqa: BLE001
+        log.exception("ForTraders affiliate redirect could not be recorded")
+        return JSONResponse(status_code=503, content={
+            "ok": False,
+            "reason": "tracking_unavailable",
+            "detail": "the redirect could not be recorded",
+        })
+    return RedirectResponse(
+        destination,
+        status_code=302,
+        headers={
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+        },
+    )
+
+
+@app.get("/fortraders/affiliate-tracking")
+def get_fortraders_affiliate_tracking() -> Dict:
+    """Read the operator's click-only aggregate; never infer signups or sales."""
+    actor = _acting_actor()
+    if actor is None:
+        return JSONResponse(status_code=409, content={
+            "ok": False,
+            "reason": "no_principal",
+            "detail": "an acting principal is required to read affiliate metrics",
+        })
+    if not identity.is_primary_owner(actor):
+        raise HTTPException(status_code=403, detail="primary owner required")
+    _guard(Entitlement.API_ACCESS, actor)
+    from providers.fortraders_affiliate_tracking import (
+        ForTradersAffiliateTrackingError,
+        fortraders_affiliate_tracking,
+    )
+
+    try:
+        return {"ok": True, **fortraders_affiliate_tracking.summary()}
+    except ForTradersAffiliateTrackingError as exc:
+        return JSONResponse(status_code=503, content={
+            "ok": False,
+            "reason": str(exc),
+            "detail": "ForTraders affiliate tracking is not configured",
+        })
+    except Exception:  # noqa: BLE001
+        log.exception("ForTraders affiliate tracking summary unavailable")
+        return JSONResponse(status_code=503, content={
+            "ok": False,
+            "reason": "tracking_unavailable",
+            "detail": "ForTraders affiliate tracking could not be read",
+        })
+
+
+@app.get("/challenge/providers/fortraders/account-catalog")
+def fortraders_account_catalog() -> Dict:
+    """Curated public account-type options; not a current pricing feed."""
+    from providers.fortraders_catalog import public_catalog
+
+    return public_catalog()
+
+
 @app.get("/providers/{provider_id}")
 def get_external_provider(provider_id: str) -> Dict:
     """One provider's registry entry, or 404.
@@ -2525,15 +2954,19 @@ def partner_network_attest(provider_id: str,
                            payload: Optional[Dict] = None) -> Dict:
     """Record the operator's onboarding attestation for a provider.
 
-    Governed + audited: a missing principal is 409, an unknown provider is 404
-    (a different problem from an unreachable store, 503), a bad body is 400.
-    The act is written to the audit ledger as `partner_network.attest`.
+    Governed + audited: a missing principal is 409, an unentitled caller is 403,
+    an unknown provider is 404 (a different problem from an unreachable store,
+    503), a bad body is 400. Attesting changes the trust state of a provider in
+    the global registry, so it carries the same `CAN_MANAGE_RISK` gate as the
+    research/partner control surfaces. The act is written to the audit ledger as
+    `partner_network.attest`.
     """
     actor = _acting_actor()
     if actor is None:
         return JSONResponse(status_code=409, content={
             "ok": False, "reason": "no_principal",
             "detail": "no acting principal exists to attest a partner"})
+    _guard(Entitlement.CAN_MANAGE_RISK)
     payload = payload or {}
     service = _partner_network_service()
     if service.provider(provider_id) is None:
@@ -2563,15 +2996,18 @@ def partner_network_set_status(provider_id: str,
                                payload: Optional[Dict] = None) -> Dict:
     """Move an attestation through its lifecycle (attested/suspended/retired).
 
-    Governed + audited: unknown status and a missing attestation are both
-    refused (400) rather than silently accepted. The change is written to the
-    audit ledger as `partner_network.status`.
+    Governed + audited: an unentitled caller is 403, unknown status and a missing
+    attestation are both refused (400) rather than silently accepted. Suspending
+    or retiring a provider changes the trust state of the global registry, so it
+    carries the same `CAN_MANAGE_RISK` gate as the research/partner control
+    surfaces. The change is written to the audit ledger as `partner_network.status`.
     """
     actor = _acting_actor()
     if actor is None:
         return JSONResponse(status_code=409, content={
             "ok": False, "reason": "no_principal",
             "detail": "no acting principal exists to change a partner status"})
+    _guard(Entitlement.CAN_MANAGE_RISK)
     payload = payload or {}
     status = str(payload.get("status", "") or "")
     try:
@@ -3149,26 +3585,61 @@ def get_referral_event(event_id: str) -> Dict:
 
 @app.get("/webhooks")
 def webhook_policy() -> Dict:
-    """The onboarding contract for the partner webhook seam.
+    """The onboarding contract for signed partner webhook seams.
 
     Read-only, carries no secret: a provider operator reads what header to sign,
-    which slots their delivery will be authenticated against, and that an
-    accepted delivery only *intakes a registration* -- it never verifies a
-    purchase and never grants an entitlement (that stays the sponsor's act).
+    which slots their delivery will be authenticated against, and the difference
+    between intake-only referral registrations and the separate, claimed
+    commission delivery that can grant a catalogued non-trading service.
     """
-    from providers.webhooks import OUTCOMES
+    from core.secrets_vault import vault
+    from providers.webhooks import OUTCOMES, WebhookService
+    from providers.fortraders_affiliate_entitlements import EVENT_NAME
 
+    evidence_slots = {kind: _evidence_webhook_slot(kind)
+                      for kind in EVIDENCE_WEBHOOK_KINDS}
     return {
         "ok": True,
         "read_only": True,
         "provider_webhook_prefix": "/webhooks/{provider_id}/referral",
+        "fortraders_affiliate_entitlement_endpoint": (
+            "/webhooks/fortraders/affiliate-entitlement"),
+        "fortraders_affiliate_event": EVENT_NAME,
+        "fortraders_affiliate_idempotency_header": "Idempotency-Key",
+        "fortraders_signature_header": "X-FT-Signature",
+        "fortraders_timestamp_header": "X-FT-Timestamp",
+        "fortraders_event_header": "X-FT-Event",
+        "fortraders_signature_scheme": (
+            "sha256=HMAC_SHA256(secret, unix_timestamp + '.' + raw_body)"),
+        "fortraders_signing_secret_set": (
+            WebhookService().has_signing_secret("fortraders")),
         "signature_header": "X-TAIG-Signature",
         "timestamp_header": "X-TAIG-Timestamp",
         "signature_scheme": "sha256=HMAC_SHA256(secret, timestamp + '.' + body)",
         "skew_seconds": 300,
+        "evidence_webhook_paths": [f"/webhooks/{kind}"
+                                   for kind in EVIDENCE_WEBHOOK_KINDS],
+        "evidence_webhook_signature_header": EVIDENCE_WEBHOOK_SIGNATURE_HEADER,
+        "evidence_webhook_timestamp_header": EVIDENCE_WEBHOOK_TIMESTAMP_HEADER,
+        "evidence_webhook_event_header": EVIDENCE_WEBHOOK_EVENT_HEADER,
+        "evidence_webhook_event_header_contract": (
+            "optional X-TAIG-Event provider id on a signed delivery; when "
+            "present it is claimed in a durable cross-worker replay store "
+            "before the intake bus runs. Without it the bus's per-item "
+            "content-hash dedupe still applies."),
+        "evidence_webhook_replay_guard": "durable_db_claim_when_event_id_present",
+        "evidence_webhook_signature_scheme": EVIDENCE_WEBHOOK_SIGNATURE_SCHEME,
+        "evidence_webhook_slots": evidence_slots,
+        "evidence_webhook_secrets_set": {
+            kind: bool(vault.resolve(slot))
+            for kind, slot in evidence_slots.items()},
         "outcomes": list(OUTCOMES),
-        "meaning": ("an accepted delivery records a referral registration event; "
-                    "it never verifies a purchase and never grants an entitlement"),
+        "meaning": (
+            "the generic referral endpoint only records a registration; the "
+            "ForTraders affiliate-entitlement endpoint accepts only a positive "
+            "first-purchase commission and a collector-claimed Customer ID "
+            "mapped to an existing TraderAIG user, then grants an existing "
+            "non-trading product from the server catalog"),
         "not_an_authority": ("the Risk Governor remains the sole trade authority; "
                              "a webhook cannot move a trade permission"),
         "is_authorisation": False,
@@ -3249,6 +3720,51 @@ async def provider_referral_webhook(provider_id: str, request: Request) -> Dict:
     return result
 
 
+@app.post("/webhooks/fortraders/affiliate-entitlement")
+async def fortraders_affiliate_entitlement_webhook(
+        request: Request) -> Dict[str, Any]:
+    """Grant a catalogued service after a locally verified first commission.
+
+    The collector proves its identity with the provider's vault-backed HMAC
+    secret. A claimed customer mapping and a positive first-purchase commission
+    are required; this route never grants trade permission.
+    """
+    from providers.fortraders_affiliate_entitlements import (
+        ForTradersAffiliateEntitlementService,
+    )
+
+    raw_buffer = bytearray()
+    async for chunk in request.stream():
+        if len(raw_buffer) + len(chunk) > 65536:
+            return JSONResponse(status_code=413, content={
+                "ok": False, "status": "rejected",
+                "reason": "body_too_large", "is_authorisation": False})
+        raw_buffer.extend(chunk)
+    raw = bytes(raw_buffer)
+    timestamp_header = request.headers.get("X-FT-Timestamp", "")
+    try:
+        timestamp = int(timestamp_header) if timestamp_header.strip() else None
+    except ValueError:
+        timestamp = None
+    try:
+        status_code, result = ForTradersAffiliateEntitlementService().deliver(
+            body=raw,
+            signature=request.headers.get("X-FT-Signature", ""),
+            timestamp=timestamp,
+            event_name=request.headers.get("X-FT-Event", ""),
+            idempotency_key=request.headers.get("Idempotency-Key", ""),
+        )
+    except Exception:
+        log.exception("ForTraders affiliate entitlement delivery failed")
+        return JSONResponse(status_code=503, content={
+            "ok": False, "status": "rejected",
+            "reason": "entitlement_service_unavailable",
+            "is_authorisation": False})
+    if status_code != 200:
+        return JSONResponse(status_code=status_code, content=result)
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Evidence Plane (row 746, P1 slice)
 # ---------------------------------------------------------------------------
@@ -3256,7 +3772,7 @@ async def provider_referral_webhook(provider_id: str, request: Request) -> Dict:
 
 @app.post("/evidence/intake")
 def evidence_intake(payload: Optional[Dict] = None) -> Dict:
-    """The ONE intake seam for the external world (row 746).
+    """The normalized external-evidence intake seam (row 746).
 
     n8n -- or any channel -- is the delivery arm of the Research &
     Market Intelligence Factory; it NEVER writes the database, it POSTs here.
@@ -3266,7 +3782,15 @@ def evidence_intake(payload: Optional[Dict] = None) -> Dict:
     stored row with ``is_new=False`` (idempotent de-duplication). External
     kinds arrive at trust level 1 (external evidence); an `internal` idea at
     level 0. Evidence is institutional knowledge: it never grants or reads a
-    trade permission (`is_authorisation: False`).
+    trade permission (`is_authorisation: False`). Normalized FX/Crypto bars
+    use the typed `/research/market-data/intake` seam, and existing cached
+    MarketPlane bars use `/research/market-data/capture`; both apply source
+    registry coverage checks before writing to this same plane.
+
+    Intake writes the durable evidence plane and carries the same
+    `CAN_MANAGE_RISK` gate as its `classify`/`trust` siblings and the typed
+    market-data intake seam: an entitled channel may ingest, a FREE principal
+    may not fill the institutional knowledge store.
     """
     from research.evidence_plane import EvidencePlaneService
     from providers.sources import normalize
@@ -3277,6 +3801,7 @@ def evidence_intake(payload: Optional[Dict] = None) -> Dict:
             "ok": False, "reason": "no_principal",
             "detail": ("no acting principal exists to intake evidence; "
                        "create a user first")})
+    _guard(Entitlement.CAN_MANAGE_RISK)
     payload = payload or {}
     if payload.get("source_kind"):
         normalized = payload
@@ -3293,6 +3818,13 @@ def evidence_intake(payload: Optional[Dict] = None) -> Dict:
         except ValueError as exc:
             return JSONResponse(status_code=400, content={
                 "ok": False, "reason": "invalid_intake", "detail": str(exc)})
+    if (str(normalized.get("source_kind") or "").strip() == "market"
+            and "market_data" in normalized):
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_intake",
+            "detail": ("market bar payloads must use "
+                       "/research/market-data/intake so source coverage is "
+                       "checked and bars are validated")})
     content_hash = str(normalized.get("payload_hash") or "").strip() or None
     if not content_hash:
         content_hash = str(payload.get("content_hash") or "").strip() or None
@@ -3346,6 +3878,7 @@ def evidence_classify(evidence_id: str,
     from research.evidence_plane import EvidencePlaneService
 
     actor = _acting_actor()
+    _guard(Entitlement.CAN_MANAGE_RISK)
     if actor is None:
         return JSONResponse(status_code=409, content={
             "ok": False, "reason": "no_principal",
@@ -3392,6 +3925,7 @@ def evidence_advance_trust(evidence_id: str,
     from research.evidence_plane import EvidencePlaneService
 
     actor = _acting_actor()
+    _guard(Entitlement.CAN_MANAGE_RISK)
     if actor is None:
         return JSONResponse(status_code=409, content={
             "ok": False, "reason": "no_principal",
@@ -3521,13 +4055,89 @@ def research_trust_surface() -> Dict:
 # ---------------------------------------------------------------------------
 
 
-def _deliver_webhook(payload: Any, *, kind: str, label: str):
+def _evidence_webhook_provider_id(kind: str) -> str:
+    """Reserved provider id for one evidence seam's signing secret."""
+    if str(kind or "").strip().lower() not in EVIDENCE_WEBHOOK_KINDS:
+        raise ValueError(f"unknown evidence webhook kind: {kind!r}")
+    return f"evidence-{kind}"
+
+
+def _evidence_webhook_slot(kind: str) -> str:
+    from core.secrets_vault import webhook_slot
+
+    return webhook_slot(_evidence_webhook_provider_id(kind))
+
+
+def _verify_evidence_webhook(request: Request, raw: bytes, kind: str):
+    """Authenticate one external evidence delivery, or return a refusal.
+
+    The signature covers the raw bytes and a fresh timestamp, using the same
+    scheme as partner webhooks but a reserved per-seam signing slot. A missing
+    secret is a setup failure (503), not permission to accept an unsigned body;
+    a bad/stale signature is a 401. No evidence is written before this passes.
+    """
+    from core.secrets_vault import vault
+    from providers.webhooks import verify_signature
+
+    slot = _evidence_webhook_slot(kind)
+    secret = vault.resolve(slot)
+    if not secret:
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "webhook_secret_missing",
+            "detail": (f"no signing secret is enrolled for {kind!r} evidence; "
+                       f"enroll {slot} before delivering"),
+            "slot": slot})
+    signature = request.headers.get(EVIDENCE_WEBHOOK_SIGNATURE_HEADER, "")
+    timestamp_raw = request.headers.get(EVIDENCE_WEBHOOK_TIMESTAMP_HEADER, "")
+    if not signature or not timestamp_raw:
+        missing = ("signature" if not signature else "timestamp")
+        return JSONResponse(status_code=401, content={
+            "ok": False, "reason": "missing_signature",
+            "detail": (f"a {kind} evidence delivery needs "
+                       f"{EVIDENCE_WEBHOOK_SIGNATURE_HEADER} and "
+                       f"{EVIDENCE_WEBHOOK_TIMESTAMP_HEADER}; missing {missing}")})
+    try:
+        timestamp = int(timestamp_raw)
+    except (TypeError, ValueError):
+        return JSONResponse(status_code=401, content={
+            "ok": False, "reason": "invalid_timestamp",
+            "detail": "the webhook timestamp must be a unix timestamp in seconds"})
+    reason = verify_signature(secret, timestamp=timestamp, body=raw,
+                              signature=signature)
+    if reason:
+        return JSONResponse(status_code=401, content={
+            "ok": False, "reason": reason,
+            "detail": f"the {kind} evidence delivery failed signature verification"})
+    return None
+
+
+def _parse_evidence_webhook_body(raw: bytes, kind: str, label: str):
+    """Decode an already-authenticated body with the same shape contract as before."""
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_delivery",
+            "detail": f"the {label} webhook body is not valid JSON"})
+
+
+def _deliver_webhook(payload: Any, *, kind: str, label: str,
+                     request: Optional[Request] = None):
     """Run one webhook body through the EvidenceIntakeBus and return its receipt.
 
     A dict is one raw item; a list is a burst. The response is the delivery
     receipt (accepted / duplicates / rejected per item) with
     `is_authorisation: False`, and bad shapes are refused before the bus runs
     (400), a missing acting principal is 409, and an unreachable store is 503.
+
+    A delivery that carries `X-TAIG-Event` also claims that id in a durable,
+    cross-worker store before the bus runs: a redelivery is refused as one
+    delivery-level duplicate even if a benign body change would have produced a
+    fresh content hash. The id arrives on an already-signed body, so it is not
+    independently trusted. Without the header the existing per-item content-hash
+    dedupe is unchanged, and the receipt shape is identical in both cases.
     """
     from operations.bus import EvidenceIntakeBus
 
@@ -3551,6 +4161,37 @@ def _deliver_webhook(payload: Any, *, kind: str, label: str):
             "ok": False, "reason": "invalid_delivery",
             "detail": (f"the {label} webhook body is a raw {label} event or a "
                        "list of them; an empty delivery stores nothing")})
+
+    event_id = ""
+    if request is not None:
+        event_id = str(
+            request.headers.get(EVIDENCE_WEBHOOK_EVENT_HEADER, "") or "").strip()
+    if event_id:
+        try:
+            from persistence.repositories_accounts import (
+                EvidenceWebhookEventRepository,
+            )
+            claimed = EvidenceWebhookEventRepository().claim(
+                f"evidence:{kind}:{event_id[:96]}", kind)
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={
+                "ok": False, "reason": "invalid_event_id", "detail": str(exc)})
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse(status_code=503, content={
+                "ok": False, "reason": "replay_store_unavailable",
+                "detail": ("the evidence webhook replay guard could not be "
+                           "reached; no evidence was written"),
+                "error": str(exc)})
+        if not claimed:
+            return {
+                "ok": True, "duplicate": True, "event_id": event_id,
+                "reason": "duplicate event (already processed)",
+                "kind": kind, "delivered_by": actor,
+                "accepted": 0, "duplicates": len(batch),
+                "rejected": 0, "store_unavailable": 0,
+                "is_authorisation": False,
+                "trade_authority": "risk/governor.py",
+            }
     try:
         receipt = EvidenceIntakeBus().deliver(batch, kind=kind,
                                               delivered_by=actor)
@@ -3566,55 +4207,82 @@ def _deliver_webhook(payload: Any, *, kind: str, label: str):
 
 
 @app.post("/webhooks/macro")
-def webhook_macro(payload: Any = Body(None)) -> Dict:
-    """Raw-shaped macro-calendar seam (row 747).
+async def webhook_macro(request: Request) -> Dict:
+    """Signed raw-shaped macro-calendar seam (row 747).
 
-    The URL is the contract: an item posted here is a macro print (code,
-    region, currency, actual/forecast/previous, period, datetime) and is
-    normalised *as* a macro event -- a payload that claims a different
-    `source_kind` is refused (kind_mismatch), never silently re-read. Each
-    delivery returns a receipt; evidence never grants a trade permission.
+    The URL pins the source kind and the signature authenticates the sender; an
+    item posted here is a macro print (code, region, currency,
+    actual/forecast/previous, period, datetime) and is normalised *as* a macro
+    event. A payload that claims a different `source_kind` is refused
+    (kind_mismatch), never silently re-read. Evidence never grants permission.
     """
-    return _deliver_webhook(payload, kind="macro", label="macro")
+    raw = await request.body()
+    refusal = _verify_evidence_webhook(request, raw, "macro")
+    if refusal is not None:
+        return refusal
+    payload = _parse_evidence_webhook_body(raw, "macro", "macro")
+    if isinstance(payload, JSONResponse):
+        return payload
+    return _deliver_webhook(payload, kind="macro", label="macro",
+                            request=request)
 
 
 @app.post("/webhooks/sentiment")
-def webhook_sentiment(payload: Any = Body(None)) -> Dict:
-    """Raw-shaped sentiment seam (row 747).
+async def webhook_sentiment(request: Request) -> Dict:
+    """Signed raw-shaped sentiment seam (row 747).
 
     An item posted here is a sentiment snapshot (market, datetime, optional
     numeric components and an optional composite). A missing composite is kept
     missing -- fusing components is a research decision, not a webhook's job.
-    Each delivery returns a receipt; evidence never grants a trade permission.
+    Evidence never grants a trade permission.
     """
-    return _deliver_webhook(payload, kind="sentiment", label="sentiment")
+    raw = await request.body()
+    refusal = _verify_evidence_webhook(request, raw, "sentiment")
+    if refusal is not None:
+        return refusal
+    payload = _parse_evidence_webhook_body(raw, "sentiment", "sentiment")
+    if isinstance(payload, JSONResponse):
+        return payload
+    return _deliver_webhook(payload, kind="sentiment", label="sentiment",
+                            request=request)
 
 
 @app.post("/webhooks/ssrn")
-def webhook_ssrn(payload: Any = Body(None)) -> Dict:
-    """Raw-shaped SSRN seam (row 750).
+async def webhook_ssrn(request: Request) -> Dict:
+    """Signed raw-shaped SSRN seam (row 750).
 
-    An item posted here is an SSRN paper (id, title, abstract, authors,
-    keywords, posted, url) and is normalised *as* an SSRN paper -- a payload
-    that claims a different `source_kind` is refused (kind_mismatch), never
-    silently re-read. Evidence enters the plane, never a Strategy; each
-    delivery returns a receipt; evidence never grants a trade permission.
+    An item posted here is an SSRN paper and is normalised *as* an SSRN paper;
+    a payload claiming another `source_kind` is refused (kind_mismatch).
+    Evidence enters the plane, never a Strategy or a trade permission.
     """
-    return _deliver_webhook(payload, kind="ssrn", label="ssrn")
+    raw = await request.body()
+    refusal = _verify_evidence_webhook(request, raw, "ssrn")
+    if refusal is not None:
+        return refusal
+    payload = _parse_evidence_webhook_body(raw, "ssrn", "ssrn")
+    if isinstance(payload, JSONResponse):
+        return payload
+    return _deliver_webhook(payload, kind="ssrn", label="ssrn",
+                            request=request)
 
 
 @app.post("/webhooks/news")
-def webhook_news(payload: Any = Body(None)) -> Dict:
-    """Raw-shaped news seam (row 750).
+async def webhook_news(request: Request) -> Dict:
+    """Signed raw-shaped news seam (row 750).
 
-    An item posted here is a news article (title, url or id, source,
-    published, optional summary and explicit markets) and is normalised *as*
-    news -- a payload that claims a different `source_kind` is refused
-    (kind_mismatch), never silently re-read. A story is not a hypothesis: only
-    the publisher's own summary becomes one. Evidence never grants a trade
-    permission.
+    An item posted here is a news article and is normalised *as* news; a story
+    is not a hypothesis, and only the publisher's own summary becomes one.
+    Evidence never grants a trade permission.
     """
-    return _deliver_webhook(payload, kind="news", label="news")
+    raw = await request.body()
+    refusal = _verify_evidence_webhook(request, raw, "news")
+    if refusal is not None:
+        return refusal
+    payload = _parse_evidence_webhook_body(raw, "news", "news")
+    if isinstance(payload, JSONResponse):
+        return payload
+    return _deliver_webhook(payload, kind="news", label="news",
+                            request=request)
 
 
 # ---------------------------------------------------------------------------
@@ -3653,6 +4321,7 @@ def research_record_package(payload: Optional[Dict] = None) -> Dict:
     guard = _guard_factory(_acting_actor())
     if guard is not None:
         return guard
+    _guard(Entitlement.CAN_MANAGE_RISK)
     payload = payload or {}
     try:
         package = factory.record_package(
@@ -3843,20 +4512,176 @@ def research_okx_equity_candles(
     }
 
 
+@app.get("/research/equities/okx/daily-validation")
+def research_okx_equity_daily_validation(
+    inst_id: str,
+    limit: int = 60,
+) -> Dict:
+    """Return a reproducible UTC-D1 integrity report for research only."""
+    guard = _guard_factory(_acting_actor())
+    if guard is not None:
+        return guard
+    from research.equities.daily_validation import validate_okx_daily_window
+    from research.equities.okx import OkxMarketDataError
+    try:
+        window = _okx_equity_market_data().fetch_window(
+            inst_id, timeframe="D1", limit=limit)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_market_request",
+            "detail": str(exc)})
+    except OkxMarketDataError:
+        log.exception("OKX public equity daily-validation data failed")
+        return JSONResponse(status_code=502, content={
+            "ok": False, "reason": "provider_unavailable",
+            "detail": "OKX public daily market data is unavailable"})
+    try:
+        validation = validate_okx_daily_window(inst_id, window)
+    except (ValueError, OverflowError, OSError):
+        log.exception("OKX public equity daily data failed integrity checks")
+        return JSONResponse(status_code=502, content={
+            "ok": False, "reason": "provider_data_invalid",
+            "detail": "OKX public daily market data failed integrity checks"})
+    return {
+        "ok": True,
+        "market_id": inst_id.strip().upper(),
+        "window": window.as_dict(),
+        "validation": validation,
+        "read_only": True,
+        "is_authorisation": False,
+        "trade_authority": "risk/governor.py",
+    }
+
+
+@app.post("/research/equities/okx/daily-capture")
+def research_okx_equity_daily_capture(
+    inst_id: str,
+    limit: int = 60,
+) -> Dict:
+    """Fetch and persist a validated OKX D1 window as research evidence only."""
+    guard = _guard_factory(_acting_actor())
+    if guard is not None:
+        return guard
+    _guard(Entitlement.CAN_MANAGE_RISK)
+
+    clean_market_id = str(inst_id or "").strip().upper()
+    source_id = "okx-xstocks-public"
+    try:
+        source = _research_sources_service().get(source_id)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "store_unavailable",
+            "detail": "the source registry could not be read",
+            "error": str(exc)})
+    if source is None:
+        return JSONResponse(status_code=404, content={
+            "ok": False, "reason": "unknown_source",
+            "detail": "daily capture requires a registered OKX source"})
+    if source.get("status") != "active":
+        return JSONResponse(status_code=409, content={
+            "ok": False, "reason": "source_inactive",
+            "detail": "daily capture requires an active registered source"})
+    if (source.get("kind") != "market"
+            or source.get("source_type") != "tokenized_equity"):
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_market_source",
+            "detail": "source must be a tokenized-equity market source"})
+    registered_markets = {
+        str(value).strip().upper() for value in (source.get("markets") or [])
+    }
+    if clean_market_id not in registered_markets:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "unregistered_market",
+            "detail": "market ID is not covered by the registered source"})
+
+    from research.equities.daily_validation import (
+        OKX_DAILY_EVIDENCE_TOPIC,
+        validate_okx_daily_window,
+    )
+    from research.equities.okx import OkxMarketDataError
+    try:
+        window = _okx_equity_market_data().fetch_window(
+            clean_market_id, timeframe="D1", limit=limit)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_market_request",
+            "detail": str(exc)})
+    except OkxMarketDataError:
+        log.exception("OKX public equity daily-capture data failed")
+        return JSONResponse(status_code=502, content={
+            "ok": False, "reason": "provider_unavailable",
+            "detail": "OKX public daily market data is unavailable"})
+
+    try:
+        validation = validate_okx_daily_window(clean_market_id, window)
+    except (ValueError, OverflowError, OSError):
+        log.exception("OKX public equity daily-capture data failed integrity checks")
+        return JSONResponse(status_code=502, content={
+            "ok": False, "reason": "provider_data_invalid",
+            "detail": "OKX public daily market data failed integrity checks"})
+
+    market_data = {
+        "market_id": clean_market_id,
+        "validation": validation,
+        "window": window.as_dict(),
+    }
+    try:
+        from research.evidence_plane import EvidencePlaneService
+        evidence = EvidencePlaneService().ingest(
+            source_kind="market",
+            external_id=(f"{source_id}:{clean_market_id}:D1:"
+                         f"{window.data_as_of:.0f}"),
+            source_uri=window.source_uri,
+            topic=OKX_DAILY_EVIDENCE_TOPIC,
+            headline=f"{clean_market_id} D1 research window",
+            payload=market_data,
+            content_hash=validation["content_hash"],
+            markets=[clean_market_id],
+            timeframes=["D1"],
+            partner_id=source.get("partner_id", ""),
+            note=(f"registered_source_id={source_id}; "
+                  "instrument_type=tokenized_equity; "
+                  "strategy_performance_validated=false"),
+            market_data=market_data,
+        )
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_market_evidence",
+            "detail": str(exc)})
+    except Exception as exc:  # noqa: BLE001
+        log.exception("OKX daily research evidence could not be stored")
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "store_unavailable",
+            "detail": "the Evidence Plane could not store daily market data",
+            "error": str(exc)})
+
+    return {
+        "ok": True,
+        "market_id": clean_market_id,
+        "validation": validation,
+        "evidence": evidence,
+        "is_new": evidence.get("is_new", False),
+        "action": "captured",
+        "is_authorisation": False,
+        "trade_authority": "risk/governor.py",
+    }
+
+
 @app.post("/research/sources")
 def research_register_source(payload: Optional[Dict] = None) -> Dict:
     """Register one RMI source in the formal source ledger (row 749).
 
-    A source enters the ledger with a canonical slug, one of the seven
-    `source_type` categories, the plane family it feeds (`kind`) and a
-    provider; unknown type/kind/status/cost, a malformed slug and a duplicate
-    source_id are refused (400). The registry is reference data -- never a
-    permission.
+    A source enters the ledger with a canonical slug, a supported
+    `source_type` (including `fx`, `crypto`, and `tokenized_equity`), the plane
+    family it feeds (`kind`) and a provider; unknown type/kind/status/cost, a
+    malformed slug and a duplicate source_id are refused (400). The registry
+    is reference data -- never a permission.
     """
     service = _research_sources_service()
     guard = _guard_factory(_acting_actor())
     if guard is not None:
         return guard
+    _guard(Entitlement.CAN_MANAGE_RISK)
     payload = payload or {}
     try:
         source = service.register(
@@ -3930,12 +4755,289 @@ def research_get_source(source_id: str) -> Dict:
             "is_authorisation": False, "trade_authority": "risk/governor.py"}
 
 
+class _MarketEvidenceIntakeError(Exception):
+    def __init__(self, status_code: int, reason: str, detail: str):
+        super().__init__(detail)
+        self.status_code = status_code
+        self.reason = reason
+        self.detail = detail
+
+
+def _registered_market_source(source_id: str, market_type: str,
+                              symbol: str) -> Tuple[Dict[str, Any], str, str]:
+    try:
+        source = _research_sources_service().get(source_id)
+    except Exception as exc:  # noqa: BLE001
+        raise _MarketEvidenceIntakeError(
+            503, "store_unavailable",
+            "the source registry could not be read") from exc
+    if source is None:
+        raise _MarketEvidenceIntakeError(
+            404, "unknown_source",
+            "market data requires a registered source")
+    if source.get("status") != "active":
+        raise _MarketEvidenceIntakeError(
+            409, "source_inactive",
+            "market data requires an active registered source")
+    registered_type = str(source.get("source_type") or "").strip().lower()
+    if source.get("kind") != "market" or registered_type not in ("fx", "crypto"):
+        raise _MarketEvidenceIntakeError(
+            400, "invalid_market_source",
+            "source must be an FX or Crypto source in the market family")
+    if market_type and market_type.strip().lower() != registered_type:
+        raise _MarketEvidenceIntakeError(
+            400, "market_type_mismatch",
+            "market_type must match the registered source")
+    clean_symbol = str(symbol or "").strip().upper()
+    symbol_key = clean_symbol.replace("/", "").replace("-", "")
+    registered_symbols = {
+        str(value).strip().upper().replace("/", "").replace("-", "")
+        for value in (source.get("markets") or [])
+    }
+    if not symbol_key or symbol_key not in registered_symbols:
+        raise _MarketEvidenceIntakeError(
+            400, "unregistered_market",
+            "symbol is not covered by the registered source")
+    return source, registered_type, clean_symbol
+
+
+def _persist_market_window(source: Dict[str, Any],
+                           window: ResearchMarketWindow,
+                           market_plane: Optional[Dict[str, Any]] = None
+                           ) -> Dict[str, Any]:
+    from research.evidence_plane import EvidencePlaneService
+    from research.market_data import market_payload_hash
+
+    evidence_payload = window.evidence_payload()
+    if market_plane is not None:
+        evidence_payload["market_plane"] = market_plane
+    note = (f"registered_source_id={window.source_id}; "
+            f"market_type={window.market_type}; bars={len(window.bars)}")
+    if market_plane is not None:
+        note += (f"; market_plane_source={market_plane['source']}; "
+                 f"market_plane_version={market_plane['version']}")
+    try:
+        return EvidencePlaneService().ingest(
+            source_kind="market",
+            external_id=(f"{window.source_id}:{window.symbol}:"
+                         f"{window.timeframe}:{window.data_as_of:.3f}"),
+            source_uri=window.source_uri,
+            topic="market_window",
+            headline=(f"{window.symbol} {window.timeframe} market window"),
+            payload=evidence_payload,
+            content_hash=market_payload_hash(evidence_payload),
+            markets=[window.symbol],
+            timeframes=[window.timeframe],
+            partner_id=source.get("partner_id", ""),
+            note=note,
+            market_data=evidence_payload,
+        )
+    except ValueError as exc:
+        raise _MarketEvidenceIntakeError(
+            400, "invalid_market_data", str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise _MarketEvidenceIntakeError(
+            503, "store_unavailable",
+            "the Evidence Plane could not store market data") from exc
+
+
+@app.post("/research/market-data/intake")
+def research_market_data_intake(payload: Optional[Dict] = None) -> Dict:
+    """Persist a bounded FX/Crypto bar window from an active registered source.
+
+    The caller supplies already-fetched normalized bars. This seam performs no
+    network fetch and does not publish to MarketPlane or any execution path.
+    """
+    guard = _guard_factory(_acting_actor())
+    if guard is not None:
+        return guard
+    _guard(Entitlement.CAN_MANAGE_RISK)
+    payload = payload or {}
+    source_id = str(payload.get("source_id") or "").strip()
+    try:
+        source, market_type, symbol = _registered_market_source(
+            source_id, str(payload.get("market_type") or ""),
+            str(payload.get("symbol") or ""))
+        from research.market_data import normalize_market_bars
+        window = normalize_market_bars(
+            source_id=source_id,
+            market_type=market_type,
+            provider=source.get("provider", ""),
+            source_uri=source.get("url_or_feed", ""),
+            symbol=symbol,
+            timeframe=payload.get("timeframe", ""),
+            fetched_at=payload.get("fetched_at"),
+            bars=payload.get("bars"),
+        )
+        evidence = _persist_market_window(source, window)
+    except _MarketEvidenceIntakeError as exc:
+        content = {"ok": False, "reason": exc.reason, "detail": exc.detail}
+        if exc.status_code == 503 and exc.__cause__ is not None:
+            content["error"] = str(exc.__cause__)
+        return JSONResponse(status_code=exc.status_code, content=content)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_market_data", "detail": str(exc)})
+    return {"ok": True, "evidence": evidence,
+            "is_new": evidence.get("is_new", False),
+            "action": "intaken", "is_authorisation": False,
+            "trade_authority": "risk/governor.py"}
+
+
+@app.post("/research/market-data/capture")
+def research_market_data_capture(payload: Optional[Dict] = None) -> Dict:
+    """Capture existing MarketPlane bars without triggering a feed pull."""
+    guard = _guard_factory(_acting_actor())
+    if guard is not None:
+        return guard
+    _guard(Entitlement.CAN_MANAGE_RISK)
+    payload = payload or {}
+    source_id = str(payload.get("source_id") or "").strip()
+    timeframe = str(payload.get("timeframe") or "").strip()
+    try:
+        source, market_type, symbol = _registered_market_source(
+            source_id, "", str(payload.get("symbol") or ""))
+        from core.market_plane import is_known_timeframe
+        if not is_known_timeframe(timeframe):
+            raise ValueError(f"unsupported timeframe {timeframe!r}")
+
+        from core.market_plane import market_plane
+        read = market_plane.read(
+            symbol, timeframe, count=500, allow_pull=False)
+        if not read.candles:
+            raise _MarketEvidenceIntakeError(
+                409, "market_data_unavailable",
+                "MarketPlane has no cached bars for this symbol and timeframe")
+        if not read.source:
+            raise _MarketEvidenceIntakeError(
+                409, "market_provenance_unavailable",
+                "MarketPlane bars have no source provenance")
+
+        from research.market_data import normalize_market_bars
+        window = normalize_market_bars(
+            source_id=source_id,
+            market_type=market_type,
+            provider=source.get("provider", ""),
+            source_uri=source.get("url_or_feed", ""),
+            symbol=symbol,
+            timeframe=timeframe,
+            fetched_at=read.read_at,
+            bars=[{
+                "time": bar.time,
+                "open": bar.open,
+                "high": bar.high,
+                "low": bar.low,
+                "close": bar.close,
+                "volume": bar.volume,
+                "tick_volume": bar.tick_volume,
+            } for bar in read.candles],
+        )
+        evidence = _persist_market_window(
+            source, window,
+            market_plane={
+                "source": read.source,
+                "version": read.version,
+                "read_at": read.read_at,
+                "freshness": read.freshness,
+            })
+    except _MarketEvidenceIntakeError as exc:
+        content = {"ok": False, "reason": exc.reason, "detail": exc.detail}
+        if exc.status_code == 503 and exc.__cause__ is not None:
+            content["error"] = str(exc.__cause__)
+        return JSONResponse(status_code=exc.status_code, content=content)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_market_data", "detail": str(exc)})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "market_data_unavailable",
+            "detail": "MarketPlane could not provide a canonical read",
+            "error": str(exc)})
+    return {"ok": True, "evidence": evidence,
+            "is_new": evidence.get("is_new", False),
+            "action": "captured", "is_authorisation": False,
+            "trade_authority": "risk/governor.py"}
+
+
+@app.get("/research/market-data/{evidence_id}/analysis")
+def research_market_evidence_analysis(evidence_id: str) -> Dict:
+    """Return reproducible descriptives for stored market evidence, never bars."""
+    guard = _guard_factory(_acting_actor())
+    if guard is not None:
+        return guard
+    try:
+        from research.evidence_plane import EvidencePlaneService
+        evidence = EvidencePlaneService().get(evidence_id)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "store_unavailable",
+            "detail": "the Evidence Plane could not be read",
+            "error": str(exc)})
+    if evidence is None:
+        return JSONResponse(status_code=404, content={
+            "ok": False, "evidence_id": evidence_id,
+            "reason": "unknown_evidence",
+            "detail": "no such evidence row"})
+    market_data = evidence.get("market_data")
+    if (evidence.get("source_kind") != "market"
+            or not isinstance(market_data, dict)):
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "market_context_unavailable",
+            "detail": "the referenced evidence has no stored market bars"})
+    is_daily_equity = (
+        "market_id" in market_data or "window" in market_data)
+    has_market_bars = (
+        isinstance(market_data.get("bars"), list)
+        and bool(market_data["bars"]))
+    if not is_daily_equity and not has_market_bars:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "market_context_unavailable",
+            "detail": "the referenced evidence has no stored market bars"})
+    try:
+        if is_daily_equity:
+            from research.equities.daily_analysis import (
+                summarize_okx_daily_evidence,
+            )
+            analysis = summarize_okx_daily_evidence(
+                market_data, evidence.get("content_hash"))
+        else:
+            from research.market_data import (
+                normalize_market_bars,
+                summarize_market_window,
+            )
+            window = normalize_market_bars(
+                source_id=market_data.get("source_id"),
+                market_type=market_data.get("market_type"),
+                provider=market_data.get("provider"),
+                source_uri=market_data.get("source_uri"),
+                symbol=market_data.get("symbol"),
+                timeframe=market_data.get("timeframe"),
+                fetched_at=market_data.get("fetched_at"),
+                bars=market_data["bars"],
+            )
+            analysis = summarize_market_window(window)
+    except (OSError, OverflowError, TypeError, ValueError):
+        return JSONResponse(status_code=409, content={
+            "ok": False, "reason": "market_data_invalid",
+            "detail": "stored market data failed validation"})
+    analysis["evidence_id"] = evidence_id
+    analysis["evidence_content_hash"] = evidence.get("content_hash")
+    return {
+        "ok": True,
+        "analysis": analysis,
+        "read_only": True,
+        "is_authorisation": False,
+        "trade_authority": "risk/governor.py",
+    }
+
+
 @app.post("/research/sources/{source_id}/sync")
 def research_mark_source_synced(source_id: str) -> Dict:
     """Mark a source as just synced (an ingestion run reported in)."""
     guard = _guard_factory(_acting_actor())
     if guard is not None:
         return guard
+    _guard(Entitlement.CAN_MANAGE_RISK)
     try:
         source = _research_sources_service().mark_synced(source_id)
     except ValueError as exc:
@@ -3964,6 +5066,7 @@ def research_register_partner(payload: Optional[Dict] = None) -> Dict:
     guard = _guard_factory(_acting_actor())
     if guard is not None:
         return guard
+    _guard(Entitlement.CAN_MANAGE_RISK)
     payload = payload or {}
     try:
         partner = _research_partners_service().register(
@@ -4057,6 +5160,7 @@ def research_set_partner_status(partner_id: str,
     guard = _guard_factory(_acting_actor())
     if guard is not None:
         return guard
+    _guard(Entitlement.CAN_MANAGE_RISK)
     payload = payload or {}
     try:
         partner = _research_partners_service().set_status(
@@ -4086,6 +5190,7 @@ def research_enqueue(payload: Optional[Any] = Body(None)) -> Dict:
     guard = _guard_factory(_acting_actor())
     if guard is not None:
         return guard
+    _guard(Entitlement.CAN_MANAGE_RISK)
     service = _research_queue_service()
     if isinstance(payload, list):
         try:
@@ -4105,6 +5210,10 @@ def research_enqueue(payload: Optional[Any] = Body(None)) -> Dict:
             risk=payload.get("risk", 0.0),
             novelty=payload.get("novelty", 0.0),
             reproducibility=payload.get("reproducibility", 0.0),
+            market_type=payload.get("market_type", ""),
+            candidate_type=payload.get("candidate_type", ""),
+            symbol=payload.get("symbol", ""),
+            timeframe=payload.get("timeframe", ""),
             evidence_ids=payload.get("evidence_ids"),
             note=payload.get("note", ""))
     except ValueError as exc:
@@ -4117,6 +5226,275 @@ def research_enqueue(payload: Optional[Any] = Body(None)) -> Dict:
             "error": str(exc)})
     return {"ok": True, "item": item, "action": "enqueued",
             "is_authorisation": False, "trade_authority": "risk/governor.py"}
+
+
+@app.post("/research/queue/from-market-evidence/{evidence_id}")
+def research_enqueue_from_market_evidence(
+        evidence_id: str, payload: Optional[Dict] = None) -> Dict:
+    """Create one operator-scored queue item grounded in stored market bars.
+
+    The question, candidate type and all six score dimensions are explicit
+    inputs. Market type, symbol and supported queue timeframe are derived from
+    the referenced Evidence Plane record and cannot be supplied by the caller.
+    """
+    guard = _guard_factory(_acting_actor())
+    if guard is not None:
+        return guard
+    _guard(Entitlement.CAN_MANAGE_RISK)
+    payload = payload or {}
+    required = (
+        "problem", "candidate_type", "expected_value",
+        "data_availability", "research_cost", "risk", "novelty",
+        "reproducibility")
+    missing = [field for field in required if field not in payload]
+    if missing:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_problem",
+            "detail": f"required fields are missing: {', '.join(missing)}"})
+    derived_fields = {"evidence_ids", "market_type", "symbol", "timeframe"}
+    supplied_derived = sorted(derived_fields.intersection(payload))
+    if supplied_derived:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_problem",
+            "detail": "evidence_ids, market_type, symbol and timeframe are "
+            "derived from the evidence and must not be supplied"})
+    if not isinstance(payload["problem"], str) or not payload["problem"].strip():
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_problem",
+            "detail": "problem must be a non-empty string"})
+    if not isinstance(payload["candidate_type"], str):
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_problem",
+            "detail": "candidate_type must be a string"})
+    dimensions = required[2:]
+    for field in dimensions:
+        value = payload[field]
+        try:
+            numeric_value = float(value)
+        except (OverflowError, TypeError, ValueError):
+            numeric_value = math.nan
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(numeric_value)
+                or not 0.0 <= numeric_value <= 1.0):
+            return JSONResponse(status_code=400, content={
+                "ok": False, "reason": "invalid_problem",
+                "detail": f"{field} must be a finite number in 0..1"})
+    if "note" in payload and not isinstance(payload["note"], str):
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_problem",
+            "detail": "note must be a string"})
+
+    try:
+        from research.evidence_plane import EvidencePlaneService
+        evidence = EvidencePlaneService().get(evidence_id)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "store_unavailable",
+            "detail": "the Evidence Plane could not be read",
+            "error": str(exc)})
+    if evidence is None:
+        return JSONResponse(status_code=404, content={
+            "ok": False, "reason": "unknown_evidence",
+            "detail": "the referenced evidence does not exist"})
+    market_data = evidence.get("market_data")
+    if (evidence.get("source_kind") != "market"
+            or not isinstance(market_data, dict)
+            or not isinstance(market_data.get("bars"), list)
+            or not market_data["bars"]):
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "market_context_unavailable",
+            "detail": "the referenced evidence has no stored market bars"})
+    market_type = market_data.get("market_type")
+    symbol = market_data.get("symbol")
+    source_timeframe = market_data.get("timeframe")
+    if (market_type not in ("fx", "crypto")
+            or not isinstance(symbol, str) or not symbol
+            or not isinstance(source_timeframe, str)):
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "market_context_unavailable",
+            "detail": "the market evidence has incomplete research context"})
+    queue_timeframes = {
+        "M1": "1m", "M5": "5m", "M15": "15m", "M30": "30m",
+        "H1": "1h", "H4": "4h", "D1": "1d", "W1": "1w",
+    }
+    timeframe = queue_timeframes.get(source_timeframe.upper())
+    if timeframe is None:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "unsupported_queue_timeframe",
+            "detail": "the evidence timeframe is not supported by the "
+            "research queue"})
+
+    try:
+        item = _research_queue_service().enqueue(
+            problem=payload["problem"],
+            candidate_type=payload["candidate_type"],
+            market_type=market_type,
+            symbol=symbol,
+            timeframe=timeframe,
+            evidence_ids=[evidence_id],
+            note=payload.get("note", ""),
+            **{field: payload[field] for field in dimensions})
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_problem", "detail": str(exc)})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "store_unavailable",
+            "detail": "the research queue could not be written",
+            "error": str(exc)})
+    return {"ok": True, "item": item,
+            "action": "enqueued_from_market_evidence",
+            "is_authorisation": False, "trade_authority": "risk/governor.py"}
+
+
+@app.post("/research/queue/from-rea-observation/{job_id}/{observation_id}")
+def research_enqueue_from_rea_observation(
+        job_id: str, observation_id: str,
+        payload: Optional[Dict] = None) -> Dict:
+    """Admit a human-reviewed REA finding as one scored research problem.
+
+    The operator supplies the research question and all six score dimensions.
+    The referenced completed REA observation must have a latest
+    `needs_external_research` review and linked internal trust-0 evidence.
+    Missions still start only from the resulting queue item.
+    """
+    guard = _guard_factory(_acting_actor())
+    if guard is not None:
+        return guard
+    _guard(Entitlement.CAN_MANAGE_RISK)
+    payload = payload or {}
+    required = (
+        "problem", "expected_value", "data_availability", "research_cost",
+        "risk", "novelty", "reproducibility")
+    missing = [field for field in required if field not in payload]
+    if missing:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_problem",
+            "detail": f"required fields are missing: {', '.join(missing)}"})
+    derived_fields = {
+        "evidence_ids", "origin_ref", "market_type", "candidate_type",
+        "symbol", "timeframe",
+    }
+    supplied_derived = sorted(derived_fields.intersection(payload))
+    if supplied_derived:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_problem",
+            "detail": "evidence and origin fields are derived from the "
+            "reviewed REA observation and must not be supplied"})
+    if not isinstance(payload["problem"], str) or not payload["problem"].strip():
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_problem",
+            "detail": "problem must be a non-empty string"})
+    dimensions = required[1:]
+    for field in dimensions:
+        value = payload[field]
+        try:
+            numeric_value = float(value)
+        except (OverflowError, TypeError, ValueError):
+            numeric_value = math.nan
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(numeric_value)
+                or not 0.0 <= numeric_value <= 1.0):
+            return JSONResponse(status_code=400, content={
+                "ok": False, "reason": "invalid_problem",
+                "detail": f"{field} must be a finite number in 0..1"})
+    if "note" in payload and not isinstance(payload["note"], str):
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_problem",
+            "detail": "note must be a string"})
+
+    try:
+        rea = _rea_service()
+        job = rea.get(job_id)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "store_unavailable",
+            "detail": "the REA investigation could not be read",
+            "error": str(exc)})
+    if job is None:
+        return JSONResponse(status_code=404, content={
+            "ok": False, "job_id": job_id, "reason": "unknown_job",
+            "detail": "no such REA investigation"})
+    if job.get("status") != "completed" or job.get("outcome") != "completed":
+        return JSONResponse(status_code=409, content={
+            "ok": False, "reason": "rea_job_not_completed",
+            "detail": "only a completed REA investigation can be admitted"})
+    observations = (job.get("summary") or {}).get("observations")
+    observation = next(
+        (item for item in observations or []
+         if isinstance(item, dict)
+         and item.get("observation_id") == observation_id),
+        None)
+    if observation is None:
+        return JSONResponse(status_code=404, content={
+            "ok": False, "job_id": job_id,
+            "observation_id": observation_id,
+            "reason": "unknown_observation",
+            "detail": "no such observation on this REA investigation"})
+    reviews = observation.get("review_history")
+    latest_review = reviews[-1] if isinstance(reviews, list) and reviews else None
+    if (not isinstance(latest_review, dict)
+            or latest_review.get("disposition") != "needs_external_research"):
+        return JSONResponse(status_code=409, content={
+            "ok": False, "reason": "review_required",
+            "detail": "the latest human review must request external research"})
+
+    try:
+        evidence_report = rea.job_evidence(job_id)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "store_unavailable",
+            "detail": "the linked REA evidence could not be read",
+            "error": str(exc)})
+    evidence = (evidence_report or {}).get("evidence")
+    if not (evidence_report and evidence_report.get("linked")
+            and isinstance(evidence, dict)):
+        return JSONResponse(status_code=409, content={
+            "ok": False, "reason": "evidence_not_linked",
+            "detail": "this REA investigation has no resolvable Evidence Plane "
+            "record; run it with feed_evidence enabled before admission"})
+    if (evidence.get("source_kind") != "internal"
+            or evidence.get("trust_ladder") != 0):
+        return JSONResponse(status_code=409, content={
+            "ok": False, "reason": "invalid_rea_evidence",
+            "detail": "REA admission requires its internal trust-0 evidence"})
+
+    origin_ref = f"rea-observation:{job_id}:{observation_id}"
+    note_parts = [
+        f"REA observation {job_id}/{observation_id}; "
+        f"review={latest_review.get('review_id', '')}",
+        str(payload.get("note", "")).strip(),
+    ]
+    try:
+        item = _research_queue_service().enqueue(
+            problem=payload["problem"],
+            evidence_ids=[evidence["evidence_id"]],
+            origin_ref=origin_ref,
+            note="; ".join(part for part in note_parts if part),
+            **{field: payload[field] for field in dimensions})
+    except ValueError as exc:
+        from persistence.repositories_accounts import (
+            ResearchQueueOriginConflict,
+        )
+        if isinstance(exc, ResearchQueueOriginConflict):
+            return JSONResponse(status_code=409, content={
+                "ok": False, "reason": "already_enqueued",
+                "detail": str(exc), "item_id": exc.item_id})
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_problem", "detail": str(exc)})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "store_unavailable",
+            "detail": "the research queue could not be written",
+            "error": str(exc)})
+    return {
+        "ok": True, "item": item, "action": "enqueued_from_rea_observation",
+        "rea_origin": {
+            "job_id": job_id, "observation_id": observation_id,
+            "review_id": latest_review.get("review_id", ""),
+        },
+        "is_authorisation": False, "trade_authority": "risk/governor.py",
+    }
 
 
 @app.get("/research/queue")
@@ -4181,6 +5559,7 @@ def _queue_transition_route(item_id: str, to: str) -> Dict:
     guard = _guard_factory(_acting_actor())
     if guard is not None:
         return guard
+    _guard(Entitlement.CAN_MANAGE_RISK)
     service = _research_queue_service()
     try:
         if service.get(item_id) is None:
@@ -4249,6 +5628,7 @@ def research_create_mission(payload: Optional[Dict] = None) -> Dict:
     guard = _guard_factory(_acting_actor())
     if guard is not None:
         return guard
+    _guard(Entitlement.CAN_MANAGE_RISK)
     payload = payload or {}
     queue_item_id = str(payload.get("queue_item_id", "")).strip()
     if _research_queue_service().get(queue_item_id) is None:
@@ -4289,7 +5669,18 @@ def research_list_missions(status: str = "") -> Dict:
             "ok": False, "reason": "store_unavailable",
             "detail": "the mission ledger could not be read",
             "error": str(exc)})
+    try:
+        from research.missions.runner import mission_runner
+
+        runner = mission_runner.status()
+    except Exception as exc:  # noqa: BLE001
+        log.exception("research mission runner status could not be read")
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "runner_status_unavailable",
+            "detail": "the research mission runner status could not be read",
+            "error": str(exc)})
     return {"ok": True, "count": len(rows), "missions": rows,
+            "runner": runner,
             "read_only": True, "is_authorisation": False,
             "trade_authority": "risk/governor.py"}
 
@@ -4333,6 +5724,108 @@ def research_get_mission(mission_id: str) -> Dict:
             "is_authorisation": False, "trade_authority": "risk/governor.py"}
 
 
+@app.get("/research/missions/{mission_id}/run")
+def research_mission_run_status(mission_id: str) -> Dict:
+    """Read the durable run state and draft for one mission."""
+    guard = _guard_factory(_acting_actor())
+    if guard is not None:
+        return guard
+    try:
+        mission = _research_mission_service().get(mission_id)
+        if mission is None:
+            return JSONResponse(status_code=404, content={
+                "ok": False, "mission_id": mission_id,
+                "reason": "unknown_mission",
+                "detail": "no such research mission"})
+        from research.missions.runner import mission_runner
+
+        run = mission_runner.get_for_mission(mission_id)
+        runner = mission_runner.status()
+        input_readiness = None
+        if (run is None and runner["enabled_by_env"]
+                and mission.get("status") in ("assigned", "running")):
+            input_readiness = mission_runner.input_readiness(mission)
+        return {
+            "ok": True,
+            "run": run,
+            "runner": runner,
+            "input_readiness": input_readiness,
+            "read_only": True,
+            "is_authorisation": False,
+            "trade_authority": "risk/governor.py",
+        }
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "store_unavailable",
+            "detail": "the mission run could not be read",
+            "error": str(exc)})
+
+
+@app.post("/research/missions/{mission_id}/run")
+def research_mission_run(mission_id: str,
+                         payload: Optional[Dict] = Body(None)) -> Dict:
+    """Queue one explicitly confirmed, research-only model execution."""
+    guard = _guard_factory(_acting_actor())
+    if guard is not None:
+        return guard
+    _guard(Entitlement.CAN_MANAGE_RISK)
+    try:
+        mission = _research_mission_service().get(mission_id)
+        if mission is None:
+            return JSONResponse(status_code=404, content={
+                "ok": False, "mission_id": mission_id,
+                "reason": "unknown_mission",
+                "detail": "no such research mission"})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "store_unavailable",
+            "detail": "the mission ledger could not be read",
+            "error": str(exc)})
+    if not isinstance(payload, dict) or payload.get(
+            "confirm_model_processing") is not True:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "processing_not_confirmed",
+            "detail": ("confirm that the linked source summaries may be sent "
+                       "to the configured research model")})
+    try:
+        from research.missions.runner import (
+            enabled_by_env as mission_runner_enabled_by_env,
+            mission_runner,
+        )
+        if not mission_runner_enabled_by_env():
+            return JSONResponse(status_code=503, content={
+                "ok": False, "reason": "runner_disabled",
+                "detail": "the operator has not enabled the mission runner"})
+        if mission_runner.get_for_mission(mission_id) is None:
+            readiness = mission_runner.input_readiness(mission)
+            if not readiness["ready"]:
+                return JSONResponse(status_code=409, content={
+                    "ok": False,
+                    "reason": readiness["reason"],
+                    "detail": readiness["detail"],
+                    "input_readiness": readiness,
+                    "is_authorisation": False,
+                    "trade_authority": "risk/governor.py",
+                })
+        result = mission_runner.enqueue(
+            mission_id, requested_by=str(_acting_actor() or ""))
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_mission_run",
+            "detail": str(exc)})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "store_unavailable",
+            "detail": "the mission run could not be queued",
+            "error": str(exc)})
+    return JSONResponse(status_code=202, content={
+        "ok": True, **result,
+        "action": "queued" if result.get("created") else "already_queued",
+        "is_authorisation": False,
+        "trade_authority": "risk/governor.py",
+    })
+
+
 @app.post("/research/missions/{mission_id}/start")
 def research_mission_start(mission_id: str) -> Dict:
     """assigned -> running; picks a still-queued queue item up (queued ->
@@ -4340,6 +5833,7 @@ def research_mission_start(mission_id: str) -> Dict:
     guard = _guard_factory(_acting_actor())
     if guard is not None:
         return guard
+    _guard(Entitlement.CAN_MANAGE_RISK)
     service = _research_mission_service()
     try:
         if service.get(mission_id) is None:
@@ -4370,6 +5864,7 @@ def research_mission_deliver(mission_id: str,
     guard = _guard_factory(_acting_actor())
     if guard is not None:
         return guard
+    _guard(Entitlement.CAN_MANAGE_RISK)
     service = _research_mission_service()
     payload = payload or {}
     try:
@@ -4406,6 +5901,7 @@ def research_mission_fail(mission_id: str,
     guard = _guard_factory(_acting_actor())
     if guard is not None:
         return guard
+    _guard(Entitlement.CAN_MANAGE_RISK)
     service = _research_mission_service()
     payload = payload or {}
     try:
@@ -4456,12 +5952,49 @@ def research_intelligence_router() -> Dict:
 # Reverse Engineering Agent (research/rea): the REA investigation seat
 #
 # REA is an external engine (`rea-agents`) the core runs over a shipped artifact.
-# The mutation rail is fenced for the service token exactly like the F5c runtime
-# rail (`governance/auth.py::SERVICE_TOKEN_SEGMENT_PATTERNS` names `rea
-# investigate`), so the unattended runner may open an investigation while a
-# session-less leaked credential cannot reach any other mutating route. Every
-# payload proposes findings about an artifact and never grants authority.
+# Only `POST /rea/investigate` is fenced for the service token
+# (`governance/auth.py::SERVICE_TOKEN_SEGMENT_PATTERNS` names that exact route),
+# so an unattended runner may open an investigation. Observation reviews remain
+# principal-only human decisions. Every payload proposes findings about an
+# artifact and never grants authority.
 # ---------------------------------------------------------------------------
+
+
+@app.get("/rea/auto/status")
+def rea_auto_status() -> Dict:
+    """Read the automatic REA scanner state and last bounded cycle."""
+    guard = _guard_factory(_acting_actor())
+    if guard is not None:
+        return guard
+    try:
+        from research.rea.auto import rea_auto_scanner
+        report = rea_auto_scanner.status()
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "store_unavailable",
+            "detail": "the REA automatic scanner status could not be read",
+            "error": str(exc)})
+    return {"ok": True, "rea": report, "read_only": True,
+            "is_authorisation": False, "trade_authority": "risk/governor.py"}
+
+
+@app.post("/rea/auto/cycle")
+def rea_auto_cycle() -> Dict:
+    """Run exactly one automatic REA cycle now; it is analysis, not execution."""
+    guard = _guard_factory(_acting_actor())
+    if guard is not None:
+        return guard
+    _guard(Entitlement.CAN_MANAGE_RISK)
+    try:
+        from research.rea.auto import rea_auto_scanner
+        report = rea_auto_scanner.cycle()
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "store_unavailable",
+            "detail": "the REA automatic cycle could not be recorded",
+            "error": str(exc)})
+    return {"ok": True, "rea": report, "action": "automatic_cycle",
+            "is_authorisation": False, "trade_authority": "risk/governor.py"}
 
 
 @app.get("/rea/health")
@@ -4498,6 +6031,7 @@ def rea_investigate(payload: Optional[Dict] = None) -> Dict:
     guard = _guard_factory(_acting_actor())
     if guard is not None:
         return guard
+    _guard(Entitlement.CAN_MANAGE_RISK)
     payload = payload or {}
     try:
         job = _rea_service().investigate(
@@ -4617,6 +6151,44 @@ def rea_get_job(job_id: str) -> Dict:
             "is_authorisation": False, "trade_authority": "risk/governor.py"}
 
 
+@app.post("/rea/jobs/{job_id}/observations/{observation_id}/review")
+def rea_review_observation(job_id: str, observation_id: str,
+                           payload: Optional[Dict] = None) -> Dict:
+    """Record an operator's auditable triage of one REA observation.
+
+    This is deliberately not service-token enabled: review is a human decision.
+    A disposition never upgrades evidence, creates an external source, or grants
+    trading authority.
+    """
+    guard = _guard_factory(_acting_actor())
+    if guard is not None:
+        return guard
+    _guard(Entitlement.CAN_MANAGE_RISK)
+    payload = payload or {}
+    try:
+        result = _rea_service().review_observation(
+            job_id=job_id,
+            observation_id=observation_id,
+            disposition=payload.get("disposition", ""),
+            rationale=payload.get("rationale", ""),
+            reviewed_by=_acting_actor() or "",
+        )
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_review", "detail": str(exc)})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "store_unavailable",
+            "detail": "the REA observation review could not be recorded",
+            "error": str(exc)})
+    if result is None:
+        return JSONResponse(status_code=404, content={
+            "ok": False, "job_id": job_id, "reason": "unknown_job",
+            "detail": "no such REA investigation"})
+    return {"ok": True, **result, "action": "observation_reviewed",
+            "is_authorisation": False, "trade_authority": "risk/governor.py"}
+
+
 @app.get("/rea/jobs/{job_id}/evidence")
 def rea_job_evidence(job_id: str) -> Dict:
     """Read the Evidence-Plane item one REA investigation was fed into.
@@ -4657,6 +6229,51 @@ def rea_job_evidence(job_id: str) -> Dict:
 
 def _current_session(request: Request):
     return getattr(request.state, "session", None)
+
+
+def _auth_attempt_limiter():
+    from governance.auth_rate_limit import auth_attempt_limiter
+    return auth_attempt_limiter
+
+
+def _auth_rate_ip(request: Request) -> str:
+    """The source address as the proxy layer presented it.
+
+    `X-Forwarded-For` is deliberately not read: it is caller-controlled unless a
+    trusted proxy overwrites it, and a spoofable limiter key is no limiter. A
+    deployment behind a proxy must set the client address at that boundary.
+    """
+    client = getattr(request, "client", None)
+    host = (getattr(client, "host", "") if client else "") or "unknown"
+    return str(host).strip()[:64]
+
+
+def _auth_rate_keys(scope: str, request: Request, identifier: str = "",
+                    *, global_scope: bool = False) -> tuple:
+    """Build the independent budgets one auth attempt is checked against.
+
+    The source-IP key is always present. The identifier key is added only when
+    the caller supplied something to grind against (email for login); it is
+    lowercased so `A@x.co` and `a@x.co` share one budget, matching login's
+    case-insensitive resolution. `global_scope` adds one deployment-wide budget
+    for a single-account seam such as owner password recovery.
+    """
+    keys = [f"auth:{scope}:ip:{_auth_rate_ip(request)}"]
+    identifier = str(identifier or "").strip().lower()[:200]
+    if identifier:
+        keys.append(f"auth:{scope}:id:{identifier}")
+    if global_scope:
+        keys.append(f"auth:{scope}:all")
+    return tuple(keys)
+
+
+def _auth_rate_refuse(retry_seconds: float):
+    """A truthful 429: why, and when a retry becomes meaningful. No token."""
+    return JSONResponse(status_code=429, content={
+        "ok": False, "reason": "too_many_attempts",
+        "detail": "too many failed authentication attempts; retry later",
+        "retry_after_seconds": int(math.ceil(retry_seconds)),
+    })
 
 
 @app.get("/auth/session")
@@ -4736,16 +6353,32 @@ def set_own_password(payload: Dict, request: Request) -> Dict:
 
 
 @app.post("/auth/password/recover")
-def recover_primary_owner_password(payload: Dict) -> Dict:
+def recover_primary_owner_password(payload: Dict, request: Request) -> Dict:
     """Recover the configured owner's deployment password with Firebase proof.
 
     This is deliberately separate from `/auth/password`: ordinary changes still
     require the current password. Recovery requires a fresh, server-verified,
     email-verified Firebase identity for the configured primary owner, and the
     normal Firebase linking rules must resolve it to that same local user.
+
+    This endpoint can reset the deployment owner's credential, so it carries a
+    deployment-wide failure budget in addition to the source-IP one. Every
+    refusal -- malformed password, bad Firebase proof, stale auth, owner
+    mismatch -- spends it; a successful recovery leaves it intact. Another
+    failed recovery instantly returns 429, with no signal about which check it
+    failed beyond the audit trail.
     """
+    limiter = _auth_attempt_limiter()
+    keys = _auth_rate_keys("recover", request, global_scope=True)
+    retry = limiter.is_limited(*keys)
+    if retry is not None:
+        identity.record_audit("api", "auth.password.recovery.throttled",
+                              "User", "unknown", {})
+        return _auth_rate_refuse(retry)
+
     password = payload.get("password")
     if not isinstance(password, str) or len(password) < 12:
+        limiter.record_failure(*keys)
         raise HTTPException(
             status_code=400,
             detail="password required, minimum 12 characters")
@@ -4753,6 +6386,7 @@ def recover_primary_owner_password(payload: Dict) -> Dict:
     try:
         claims = firebase_auth.verify_id_token(payload.get("id_token"))
     except firebase_auth.FirebaseAuthError as exc:
+        limiter.record_failure(*keys)
         identity.record_audit(
             "api", "auth.password.recovery.failed", "User", "unknown",
             {"reason": exc.detail})
@@ -4762,6 +6396,7 @@ def recover_primary_owner_password(payload: Dict) -> Dict:
     now = time.time()
     auth_time = claims.auth_time
     if not claims.email_verified:
+        limiter.record_failure(*keys)
         identity.record_audit(
             "api", "auth.password.recovery.failed", "User", "unknown",
             {"reason": "email_not_verified", "firebase_uid": claims.uid})
@@ -4770,6 +6405,7 @@ def recover_primary_owner_password(payload: Dict) -> Dict:
             or not math.isfinite(auth_time)
             or auth_time > now + 60
             or now - auth_time > _FIREBASE_PASSWORD_RECOVERY_MAX_AUTH_AGE_SECONDS):
+        limiter.record_failure(*keys)
         identity.record_audit(
             "api", "auth.password.recovery.failed", "User", "unknown",
             {"reason": "fresh_verified_firebase_auth_required"})
@@ -4782,12 +6418,14 @@ def recover_primary_owner_password(payload: Dict) -> Dict:
     owner = identity.get_user(owner_id) if owner_id else None
     if (not configured_email or owner is None
             or owner.email.strip().lower() != configured_email):
+        limiter.record_failure(*keys)
         identity.record_audit(
             "api", "auth.password.recovery.failed", "User", "unknown",
             {"reason": "configured_owner_unavailable"})
         raise HTTPException(status_code=409,
                             detail="configured_owner_unavailable")
     if claims.email.strip().lower() != configured_email:
+        limiter.record_failure(*keys)
         identity.record_audit(
             "api", "auth.password.recovery.failed", "User", "unknown",
             {"reason": "owner_email_mismatch",
@@ -4797,12 +6435,14 @@ def recover_primary_owner_password(payload: Dict) -> Dict:
     try:
         result = firebase_login.login(claims)
     except firebase_login.FirebaseLoginError as exc:
+        limiter.record_failure(*keys)
         identity.record_audit(
             "api", "auth.password.recovery.failed", "User", owner_id,
             {"reason": exc.detail, "firebase_uid": claims.uid})
         raise HTTPException(status_code=exc.status_code,
                             detail=exc.detail) from None
     if result.user.user_id != owner_id:
+        limiter.record_failure(*keys)
         identity.record_audit(
             "api", "auth.password.recovery.failed", "User", owner_id,
             {"reason": "owner_email_mismatch",
@@ -4818,7 +6458,7 @@ def recover_primary_owner_password(payload: Dict) -> Dict:
 
 
 @app.post("/auth/login")
-def login(payload: Dict) -> Dict:
+def login(payload: Dict, request: Request) -> Dict:
     """Exchange an email + password for a session token.
 
     An unknown email and a wrong password are refused identically, and both are
@@ -4826,14 +6466,31 @@ def login(payload: Dict) -> Dict:
     password", a different status code, a different message — turns the login
     form into a user-enumeration oracle, which is the same class of leak the
     ownership guard closed on the read routes.
+
+    A repeated-failure budget is checked BEFORE the credential is verified, so a
+    grinding attacker cannot make the password verifier do unbounded work. Only
+    failures count; a real success clears the per-email budget but not the
+    per-IP one, so a host that knows one password cannot spray other accounts.
+    A 429 carries no token and no hint about whether the email exists.
     """
+    limiter = _auth_attempt_limiter()
     email = payload.get("email")
+    keys = _auth_rate_keys("login", request, str(email or ""))
+    retry = limiter.is_limited(*keys)
+    if retry is not None:
+        identity.record_audit("api", "auth.login.throttled", "User", "unknown",
+                              {"email_supplied": bool(email)})
+        return _auth_rate_refuse(retry)
     password = payload.get("password")
     user_id = identity.verify_password(email or "", password or "")
     if not user_id:
+        limiter.record_failure(*keys)
         identity.record_audit("api", "auth.login.failed", "User", "unknown",
                               {"email_supplied": bool(email)})
         raise HTTPException(status_code=401, detail="invalid credentials")
+    # A genuine login forgives the target, not the source: keep the IP budget so
+    # valid credentials cannot be used to walk the budget clean between accounts.
+    limiter.clear(*keys[1:])
     token, session = auth.issue(user_id)
     identity.record_audit("api", "auth.login.ok", "User", user_id,
                           {"expires_at": session.expires_at})
@@ -4841,6 +6498,20 @@ def login(payload: Dict) -> Dict:
     return {"token": token, "token_type": "Bearer", "user_id": user_id,
             "email": user.email, "plan": user.plan.value,
             "session": session.as_dict()}
+
+
+@app.get("/auth/rate-limit")
+def auth_rate_limit_policy() -> Dict:
+    """The auth abuse budget, stated honestly and without secrets.
+
+    Read-only and open by necessity (an unauthenticated caller is exactly who
+    needs to understand a 429). The limits are not a secret and knowing them
+    does not bypass them; reporting the enforcement mode and last-observed
+    shared-store health is what lets an operator avoid assuming protection that
+    is not actually in force (e.g. a degraded, in-process-only fallback).
+    """
+    return {"ok": True, **_auth_attempt_limiter().policy(),
+            "trade_authority": "risk/governor.py"}
 
 
 @app.get("/auth/firebase/policy")
@@ -4857,7 +6528,7 @@ def firebase_policy() -> Dict:
 
 
 @app.post("/auth/firebase")
-def firebase_session(payload: Dict) -> Dict:
+def firebase_session(payload: Dict, request: Request) -> Dict:
     """Exchange a Firebase ID token for the deployment's own session token.
 
     Firebase authenticates the person; this API still authorises them. The ID
@@ -4869,11 +6540,24 @@ def firebase_session(payload: Dict) -> Dict:
     A new Firebase account becomes a `free` / `pending` local user: registered,
     not entitled, not armed. Contributions of accounts and credentials stay in
     onboarding, behind their own gates.
+
+    Verification costs a cert lookup, so the failure budget is checked before it
+    and keyed by source IP only -- a uid cannot be trusted until after the token
+    is verified, and unverified claims make a spoofable limiter key. Bad tokens
+    and rejected logins both spend the budget.
     """
+    limiter = _auth_attempt_limiter()
+    keys = _auth_rate_keys("firebase", request)
+    retry = limiter.is_limited(*keys)
+    if retry is not None:
+        identity.record_audit("api", "auth.firebase.throttled", "User",
+                              "unknown", {})
+        return _auth_rate_refuse(retry)
     token = payload.get("id_token")
     try:
         claims = firebase_auth.verify_id_token(token)
     except firebase_auth.FirebaseAuthError as exc:
+        limiter.record_failure(*keys)
         # The token itself is never recorded -- not even truncated. The reason is
         # enough to diagnose a misconfigured deployment without turning the audit
         # trail into a credential store.
@@ -4886,6 +6570,7 @@ def firebase_session(payload: Dict) -> Dict:
     try:
         result = firebase_login.login(claims)
     except firebase_login.FirebaseLoginError as exc:
+        limiter.record_failure(*keys)
         identity.record_audit(
             "api", "auth.firebase.failed", "User",
             claims.uid, {"reason": exc.detail,
@@ -5308,6 +6993,30 @@ def _refresh_vault_consumers() -> None:
         pass
 
 
+def _is_registered_webhook_secret_slot(slot: str) -> bool:
+    from core.secrets_vault import parse_dynamic_slot
+
+    parsed = parse_dynamic_slot(slot)
+    if not parsed or parsed.get("kind") != "webhook":
+        return False
+    from persistence.repositories_accounts import ExternalProviderRepository
+
+    return ExternalProviderRepository().get(parsed["provider_id"]) is not None
+
+
+def _is_evidence_webhook_secret_slot(slot: str) -> bool:
+    """Reserved signing slots for the four evidence seams need no partner row."""
+    from core.secrets_vault import parse_dynamic_slot
+
+    parsed = parse_dynamic_slot(slot) or {}
+    provider_id = str(parsed.get("provider_id") or "").strip().lower()
+    return bool(
+        parsed.get("kind") == "webhook"
+        and parsed.get("field") == "signing_secret"
+        and provider_id in {_evidence_webhook_provider_id(k)
+                            for k in EVIDENCE_WEBHOOK_KINDS})
+
+
 @app.get("/secrets/status")
 def secrets_status() -> Dict:
     """Vault status: encryption backend + which slots are set (never values).
@@ -5335,7 +7044,9 @@ def secrets_set(slot: str, payload: Dict) -> Dict:
     a fresh control plane."""
     _guard(Entitlement.API_ACCESS)
     from core.secrets_vault import VAULT_SLOTS, vault
-    if slot not in VAULT_SLOTS:
+    if (slot not in VAULT_SLOTS
+            and not _is_registered_webhook_secret_slot(slot)
+            and not _is_evidence_webhook_secret_slot(slot)):
         raise HTTPException(status_code=400, detail=f"unknown vault slot: {slot}")
     value = (payload or {}).get("value", "")
     if not value:
@@ -5359,7 +7070,9 @@ def secrets_delete(slot: str) -> Dict:
     """Revoke a secret slot (falls back to env, then unset)."""
     _guard(Entitlement.API_ACCESS)
     from core.secrets_vault import VAULT_SLOTS, vault
-    if slot not in VAULT_SLOTS:
+    if (slot not in VAULT_SLOTS
+            and not _is_registered_webhook_secret_slot(slot)
+            and not _is_evidence_webhook_secret_slot(slot)):
         raise HTTPException(status_code=400, detail=f"unknown vault slot: {slot}")
     removed = vault.delete(slot)
     _refresh_vault_consumers()
@@ -5639,11 +7352,15 @@ def _persist_exercise_run() -> None:
 
         if not persistence_enabled():
             return
-        OpsRunRepository(make_live_session()).save_last(
-            last_run=_EXERCISE["last_run"],
-            duration_s=_EXERCISE["duration_s"],
-            error=_EXERCISE["error"],
-        )
+        session = make_live_session()
+        try:
+            OpsRunRepository(session).save_last(
+                last_run=_EXERCISE["last_run"],
+                duration_s=_EXERCISE["duration_s"],
+                error=_EXERCISE["error"],
+            )
+        finally:
+            session.close()
     except Exception:  # noqa: BLE001
         log.debug("exercise-run persistence skipped")
 
@@ -5657,13 +7374,54 @@ def _hydrate_exercise_run() -> None:
 
         if not persistence_enabled():
             return
-        saved = OpsRunRepository(make_live_session()).get_last()
+        session = make_live_session()
+        try:
+            saved = OpsRunRepository(session).get_last()
+        finally:
+            session.close()
         if saved:
             _EXERCISE["last_run"] = saved["last_run"]
             _EXERCISE["duration_s"] = saved["duration_s"]
             _EXERCISE["error"] = saved["error"]
     except Exception:  # noqa: BLE001
         pass
+
+
+@app.get("/ops/exercise/auto/status")
+def exercise_auto_status() -> Dict:
+    """Read scheduled synthetic-market exercise state."""
+    try:
+        from operations.market_exercise import market_exercise_auto
+        report = market_exercise_auto.status()
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False,
+            "reason": "store_unavailable",
+            "detail": "market exercise auto-status could not be read",
+            "error": str(exc),
+        })
+    return {"ok": True, "exercise": report, "read_only": True,
+            "is_authorisation": False,
+            "trade_authority": "risk/governor.py"}
+
+
+@app.post("/ops/exercise/auto/cycle")
+def exercise_auto_cycle() -> Dict:
+    """Start one synthetic-market exercise cycle now."""
+    _guard(Entitlement.CAN_MANAGE_RISK)
+    try:
+        from operations.market_exercise import market_exercise_auto
+        report = market_exercise_auto.cycle()
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False,
+            "reason": "store_unavailable",
+            "detail": "market exercise cycle could not be started",
+            "error": str(exc),
+        })
+    return {"ok": True, "exercise": report, "action": "exercise_auto_cycle",
+            "is_authorisation": False,
+            "trade_authority": "risk/governor.py"}
 
 
 @app.get("/ops/exercise")
@@ -5676,6 +7434,7 @@ def exercise_status() -> Dict:
 def start_exercise(seconds: float = 20.0) -> Dict:
     """Run a short in-process demo exercise so live feeds (vetoes, learning)
     populate with real pipeline data. Never blocks the API; bounded runtime."""
+    _guard(Entitlement.CAN_MANAGE_RISK)
     if _EXERCISE["running"]:
         raise HTTPException(status_code=409, detail="exercise already running")
     bounded = max(1.0, min(float(seconds), 60.0))
@@ -5717,8 +7476,8 @@ def risk_policy_limits(limit: int = 300) -> Dict:
          "desc": "max concurrent open positions"},
         {"name": "daily_loss", "enforced": eff["max_daily_loss"], "unit": "pct",
          "desc": "max intraday loss vs peak equity"},
-        {"name": "drawdown", "enforced": round(eff["max_drawdown"] * 0.8, 4), "unit": "pct",
-         "desc": "drawdown action margin (0.8 × policy)"},
+        {"name": "drawdown", "enforced": eff["max_drawdown"], "unit": "pct",
+         "desc": "max drawdown vs approved reference equity"},
         {"name": "symbol_exposure", "enforced": round(eff["max_leverage"] * 0.5, 4), "unit": "lots",
          "desc": "max exposure per symbol (leverage × 0.5)"},
         {"name": "size", "enforced": 2.0, "unit": "lots",
@@ -5886,6 +7645,7 @@ def learning_stats() -> Dict:
 
 @app.post("/system/expire-check")
 def run_expiry_check() -> Dict:
+    _guard(Entitlement.CAN_MANAGE_RISK)
     try:
         expired = identity.check_expirations()
     except Exception as exc:
@@ -5954,6 +7714,7 @@ def company_pnl_attribution(ownership: Optional[str] = None) -> Dict:
 
 @app.post("/alerts/test")
 def send_test_alert(payload: Dict) -> Dict:
+    _guard(Entitlement.CAN_MANAGE_RISK)
     message = payload.get("message", "TraderAIG test alert")
     enabled = alerts.enabled
     if not enabled:
@@ -6157,16 +7918,24 @@ def mt5_engine_status() -> Dict:
                                         promotion_cleared_strategies,
                                         quarantined_strategies)
     from operations.launch import collect_mt5_runtime_checks
+    from accounts.live_authorization import account_live_authorizations
+    from core.config import settings
 
     cleared = promotion_cleared_strategies()
     quarantined = quarantined_strategies()
     armed = mt5_live_armed()
+    account_authorization = account_live_authorizations.configured_status(
+        login=settings.mt5.login,
+        server=settings.mt5.server,
+    )
     launch_checks = (
         collect_mt5_runtime_checks(
             engine=live_engine, eligible_strategies=cleared)
         if armed and cleared else [])
     launch_blockers = [check for check in launch_checks if not check["ok"]]
     refusals = ([] if armed else ["MT5_LIVE_TRADING is not enabled"])
+    if not account_authorization["authorized"]:
+        refusals.append(account_authorization["reason"])
     if not cleared:
         refusals.extend(
             ["no strategy is at the paper/production stage"] + [
@@ -6181,8 +7950,14 @@ def mt5_engine_status() -> Dict:
         "promotion_cleared_count": len(cleared),
         "quarantined": quarantined,
         "eligible_stages": list(ORDER_ELIGIBLE_STAGES),
-        "would_start": bool(armed and cleared and not launch_blockers),
+        "would_start": bool(
+            armed and cleared and not launch_blockers
+            and account_authorization["authorized"]),
         "launch_checks": launch_checks,
+        "account_authorization": {
+            "authorized": account_authorization["authorized"],
+            "reason": account_authorization["reason"],
+        },
         "refusals": refusals,
         "status": live_engine.status(),
     }
@@ -6196,9 +7971,31 @@ def mt5_engine_start(payload: Dict) -> Dict:
     and static launch evidence. Static evidence is checked before stopping the
     paper desk; the engine repeats its checks at the execution boundary.
     """
-    _guard(Entitlement.CAN_TRADE)
+    payload = payload or {}
+    account_id = str(payload.get("account_id") or "").strip()
+    if not account_id:
+        raise HTTPException(status_code=400, detail="account_id is required")
+    principal, _ = _account_risk_policy_access(account_id)
+    _guard(Entitlement.CAN_TRADE, owner_user_id=principal)
     from operations.live_engine import (live_engine, mt5_live_armed,
                                         promotion_cleared_strategies)
+    from accounts.live_authorization import (
+        LiveAuthorizationError,
+        account_live_authorizations,
+    )
+    from core.config import settings
+
+    try:
+        account_live_authorizations.require_for_start(
+            account_id,
+            owner_user_id=principal,
+            login=settings.mt5.login,
+            server=settings.mt5.server,
+        )
+    except LiveAuthorizationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+
     if not mt5_live_armed():
         raise HTTPException(
             status_code=403,
@@ -6225,6 +8022,18 @@ def mt5_engine_start(payload: Dict) -> Dict:
             detail="live launch evidence failed: "
                    + ", ".join(static_blockers))
     interval = float(payload.get("interval", 30))
+    configured_symbols = payload.get("symbols")
+    if configured_symbols is not None:
+        if not isinstance(configured_symbols, list):
+            raise HTTPException(status_code=400,
+                                detail="symbols must be a list")
+        try:
+            live_engine.configure_symbols(configured_symbols)
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=409 if isinstance(exc, RuntimeError) else 400,
+                detail=str(exc),
+            ) from exc
     # One account, one desk. Stop the paper desk here as well as inside the
     # engine, so the rule is visible at the route and does not depend on the
     # engine's internals: a paper fill reported against a live account that
@@ -6241,6 +8050,7 @@ def mt5_engine_start(payload: Dict) -> Dict:
                                    f"{live_engine.status().get('errors')}")
     st = live_engine.status()
     return {"started": True, "interval": interval, "live": True,
+            "account_id": account_id,
             "promotion_cleared": cleared,
             "symbols": st.get("symbols"), "status": st}
 
@@ -6305,8 +8115,43 @@ def payments_products(user_id: str = "") -> Dict:
                               if actor else {"entitlements": []})}
 
 
+def _payment_idempotency_key(payload: Dict, request: Optional[Request]) -> str:
+    """The retry key for a money mutation, from the header or the body.
+
+    A client that retries after a lost response must send the same key; the
+    server then returns the first result instead of charging again. Passing no
+    key leaves the route's behaviour unchanged, so existing callers keep working
+    while new clients opt into exactly-once semantics.
+    """
+    key = ""
+    if request is not None:
+        key = request.headers.get("Idempotency-Key", "") or ""
+    if not key:
+        key = str(payload.get("idempotency_key", "") or "")
+    return key.strip()
+
+
+def _payment_idem_replay(svc, user_id: str, key: str) -> Optional[Dict]:
+    """Return a cached money-mutation result, or None to proceed.
+
+    Raises 409 when the same key is currently in flight: a concurrent duplicate
+    must not start a second provider charge. A completed key returns its stored
+    response with ``idempotent_replay`` set so the client can tell it apart.
+    """
+    if not key:
+        return None
+    cached = svc.mutation_result(user_id, key)
+    if cached is not None:
+        return {**cached, "idempotent_replay": True}
+    if not svc.claim_mutation(user_id, key):
+        raise HTTPException(
+            status_code=409,
+            detail="an operation with this idempotency key is already in flight")
+    return None
+
+
 @app.post("/payments/product")
-def payments_product_charge(payload: Dict) -> Dict:
+def payments_product_charge(payload: Dict, request: Request) -> Dict:
     """Buy a product at the server's price and activate it on confirmation (§34.2).
 
     Deliberately NOT `/payments/charge` with a plan name. A plan goes through
@@ -6345,20 +8190,34 @@ def payments_product_charge(payload: Dict) -> Dict:
     provider_name = str(payload.get("provider", "") or "")
     if provider_name and provider_name != PaymentProviderKind.SANDBOX.value:
         prov = build_payment_provider_for_name(provider_name)
+
+    idem_key = _payment_idempotency_key(payload, request)
+    replay = _payment_idem_replay(svc, user_id, idem_key)
+    if replay is not None:
+        return replay
     try:
         result = svc.charge_product(user_id, product.product_id, provider=prov)
+        if result.status.value == "failed":
+            svc.release_mutation(user_id, idem_key, None)
+            raise HTTPException(status_code=400,
+                                detail=result.message or "charge failed")
+        response = {"ok": True, **result.as_dict(),
+                    "entitlement": product.entitlement.value,
+                    "grants_trade_permission": product.grants_trade_permission}
+        svc.release_mutation(user_id, idem_key, response)
+        return response
+    except HTTPException:
+        raise
     except PaymentLockedError as exc:
+        svc.release_mutation(user_id, idem_key, None)
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    if result.status.value == "failed":
-        raise HTTPException(status_code=400,
-                            detail=result.message or "charge failed")
-    return {"ok": True, **result.as_dict(),
-            "entitlement": product.entitlement.value,
-            "grants_trade_permission": product.grants_trade_permission}
+    except Exception:
+        svc.release_mutation(user_id, idem_key, None)
+        raise
 
 
 @app.post("/payments/charge")
-def payments_charge(payload: Dict) -> Dict:
+def payments_charge(payload: Dict, request: Request) -> Dict:
     """Charge a user's billing account; activates their subscription when a
     plan is supplied. Sandbox succeeds deterministically; live providers land
     PENDING until a verified webhook confirms.
@@ -6402,21 +8261,35 @@ def payments_charge(payload: Dict) -> Dict:
     prov = None
     if provider_name and provider_name != PaymentProviderKind.SANDBOX.value:
         prov = build_payment_provider_for_name(provider_name)
+
+    idem_key = _payment_idempotency_key(payload, request)
+    replay = _payment_idem_replay(svc, user_id, idem_key)
+    if replay is not None:
+        return replay
     try:
         result = svc.charge(
             user_id=user_id, amount_usd=amount, plan=plan,
             provider=prov, description=payload.get("description", ""),
             metadata=payload.get("metadata"))
+        if result.status.value == "failed":
+            svc.release_mutation(user_id, idem_key, None)
+            raise HTTPException(status_code=400,
+                                detail=result.message or "charge failed")
+        response = result.as_dict()
+        svc.release_mutation(user_id, idem_key, response)
+        return response
+    except HTTPException:
+        raise
     except PaymentLockedError as exc:
+        svc.release_mutation(user_id, idem_key, None)
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    if result.status.value == "failed":
-        raise HTTPException(status_code=400,
-                            detail=result.message or "charge failed")
-    return result.as_dict()
+    except Exception:
+        svc.release_mutation(user_id, idem_key, None)
+        raise
 
 
 @app.post("/payments/refund")
-def payments_refund(payload: Dict) -> Dict:
+def payments_refund(payload: Dict, request: Request) -> Dict:
     """Refund a charge. The owner is resolved from the charge id, not supplied
     by the caller — a refund route that trusted a `user_id` would be checking
     ownership of something other than what it is about to move money on."""
@@ -6426,13 +8299,30 @@ def payments_refund(payload: Dict) -> Dict:
     owner = svc.charge_owner(charge_id)
     if owner:
         _own(owner, action="refund a charge of")
+    # A refund is about a charge, not a user, so the idempotency namespace is
+    # the charge's owner (falling back to the charge id for an unknown one,
+    # where the refund will be refused anyway).
+    idem_key = _payment_idempotency_key(payload, request)
+    namespace = owner or str(charge_id or "")
+    replay = _payment_idem_replay(svc, namespace, idem_key)
+    if replay is not None:
+        return replay
     try:
         result = svc.refund(charge_id)
+        if result.status.value == "failed":
+            svc.release_mutation(namespace, idem_key, None)
+            raise HTTPException(status_code=400, detail=result.message)
+        response = result.as_dict()
+        svc.release_mutation(namespace, idem_key, response)
+        return response
+    except HTTPException:
+        raise
     except PaymentLockedError as exc:
+        svc.release_mutation(namespace, idem_key, None)
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    if result.status.value == "failed":
-        raise HTTPException(status_code=400, detail=result.message)
-    return result.as_dict()
+    except Exception:
+        svc.release_mutation(namespace, idem_key, None)
+        raise
 
 
 @app.post("/payments/webhook")
@@ -6699,8 +8589,11 @@ def mt5_history() -> List[Dict]:
             make_live_session, persistence_enabled)
         from persistence.repositories import ExperienceRepository  # noqa: PLC0415
         if persistence_enabled():
-            rows = ExperienceRepository(
-                make_live_session()).list_by_actual_source("mt5")
+            session = make_live_session()
+            try:
+                rows = ExperienceRepository(session).list_by_actual_source("mt5")
+            finally:
+                session.close()
             if rows:
                 return [r.as_dict() for r in rows]
     except Exception:  # noqa: BLE001
@@ -6976,6 +8869,12 @@ def lab_promote(payload: Dict) -> Dict:
     if result["reason"] == "engine_running":
         raise HTTPException(status_code=409,
                             detail=result.get("detail") or "engine running")
+    if result["reason"] in (
+            "tokenized_equity_research_only",
+            "instrument_type_unknown_research_only"):
+        raise HTTPException(
+            status_code=409,
+            detail=result.get("detail") or result["reason"])
     if not result["applied"]:
         raise HTTPException(
             status_code=409,
@@ -7075,17 +8974,26 @@ def lab_reinstate(payload: Dict) -> Dict:
 @app.post("/research/run")
 def lab_run(payload: Dict) -> Dict:
     """Trigger a pipeline run (blocking up to 3 minutes)."""
+    actor = _acting_actor()
+    if actor is None:
+        return JSONResponse(status_code=409, content={
+            "ok": False, "reason": "no_principal",
+            "detail": "an acting principal is required to run the strategy lab"})
+    _guard(Entitlement.CAN_MANAGE_RISK, owner_user_id=actor)
     if not _lab_lock.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="another run is active")
     try:
         import scripts.strategy_lab_run as runner
         source = payload.get("source", "synthetic")
         count = int(payload.get("count", 3000))
+        start_pos = int(payload.get("start_pos", 0))
         cost_r = float(payload.get("cost_r", 0.0))
         summary = runner.run_all(source=source, count=count,
                                  cost_r=cost_r,
+                                 start_pos=start_pos,
                                  output_dir=LAB_DATA_DIR)
         return {"ok": True, "run_id": summary["run_id"],
+                "start_pos": summary["start_pos"],
                 "ranking": summary["ranking"],
                 "validation": summary["validation_reports"]}
     except Exception as exc:  # research runner must not crash the API
@@ -7102,6 +9010,7 @@ def lab_live_feed(payload: Dict) -> Dict:
     Metadata-only (never a stage transition). Skips strategies with fewer than
     ``min_trades`` realized samples (default 30).
     """
+    _guard(Entitlement.CAN_MANAGE_RISK)
     try:
         from learning.experience import ledger as _ledger
         from research.strategy_lab.live_feed import (
@@ -7195,20 +9104,20 @@ def _audit_intake(actor, action, entry_id, details=None, success=True):
 @app.post("/strategies/intake")
 def strategy_intake_propose(payload: Dict) -> Dict:
     """User describes a strategy; the project scrutinizes it on the spot."""
+    _guard(Entitlement.CAN_TRADE)
+    actor = _acting_actor() or str(payload.get("requested_by") or "operator")
     from research.strategy_lab.user_intake import (
         UserStrategySpec,
         VetEngine,
     )
-    requested_by = payload.get("requested_by", "operator")
     try:
         spec = UserStrategySpec.from_payload(payload)
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     vet = VetEngine().vet(spec).as_dict()
     with _INTAKE_LOCK:
-        entry = _intake_board().propose(spec, requested_by=requested_by,
-                                        vet=vet)
-    _audit_intake(requested_by, "propose", entry["id"],
+        entry = _intake_board().propose(spec, requested_by=actor, vet=vet)
+    _audit_intake(actor, "propose", entry["id"],
                   {"asset": spec.asset, "verdict": vet["verdict"]})
     return {"ok": True, "entry": entry}
 
@@ -7232,6 +9141,8 @@ def strategy_intake_get(entry_id: str) -> Dict:
 @app.post("/strategies/intake/{entry_id}/vet")
 def strategy_intake_vet(entry_id: str, payload: Dict) -> Dict:
     """Re-run the scrutinizer after the user revised the hints (REVISE loop)."""
+    _guard(Entitlement.CAN_TRADE)
+    actor = _acting_actor() or "operator"
     from research.strategy_lab.user_intake import (
         UserStrategySpec,
         VetEngine,
@@ -7247,8 +9158,8 @@ def strategy_intake_vet(entry_id: str, payload: Dict) -> Dict:
         spec = UserStrategySpec.from_payload(overrides)
         vet = VetEngine().vet(spec).as_dict()
         updated = board.set_vet(entry_id, vet)
-    _audit_intake(entry["requested_by"], "vet", entry_id,
-                  {"verdict": vet["verdict"]})
+    _audit_intake(actor, "vet", entry_id,
+                  {"verdict": vet["verdict"], "requested_by": entry.get("requested_by")})
     return {"ok": True, "vet": vet, "entry": updated}
 
 
@@ -7305,7 +9216,9 @@ def strategy_intake_test(entry_id: str, payload: Dict) -> Dict:
     with _INTAKE_LOCK:
         updated = _intake_board().set_test(entry_id,
                                            result["strategy_id"], result)
-    _audit_intake(entry["requested_by"], "test", entry_id,
+    # The actor of a test is whoever ran it, not the entry's proposer (who is
+    # already recorded on the entry itself).
+    _audit_intake(_acting_actor() or entry["requested_by"], "test", entry_id,
                   {"strategy_id": result["strategy_id"],
                    "passed": result["report"]["passed"]})
     return {"ok": True, "result": result, "entry": updated}
@@ -7313,7 +9226,13 @@ def strategy_intake_test(entry_id: str, payload: Dict) -> Dict:
 
 @app.post("/strategies/intake/{entry_id}/promote")
 def strategy_intake_promote(entry_id: str, payload: Dict) -> Dict:
-    """Advance a tested user strategy up the governed promotion ladder."""
+    """Advance a tested user strategy up the governed promotion ladder.
+
+    The promotion is attributed to the authenticated principal, never to a
+    ``requested_by`` the caller puts in the body: the audit ledger is the record
+    of WHO governed the change, so a body field must not be able to name
+    somebody else.
+    """
     _guard(Entitlement.CAN_MANAGE_RISK)
     with _INTAKE_LOCK:
         board = _intake_board()
@@ -7324,7 +9243,7 @@ def strategy_intake_promote(entry_id: str, payload: Dict) -> Dict:
     if not sid:
         raise HTTPException(status_code=409,
                             detail="entry not tested yet — no registry strategy")
-    requested_by = payload.get("requested_by", "operator")
+    requested_by = _acting_actor() or "operator"
     with _lab_lock:
         result = _lab_apply_guarded("promote", sid, "user_intake")
     if result["reason"] == "engine_running":
@@ -7533,6 +9452,7 @@ def research_strategy_validate(strategy_id: str,
             source=str(payload.get("source") or "mt5"),
             count=int(payload.get("count") or 20000),
             cost_r=float(payload.get("cost_r") or 0.0),
+            start_pos=int(payload.get("start_pos") or 0),
             data_dir=LAB_DATA_DIR)
     except Exception as exc:  # validation failures must never crash the API
         log.exception("research strategy validation failed")
@@ -7751,6 +9671,7 @@ def strategy_factory_validate(strategy_id: str,
                           source=str(payload.get("source") or "mt5"),
                           count=int(payload.get("count") or 20000),
                           cost_r=float(payload.get("cost_r") or 0.0),
+                          start_pos=int(payload.get("start_pos") or 0),
                           data_dir=LAB_DATA_DIR)
     except Exception as exc:  # validation failures must never crash the API
         log.exception("strategy factory validation failed")
@@ -7847,6 +9768,11 @@ def workforce_propose(seat_id: str, payload: Optional[Dict] = None) -> Dict:
     guard = _guard_factory(actor)
     if guard is not None:
         return guard
+    # Proposing work is a governed agent action, not a free-form console helper:
+    # it writes a durable seat journal and can drive follow-on research. The
+    # gateway route already requires this capability; the propose seam must not
+    # be the cheaper back door to the same seats.
+    _guard(Entitlement.CAN_MANAGE_RISK)
     service = _workforce_service()
     if service.seat(seat_id) is None:
         return _workforce_unknown_seat(seat_id)
@@ -8120,10 +10046,22 @@ def learning_split() -> Dict:
 
     rows = list(ledger.all())
     recorder = _lab_recorder()
-    observations = []
-    for asset in ("xauusd", "btcusd"):
-        observations.extend(recorder.all())
-    return _split(records=rows, observations=observations)
+    observations = recorder.all()
+    result = _split(records=rows, observations=observations)
+    lab_results = _lab_results() or {}
+    from research.strategy_lab.learning_proposals import (
+        build_learning_proposals,
+    )
+    result["generation_proposals"] = build_learning_proposals(
+        observations,
+        source=lab_results.get("source"),
+        count=lab_results.get("count"),
+        start_pos=lab_results.get("start_pos", 0),
+        cost_r=lab_results.get("cost_r"),
+        run_id=lab_results.get("run_id"),
+        validation_reports=lab_results.get("validation_reports", []),
+    )
+    return result
 
 
 @app.get("/monitoring/drift")
@@ -8229,13 +10167,17 @@ def review_apply(payload: Dict) -> Dict:
     if result["reason"] == "engine_running":
         raise HTTPException(
             status_code=409, detail=result.get("detail") or "engine running")
+    if result["reason"] == "tokenized_equity_research_only":
+        raise HTTPException(
+            status_code=409,
+            detail=result.get("detail") or result["reason"])
     if result["reason"] == "registry_refused":
         raise HTTPException(status_code=409,
                             detail="registry refused the transition")
     if not result["applied"]:
         raise HTTPException(status_code=409, detail=result.get("reason", "not applied"))
     from operations.event_feed import event_feed
-    event_feed.publish("transition", "registry", actor="review_loop", payload={
+    event_feed.publish("transition", "registry", actor=_acting_actor() or "api", payload={
         "kind": kind, "strategy_id": strategy_id, "asset": result.get("asset", ""),
         "from_stage": result.get("from_stage"), "to_stage": result.get("to_stage"),
         "reason": reason or "review_loop",
@@ -8359,10 +10301,12 @@ def change_requests_list(status: str = "") -> Dict:
 @app.post("/governance/change-requests")
 def change_request_submit(payload: Dict) -> Dict:
     """Submit a change request; the registry is never mutated here."""
+    actor = _acting_actor()
+    _guard(Entitlement.CAN_MANAGE_RISK)
     kind = payload.get("kind", "")
     target = payload.get("target", "")
     reason = payload.get("reason", "")
-    requested_by = payload.get("requested_by", "operator")
+    requested_by = actor or str(payload.get("requested_by", "") or "operator")
     if kind not in ("promote", "quarantine", "config"):
         raise HTTPException(status_code=400, detail="unknown change kind")
     try:
@@ -8374,6 +10318,9 @@ def change_request_submit(payload: Dict) -> Dict:
     from operations.event_feed import event_feed
     event_feed.publish("requested", "change", actor=requested_by, payload={
         "kind": kind, "target": target, "reason": reason, "request_id": cr.id})
+    identity.record_audit(requested_by, "governance.change_request.submit",
+                          "change_request", cr.id,
+                          {"kind": kind, "target": target})
     return {"ok": True, "request": cr.as_dict()}
 
 
@@ -8382,9 +10329,12 @@ def change_request_approve(cr_id: str, payload: Dict) -> Dict:
     """Approve a pending change. Promote/quarantine are applied under the
     engine-safety guard; a running engine defers the request (request stays
     pending, 409) instead of destabilizing live execution."""
-    decided_by = payload.get("decided_by", "operator")
-    reason = payload.get("reason", "")
     _guard(Entitlement.CAN_MANAGE_RISK)
+    # The decision must be attributed to the authenticated caller, never to a
+    # body field: a caller that can supply "decided_by" can otherwise attribute
+    # an approval to anyone, which breaks the audit this route exists to feed.
+    decided_by = _acting_actor() or "operator"
+    reason = payload.get("reason", "")
     with _lab_lock:
         result = _cr_store().approve(
             cr_id, decided_by=decided_by, reason=reason,
@@ -8411,7 +10361,7 @@ def change_request_approve(cr_id: str, payload: Dict) -> Dict:
 @app.post("/governance/change-requests/{cr_id}/deny")
 def change_request_deny(cr_id: str, payload: Dict) -> Dict:
     _guard(Entitlement.CAN_MANAGE_RISK)
-    decided_by = payload.get("decided_by", "operator")
+    decided_by = _acting_actor() or "operator"
     reason = payload.get("reason", "")
     result = _cr_store().deny(cr_id, decided_by=decided_by, reason=reason)
     if not result["ok"]:
@@ -8429,7 +10379,7 @@ def change_request_deny(cr_id: str, payload: Dict) -> Dict:
 @app.post("/governance/change-requests/{cr_id}/cancel")
 def change_request_cancel(cr_id: str, payload: Dict) -> Dict:
     _guard(Entitlement.CAN_MANAGE_RISK)
-    requested_by = payload.get("requested_by", "operator")
+    requested_by = _acting_actor() or "operator"
     result = _cr_store().cancel(cr_id, requested_by=requested_by)
     if not result["ok"]:
         if result.get("reason") == "unknown_request":
@@ -8511,7 +10461,13 @@ def copy_follower() -> Dict:
 # ---------------------------------------------------------------------------
 
 CHART_TIMEFRAMES = ("M1", "M5", "M15", "M30", "H1", "H4", "D1")
-CHART_SYMBOLS = ("XAUUSD", "BTCUSD")
+CHART_SYMBOLS = (
+    "EURUSD",
+    "GBPUSD",
+    "ETHUSD",
+    "BTCUSD",
+    "XAUUSD",
+)
 
 
 def _mt5_ensure_connected_bounded(timeout: float = 10.0) -> bool:
@@ -8641,6 +10597,49 @@ def chart_context(symbol: str = "XAUUSD", timeframe: str = "M5",
     }
 
 
+@app.get("/chart/external-evidence")
+def chart_external_evidence(
+    symbol: str = "XAUUSD",
+    limit: int = Query(5, ge=1, le=20),
+) -> Dict:
+    """Recent source-reported macro and sentiment evidence; no derived signal."""
+    from core.market_plane import canonical_symbol
+    from research.evidence_plane import EvidencePlaneService
+
+    symbol = canonical_symbol(symbol)
+    if symbol not in CHART_SYMBOLS:
+        raise HTTPException(status_code=400, detail="unsupported symbol")
+    if _acting_actor() is None:
+        return JSONResponse(status_code=409, content={
+            "ok": False, "reason": "no_principal",
+            "detail": "an acting principal is required to read evidence"})
+    sentiment_markets = {
+        "BTCUSD": ["BTC", "BTCUSD"],
+        "ETHUSD": ["ETH", "ETHUSD"],
+        "XAUUSD": ["XAUUSD", "GOLD"],
+    }.get(symbol, [symbol])
+    try:
+        evidence = EvidencePlaneService()
+        macro_events = evidence.list_recent(
+            source_kind="macro", limit=limit)
+        sentiment_snapshots = evidence.list_recent(
+            source_kind="sentiment", markets=sentiment_markets, limit=limit)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "store_unavailable",
+            "detail": "external evidence could not be read",
+            "error": str(exc)})
+    return {
+        "ok": True,
+        "symbol": symbol,
+        "macro_events": macro_events,
+        "sentiment_snapshots": sentiment_snapshots,
+        "read_only": True,
+        "is_authorisation": False,
+        "trade_authority": "risk/governor.py",
+    }
+
+
 @app.get("/chart/events")
 def chart_events(symbol: str = "XAUUSD", timeframe: str = "M5",
                  bars: int = 300) -> Dict:
@@ -8722,11 +10721,19 @@ def market_quote(symbol: str) -> Dict:
 
 
 @app.get("/market/feeds")
-def market_feeds() -> Dict:
-    """Real feed/window/quote truth for the operator surface."""
+def market_feeds(include_account_scopes: bool = False,
+                 account_scope: str = "") -> Dict:
+    """Real feed/window/quote truth for the operator surface.
+
+    `include_account_scopes=true` merges every account partition into one
+    view; without it the caller sees the shared partition, which is what a
+    process without account desks publishes to.
+    """
     from core.market_plane import market_plane
 
-    return {"ok": True, **market_plane.snapshot()}
+    return {"ok": True, **market_plane.snapshot(
+        account_scope=account_scope,
+        include_account_scopes=include_account_scopes)}
 
 
 def _cex_status_compact() -> Dict:
@@ -9000,6 +11007,72 @@ def _challenge_program() -> str:
     return configured_program()
 
 
+@app.get("/challenge/operator-defaults")
+def challenge_operator_defaults_status(account_type: str = "") -> Dict:
+    """Read mutable operator-authored MT5 defaults.
+
+    This payload is not provider terms and never grants live authority.
+    Official ChallengePolicy records remain the separate, stricter authority.
+    Manual choices can be managed per account type so the governed path can
+    apply consistent operator defaults without treating them as provider facts.
+    """
+    from challenge.operator_defaults import operator_mt5_defaults
+
+    try:
+        values = operator_mt5_defaults.get(account_type or None)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "ok": True,
+        **values,
+        "is_authorisation": False,
+        "trade_authority": "risk/governor.py",
+    }
+
+
+@app.post("/challenge/operator-defaults")
+def challenge_operator_defaults_update(payload: Dict) -> Dict:
+    """Update mutable operator-authored MT5 defaults."""
+    _guard(Entitlement.CAN_MANAGE_RISK)
+    payload = payload or {}
+    unknown = set(payload) - {
+        "account_type",
+        "profit_target",
+        "daily_loss_limit",
+        "minimum_trading_days",
+        "max_leverage",
+        "drawdown_type",
+        "allowed_instruments",
+        "overnight",
+        "weekend",
+        "source",
+    }
+    if unknown:
+        raise HTTPException(status_code=400, detail={
+            "code": "unknown_operator_default_fields",
+            "fields": sorted(unknown),
+        })
+    try:
+        from challenge.operator_defaults import operator_mt5_defaults
+        values = operator_mt5_defaults.update(
+            payload, account_type=payload.get("account_type"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    identity.record_audit(
+        _acting_actor() or "api",
+        "challenge.operator_defaults.update",
+        "ChallengePolicy",
+        f"mt5-defaults:{values.get('account_type', 'default')}",
+        {"fields": sorted(payload), "account_type": values.get("account_type")},
+    )
+    return {
+        "ok": True,
+        **values,
+        "is_authorisation": False,
+        "trade_authority": "risk/governor.py",
+    }
+
+
 @app.get("/challenge/status")
 def challenge_status() -> Dict:
     """The 34.22 view of the connected account: headroom, state, permission.
@@ -9102,15 +11175,81 @@ def account_challenge_state(account_id: str) -> Dict:
         and str(row.get("venue_login") or "").strip() == login
         for row in AccountRegistryRepository().list_all()
     )
+    baseline = svc.baseline_status(login)
+    policy = None
+    binding = matching[0] if len(matching) == 1 else None
+    if binding:
+        provider = str(binding.get("provider") or "").strip()
+        program = str(binding.get("program") or "").strip()
+        if provider and program:
+            policy = svc.resolve_provider_policy(
+                provider,
+                program,
+                server=server,
+            )
+
+    blockers: List[Dict[str, Any]] = []
+    if binding is None:
+        blockers.append({
+            "code": "challenge_binding_missing",
+            "status": "blocked",
+            "detail": "no exact or broker-neutral challenge binding is in force",
+        })
+    if policy is None:
+        blockers.append({
+            "code": "challenge_policy_missing",
+            "status": "blocked",
+            "detail": "no in-force policy matches this binding and server",
+        })
+    if not baseline.get("gradeable"):
+        blockers.append({
+            "code": "challenge_baseline_not_gradeable",
+            "status": "blocked",
+            "detail": str(baseline.get("reason") or ""),
+            "origin": baseline.get("origin"),
+        })
+
+    from accounts.desk import AccountDecisionDeskManager
+    desk_manager = AccountDecisionDeskManager()
+    eligible = desk_manager.eligible_strategies(account_id)
+    if not eligible:
+        bindings = (desk_manager.status(account_id).get("bindings")
+                    or {})
+        bound_rows = bindings.get("bindings") or []
+        enabled_count = sum(
+            1 for row in bound_rows
+            if str(row.get("status") or "").strip().lower() == "enabled"
+        )
+        paper_count = sum(
+            1 for row in bound_rows
+            if str(row.get("registry_stage") or "").strip().lower() == "paper"
+        )
+        blockers.append({
+            "code": "production_strategy_missing",
+            "status": "blocked",
+            "detail": "no enabled account binding matches a paper/production "
+                       "strategy variant with a known instrument type",
+            "eligible_strategies": [],
+            "enabled_binding_count": enabled_count,
+            "paper_stage_count": paper_count,
+        })
+
     return {
         "ok": True,
         "account_id": account_id,
         "account_login": login,
         "server": server,
-        "binding": matching[0] if len(matching) == 1 else None,
+        "binding": binding,
         "binding_conflict": len(matching) > 1,
-        "baseline": svc.baseline_status(login),
+        "baseline": baseline,
         "baseline_ambiguous": duplicate_login,
+        "execution_readiness": {
+            "ready": not blockers,
+            "status": "BLOCKED" if blockers else "LIVE",
+            "blockers": blockers,
+            "eligible_strategies": eligible,
+            "is_authorisation": False,
+        },
         "durability": svc.durability,
         "is_authorisation": False,
         "isolation": {
@@ -9144,6 +11283,16 @@ def account_challenge_bind(account_id: str, payload: Dict) -> Dict:
             "code": "challenge_binding_fields_required",
             "fields": ["provider", "program", "source"],
         })
+    if OPERATOR_UNVERIFIED_SOURCE_MARKER.lower() in source.lower():
+        # A binding is the per-account claim that decides which policy governs
+        # the account. A source that declares itself an operator's own choice
+        # cannot carry that authority, any more than it can register a provider
+        # rule (see `_reject_operator_unverified_sources`).
+        raise HTTPException(status_code=400, detail={
+            "code": "operator_unverified_binding_source",
+            "message": "an operator's own choice cannot be registered as a "
+                       "sourced competition enrollment",
+        })
     login = str(account.get("venue_login") or "").strip()
     server = str(account.get("venue_server") or "").strip()
     matching = [
@@ -9160,6 +11309,7 @@ def account_challenge_bind(account_id: str, payload: Dict) -> Dict:
     replacing = bool(existing and (
         str(existing.get("provider") or "").strip() != provider
         or str(existing.get("program") or "").strip() != program
+        or str(existing.get("source") or "").strip() != source
     ))
     reason = str(payload.get("reason") or "").strip()
     if replacing and (payload.get("replace") is not True or not reason):
@@ -9328,40 +11478,71 @@ def challenge_window() -> Dict:
 
 @app.post("/challenge/programs/bind")
 def challenge_program_bind(payload: Dict) -> Dict:
-    """Record which programme an MT5 account belongs to.
+    """Record which programme an owned MT5 account belongs to.
 
-    This is the operator's claim about what a login signed up for, and it is the
-    only step in programme resolution that is not inference, so `source` is
-    mandatory: a binding with nothing behind it would let a guess choose which
+    The binding is made against the account's registry identity, not a
+    caller-supplied login/server pair: deriving the venue identity from the
+    owned record prevents an operator from attaching programme terms to an
+    account they do not own. ``source`` is mandatory for the same reason as
+    before — a binding with nothing behind it would let a guess choose which
     tournament terms govern a real balance.
     """
     from challenge.service import challenge_service as svc
 
     _guard(Entitlement.CAN_MANAGE_RISK)
     _guard_challenge()
-    login = str(payload.get("account_login") or "").strip()
-    if not login:
+
+    account_id = str(payload.get("account_id") or "").strip()
+    if not account_id:
         raise HTTPException(
             status_code=400,
-            detail="account_login is required: a binding that names no MT5 "
-                   "login describes no account")
-    if not str(payload.get("source") or "").strip():
+            detail="account_id is required: bind the registered MT5 account so "
+                   "its venue login and server are derived from the owned record")
+    principal, access, account = _owned_mt5_challenge_account(account_id)
+    login = str(account.get("venue_login") or "").strip()
+    server = str(account.get("venue_server") or "").strip()
+    if not login:
+        raise HTTPException(status_code=409, detail={
+            "code": "challenge_binding_requires_login",
+            "message": "registered MT5 account has no venue login to bind",
+        })
+
+    provider = str(payload.get("provider") or "").strip()
+    program = str(payload.get("program") or "").strip()
+    source = str(payload.get("source") or "").strip()
+
+    if bool(payload.get("unbind")):
+        removed = svc.unbind_program(login, server)
+        decision = svc.resolve_account_program(provider, login=login, server=server)
+        try:
+            identity.record_audit(
+                principal, "challenge.program.unbound", "Account", account_id,
+                {"provider": provider, "program": program, "login": login,
+                 "server": server, "removed": removed},
+                account_id=account_id)
+        except Exception:  # noqa: BLE001
+            pass
+        return {"ok": True, "unbound": removed, "connected": decision.as_dict(),
+                "account_id": account_id, "account_login": login, "server": server}
+
+    if not source:
         raise HTTPException(
             status_code=400,
             detail="source is required: this is a claim about what the login "
                    "signed up for, and §34.6 does not accept an unsourced claim")
-    if bool(payload.get("unbind")):
-        removed = svc.unbind_program(login, str(payload.get("server") or ""))
-        decision = svc.resolve_account_program(
-            str(payload.get("provider") or "").strip(), login=login,
-            server=str(payload.get("server") or ""))
-        return {"ok": True, "unbound": removed, "connected": decision.as_dict()}
     try:
-        return svc.bind_program(
-            login, provider=str(payload.get("provider") or ""),
-            program=str(payload.get("program") or ""),
-            server=str(payload.get("server") or ""),
-            source=str(payload.get("source") or ""))
+        result = svc.bind_program(
+            login, provider=provider, program=program,
+            server=server, source=source)
+        try:
+            identity.record_audit(
+                principal, "challenge.program.bound", "Account", account_id,
+                {"provider": provider, "program": program, "login": login,
+                 "server": server, "source": source},
+                account_id=account_id)
+        except Exception:  # noqa: BLE001
+            pass
+        return {**result, "account_id": account_id}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -9396,6 +11577,39 @@ def challenge_policies(provider: str = "", program: str = "",
     return {"ok": True, **svc.as_dict()}
 
 
+#: The dashboard stamps every field it prefilled from operator defaults with
+#: this marker and forces those fields back to `unknown` before POST. A direct
+#: API caller must not be able to register the same text as a sourced provider
+#: rule: that would make the UI's honesty check a purely cosmetic one.
+OPERATOR_UNVERIFIED_SOURCE_MARKER = "[operator:unverified]"
+
+
+def _reject_operator_unverified_sources(payload: Any, *, field: str = "") -> None:
+    """Refuse any provenance that says outright it is an operator's own choice.
+
+    Walks only fields that *claim* provenance (`source` / `*_source`), including
+    nested `{value, source}` rule objects, so notes and free text remain free.
+    The marker is a protocol literal shared with the dashboard; it carries no
+    claim about what a valid provider source must look like, which would be an
+    invented rule. It only refuses a source that already declares itself
+    unverified.
+    """
+    if isinstance(payload, dict):
+        for key, value in payload.items():
+            path = f"{field}.{key}" if field else str(key)
+            if (key == "source" or str(key).endswith("_source")) and isinstance(value, str):
+                if OPERATOR_UNVERIFIED_SOURCE_MARKER.lower() in value.lower():
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"'{path}' carries the operator-unverified marker; "
+                               "an operator's own choice cannot be registered as a "
+                               "sourced provider rule")
+            _reject_operator_unverified_sources(value, field=path)
+    elif isinstance(payload, (list, tuple)):
+        for index, value in enumerate(payload):
+            _reject_operator_unverified_sources(value, field=f"{field}[{index}]")
+
+
 @app.post("/challenge/policies")
 def challenge_policy_register(payload: Dict) -> Dict:
     """Register one policy version, from terms the operator supplied.
@@ -9411,9 +11625,13 @@ def challenge_policy_register(payload: Dict) -> Dict:
 
     _guard(Entitlement.CAN_MANAGE_RISK)
     _guard_challenge()
+    _reject_operator_unverified_sources(payload)
     provider = str(payload.get("provider", "") or "").strip()
     program = str(payload.get("program", "") or "").strip()
     version = str(payload.get("policy_version", "") or "").strip()
+    raw_account_type = payload.get("account_type")
+    account_type = (str(raw_account_type).strip().lower()
+                    if raw_account_type not in (None, "") else None)
     if not provider or not program or not version:
         raise HTTPException(
             status_code=400,
@@ -9721,6 +11939,7 @@ def challenge_policy_register(payload: Dict) -> Dict:
 
     policy = ChallengePolicy(
         provider=provider, program=program, policy_version=version,
+        account_type=account_type,
         account_size=account_size,
         account_size_source=account_size_source,
         server=server_name or None,
@@ -9804,45 +12023,42 @@ def challenge_policy_register(payload: Dict) -> Dict:
 
 @app.get("/challenge/accounts/{account_id}/baseline")
 def challenge_baseline_read(account_id: str) -> Dict:
-    """Read one account's baseline: where it came from, and whether it grades.
+    """Read one owned MT5 account's baseline: where it came from, and whether it grades.
 
-    Read-only, and ungated like the other challenge reads, because the information
-    is about the account rather than about who is asking -- there is nothing here
-    to withhold, and a panel that cannot show the provenance of a baseline is how
-    an operator ends up trusting one they never checked.
-
-    The route exists because `/challenge/status` reports the *connected* account,
-    and "connected" is not the same question as "which account do I want to look
-    at". A host with two competition accounts can only ever read one of them,
-    which makes the other one's baseline invisible at exactly the moment you go
-    looking for it.
+    Ownership is enforced: a baseline is challenge-account control-plane data, and
+    reading another principal's account would leak its provenance and grading state.
+    Absence of a baseline remains a normal state (reported as such) once ownership
+    is established.
     """
     from challenge.service import challenge_service as svc
 
-    status = svc.baseline_status(account_id)
-    # A 404 here would mean "no such account", which this layer cannot know:
-    # it holds no account list. Absence of a baseline is a normal state and is
-    # reported as such.
-    return {"ok": True, "account_id": account_id, "baseline": status,
+    _guard_challenge()
+    _, _, account = _owned_mt5_challenge_account(account_id)
+    resolved_id = str(account.get("account_id") or account_id)
+    login_key = str(account.get("venue_login") or "").strip()
+    status = svc.baseline_status(login_key or resolved_id)
+    return {"ok": True, "account_id": resolved_id, "baseline": status,
             "durability": svc.durability}
 
 
 @app.post("/challenge/accounts/{account_id}/baseline")
 def challenge_baseline_declare(account_id: str, payload: Dict) -> Dict:
-    """Declare an account's opening balance, from the provider's terms.
+    """Declare an owned MT5 account's opening balance, from the provider's terms.
 
-    This is the one route that can turn an untrusted account into a gradable
-    one, so it is deliberately narrow: it accepts an amount and a source and
-    nothing else. It will not reconstruct the opening balance from the deal
-    history, because `balance - sum(P&L)` produces a figure that looks
-    authoritative and silently absorbs any deposit, credit or bonus the account
-    ever received -- on a competition account those are routine, and the error
-    always flatters the account by shrinking its apparent drawdown.
+    Ownership is enforced before any mutation: a caller must not be able to write
+    a baseline claim against an account they do not own.
     """
     from challenge.service import challenge_service as svc
 
     _guard(Entitlement.CAN_MANAGE_RISK)
     _guard_challenge()
+    principal, _, account = _owned_mt5_challenge_account(account_id)
+    resolved_id = str(account.get("account_id") or account_id)
+    login_key = str(account.get("venue_login") or "").strip()
+    baseline_key = login_key or resolved_id
+    login_key = str(account.get("venue_login") or "").strip()
+    baseline_key = login_key or resolved_id
+
     amount = payload.get("start_equity")
     source = str(payload.get("source", "") or "").strip()
     if amount is None:
@@ -9855,53 +12071,45 @@ def challenge_baseline_declare(account_id: str, payload: Dict) -> Dict:
             status_code=400,
             detail="source is required; an opening balance with no document "
                    "behind it is the same guess this endpoint exists to prevent")
-    # `verified` is not a flag, it is a claim about the caller's hands. A caller
-    # who guessed the account size and typed a plausible-sounding source can set
-    # it, which is the point: the claim is recorded, an unverified claim cannot
-    # produce a permission, and the difference is visible in every response
-    # afterwards. The alternative -- trusting a source string -- is what let this
-    # endpoint be used to launder a guess into a fact.
     verified = bool(payload.get("verified", False))
     try:
-        result = svc.declare_baseline(account_id, float(amount), source=source,
+        result = svc.declare_baseline(baseline_key, float(amount), source=source,
                                       verified=verified)
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    # An unverified seed returns `graded: false` with a warning rather than
-    # looking like a successful one, so a caller who never set `verified` cannot
-    # walk away believing it holds a graded account.
     if not result["gradeable"]:
         return {"ok": True, "graded": False, **result,
                 "warning": "recorded as ASSERTED, not verified: the account will "
                            "not be graded until this is re-entered with "
                            "verified=true against a document actually in hand",
-                "baseline": svc.baseline_status(account_id)}
+                "baseline": svc.baseline_status(baseline_key),
+                "account_id": resolved_id}
     try:
         identity.record_audit(
-            _acting_actor() or "api", "challenge.baseline.declared",
-            "ChallengeBaseline", account_id,
+            principal, "challenge.baseline.declared",
+            "ChallengeBaseline", resolved_id,
             {"start_equity": result["start_equity"], "source": result["source"],
-             "verified": True, "replaced": result["replaced"]})
+             "verified": True, "replaced": result["replaced"]},
+            account_id=resolved_id)
     except Exception:  # noqa: BLE001
         pass
     return {"ok": True, "graded": True, **result,
-            "baseline": svc.baseline_status(account_id)}
+            "baseline": svc.baseline_status(baseline_key),
+            "account_id": resolved_id}
 
 
 @app.post("/challenge/accounts/{account_id}/baseline/withdraw")
 def challenge_baseline_withdraw(account_id: str, payload: Dict) -> Dict:
-    """Take back a declared opening balance, with a reason.
-
-    A wrong declared figure is worse than none, and the only way to discover
-    that a figure is wrong is to be able to withdraw it without killing the
-    process. The account's low-water marks survive, because they are measured;
-    what is withdrawn is the *claim* about how the account started, and the next
-    observation rebuilds it as untrusted.
-    """
+    """Take back a declared opening balance for an owned MT5 account, with a reason."""
     from challenge.service import challenge_service as svc
 
     _guard(Entitlement.CAN_MANAGE_RISK)
     _guard_challenge()
+    principal, _, account = _owned_mt5_challenge_account(account_id)
+    resolved_id = str(account.get("account_id") or account_id)
+    login_key = str(account.get("venue_login") or "").strip()
+    baseline_key = login_key or resolved_id
+
     reason = str(payload.get("reason", "") or "").strip()
     if not reason:
         raise HTTPException(
@@ -9909,31 +12117,36 @@ def challenge_baseline_withdraw(account_id: str, payload: Dict) -> Dict:
             detail="reason is required; withdrawing a declared baseline is "
                    "itself a governance event and is audited as one")
     try:
-        result = svc.withdraw_baseline(account_id, reason=reason)
+        result = svc.withdraw_baseline(baseline_key, reason=reason)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     if not result.get("withdrawn"):
         raise HTTPException(status_code=404, detail=result.get("reason"))
     try:
         identity.record_audit(
-            _acting_actor() or "api", "challenge.baseline.withdrawn",
-            "ChallengeBaseline", account_id,
+            principal, "challenge.baseline.withdrawn",
+            "ChallengeBaseline", resolved_id,
             {"was_origin": result["was_origin"],
              "was_start_equity": result["was_start_equity"],
-             "reason": result["reason"]})
+             "reason": result["reason"]},
+            account_id=resolved_id)
     except Exception:  # noqa: BLE001
         pass
-    return {"ok": True, **result, "baseline": svc.baseline_status(account_id)}
+    return {"ok": True, **result, "baseline": svc.baseline_status(baseline_key),
+            "account_id": resolved_id}
 
 
 @app.post("/challenge/accounts/{account_id}/state")
 def challenge_transition(account_id: str, payload: Dict) -> Dict:
-    """Move one account's state, or refuse with the machine's own reason."""
+    """Move one owned MT5 account's state, or refuse with the machine's own reason."""
     from challenge.service import challenge_service as svc
     from challenge.state_machine import ChallengeState
 
     _guard(Entitlement.CAN_MANAGE_RISK)
     _guard_challenge()
+    principal, _, account = _owned_mt5_challenge_account(account_id)
+    resolved_id = str(account.get("account_id") or account_id)
+
     target = str(payload.get("state", "") or "")
     reason = str(payload.get("reason", "") or "")
     try:
@@ -9943,33 +12156,35 @@ def challenge_transition(account_id: str, payload: Dict) -> Dict:
             status_code=400,
             detail="state must be one of "
                    + ", ".join(s.value for s in ChallengeState))
-    result = svc.transition(account_id, wanted, reason=reason,
-                            actor=_acting_actor() or "operator")
+    actor = principal or _acting_actor() or "operator"
+    result = svc.transition(resolved_id, wanted, reason=reason, actor=actor)
     if not result.get("applied"):
-        # 409, not 400: the request was well-formed, the account's history is
-        # what refuses it, and the operator needs that distinction.
         raise HTTPException(status_code=409, detail=result.get("reason"))
     try:
         identity.record_audit(
-            _acting_actor() or "api", "challenge.state.changed", "ChallengeAccount",
-            account_id, {"to": target, "reason": reason})
+            actor, "challenge.state.changed", "ChallengeAccount",
+            resolved_id, {"to": target, "reason": reason},
+            account_id=resolved_id)
     except Exception:  # noqa: BLE001
         pass
-    return {"ok": True, **result}
+    return {"ok": True, **result, "account_id": resolved_id}
 
 
 @app.post("/challenge/accounts/{account_id}/recover")
 def challenge_recover(account_id: str, payload: Dict) -> Dict:
-    """Resume a halted account -- the only path out of HALTED (34.10).
+    """Resume a halted owned MT5 account -- the only path out of HALTED (34.10).
 
-    Requires `authorized_by` by name. A recovery nobody can attribute is the
-    silent resume 34.10 forbids, so an empty authorizer is refused here rather
-    than defaulted to "system".
+    Requires `authorized_by` by name. Ownership of the account is enforced in
+    addition to risk/challenge entitlement, so recovery cannot target an account
+    the caller does not own.
     """
     from challenge.service import challenge_service as svc
 
     _guard(Entitlement.CAN_MANAGE_RISK)
     _guard_challenge()
+    principal, _, account = _owned_mt5_challenge_account(account_id)
+    resolved_id = str(account.get("account_id") or account_id)
+
     reason = str(payload.get("reason", "") or "")
     authorized_by = str(payload.get("authorized_by", "") or "").strip()
     if not authorized_by:
@@ -9977,18 +12192,19 @@ def challenge_recover(account_id: str, payload: Dict) -> Dict:
             status_code=400,
             detail="authorized_by is required and must name a person; an "
                    "unattributed recovery is the silent resume 34.10 forbids")
-    result = svc.recover(account_id, reason=reason, authorized_by=authorized_by,
+    result = svc.recover(resolved_id, reason=reason, authorized_by=authorized_by,
                          conditions_met=payload.get("conditions_met"))
     if not result.get("applied"):
         raise HTTPException(status_code=409, detail=result.get("reason"))
     try:
         identity.record_audit(
             authorized_by, "challenge.state.recovered", "ChallengeAccount",
-            account_id, {"reason": reason,
-                         "conditions_met": payload.get("conditions_met") or {}})
+            resolved_id, {"reason": reason,
+                          "conditions_met": payload.get("conditions_met") or {}},
+            account_id=resolved_id)
     except Exception:  # noqa: BLE001
         pass
-    return {"ok": True, **result}
+    return {"ok": True, **result, "account_id": resolved_id}
 
 
 # ---------------------------------------------------------------------------
@@ -10092,8 +12308,11 @@ def execution_truth() -> Dict:
             from persistence.repositories import (  # noqa: PLC0415
                 ExperienceRepository)
             if persistence_enabled():
-                rows = ExperienceRepository(
-                    make_live_session()).list_by_actual_source("mt5")
+                session = make_live_session()
+                try:
+                    rows = ExperienceRepository(session).list_by_actual_source("mt5")
+                finally:
+                    session.close()
                 if rows:
                     learning = real_block(rows)
         except Exception:  # noqa: BLE001
@@ -10162,9 +12381,25 @@ def execution_reconciliation(limit: int = 50) -> Dict:
     means no reconciliation has run yet -- not that the account is clean. Never
     places an order and is not a trade authority.
     """
-    from core.pipeline import recon_engine  # noqa: PLC0415
+    from operations.live_engine import live_engine, paper_engine  # noqa: PLC0415
 
-    summary = recon_engine.summary(recent=max(1, limit))
+    engine = None
+    if paper_engine.status().get("running"):
+        engine = paper_engine
+    elif live_engine.status().get("running"):
+        engine = live_engine
+
+    if engine is not None:
+        reconciler = getattr(engine, "_reconciliation", None)
+        summary = (
+            reconciler.summary(recent=max(1, limit))
+            if reconciler is not None
+            else {"attempted": 0, "last_ok": None, "last_at": None,
+                  "mismatch_count": 0, "mismatches": []}
+        )
+    else:
+        from core.pipeline import recon_engine  # noqa: PLC0415
+        summary = recon_engine.summary(recent=max(1, limit))
     summary.update({
         "source": "overlay",
         "checked": "canonical positions vs venue-reported positions",
@@ -10269,6 +12504,43 @@ def my_offer_attributions() -> Dict:
     except Exception:  # noqa: BLE001
         log.exception("offer attributions list failed")
         raise HTTPException(status_code=500, detail="attributions_failed")
+
+
+@app.put("/offers/attributions/{attribution_id}/reminder-consent")
+def set_offer_reminder_consent(
+        attribution_id: str, payload: Optional[Dict] = None) -> Dict:
+    """Set or revoke consent for one delayed referral reminder."""
+    from operations.api import owner_scope
+
+    actor = owner_scope()
+    if not actor:
+        raise HTTPException(status_code=401, detail="authentication required")
+    enabled = (payload or {}).get("enabled")
+    if not isinstance(enabled, bool):
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_consent",
+            "detail": "enabled must be a boolean"})
+    try:
+        from governance.attribution import attribution_service
+
+        result = attribution_service.set_reminder_consent(
+            actor, attribution_id, enabled=enabled)
+    except Exception:  # noqa: BLE001
+        log.exception("referral reminder consent could not be saved")
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "consent_store_unavailable",
+            "detail": "the reminder preference could not be saved"})
+    if not result.get("ok"):
+        reason = result.get("error", "consent_refused")
+        status_code = 404 if reason == "attribution_not_found" else (
+            503 if reason == "identity_store_unavailable" else 409)
+        return JSONResponse(status_code=status_code, content={
+            "ok": False, "reason": reason,
+            "detail": "the referral reminder preference was not changed"})
+    identity.record_audit(
+        actor, "offer.reminder.consent", "OfferAttribution",
+        attribution_id, {"enabled": enabled})
+    return result
 
 
 @app.post("/offers/{offer_id}/verification-request")

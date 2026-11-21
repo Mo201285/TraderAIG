@@ -56,7 +56,8 @@ class ExecutionEngine:
         self._last_error: Optional[str] = None
 
     def execute(self, candidate: TradeCandidate,
-                decision: RiskDecision) -> Optional[OrderTicket]:
+                decision: RiskDecision, *, account_id: str = ""
+                ) -> Optional[OrderTicket]:
         if decision.kind != RiskDecisionKind.APPROVED:
             log.warning(f"execute() called with non-approved decision "
                         f"({decision.kind.value}); abort")
@@ -73,6 +74,9 @@ class ExecutionEngine:
             tp=candidate.take_profit,
             candidate_id=candidate.candidate_id,
             strategy_id=getattr(candidate, "strategy_id", None),
+            risk_decision_id=str(getattr(decision, "decision_id", "") or ""),
+            venue="paper",
+            account_id=str(account_id or getattr(candidate, "account_id", "") or ""),
             status=OrderStatus.SUBMITTED,
         )
         state.add_order(order)
@@ -120,6 +124,9 @@ class ExecutionEngine:
             tp=order.tp,
             order_id=order.order_id,
             strategy_id=getattr(order, "strategy_id", None),
+            venue=getattr(order, "venue", "") or "paper",
+            venue_position_ref=None,  # simulated: no venue ticket
+            account_id=getattr(order, "account_id", "") or "",
         )
         state.add_position(position)
 
@@ -127,7 +134,17 @@ class ExecutionEngine:
         order.filled_price = round(fill_price, 5)
         order.slippage = slippage
         order.commission = commission
+        # Paper fills have no venue ticket; leave venue_order_ref unset rather
+        # than passing the canonical order id off as one.
         state.update_order(order)
+        try:
+            acct = str(getattr(order, "account_id", "") or "").strip()
+            if acct:
+                from execution.trade_persistence import persist_order, persist_position
+                persist_order(order, account_id=acct, venue=getattr(order, "venue", "") or "paper")
+                persist_position(position, account_id=acct, venue=getattr(position, "venue", "") or "paper")
+        except Exception:  # noqa: BLE001 - never break simulated execution
+            pass
 
         bus.emit(Event(
             type=EventType.ORDER_FILLED,
@@ -164,6 +181,13 @@ class ExecutionEngine:
             return False
 
         state.close_position(position_id, close_price)
+        try:
+            acct = str(getattr(pos, "account_id", "") or "").strip()
+            if acct:
+                from execution.trade_persistence import persist_position
+                persist_position(pos, account_id=acct, venue=getattr(pos, "venue", "") or "paper")
+        except Exception:  # noqa: BLE001 - never break execution
+            pass
         bus.emit(Event(
             type=EventType.POSITION_CLOSED,
             source="execution.engine",

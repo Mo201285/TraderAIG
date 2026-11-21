@@ -1,5 +1,10 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { motion, useInView, useReducedMotion } from "framer-motion";
+import { Canvas, useFrame, useThree } from "@react-three/fiber";
+import { Environment } from "@react-three/drei";
+import * as THREE from "three";
 import type { Language } from "../../types";
+import { toneColors } from "../../design/tokens";
 import { Btn, Card, SectionLabel, StateChip, ff, fd, isRtl } from "../ui/shared";
 
 interface Props {
@@ -9,19 +14,209 @@ interface Props {
   onLangToggle: () => void;
 }
 
+const CANDLE_COUNT = 30;
+const CANDLE_LAYOUT = Array.from({ length: CANDLE_COUNT }, (_, index) => {
+  const progress = index / (CANDLE_COUNT - 1);
+  const angle = progress * Math.PI * 5.5;
+  const radius = 1.08 - progress * 0.72;
+  const trend = Math.sin(index * 0.48) * 0.14;
+  const open = trend + Math.sin(index * 1.17) * 0.12;
+  const close = trend + Math.sin(index * 1.17 + 1.2) * 0.12;
+  const high = Math.max(open, close) + 0.12 + (index % 3) * 0.035;
+  const low = Math.min(open, close) - 0.1 - (index % 4) * 0.025;
+  const center = (high + low) / 2;
+
+  return {
+    x: Math.sin(angle) * radius,
+    y: -1.15 + progress * 2.3 + Math.sin(angle) * 0.12 + center,
+    z: Math.cos(angle) * radius * 0.48,
+    body: Math.max(Math.abs(close - open), 0.075),
+    bodyOffset: (open + close) / 2 - center,
+    wick: high - low,
+    isBull: close >= open,
+  };
+});
+
+const VORTEX_CURVES = [0, Math.PI].map((phase) =>
+  new THREE.CatmullRomCurve3(
+    Array.from({ length: 97 }, (_, index) => {
+      const progress = index / 96;
+      const angle = progress * Math.PI * 5.5 + phase;
+      const radius = 1.2 - progress * 0.84;
+      return new THREE.Vector3(
+        Math.sin(angle) * radius,
+        -1.3 + progress * 2.6,
+        Math.cos(angle) * radius * 0.48,
+      );
+    }),
+  ),
+);
+
+function AnimatedCandles({ reducedMotion }: { reducedMotion: boolean }) {
+  const group = useRef<THREE.Group>(null);
+  const pulseLight = useRef<THREE.PointLight>(null);
+  const pulseSpark = useRef<THREE.Group>(null);
+  const { width, height } = useThree((state) => state.size);
+  const horizontalScale = Math.min(1.8, Math.max(1, width / Math.max(height, 1) / 0.94));
+
+  useFrame((state) => {
+    if (!group.current || reducedMotion) return;
+
+    const pulseProgress = (state.clock.elapsedTime * 0.18) % 1;
+    const pulseCenter = pulseProgress * (CANDLE_COUNT - 1);
+    group.current.children.forEach((child, index) => {
+      const candle = CANDLE_LAYOUT[index];
+      if (!child || !candle) return;
+
+      const pulse = Math.max(0, 1 - Math.abs(index - pulseCenter));
+      const wickMesh = child.children[0] as THREE.Mesh | undefined;
+      const bodyMesh = child.children[1] as THREE.Mesh | undefined;
+      const wickMaterial = wickMesh?.material as THREE.MeshStandardMaterial | undefined;
+      const bodyMaterial = bodyMesh?.material as THREE.MeshStandardMaterial | undefined;
+      if (wickMaterial) wickMaterial.emissiveIntensity = 0.2 + pulse * 1.2;
+      if (bodyMaterial) bodyMaterial.emissiveIntensity = 0.24 + pulse * 1.8;
+    });
+
+    if (pulseLight.current) {
+      const lowerIndex = Math.floor(pulseCenter);
+      const upperIndex = Math.min(lowerIndex + 1, CANDLE_COUNT - 1);
+      const lower = CANDLE_LAYOUT[lowerIndex];
+      const upper = CANDLE_LAYOUT[upperIndex];
+      if (lower && upper) {
+        pulseLight.current.position.set(
+          THREE.MathUtils.lerp(lower.x, upper.x, pulseCenter - lowerIndex) * horizontalScale,
+          THREE.MathUtils.lerp(lower.y, upper.y, pulseCenter - lowerIndex),
+          THREE.MathUtils.lerp(lower.z, upper.z, pulseCenter - lowerIndex) + 0.3,
+        );
+        pulseSpark.current?.position.copy(pulseLight.current.position);
+      }
+    }
+  });
+
+  return (
+    <group position={[0, 0, 0.2]}>
+      <pointLight
+        ref={pulseLight}
+        position={[0, -1.15, 0.5]}
+        color={toneColors.ok}
+        intensity={1.6}
+        distance={2.2}
+        decay={2}
+      />
+      <group ref={pulseSpark} position={[0, -1.15, 0.5]}>
+        <mesh>
+          <sphereGeometry args={[0.11, 16, 16]} />
+          <meshBasicMaterial
+            color={toneColors.ok}
+            transparent
+            opacity={0.14}
+            blending={THREE.AdditiveBlending}
+            depthWrite={false}
+          />
+        </mesh>
+        <mesh>
+          <sphereGeometry args={[0.035, 12, 12]} />
+          <meshBasicMaterial color={toneColors.ok} toneMapped={false} />
+        </mesh>
+      </group>
+      <group ref={group} scale={[horizontalScale, 1, 1]}>
+        {CANDLE_LAYOUT.map((candle, index) => (
+          <group key={index} position={[candle.x, candle.y, candle.z]}>
+            <mesh scale={[1, candle.wick, 1]}>
+              <boxGeometry args={[0.025, 1, 0.025]} />
+              <meshStandardMaterial
+                color={candle.isBull ? toneColors.ok : toneColors.danger}
+                emissive={candle.isBull ? toneColors.ok : toneColors.danger}
+                emissiveIntensity={0.2}
+                metalness={0.2}
+                roughness={0.32}
+              />
+            </mesh>
+            <mesh position={[0, candle.bodyOffset, 0]} scale={[1, candle.body, 1]}>
+              <boxGeometry args={[0.08, 1, 0.08]} />
+              <meshStandardMaterial
+                color={candle.isBull ? toneColors.ok : toneColors.danger}
+                emissive={candle.isBull ? toneColors.ok : toneColors.danger}
+                emissiveIntensity={0.24}
+                metalness={0.1}
+                roughness={0.3}
+              />
+            </mesh>
+          </group>
+        ))}
+      </group>
+    </group>
+  );
+}
+
+function AnimatedVortex({ reducedMotion }: { reducedMotion: boolean }) {
+  const group = useRef<THREE.Group>(null);
+
+  useFrame((state) => {
+    if (!group.current || reducedMotion) return;
+    group.current.rotation.y = state.clock.elapsedTime * 0.08;
+  });
+
+  return (
+    <group ref={group}>
+      {VORTEX_CURVES.map((curve, index) => (
+        <group key={index} position={[0, 0, 0.2]}>
+          <mesh>
+            <tubeGeometry args={[curve, 120, 0.065, 6, false]} />
+            <meshBasicMaterial
+              color={index === 0 ? toneColors.info : toneColors.ok}
+              transparent
+              opacity={0.1}
+              blending={THREE.AdditiveBlending}
+              depthWrite={false}
+            />
+          </mesh>
+          <mesh>
+            <tubeGeometry args={[curve, 120, 0.022, 6, false]} />
+            <meshBasicMaterial
+              color={index === 0 ? toneColors.info : toneColors.ok}
+              transparent
+              opacity={0.62}
+              blending={THREE.AdditiveBlending}
+              depthWrite={false}
+            />
+          </mesh>
+        </group>
+      ))}
+    </group>
+  );
+}
+
+function CandlestickScene({ reducedMotion }: { reducedMotion: boolean }) {
+  return (
+    <group>
+      <AnimatedVortex reducedMotion={reducedMotion} />
+      <AnimatedCandles reducedMotion={reducedMotion} />
+    </group>
+  );
+}
+
 const C = {
   en: {
-    nav: ["Product", "The core loop", "Paper-first", "Pricing", "FAQ"],
-    badge: "INSTITUTIONAL OPERATING CORE",
-    heroTitle: "Where serious traders build conviction.",
+    nav: ["Platform", "Research", "Governance", "Execution", "Pricing"],
+    badge: "EVIDENCE-DRIVEN TRADING SYSTEM",
+    visualTitle: "Governed workflow",
+    visualCaption: "Illustrative scene; no live account data",
+    evidencePillar: "Evidence",
+    evidenceValue: "Recorded sources",
+    researchPillar: "Research",
+    researchValue: "Testable theses",
+    governancePillar: "Governance",
+    governanceValue: "Review before promotion",
+    heroTitle: "The institutional operating core for disciplined capital allocation.",
     heroSub:
-      "Research. Validate. Execute with discipline. Every decision audited. Every outcome a lesson.",
+      "TraderAIG fuses research intelligence, validation, governance, and execution into one auditable operating loop built for serious operators who demand process over guesswork.",
     heroCta: "Open the operating core",
     heroSecondary: "Request access",
     thesisSection: "The thesis",
-    thesisTitle: "Trading is an operating problem, not a prediction game.",
+    thesisTitle: "The highest-conviction systems are built on evidence, not intuition.",
     thesisBody:
-      "Markets reward process. TraderAIG turns research into testable strategies, gates every decision through a risk layer, and forces paper validation before capital is ever exposed. The result is an institutional-grade workflow — not another signal feed.",
+      "Markets reward operators with process, not promises. TraderAIG turns raw research into structured strategies, applies rigorous paper validation, and enforces governance before any live exposure. The result is a premium execution framework designed to learn, verify, and improve with discipline.",
     howTitle: "The eight-step core loop",
     howHint: "Click a step to walk the loop every decision runs through.",
     journey: [
@@ -43,7 +238,6 @@ const C = {
     teaserTitle: "Strategy Lab preview",
     teaserBody:
       "20 setup families run every bar. Each observation is scored, gated by trigger confirmations, grouped by regime and session, and promoted only when the numbers clear. Subscribers see the full pipeline.",
-    teamTitle: "Built for institutions, earned by process",
     pricingTitle: "Pricing & entitlements",
     tiers: [
       { name: "Free", price: "$0", desc: "Observe the workspace. See validated research in read-only mode.", features: ["Evidence board", "Read-only theses", "Public audit trail", "Weekly digest"], cta: "Start observing", featured: false },
@@ -63,16 +257,24 @@ const C = {
     pricingFeatured: "FEATURED",
   },
   ar: {
-    nav: ["المنتج", "حلقة النواة", "الورق أولاً", "الأسعار", "الأسئلة"],
-    badge: "نظام التشغيل المؤسسي",
-    heroTitle: "حيث يبني المتداولون الجادون قناعاتهم.",
-    heroSub: "ابحث. تحقق. نفّذ بانضباط. كل قرار موثّق. كل نتيجة درس.",
+    nav: ["المنصة", "البحث", "الحوكمة", "التنفيذ", "الأسعار"],
+    badge: "نظام التداول القائم على الأدلة",
+    visualTitle: "سير عمل محكوم",
+    visualCaption: "مشهد توضيحي؛ لا يعرض بيانات حساب حيّة",
+    evidencePillar: "الأدلة",
+    evidenceValue: "مصادر مسجّلة",
+    researchPillar: "البحث",
+    researchValue: "أطروحات قابلة للاختبار",
+    governancePillar: "الحوكمة",
+    governanceValue: "مراجعة قبل الترقية",
+    heroTitle: "نظام التشغيل المؤسسي للقرارات المنظمة ورأس المال المدروس.",
+    heroSub: "يجمع TraderAIG بين البحث الذكي والتحقق والحوكمة والتنفيذ في حلقة تشغيلية موثقة مصممة للمتداولين الجادين الذين يفضلون النظام على التخمين.",
     heroCta: "افتح نظام التشغيل",
     heroSecondary: "طلب وصول",
     thesisSection: "الأطروحة",
-    thesisTitle: "التداول مشكلة تشغيل، ليست لعبة توقع.",
+    thesisTitle: "أقوى الأنظمة تتشكل من أدلة لا من أحاسيس.",
     thesisBody:
-      "السوق يكافئ العملية. TraderAIG يحوّل البحث إلى استراتيجيات قابلة للاختبار، ويُخضع كل قرار لطبقة مخاطر، ويفرض تحققاً ورْقياً قبل تعريض رأس المال. النتيجة: سير عمل مؤسسي، لا مجرد موجز إشارات.",
+      "السوق يكافئ العمليات المدروسة لا الوعود. يحوّل TraderAIG البحث إلى استراتيجيات منظمة، ويطبق تحققًا ورقيًا صارمًا، ويضع الحوكمة قبل أي تعرض حقيقي. النتيجة هي إطار تنفيذ فاخر مصمم للتعلّم والتحقق والتحسين بشكل منضبط.",
     howTitle: "حلقة النواة بثماني خطوات",
     howHint: "اضغط أي خطوة لتتصفّح الحلقة التي يمرّ بها كل قرار.",
     journey: [
@@ -94,7 +296,6 @@ const C = {
     teaserTitle: "معاينة مختبر الاستراتيجيات",
     teaserBody:
       "20 عائلة إعدادات تعمل كل شمعة. كل مشاهدة تُقيّم، وتُمَر عبر تأكيدات الإشارات، وتُجمّع حسب النظام والجلسة، ولا تُرقّى إلا إذا اجتازت الأرقام. المشتركون يرون خط الإنتاج كاملاً.",
-    teamTitle: "مبني للمؤسسات، يُكتسب بالعملية",
     pricingTitle: "الأسعار والمزايا",
     tiers: [
       { name: "مجاني", price: "$0", desc: "راقب مساحة العمل. شاهد الأبحاث الموثّقة للقراءة فقط.", features: ["لوحة الأدلة", "رؤى للقراءة فقط", "مسار تدقيق عام", "نشرة أسبوعية"], cta: "ابدأ الملاحظة", featured: false },
@@ -118,175 +319,249 @@ const C = {
 export default function LandingPage({ lang, onOpenApp, onRequestAccess, onLangToggle }: Props) {
   const t = C[lang];
   const rtl = isRtl(lang);
+  const reducedMotion = useReducedMotion() ?? false;
+  const sceneRef = useRef<HTMLDivElement>(null);
+  const sceneInView = useInView(sceneRef, { amount: 0.1 });
   const [openFaq, setOpenFaq] = useState<number | null>(0);
   const [activeStep, setActiveStep] = useState(0);
 
   return (
-    <div dir={rtl ? "rtl" : "ltr"} style={{ minHeight: "100%", background: "var(--background)", color: "var(--foreground)", fontFamily: ff(lang), overflowY: "auto" }}>
-      {/* Top bar */}
-      <header style={{ position: "sticky", top: 0, zIndex: 20, background: "rgba(8,12,20,0.9)", backdropFilter: "blur(8px)", borderBottom: "1px solid var(--border)" }}>
-        <div style={{ maxWidth: 1100, margin: "0 auto", padding: "0 1.25rem", height: 58, display: "flex", alignItems: "center", gap: 16 }}>
-          <svg width="22" height="22" viewBox="0 0 20 20" fill="none">
-            <path d="M3 14L7 8L11 11L15 5L17 7" stroke="var(--primary)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/>
-          </svg>
-          <span style={{ fontFamily: fd(lang), fontWeight: 700, fontSize: "0.95rem" }}>TraderAIG</span>
-          <span style={{ fontSize: "0.62rem", fontFamily: "var(--font-mono)", color: "var(--primary)", letterSpacing: "0.12em", textTransform: "uppercase", background: "rgba(245,158,11,0.08)", border: "1px solid rgba(245,158,11,0.2)", padding: "2px 8px", borderRadius: 20 }}>{t.badge}</span>
-          <div style={{ flex: 1 }} />
-          <nav style={{ display: "flex", gap: 14, fontSize: "0.75rem", color: "var(--muted-foreground)" }}>
+    <div className="landing-shell" dir={rtl ? "rtl" : "ltr"}>
+      <div className="background-blur bg-blur-one" />
+      <div className="background-blur bg-blur-two" />
+      <div className="background-blur bg-blur-three" />
+
+      <motion.header
+        className="landing-topbar"
+        initial={reducedMotion ? false : { opacity: 0, y: -18 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: reducedMotion ? 0 : 0.55, ease: "easeOut" }}
+      >
+        <div className="landing-topbar-inner">
+          <div className="brand-block">
+            <svg className="brand-mark" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M3 14L7 8L11 11L15 5L17 7" stroke="var(--primary)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            <span className="brand-name">TraderAIG</span>
+          </div>
+          <span className="brand-badge">{t.badge}</span>
+          <div className="topbar-spacer" />
+          <nav className="topbar-nav" aria-label="Main navigation">
             {t.nav.map((n) => (
-              <span key={n} style={{ cursor: "pointer" }}>{n}</span>
+              <span key={n}>{n}</span>
             ))}
           </nav>
-          <button onClick={onLangToggle} style={{ padding: "5px 10px", background: "var(--muted)", border: "1px solid var(--border)", borderRadius: 5, cursor: "pointer", color: "var(--muted-foreground)", fontSize: "0.75rem", fontFamily: "var(--font-mono)" }}>
+          <button className="lang-toggle" onClick={onLangToggle} type="button">
             {lang === "en" ? "ع" : "EN"}
           </button>
-          <Btn variant="primary" onClick={onOpenApp} style={{ fontSize: "0.72rem" }}>{lang === "ar" ? "دخول" : "Sign in"}</Btn>
+          <Btn variant="primary" onClick={onOpenApp} style={{ fontSize: "0.72rem" }}>
+            {lang === "ar" ? "دخول" : "Sign in"}
+          </Btn>
         </div>
-      </header>
+      </motion.header>
 
-      {/* Hero */}
-      <section style={{ maxWidth: 900, margin: "0 auto", textAlign: "center", padding: "5rem 1.25rem 3rem" }}>
-        <div style={{ position: "relative" }}>
-          <div style={{ position: "absolute", inset: 0, background: "radial-gradient(ellipse at 50% 0%, rgba(245,158,11,0.12), transparent 60%)" }} />
-          <h1 style={{ position: "relative", fontFamily: fd(lang), fontSize: "clamp(2rem, 5vw, 3.4rem)", fontWeight: 700, letterSpacing: rtl ? 0 : "-0.04em", lineHeight: 1.1, marginBottom: "1rem" }}>
-            {t.heroTitle}
-          </h1>
-          <p style={{ position: "relative", fontSize: "1.05rem", color: "var(--muted-foreground)", maxWidth: 640, margin: "0 auto 1.8rem", fontFamily: ff(lang) }}>
-            {t.heroSub}
-          </p>
-          <div style={{ position: "relative", display: "flex", gap: 10, justifyContent: "center", flexWrap: "wrap" }}>
-            <Btn variant="primary" onClick={onOpenApp}>{t.heroCta}</Btn>
-            <Btn variant="ghost" onClick={onRequestAccess}>{t.heroSecondary}</Btn>
-          </div>
-        </div>
-      </section>
+      <main className="landing-content">
+        <section className="hero-section">
+          <motion.div
+            className="hero-copy"
+            initial={reducedMotion ? false : { opacity: 0, y: 16 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: reducedMotion ? 0 : 0.6, ease: "easeOut" }}
+          >
+            <span className="eyebrow">{t.badge}</span>
+            <h1>{t.heroTitle}</h1>
+            <p>{t.heroSub}</p>
+            <div className="cta-row">
+              <Btn variant="primary" onClick={onOpenApp}>{t.heroCta}</Btn>
+              <Btn variant="ghost" onClick={onRequestAccess}>{t.heroSecondary}</Btn>
+            </div>
+            <div className="hero-pills" aria-label="Feature keywords">
+              <StateChip label="EVIDENCE" color="#7dd3fc" />
+              <StateChip label="PAPER" color="#f59e0b" />
+              <StateChip label="RISK" color="#22c55e" />
+              <StateChip label="AUDIT" color="#a78bfa" />
+            </div>
+          </motion.div>
 
-      {/* Thesis */}
-      <section style={{ maxWidth: 900, margin: "0 auto", padding: "2rem 1.25rem" }}>
-        <Card style={{ background: "linear-gradient(135deg, rgba(245,158,11,0.05), rgba(59,130,246,0.04))" }}>
-          <SectionLabel lang={lang}>{t.thesisSection}</SectionLabel>
-          <h2 style={{ fontFamily: fd(lang), fontSize: "1.5rem", fontWeight: 600, margin: "6px 0 10px" }}>{t.thesisTitle}</h2>
-          <p style={{ color: "var(--muted-foreground)", fontSize: "0.92rem", lineHeight: 1.7, fontFamily: ff(lang) }}>{t.thesisBody}</p>
-        </Card>
-      </section>
+          <motion.div
+            className="hero-visual glass-panel"
+            initial={reducedMotion ? false : { opacity: 0, scale: 0.96 }}
+            animate={{ opacity: 1, scale: 1 }}
+            transition={{ duration: reducedMotion ? 0 : 0.7, ease: "easeOut" }}
+          >
+            <div className="visual-pill-row">
+              <span
+                style={{
+                  fontFamily: rtl ? ff(lang) : "var(--font-mono)",
+                  letterSpacing: rtl ? 0 : undefined,
+                }}
+              >
+                {t.visualTitle}
+              </span>
+              <span
+                className="visual-illustration-label"
+                style={{ fontFamily: ff(lang), letterSpacing: rtl ? 0 : undefined }}
+              >
+                {t.visualCaption}
+              </span>
+            </div>
+            <div ref={sceneRef} className="scene-frame" aria-hidden="true">
+              <Canvas
+                camera={{ position: [0, 0, 4.4], fov: 48 }}
+                frameloop={reducedMotion || !sceneInView ? "demand" : "always"}
+                dpr={[1, 1.5]}
+                gl={{ alpha: true }}
+                style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }}
+              >
+                <ambientLight intensity={1.2} />
+                <directionalLight position={[2, 2, 2]} intensity={1.6} color={toneColors.info} />
+                <directionalLight position={[-2, -1, 2]} intensity={0.8} color={toneColors.ok} />
+                <Environment preset="city" />
+                <CandlestickScene reducedMotion={reducedMotion} />
+              </Canvas>
+            </div>
+            <div className="visual-pillars" aria-label={t.visualTitle}>
+              <div>
+                <span className="pillar-label" style={{ fontFamily: ff(lang), letterSpacing: rtl ? 0 : undefined }}>
+                  {t.evidencePillar}
+                </span>
+                <strong style={{ fontFamily: ff(lang) }}>{t.evidenceValue}</strong>
+              </div>
+              <div>
+                <span className="pillar-label" style={{ fontFamily: ff(lang), letterSpacing: rtl ? 0 : undefined }}>
+                  {t.researchPillar}
+                </span>
+                <strong style={{ fontFamily: ff(lang) }}>{t.researchValue}</strong>
+              </div>
+              <div>
+                <span className="pillar-label" style={{ fontFamily: ff(lang), letterSpacing: rtl ? 0 : undefined }}>
+                  {t.governancePillar}
+                </span>
+                <strong style={{ fontFamily: ff(lang) }}>{t.governanceValue}</strong>
+              </div>
+            </div>
+          </motion.div>
+        </section>
 
-      {/* Eight-step core loop (interactive journey) */}
-      <section style={{ maxWidth: 900, margin: "0 auto", padding: "2rem 1.25rem" }}>
-        <h2 style={{ fontFamily: fd(lang), fontSize: "1.5rem", fontWeight: 600, marginBottom: 6 }}>{t.howTitle}</h2>
-        <p style={{ fontSize: "0.82rem", color: "var(--muted-foreground)", marginBottom: "1rem", fontFamily: ff(lang) }}>{t.howHint}</p>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))", gap: "0.5rem" }}>
-          {t.journey.map((j, i) => (
-            <button
-              key={j.step}
-              onClick={() => setActiveStep(i)}
-              style={{
-                textAlign: "start",
-                padding: "0.7rem 0.8rem",
-                background: activeStep === i ? "rgba(245,158,11,0.08)" : "var(--card)",
-                border: `1px solid ${activeStep === i ? "rgba(245,158,11,0.45)" : "var(--border)"}`,
-                borderRadius: 8,
-                cursor: "pointer",
-                display: "flex",
-                flexDirection: "column",
-                gap: 4,
-              }}
-            >
-              <span style={{ fontSize: "0.66rem", fontFamily: "var(--font-mono)", letterSpacing: "0.08em", color: activeStep === i ? "var(--primary)" : "var(--muted-foreground)" }}>{j.step}</span>
-              <span style={{ fontSize: "0.85rem", fontWeight: 600, fontFamily: ff(lang), color: activeStep === i ? "var(--foreground)" : "var(--muted-foreground)" }}>{j.title}</span>
-            </button>
-          ))}
-        </div>
-        <Card style={{ marginTop: "0.75rem" }}>
-          <div style={{ display: "flex", gap: 12, alignItems: "baseline" }}>
-            <span style={{ fontSize: "1.5rem", fontFamily: "var(--font-mono)", color: "var(--primary)", fontWeight: 600 }}>{t.journey[activeStep].step}</span>
-            <h3 style={{ fontFamily: fd(lang), fontSize: "1.05rem", fontWeight: 600 }}>{t.journey[activeStep].title}</h3>
-          </div>
-          <p style={{ fontSize: "0.87rem", color: "var(--muted-foreground)", lineHeight: 1.7, marginTop: 8, fontFamily: ff(lang) }}>{t.journey[activeStep].desc}</p>
-        </Card>
-      </section>
+        <section className="thesis-section">
+          <Card className="glass-panel thesis-card">
+            <SectionLabel lang={lang}>{t.thesisSection}</SectionLabel>
+            <h2>{t.thesisTitle}</h2>
+            <p>{t.thesisBody}</p>
+          </Card>
+        </section>
 
-      {/* Paper-first + auditability */}
-      <section style={{ maxWidth: 900, margin: "0 auto", padding: "2rem 1.25rem", display: "grid", gridTemplateColumns: "1fr 1fr", gap: "1rem" }}>
-        <Card>
-          <SectionLabel lang={lang}>{lang === "ar" ? "لماذا الورق أولاً" : "WHY PAPER-FIRST"}</SectionLabel>
-          <h3 style={{ fontFamily: fd(lang), fontSize: "1.1rem", fontWeight: 600, marginBottom: 8 }}>{t.paperTitle}</h3>
-          <p style={{ fontSize: "0.85rem", color: "var(--muted-foreground)", lineHeight: 1.7, fontFamily: ff(lang) }}>{t.paperBody}</p>
-        </Card>
-        <Card>
-          <SectionLabel lang={lang}>{lang === "ar" ? "التدقيق" : "AUDIT"}</SectionLabel>
-          <h3 style={{ fontFamily: fd(lang), fontSize: "1.1rem", fontWeight: 600, marginBottom: 8 }}>{t.auditTitle}</h3>
-          <p style={{ fontSize: "0.85rem", color: "var(--muted-foreground)", lineHeight: 1.7, fontFamily: ff(lang) }}>{t.auditBody}</p>
-        </Card>
-      </section>
-
-      {/* Strategy Lab teaser */}
-      <section style={{ maxWidth: 900, margin: "0 auto", padding: "2rem 1.25rem" }}>
-        <Card style={{ borderColor: "rgba(245,158,11,0.25)" }}>
-          <SectionLabel lang={lang}>STRATEGY LAB</SectionLabel>
-          <h3 style={{ fontFamily: fd(lang), fontSize: "1.1rem", fontWeight: 600, marginBottom: 8 }}>{t.teaserTitle}</h3>
-          <p style={{ fontSize: "0.85rem", color: "var(--muted-foreground)", lineHeight: 1.7, maxWidth: 720, fontFamily: ff(lang) }}>{t.teaserBody}</p>
-          <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
-            {["ob_mitigation", "session_high_low_sweep", "compression_expansion", "breaker_retest", "put_sweep_reclaim"].map((f) => (
-              <StateChip key={f} label={f} color="#f59e0b" />
+        <section className="loop-section">
+          <h2>{t.howTitle}</h2>
+          <p className="section-muted">{t.howHint}</p>
+          <div className="journey-grid">
+            {t.journey.map((j, i) => (
+              <button
+                key={j.step}
+                type="button"
+                className={`journey-step ${activeStep === i ? "active" : ""}`}
+                onClick={() => setActiveStep(i)}
+              >
+                <span className="journey-step-index">{j.step}</span>
+                <span className="journey-step-title">{j.title}</span>
+              </button>
             ))}
           </div>
-        </Card>
-      </section>
+          <Card className="glass-panel journey-detail">
+            <div className="journey-detail-head">
+              <span className="journey-step-index detail-index">{t.journey[activeStep].step}</span>
+              <h3>{t.journey[activeStep].title}</h3>
+            </div>
+            <p>{t.journey[activeStep].desc}</p>
+          </Card>
+        </section>
 
-      {/* Pricing */}
-      <section style={{ maxWidth: 900, margin: "0 auto", padding: "2rem 1.25rem" }}>
-        <h2 style={{ fontFamily: fd(lang), fontSize: "1.5rem", fontWeight: 600, marginBottom: "1.25rem", textAlign: "center" }}>{t.pricingTitle}</h2>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "0.75rem" }}>
-          {t.tiers.map((tier) => (
-            <Card key={tier.name} style={{ position: "relative", borderColor: tier.featured ? "rgba(245,158,11,0.4)" : undefined }}>
-              {tier.featured && (
-                <div style={{ position: "absolute", top: -9, insetInlineStart: 14, fontSize: "0.6rem", fontFamily: "var(--font-mono)", color: "#0a0d14", background: "var(--primary)", padding: "2px 8px", borderRadius: 8, letterSpacing: "0.06em" }}>
-                  {t.pricingFeatured}
+        <section className="info-grid">
+          <Card className="glass-panel info-card">
+            <SectionLabel lang={lang}>{lang === "ar" ? "لماذا الورق أولاً" : "WHY PAPER-FIRST"}</SectionLabel>
+            <h3>{t.paperTitle}</h3>
+            <p>{t.paperBody}</p>
+          </Card>
+          <Card className="glass-panel info-card">
+            <SectionLabel lang={lang}>{lang === "ar" ? "التدقيق" : "AUDIT"}</SectionLabel>
+            <h3>{t.auditTitle}</h3>
+            <p>{t.auditBody}</p>
+          </Card>
+        </section>
+
+        <section className="preview-section">
+          <Card className="glass-panel preview-card">
+            <SectionLabel lang={lang}>STRATEGY LAB</SectionLabel>
+            <h3>{t.teaserTitle}</h3>
+            <p>{t.teaserBody}</p>
+            <div className="preview-tags">
+              {[
+                "ob_mitigation",
+                "session_high_low_sweep",
+                "compression_expansion",
+                "breaker_retest",
+                "put_sweep_reclaim",
+              ].map((tag) => (
+                <StateChip key={tag} label={tag} color="#f59e0b" />
+              ))}
+            </div>
+          </Card>
+        </section>
+
+        <section className="pricing-section">
+          <h2>{t.pricingTitle}</h2>
+          <div className="pricing-grid">
+            {t.tiers.map((tier) => (
+              <Card key={tier.name} className={`glass-panel pricing-card ${tier.featured ? "featured" : ""}`}>
+                {tier.featured && <div className="pricing-badge">{t.pricingFeatured}</div>}
+                <div className="tier-name">{tier.name}</div>
+                <div className="tier-price">{tier.price}</div>
+                <div className="tier-desc">{tier.desc}</div>
+                <ul className="tier-features">
+                  {tier.features.map((feature) => (
+                    <li key={feature}>
+                      <span>✓</span>
+                      <span>{feature}</span>
+                    </li>
+                  ))}
+                </ul>
+                <Btn variant={tier.featured ? "primary" : "ghost"} style={{ width: "100%" }}>
+                  {tier.cta}
+                </Btn>
+              </Card>
+            ))}
+          </div>
+        </section>
+
+        <section className="faq-section">
+          <h2>{lang === "ar" ? "الأسئلة الشائعة" : "FAQ"}</h2>
+          <div className="faq-list">
+            {t.faq.map((item, index) => (
+              <Card
+                key={item.q}
+                className="glass-panel faq-item"
+                onClick={() => setOpenFaq(openFaq === index ? null : index)}
+              >
+                <div className="faq-question-row">
+                  <span>{item.q}</span>
+                  <span className="faq-toggle">{openFaq === index ? "−" : "+"}</span>
                 </div>
-              )}
-              <div style={{ fontSize: "0.8rem", fontWeight: 600, fontFamily: ff(lang) }}>{tier.name}</div>
-              <div style={{ fontSize: "1.4rem", fontWeight: 700, fontFamily: "var(--font-mono)", margin: "4px 0", color: tier.featured ? "var(--primary)" : undefined }}>{tier.price}</div>
-              <div style={{ fontSize: "0.75rem", color: "var(--muted-foreground)", marginBottom: 12, fontFamily: ff(lang) }}>{tier.desc}</div>
-              <ul style={{ listStyle: "none", padding: 0, margin: "0 0 14px", display: "flex", flexDirection: "column", gap: 6 }}>
-                {tier.features.map((f) => (
-                  <li key={f} style={{ fontSize: "0.76rem", color: "var(--muted-foreground)", display: "flex", gap: 6, alignItems: "flex-start" }}>
-                    <span style={{ color: "#22c55e", flexShrink: 0 }}>✓</span>
-                    <span style={{ fontFamily: ff(lang) }}>{f}</span>
-                  </li>
-                ))}
-              </ul>
-              <Btn variant={tier.featured ? "primary" : "ghost"} style={{ width: "100%" }}>{tier.cta}</Btn>
-            </Card>
-          ))}
-        </div>
-      </section>
+                {openFaq === index && <p>{item.a}</p>}
+              </Card>
+            ))}
+          </div>
+        </section>
 
-      {/* FAQ */}
-      <section style={{ maxWidth: 720, margin: "0 auto", padding: "2rem 1.25rem" }}>
-        <h2 style={{ fontFamily: fd(lang), fontSize: "1.4rem", fontWeight: 600, textAlign: "center", marginBottom: "1.25rem" }}>{lang === "ar" ? "الأسئلة الشائعة" : "FAQ"}</h2>
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          {t.faq.map((f, i) => (
-            <Card key={i} style={{ padding: "0.9rem 1.1rem", cursor: "pointer" }} onClick={() => setOpenFaq(openFaq === i ? null : i)}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
-                <span style={{ fontSize: "0.85rem", fontWeight: 500, fontFamily: ff(lang) }}>{f.q}</span>
-                <span style={{ color: "var(--primary)", fontSize: "0.9rem", fontFamily: "var(--font-mono)" }}>{openFaq === i ? "−" : "+"}</span>
-              </div>
-              {openFaq === i && <p style={{ fontSize: "0.78rem", color: "var(--muted-foreground)", marginTop: 8, lineHeight: 1.7, fontFamily: ff(lang) }}>{f.a}</p>}
-            </Card>
-          ))}
-        </div>
-      </section>
+        <section className="final-cta">
+          <h2>{t.finalTitle}</h2>
+          <p>{t.finalBody}</p>
+          <Btn variant="primary" onClick={onOpenApp} style={{ fontSize: "0.85rem", padding: "10px 22px" }}>
+            {t.heroCta}
+          </Btn>
+        </section>
+      </main>
 
-      {/* Final CTA */}
-      <section style={{ textAlign: "center", padding: "3rem 1.25rem 4rem" }}>
-        <h2 style={{ fontFamily: fd(lang), fontSize: "1.8rem", fontWeight: 700, marginBottom: 6 }}>{t.finalTitle}</h2>
-        <p style={{ color: "var(--muted-foreground)", fontSize: "1rem", marginBottom: "1.4rem" }}>{t.finalBody}</p>
-        <Btn variant="primary" onClick={onOpenApp} style={{ fontSize: "0.85rem", padding: "10px 22px" }}>{t.heroCta}</Btn>
-      </section>
-
-      <footer style={{ borderTop: "1px solid var(--border)", padding: "1.25rem", textAlign: "center", fontSize: "0.7rem", color: "var(--muted-foreground)", fontFamily: "var(--font-mono)" }}>
-        {t.footerRights}
-      </footer>
+      <footer className="landing-footer">{t.footerRights}</footer>
     </div>
   );
 }

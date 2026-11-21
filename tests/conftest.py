@@ -19,6 +19,18 @@ os.environ["TRADERAIG_AUTH"] = "0"
 for _credential_var in ("AUTH_SERVICE_TOKEN", "TRADERAIG_SESSION_TOKEN"):
     os.environ.pop(_credential_var, None)
 
+# Never inherit workstation opt-ins for API-lifespan background workers.
+for _background_worker_flag in (
+    "TRADERAIG_RESEARCH_MISSION_RUNNER",
+    "TRADERAIG_MARKET_BRIDGE",
+    "TRADERAIG_MT5_HISTORY_SYNC_ENABLED",
+    "TRADERAIG_AUTONOMOUS_OPS",
+    "TRADERAIG_REA_AUTO",
+    "TRADERAIG_ACCOUNT_DESK_AUTO",
+    "TRADERAIG_MARKET_EXERCISE_AUTO",
+):
+    os.environ[_background_worker_flag] = "0"
+
 # Durable boards must never be written inside the repo by a test run.
 os.environ["TRADERAIG_OPPORTUNITY_BOARD"] = os.path.join(
     tempfile.mkdtemp(prefix="traderaig-test-opp-"), "opportunities.json")
@@ -187,6 +199,27 @@ def _isolate_market_plane():
 
 
 @pytest.fixture(autouse=True)
+def _isolate_auth_attempt_limiter():
+    """The public auth failure budget is shared across workers, so failed-login
+    tests would otherwise spend one another's durable budget and make a 429
+    assertion depend on test order. `reset()` now clears both the in-process
+    counter and the durable ledger; call it around every test the way the other
+    singletons are isolated. Production never calls `reset()` from a route.
+    """
+    def _clean():
+        try:
+            from governance.auth_rate_limit import auth_attempt_limiter
+
+            auth_attempt_limiter.reset()
+        except Exception:  # noqa: BLE001 - a suite without it is still fine
+            pass
+
+    _clean()
+    yield
+    _clean()
+
+
+@pytest.fixture(autouse=True)
 def _clear_leverage_cache():
     """The measured-margin cache is process-wide, so it has to be emptied
     around every test.
@@ -229,7 +262,9 @@ def _isolate_machine_credentials(monkeypatch):
         yield
         return
     real_read = vault.read
-    hidden = {"auth.service_token", "auth.session_token"}
+    monkeypatch.delenv("AUTH_MT5_BOOT_TOKEN", raising=False)
+    hidden = {"auth.service_token", "auth.session_token",
+              "auth.mt5_boot_token"}
 
     def _read(slot):
         if slot in hidden or str(slot).startswith("webhook."):

@@ -276,11 +276,18 @@ class PolicyRegistry:
                 window_offset = chosen.window_utc_offset_hours
             if window_offset is None:
                 window_offset = chosen.server_utc_offset_hours
+            window_open, clock_known = _window_open(
+                chosen, explicit_moment, window_offset)
+            # Ignoring the window for *enforcement* does not make its clock
+            # knowable. Reporting the default `clock_known=True` here would let a
+            # caller pair binding terms with a claimed-open/known window that
+            # this system never proved, exactly the assumption that fails closed
+            # on the normal resolution path.
             return PolicyResolution(
                 chosen, RESOLVED,
                 "%s governs this account from its recorded terms; its window is "
                 "not consulted for enforcement" % chosen.policy_version,
-                window_open=_window_open(chosen, explicit_moment, window_offset)[0],
+                clock_known=clock_known, window_open=window_open,
                 opens_at=chosen.effective_from, closes_at=chosen.effective_until,
                 candidates=names)
 

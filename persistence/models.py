@@ -253,12 +253,26 @@ class ProductEntitlementDB(Base):
     price_usd: Mapped[float] = mapped_column(Float, default=0.0)
     currency: Mapped[str] = mapped_column(String(8), default="USD")
     charge_id: Mapped[str] = mapped_column(String(64), default="")
+    # P1.4 Phase A (D1/D2/D5): trusted Backend event identity, "namespace:key".
+    # NULL for legacy/keyless rows so the unique index permits many of them —
+    # no backfill (D5). Distinct from charge_id, which stays a tracking field.
+    source_event_key: Mapped[str | None] = mapped_column(
+        String(128), nullable=True, default=None)
     started_at: Mapped[float] = mapped_column(Float, default=0.0)
     expires_at: Mapped[float] = mapped_column(Float, default=0.0)
     grace_until: Mapped[float] = mapped_column(Float, default=0.0)
     note: Mapped[str] = mapped_column(Text, default="")
     updated_at: Mapped[float] = mapped_column(
         Float, default=lambda: datetime.now(timezone.utc).timestamp())
+
+    __table_args__ = (
+        # D2 — two distinct questions: "was this event handled?" and "what does
+        # this holder currently own?" NULL keys never collide with each other.
+        UniqueConstraint(
+            "source_event_key", name="uq_product_entitlement_source_event_key"),
+        UniqueConstraint(
+            "user_id", "product_id", name="uq_product_entitlement_user_product"),
+    )
 
 
 class AuditRecordDB(Base):

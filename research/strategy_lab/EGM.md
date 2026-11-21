@@ -12,6 +12,7 @@ Implements the research-side strategy lifecycle: typed contracts, deterministic 
 - `ResearchStrategyCompiler.compile` and `ResearchStrategyBridge.compile_and_register` compile evidence-backed research packages into lab candidates; `run_research_validation` provides their validation path.
 - `StrategyFactory.compile` builds from `StrategySpec`; `FactorySpecStore` journals builds. `VetEngine`, `IntakeBoard`, and `run_user_test` implement user-strategy intake, vetting, and testing.
 - Additional data interfaces include `PriorProvider`, `FeatureStore`, `ObservationRecorder`, `StrategyAssetLayer`, and `feed_registry_from_ledger`.
+- `learning_proposals.build_learning_proposals` creates read-only draft `StrategySpec` artifacts from positive, sufficiently sampled OOS session/regime buckets. It requires an MT5 run with modeled costs and a passing source-strategy validation; drafts are not registered and must be freshly validated.
 
 ## Invariants
 - `StrategyRegistry.promote` advances one stage at a time; reaching `VALIDATED` requires a passing `ValidationReport`. `demote` moves an entry to `QUARANTINED`, and `reinstate` requires a passing report and a previously promoted stage.
@@ -23,6 +24,7 @@ Implements the research-side strategy lifecycle: typed contracts, deterministic 
 - `StrategyRegistry._save`, `FactorySpecStore._save`, `ResearchBindingStore`, and `FeatureStore` write local files when configured with a path. `ObservationRecorder.export_jsonl` and `load_jsonl` access the caller-supplied path.
 - `run_research_validation` writes a feature manifest under `data_dir`, saves observations to a JSONL file there, and loads/saves a `StrategyRegistry` file. `StrategyRegistry` mutators record history and save configured registry state; bridge registration and intake-board updates persist their corresponding records.
 - `feed_registry_from_ledger` reads executed-performance rows and attaches them through `StrategyRegistry.attach_live_performance`; this updates metadata/history, not the promotion stage.
+- Learning proposals consume only the latest lab observation corpus and run summary. Their MT5 validation offset is computed as `source_start_pos + source_count`, so the requested validation segment cannot overlap the source segment. Because MT5 bar offsets run backward from the present, this segment is older than the source window, not a forward holdout. Proposals do not mutate the registry, create orders, or grant authorization; absent source/cost/validation evidence yields no draft.
 - Replay, feature extraction, compilation, and validation consume supplied research data; this package does not itself place live orders.
 
 ## Verification

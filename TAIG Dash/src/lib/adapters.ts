@@ -6,6 +6,7 @@
  */
 import type {
   AuditEntry,
+  AuditEntryRefusal,
   ChallengeStatusView,
   ChangeRequest,
   CopyFollower,
@@ -270,8 +271,21 @@ export function adaptChallengeStatus(e: Record<string, any>): ChallengeStatusVie
     applies: bool(e.applies),
     program: s(e.program) || undefined,
     window_open: bool(e.window_open),
+    clock_known: bool(e.clock_known),
+    opens_at: e.opens_at == null ? undefined : String(e.opens_at),
+    closes_at: e.closes_at == null ? undefined : String(e.closes_at),
     can_open_new_position: bool(e.can_open_new_position),
     refusal_reason: e.refusal_reason == null ? undefined : String(e.refusal_reason),
+    reason: e.reason == null ? undefined : String(e.reason),
+    detail: e.detail == null ? undefined : String(e.detail),
+    server_utc_offset_hours: e.server_utc_offset_hours == null
+      ? undefined : Number(e.server_utc_offset_hours),
+    server_utc_offset_source: e.server_utc_offset_source == null
+      ? undefined : String(e.server_utc_offset_source),
+    window_utc_offset_hours: e.window_utc_offset_hours == null
+      ? undefined : Number(e.window_utc_offset_hours),
+    window_utc_offset_source: e.window_utc_offset_source == null
+      ? undefined : String(e.window_utc_offset_source),
     headroom: headroom
       ? {
           account_id: s(headroom.account_id) || undefined,
@@ -522,6 +536,27 @@ export function adaptThesis(e: Record<string, any>): Thesis {
 
 // ─── audit (from identity /audit) ────────────────────────────────────────────
 
+/**
+ * Pull a structured refusal out of an audit row's `details` object.
+ *
+ * The backend records governed refusals as `{code, message, fields, reason,
+ * detail}` there. Rendering only the flat `object_type object_id` summary used
+ * to hide those reasons entirely (or show `[object Object]`), which made a
+ * refused action look identical to a successful one in the audit trail. Every
+ * value is copied from the payload; an absent field stays absent, so no code
+ * or field name is ever invented by the browser.
+ */
+function auditRefusal(details: Record<string, any> | undefined): AuditEntryRefusal | undefined {
+  if (!details || typeof details !== "object") return undefined;
+  const refusal: AuditEntryRefusal = {};
+  if (typeof details.code === "string") refusal.code = details.code;
+  if (typeof details.reason === "string") refusal.reason = details.reason;
+  if (typeof details.detail === "string") refusal.detail = details.detail;
+  if (typeof details.message === "string") refusal.message = details.message;
+  if (details.fields && typeof details.fields === "object") refusal.fields = details.fields;
+  return Object.keys(refusal).length ? refusal : undefined;
+}
+
 export function adaptAudit(e: Record<string, any>): AuditEntry {
   const action = s(e.action, "unknown");
   const category: AuditEntry["category"] =
@@ -536,6 +571,7 @@ export function adaptAudit(e: Record<string, any>): AuditEntry {
     actor: s(e.actor),
     action,
     detail: `${s(e.object_type)} ${s(e.object_id)}` + (e.success === false ? " · FAILED" : ""),
+    refusal: auditRefusal(e.details),
     category,
   };
 }

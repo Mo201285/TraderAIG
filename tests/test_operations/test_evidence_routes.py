@@ -52,8 +52,48 @@ def evidence_db(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _principal(monkeypatch):
+    """A real ACTIVE institutional principal, not just a principal string.
+
+    The mutation routes use `_guard(CAN_MANAGE_RISK)`, which resolves the acting
+    principal through the identity service. A bare monkeypatched id produced 404
+    "user not found" before any route domain logic ran, so the operator has to
+    exist in the identity map as well as being named as the acting principal.
+    """
+    import time
+
+    import governance.identity as gov
+    from governance.identity import (
+        Subscription,
+        SubscriptionPlan,
+        SubscriptionStatus,
+        User,
+    )
+
+    idents = gov.identity
+    saved = (idents._users, idents._subscriptions, idents._audit)
+    idents._users = {}
+    idents._subscriptions = {}
+    idents._audit = []
+
+    user = User(user_id=OPERATOR, email=f"{OPERATOR}@x.co",
+                display_name="Evidence route operator",
+                plan=SubscriptionPlan.INSTITUTIONAL,
+                subscription_status=SubscriptionStatus.ACTIVE)
+    user.grant_plan_entitlements()
+    idents._users[OPERATOR] = user
+    idents._subscriptions[OPERATOR] = Subscription(
+        subscription_id=f"test-sub-{OPERATOR}",
+        user_id=OPERATOR,
+        plan=SubscriptionPlan.INSTITUTIONAL,
+        status=SubscriptionStatus.ACTIVE,
+        started_at=time.time(),
+        expires_at=time.time() + 3600,
+    )
+
     monkeypatch.setattr("operations.api.identity.principal_user_id",
                         lambda: OPERATOR)
+    yield OPERATOR
+    idents._users, idents._subscriptions, idents._audit = saved
 
 
 def _normalised_payload():
@@ -74,6 +114,29 @@ def test_intake_needs_a_principal(evidence_db, monkeypatch):
     r = TestClient(app).post("/evidence/intake", json=_normalised_payload())
     assert r.status_code == 409
     assert r.json()["reason"] == "no_principal"
+
+
+def test_intake_requires_the_entitlement(client, monkeypatch):
+    """A FREE principal cannot write the institutional evidence plane.
+
+    Intake is the durable write seam its classify/trust siblings guard with
+    `CAN_MANAGE_RISK`, and the typed market-data intake seam is guarded too.
+    Without the gate any authenticated FREE user could fill the knowledge store
+    that later feeds governed research. Downgrade the sole operator (a second
+    identity would flip tenancy and yield a 401 before the gate).
+    """
+    import governance.identity as gov
+    from governance.identity import SubscriptionPlan
+
+    user = gov.identity._users[OPERATOR]
+    user.plan = SubscriptionPlan.FREE
+    user.grant_plan_entitlements()
+    gov.identity._subscriptions[OPERATOR].plan = SubscriptionPlan.FREE
+
+    r = client.post("/evidence/intake", json=_normalised_payload())
+    assert r.status_code == 403
+    # Nothing was written: the gate runs before the service ingest.
+    assert client.get("/evidence").json().get("count", 0) == 0
 
 
 def test_intake_normalised_payload_stores_one_row(client):

@@ -70,8 +70,79 @@ def test_daily_loss_limit_respected():
 
 
 def test_user_policy_can_be_looser_but_is_capped():
-    # A user asking for 5% per trade is still capped at the 1% institutional max.
+    # A user asking for 5% per trade is still capped at the 2% institutional max.
     g = RiskGovernor(make_state())
     loose = RiskPolicy(max_risk_per_trade=0.05)
     limit = g._enforceable_limits(loose)
-    assert limit["max_risk_per_trade"] == pytest.approx(0.01)
+    assert limit["max_risk_per_trade"] == pytest.approx(0.02)
+
+
+def _uninitialized_state():
+    """A state whose equity has never been mirrored (peak_equity == 0)."""
+    s = CanonicalState()
+    s.upsert_market(MarketState(symbol="XAUUSD", bid=2000.0, ask=2000.5,
+                                spread=0.5, last_price=2000.25,
+                                last_tick_time=1.0, tick_size=0.01,
+                                tick_value=1.0, volume_min=0.01,
+                                volume_step=0.01, volume_max=100.0))
+    assert s.risk.peak_equity == 0.0
+    return s
+
+
+def test_uninitialized_equity_does_not_invent_a_daily_loss_on_a_paper_desk():
+    """A flat account has taken no loss; the check must say "unverified".
+
+    `peak_equity * ratio` is 0 before the first sync, so the old comparison
+    (`daily_pnl > -0`) vetoed every candidate as if the daily limit had been
+    breached. Paper fills cannot reach a broker, so the setup may proceed, but
+    the check reports the truth instead of a pass.
+    """
+    d = RiskGovernor(_uninitialized_state()).veto_reason(make_candidate())
+    assert d.kind == RiskDecisionKind.APPROVED
+    check = next(c for c in d.checks if c["name"] == "daily_loss")
+    assert check["passed"] is True
+    assert check["detail"]["status"] == "uninitialized"
+    assert check["detail"]["limit"] is None
+    assert "daily loss limit reached" not in d.reason
+
+
+def test_uninitialized_equity_vetoes_a_live_gate_with_an_explicit_reason():
+    """The live path may not approve what it cannot measure."""
+    d = RiskGovernor(_uninitialized_state(),
+                     live_execution=True).veto_reason(make_candidate())
+    assert d.kind == RiskDecisionKind.VETOED
+    assert "daily loss limit unverified" in d.reason
+    assert "daily loss limit reached" not in d.reason
+    check = next(c for c in d.checks if c["name"] == "daily_loss")
+    assert check["passed"] is False
+    assert check["detail"]["status"] == "uninitialized"
+
+
+def test_an_initialized_account_still_vetoes_a_real_daily_loss():
+    d = RiskGovernor(make_state(daily_pnl=-500.0),
+                     live_execution=True).veto_reason(make_candidate())
+    assert d.kind == RiskDecisionKind.VETOED
+    assert "daily loss limit reached" in d.reason
+    check = next(c for c in d.checks if c["name"] == "daily_loss")
+    assert check["detail"]["limit"] == pytest.approx(400.0)
+
+
+def test_drawdown_check_uses_full_10_percent_cap_without_0_8_margin():
+    """§70: the effective drawdown cap is the configured 10%, not 8%.
+
+    A 9% loss used to be refused by the hidden `*0.8` action margin even though
+    max_drawdown is 10%. Removing that factor is a deliberate loosening, not a
+    safety improvement.
+    """
+    g = RiskGovernor(make_state(daily_pnl=-900.0))  # 9% of 10_000 equity
+    reasons = []
+    check = g._check_drawdown(g._enforceable_limits(None), reasons)
+    assert check["detail"]["dd"] == pytest.approx(0.09)
+    assert check["passed"] is True
+    assert reasons == []
+
+    at_cap = RiskGovernor(make_state(daily_pnl=-1000.0))  # 10% == the cap
+    reasons_at = []
+    check_at = at_cap._check_drawdown(at_cap._enforceable_limits(None), reasons_at)
+    assert check_at["passed"] is False
+    assert any("drawdown too high" in r for r in reasons_at)

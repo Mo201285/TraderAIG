@@ -157,12 +157,16 @@ def test_exercise_status_hydrates_last_run_from_db(client, monkeypatch):
         def get_last(self):
             return dict(saved)
 
+    class FakeSession:
+        def close(self):
+            pass
+
     import persistence.db
     import persistence.repositories
     monkeypatch.setattr(persistence.db, "persistence_enabled", lambda: True)
     monkeypatch.setattr(persistence.repositories, "OpsRunRepository",
                         lambda session: FakeRepo())
-    monkeypatch.setattr(persistence.db, "make_live_session", lambda: None)
+    monkeypatch.setattr(persistence.db, "make_live_session", FakeSession)
 
     s = client.get("/ops/exercise").json()
     assert s["last_run"] == "2026-09-23T05:00:00Z"
@@ -180,12 +184,16 @@ def test_exercise_persists_run_summary_on_completion(client, monkeypatch):
         def save_last(self, last_run=None, duration_s=0.0, error=None):
             captured.update(last_run=last_run, duration_s=duration_s, error=error)
 
+    class FakeSession:
+        def close(self):
+            pass
+
     import persistence.db
     import persistence.repositories
     monkeypatch.setattr(persistence.db, "persistence_enabled", lambda: True)
     monkeypatch.setattr(persistence.repositories, "OpsRunRepository",
                         lambda session: FakeRepo())
-    monkeypatch.setattr(persistence.db, "make_live_session", lambda: None)
+    monkeypatch.setattr(persistence.db, "make_live_session", FakeSession)
 
     api._EXERCISE.update(
         running=False, last_run="2026-09-23T06:00:00Z", duration_s=20.5, error=None)
@@ -233,7 +241,11 @@ def test_risk_policy_limits_shape_and_failure_window(client, monkeypatch):
     assert names == ["stop_loss", "position_count", "daily_loss", "drawdown",
                      "symbol_exposure", "size", "price_quality"]
     assert d["limits"]["max_open_positions"] == 5
-    assert d["limits"]["max_daily_loss"] == 0.03
+    assert d["limits"]["max_daily_loss"] == 0.04
+    # §72: the displayed drawdown cap must match the 10% the governor enforces,
+    # not the former 0.8 × policy action margin.
+    drawdown_gate = next(g for g in d["gates"] if g["name"] == "drawdown")
+    assert drawdown_gate["enforced"] == pytest.approx(0.10)
     assert d["window"]["vetoes"] == 3
     assert d["window"]["failure_counts"]["symbol_exposure"] == 2
     assert d["window"]["failure_counts"]["size"] == 1

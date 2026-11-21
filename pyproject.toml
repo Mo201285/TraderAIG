@@ -18,6 +18,11 @@ exclude = [
     "mt5-portable",
     "TAIG Dash",
     "research/strategy_lab/data",
+    # Vendored third-party Agent Skills (`.github/skills/ui-ux-pro-max`): upstream
+    # code, kept verbatim so `skills-lock.json` hashes stay meaningful. Linting it
+    # would mean editing vendored files; the skill is data + a stdlib search script
+    # that never imports project code.
+    ".github/skills",
 ]
 
 [tool.ruff.lint]

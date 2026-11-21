@@ -262,6 +262,35 @@ def test_board_saves_are_debounced_and_updates_flush(tmp_path):
     assert '"approved"' in path.read_text(encoding="utf-8")
 
 
+def test_board_dynamic_capacity_starts_at_1000_for_rejected_batches():
+    assert OpportunityBoard._BASE_ENTRIES == 1000
+    assert OpportunityBoard._MAX_ENTRIES == 1000
+    assert OpportunityBoard._DYNAMIC_MAX_ENTRIES == 10000
+    board = OpportunityBoard(path=Path("/tmp/unused-opportunity-board.json"))
+    for i in range(1001):
+        board._opportunities[f"R{i}"] = opmod.Opportunity(
+            opportunity_id=f"R{i}",
+            symbol="EURUSD",
+            direction="long",
+            source="test",
+            session_key=f"k{i}",
+            thesis_id=None,
+            candidate_id=None,
+            strategy_id=None,
+            strategy_stage=None,
+            entry=1.0,
+            stop_loss=0.99,
+            take_profit=1.01,
+            size=0.01,
+            risk_reward=1.0,
+            confidence=0.5,
+            priority=50,
+            score=50.0,
+            status=opmod.OpportunityStatus.REJECTED,
+        )
+    assert board._entry_limit() == 2000
+
+
 def test_board_prunes_bounded_entries(tmp_path):
     b = OpportunityBoard(path=tmp_path / "opportunities.json")
     b._MAX_ENTRIES = 5

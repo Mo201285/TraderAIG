@@ -61,7 +61,8 @@ def _build_registry(tmp_path):
     live = _passing_report(strategy_v0)
     registry.register(strategy_v0, "h",
                       StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL, "XAUUSD",
-                      initial=PromotionStage.PAPER, validation=live)
+                      initial=PromotionStage.PAPER, validation=live,
+                      instrument_type="commodity")
     notyet = _passing_report(strategy_v1)
     notyet.gates["positive_ev"] = False
     notyet.passed = False
@@ -200,6 +201,15 @@ def test_autonomous_status_route_read_only(client, lab_env):
     body = r.json()
     assert body["ok"] is True
     assert "contract" in body and "ReviewLoop" in body["contract"]
+    assert {
+        "running",
+        "enabled_by_env",
+        "interval_seconds",
+        "cycles",
+        "applied_total",
+        "errors",
+        "last",
+    } <= body.keys()
 
 
 def test_autonomous_cycle_route_applies(client, lab_env, feed_reset):

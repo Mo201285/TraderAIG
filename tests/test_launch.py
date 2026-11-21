@@ -74,10 +74,12 @@ def _passing_mt5_runtime_checks():
          "severity": HARD, "detail": "verified"}
         for identifier in (
             "mt5_live_consent", "mt5_auth_enforced",
-            "mt5_account_registered", "mt5_owner_can_trade",
+            "mt5_account_registered", "mt5_account_live_authorization",
+            "mt5_owner_can_trade",
             "mt5_risk_policy_valid", "mt5_challenge_binding",
             "mt5_challenge_policy", "mt5_challenge_baseline",
             "mt5_strategy_eligible", "mt5_account_connected",
+            "mt5_session_live_authorized",
             "mt5_reconciliation_fresh",
         )
     ]
@@ -287,6 +289,20 @@ def test_runtime_evidence_checks_exact_challenge_and_account_facts(monkeypatch):
         def status(self):
             return {"connected": True, "trade_allowed": True}
 
+        def live_identity(self):
+            return {"venue_login": "1234", "venue_server": "Broker-Challenge",
+                    "trade_mode": 1}
+
+    from accounts.live_authorization import account_live_authorizations
+    monkeypatch.setattr(
+        account_live_authorizations, "configured_status",
+        lambda **kwargs: {"authorized": True, "reason": ""},
+    )
+    monkeypatch.setattr(
+        account_live_authorizations, "session_status",
+        lambda identity: {"authorized": True, "reason": ""},
+    )
+
     engine = SimpleNamespace(_adapter=_Adapter())
     checks = collect_mt5_runtime_checks(
         settings=settings, engine=engine, accounts=_Accounts(),
@@ -297,6 +313,37 @@ def test_runtime_evidence_checks_exact_challenge_and_account_facts(monkeypatch):
             login=1234, server="Broker-Challenge")),
         enforcement=True, eligible_strategies=["strategy-1"], now=1000)
     assert all(check["ok"] for check in checks), checks
+
+
+def test_runtime_evidence_blocks_when_account_consent_is_missing(monkeypatch):
+    from accounts.live_authorization import account_live_authorizations
+
+    monkeypatch.setenv("MT5_LIVE_TRADING", "1")
+    monkeypatch.setattr(
+        account_live_authorizations, "configured_status",
+        lambda **kwargs: {
+            "authorized": False,
+            "reason": "explicit per-account live authorization is required",
+        },
+    )
+    checks = collect_mt5_runtime_checks(
+        settings=_settings(mt5=_mt5()),
+        engine=SimpleNamespace(_adapter=SimpleNamespace(status=lambda: {})),
+        accounts=SimpleNamespace(get_by_identity=lambda *args: {
+            "account_id": "account-1", "owner_user_id": "owner",
+            "status": "active",
+        }),
+        identity_service=SimpleNamespace(
+            get_user=lambda _: SimpleNamespace(risk_policy=None),
+            can=lambda *_: True),
+        eligible_strategies=["strategy-1"],
+    )
+
+    authorization = next(
+        check for check in checks
+        if check["id"] == "mt5_account_live_authorization")
+    assert authorization["ok"] is False
+    assert "explicit per-account live authorization" in authorization["detail"]
 
 
 def test_sourced_binding_cannot_be_ignored_when_account_metadata_is_missing(
@@ -344,7 +391,7 @@ def test_sourced_binding_cannot_be_ignored_when_account_metadata_is_missing(
 
 
 @pytest.mark.parametrize(
-    ("binding", "policy_resolved", "baseline_gradeable", "expected_id"),
+    ("binding", "policy_exists", "baseline_gradeable", "expected_id"),
     [
         (False, True, True, "mt5_challenge_binding"),
         (True, False, True, "mt5_challenge_policy"),
@@ -352,7 +399,7 @@ def test_sourced_binding_cannot_be_ignored_when_account_metadata_is_missing(
     ],
 )
 def test_runtime_evidence_fails_closed_for_missing_challenge_proof(
-        monkeypatch, binding, policy_resolved, baseline_gradeable, expected_id):
+        monkeypatch, binding, policy_exists, baseline_gradeable, expected_id):
     from types import SimpleNamespace
 
     monkeypatch.setenv("MT5_LIVE_TRADING", "1")
@@ -371,7 +418,7 @@ def test_runtime_evidence_fails_closed_for_missing_challenge_proof(
             }] if binding else [])
 
         def policy_for(self, provider, program, *, account_size=None, server):
-            return SimpleNamespace(is_fully_resolved=policy_resolved)
+            return SimpleNamespace(is_fully_resolved=False) if policy_exists else None
 
         def baseline_status(self, account_id):
             return {"gradeable": baseline_gradeable}

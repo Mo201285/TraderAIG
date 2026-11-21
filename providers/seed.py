@@ -26,7 +26,10 @@ _DEFAULT_PROVIDERS: List[Dict[str, Any]] = [
         "referral_program": "referral",
         "tracking_method": "referral_code",
         "verification_method": "verified-provider-purchase",
-        "referral_reward_product": "challenge_basic",
+        # ForTraders rewards are now granted from a claimed, commission-backed
+        # offer rule; a registration event alone must not trigger the old fixed
+        # challenge_basic reward.
+        "referral_reward_product": "",
         # Public tracking coordinates, from the operator's own marketing data:
         # the affiliate code this platform's account was issued and the URL a
         # referral link resolves against. Public facts (they appear in the link a

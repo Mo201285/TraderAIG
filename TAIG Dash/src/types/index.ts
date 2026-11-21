@@ -245,8 +245,17 @@ export interface ChallengeStatusView {
   applies?: boolean;
   program?: string;
   window_open?: boolean;
+  clock_known?: boolean;
+  opens_at?: string | null;
+  closes_at?: string | null;
   can_open_new_position?: boolean;
   refusal_reason?: string | null;
+  reason?: string;
+  detail?: string;
+  server_utc_offset_hours?: number | null;
+  server_utc_offset_source?: string | null;
+  window_utc_offset_hours?: number | null;
+  window_utc_offset_source?: string | null;
   headroom?: {
     account_id?: string;
     policy_known?: boolean;
@@ -259,6 +268,26 @@ export interface ChallengeStatusView {
   };
 state?: { state?: string; is_terminal?: boolean };
   commercial?: Record<string, unknown>;
+}
+
+// Read-only view of /challenge/window. No authority is inferred client-side;
+// every field is an observation from the backend's tournament status.
+export interface ChallengeWindowView {
+  applies?: boolean;
+  managed?: boolean;
+  program?: string;
+  window_open: boolean;
+  clock_known: boolean;
+  opens_at?: string;
+  closes_at?: string;
+  can_open_new_position: boolean;
+  refusal_reason?: string;
+  reason?: string;
+  detail?: string;
+  server_utc_offset_hours?: number;
+  server_utc_offset_source?: string;
+  window_utc_offset_hours?: number;
+  window_utc_offset_source?: string;
 }
 
 // ─── execution truth (from /execution/truth — the §7 Execution Truth Plane) ─
@@ -500,11 +529,28 @@ export interface AccountDecisionDeskView {
     pid?: number | null;
     process_alive?: boolean | null;
     connected?: boolean;
+    health_error?: string | null;
     status?: string | null;
     port?: number | null;
     last_error?: string | null;
   };
   bindings: AccountStrategyBindingsView;
+  execution_readiness: {
+    ready: boolean;
+    status: "LIVE" | "BLOCKED";
+    blockers: Array<{
+      code: string;
+      status: "blocked";
+      detail: string;
+      missing_rules?: string[];
+      origin?: string | null;
+      eligible_strategies?: string[];
+      enabled_binding_count?: number;
+      paper_stage_count?: number;
+    }>;
+    eligible_strategies: string[];
+    is_authorisation: false;
+  };
   positions_open: number | null;
   last_error: string | null;
   is_authorisation: false;
@@ -519,11 +565,51 @@ export interface AccountRuntimeStartView {
   trade_authority: string;
 }
 
+export interface AccountRuntimeStopView {
+  account_id: string;
+  stopped: boolean;
+  forgot_pid: number | null;
+  port: number | null;
+  shutdown_requested: boolean;
+  process_alive_after: boolean | null;
+  is_authorisation: false;
+  trade_authority: string;
+}
+
+export interface AccountRiskPolicyLimits {
+  max_risk_per_trade: number;
+  max_daily_loss: number;
+  max_drawdown: number;
+  max_open_positions: number;
+  max_leverage: number;
+  require_stop_loss: boolean;
+}
+
+export interface AccountRiskProfileView {
+  account_id: string;
+  policy: AccountRiskPolicyLimits;
+  override: Partial<AccountRiskPolicyLimits>;
+  source: "account" | "owner";
+  is_authorisation: false;
+  authoritative_body: "risk/governor.py";
+}
+
 export interface ExerciseStatus {
   running: boolean;
   last_run: string | null;
   duration_s: number;
   error: string | null;
+}
+
+// A structured refusal recorded in an audit entry's `details` object. Every
+// field is optional and comes from the backend payload — the UI never invents
+// a code or a field name. A row without one simply renders no expander.
+export interface AuditEntryRefusal {
+  code?: string;
+  reason?: string;
+  detail?: string;
+  message?: string;
+  fields?: Record<string, unknown>;
 }
 
 export interface AuditEntry {
@@ -532,6 +618,7 @@ export interface AuditEntry {
   actor: string;
   action: string;
   detail: string;
+  refusal?: AuditEntryRefusal;
   category: "risk" | "promotion" | "execution" | "auth" | "policy";
 }
 
@@ -607,6 +694,34 @@ export interface ChartHtfPoi {
   bottom: number;
 }
 
+export interface TechnicalIndicators {
+  method: string;
+  as_of: number | null;
+  periods: {
+    rsi: number;
+    macd: [number, number, number];
+    bollinger: [number, number];
+    stochastic: [number, number];
+  };
+  rsi_14: number | null;
+  macd_12_26_9: {
+    line: number;
+    signal: number;
+    histogram: number;
+  } | null;
+  bollinger_20_2: {
+    middle: number;
+    upper: number;
+    lower: number;
+    bandwidth: number | null;
+    percent_b: number | null;
+  } | null;
+  stochastic_14_3: {
+    percent_k: number;
+    percent_d: number;
+  } | null;
+}
+
 export interface MarketContext {
   symbol: string;
   timeframe: string;
@@ -632,6 +747,7 @@ export interface MarketContext {
   market_story: { id: string; en: string; ar: string }[];
   context_score: number;
   score_breakdown: Record<string, number>;
+  technical_indicators?: TechnicalIndicators;
 }
 
 // Where the chart's bars came from. This is the shared MarketPlane read (28.6),
@@ -671,6 +787,18 @@ export interface ChartContextResponse {
     engine_last_errors: string[];
   };
   error?: string;
+}
+
+export interface ChartExternalEvidenceResponse {
+  ok: boolean;
+  symbol: string;
+  macro_events: EvidenceRow[];
+  sentiment_snapshots: EvidenceRow[];
+  read_only: boolean;
+  is_authorisation: false;
+  trade_authority: string;
+  reason?: string;
+  detail?: string;
 }
 
 // A single structural event from the market timeline (read-only narrative):
@@ -795,6 +923,7 @@ export interface EvidenceRow {
   hypothesis?: string | null;
   trust_ladder: number;
   note?: string | null;
+  market_data_available?: boolean;
   created_at: string;
   updated_at: string;
   is_authorisation?: boolean;
@@ -878,6 +1007,55 @@ export interface OkxEquityMarketWindow {
   trade_authority: string;
 }
 
+export interface OkxEquityDailyValidation {
+  validation_version: string;
+  status: "structurally_valid";
+  scope: "daily_bar_structure_and_provenance_only";
+  market_id: string;
+  timeframe: "D1";
+  session_timezone: "UTC";
+  bar_count: number;
+  first_bar_date: string;
+  last_bar_date: string;
+  observed_missing_utc_calendar_days: number;
+  calendar_gaps_are_observations_only: true;
+  session_calendar_verified: false;
+  price_adjustment: string;
+  delayed: boolean | null;
+  strategy_performance_validated: false;
+  content_hash: string;
+  production_asset_eligibility: {
+    eligible: false;
+    reason: "tokenized_equity_research_only";
+  };
+  read_only: true;
+  is_authorisation: false;
+  trade_authority: string;
+}
+
+export interface OkxEquityResearchPreview {
+  market_id: string;
+  window: OkxEquityMarketWindow;
+  validation: OkxEquityDailyValidation;
+  read_only: true;
+  is_authorisation: false;
+  trade_authority: string;
+}
+
+export interface OkxEquityDailyCapture {
+  market_id: string;
+  validation: OkxEquityDailyValidation;
+  evidence: {
+    evidence_id: string;
+    content_hash: string;
+    is_new: boolean;
+  };
+  is_new: boolean;
+  action: "captured";
+  is_authorisation: false;
+  trade_authority: string;
+}
+
 // ─── Evidence Partners (S9 ecosystem): /research/partners --------------------
 export interface EvidencePartnerRow {
   partner_id: string;
@@ -917,7 +1095,12 @@ export interface ResearchQueueItem {
   reproducibility: number;
   priority_score: number;
   priority_label: string;
+  market_type?: "fx" | "crypto";
+  candidate_type?: "price_context" | "event_driven" | "volatility_shift" | "session_structure";
+  symbol?: string;
+  timeframe?: string;
   evidence_ids: string[];
+  origin_ref?: string | null;
   status: "queued" | "active" | "completed" | "superseded";
   note?: string | null;
   created_at: string;
@@ -927,6 +1110,48 @@ export interface ResearchQueueItem {
   backed_trust?: number | null;
   is_authorisation?: boolean;
   trade_authority?: string;
+}
+
+export type ResearchCandidateType =
+  NonNullable<ResearchQueueItem["candidate_type"]>;
+
+export interface ResearchMarketCandidateInput {
+  problem: string;
+  candidate_type: ResearchCandidateType;
+  expected_value: number;
+  data_availability: number;
+  research_cost: number;
+  risk: number;
+  novelty: number;
+  reproducibility: number;
+}
+
+export interface ResearchMarketAnalysis {
+  method: string;
+  evidence_id: string;
+  evidence_content_hash: string | null;
+  source_id: string;
+  provider: string;
+  symbol: string;
+  timeframe: string;
+  bar_count: number;
+  first_bar_at: number;
+  last_bar_at: number;
+  data_as_of: number;
+  window_hash: string;
+  metrics: {
+    close_change_fraction: number;
+    up_close_steps: number;
+    down_close_steps: number;
+    unchanged_close_steps: number;
+    mean_intrabar_range_fraction: number;
+    mean_absolute_close_change_fraction: number | null;
+    sample_std_close_change_fraction: number | null;
+    max_close_drawdown_fraction: number;
+  };
+  read_only: boolean;
+  is_authorisation: boolean;
+  trade_authority: string;
 }
 
 export interface ResearchQueueSummary {
@@ -1136,10 +1361,77 @@ export interface ExecutionLearnView {
   storage: string;
 }
 
+export interface LearningGenerationProposal {
+  source_strategy_id: string;
+  source_asset: string;
+  source_run_id: string | null;
+  source: string;
+  source_count: number;
+  source_start_pos: number;
+  validation_start_pos: number;
+  source_cost_r: number;
+  source_validation_oos_ev: number;
+  bucket: { session: string; regime: string };
+  bucket_oos_samples: number;
+  bucket_oos_expected_value: number;
+  spec: {
+    spec_id: string;
+    title: string;
+    family: string;
+    asset: string;
+    notes: string;
+    htf_tf: string;
+    setup_tf: string;
+    trigger_tf: string;
+    trigger_model: string;
+    exit_model: string;
+    min_rr: number | null;
+    sessions: string[];
+    regimes_allowed: string[];
+    tags: string[];
+    requested_by: string;
+  };
+  definition: {
+    strategy_id: string;
+    family: string;
+    asset: string;
+    sessions: string[];
+    regimes_allowed: string[];
+  };
+  variant_hash: string;
+  requires_fresh_validation: boolean;
+  registered: false;
+  trade_authority: string;
+}
+
+export interface LearningGenerationProposalsView {
+  eligible: boolean;
+  reason: string | null;
+  source?: string;
+  cost_r?: number;
+  run_id?: string | null;
+  minimum_oos_bucket_samples?: number;
+  proposals: LearningGenerationProposal[];
+  registered: false;
+  diagnostics?: {
+    passing_source_reports: number;
+    oos_observations: number;
+    unsupported_session_observations: number;
+    unsupported_sessions: Record<string, number>;
+    missing_regime_observations: number;
+    supported_bucket_count: number;
+    insufficient_sample_buckets: number;
+    non_positive_buckets: number;
+    qualified_buckets: number;
+    compiled_proposals: number;
+  };
+}
+
 export interface LearningSplitView {
   generated_at: number;
   research: ResearchLearnView;
   execution: ExecutionLearnView;
+  generation_proposals?: LearningGenerationProposalsView;
   note: string;
 }
 
@@ -1168,6 +1460,38 @@ export interface ReviewQueueView {
   quarantine_proposals: number;
   promotion_candidates: number;
   items: ReviewQueueItem[];
+}
+
+export interface AutonomousOpsResultItem {
+  kind: string;
+  strategy_id: string;
+  asset?: string;
+  from_stage?: string | null;
+  to_stage?: string | null;
+  reason?: string;
+}
+
+export interface AutonomousOpsLastCycle {
+  cycle: number;
+  at: number;
+  queued?: number;
+  applied?: AutonomousOpsResultItem[];
+  deferred?: AutonomousOpsResultItem[];
+  refused?: AutonomousOpsResultItem[];
+  error?: string;
+  contract?: string;
+}
+
+export interface AutonomousOpsStatusView {
+  ok: boolean;
+  running: boolean;
+  enabled_by_env: boolean;
+  interval_seconds: number;
+  cycles: number;
+  applied_total: number;
+  errors: string[];
+  last: AutonomousOpsLastCycle | null;
+  contract: string;
 }
 
 // ─── UX-06 Research Experience (row 760): the RMI-03 mission widget ──────────
@@ -1210,6 +1534,59 @@ export interface ResearchMissionRow {
   package: MissionPackageRef | null;
   is_authorisation?: boolean;
   trade_authority?: string;
+}
+
+export interface ResearchMissionRunnerView {
+  enabled_by_env: boolean;
+  running: boolean;
+  is_authorisation?: boolean;
+  trade_authority?: string;
+}
+
+export interface ResearchMissionsListView {
+  missions: ResearchMissionRow[];
+  runner: ResearchMissionRunnerView | null;
+}
+
+export interface ResearchMissionRunStep {
+  role: string;
+  task_class?: string;
+  status: string;
+  result?: Record<string, unknown> | null;
+}
+
+export interface ResearchMissionRunView {
+  run_id: string;
+  mission_id: string;
+  status: "queued" | "running" | "completed" | "failed" | "interrupted";
+  provider: string;
+  model: string;
+  steps: ResearchMissionRunStep[];
+  result: {
+    draft?: {
+      title?: string;
+      hypothesis?: string;
+      method?: string;
+      limits?: string;
+      evidence_ids?: string[];
+    };
+  };
+  error_code: string;
+  error_detail: string;
+  created_at: string;
+  updated_at: string;
+  started_at: string;
+  finished_at: string;
+}
+
+export interface ResearchMissionRunStatus {
+  run: ResearchMissionRunView | null;
+  runner: { enabled_by_env: boolean; running: boolean };
+  input_readiness: {
+    ready: boolean;
+    reason: string;
+    detail: string;
+  } | null;
 }
 
 export interface MissionsSummaryView {
@@ -2027,6 +2404,8 @@ export interface TradingAccount {
   status: string;
   provider: string;
   program: string;
+  provider_product_type?: string;
+  tournament_template_id?: string;
   binding_source?: string;
   created_at: string;
   updated_at: string;
@@ -2051,6 +2430,20 @@ export interface CredentialStatus {
   missing: string[];
 }
 
+export interface AccountLiveAuthorizationStatus {
+  ok?: boolean;
+  account_id: string;
+  authorized: boolean;
+  account_environment?: string | null;
+  consented_at?: string | null;
+  is_authorisation?: false;
+  trade_authority?: string;
+  isolation?: {
+    caller_authenticated: boolean;
+    ownership_verified: boolean;
+  };
+}
+
 export interface AccountRow extends TradingAccount {
   connections?: AccountConnection[];
   credentials?: CredentialStatus;
@@ -2066,6 +2459,7 @@ export interface ChallengeRuleValue {
 export interface ChallengePolicyRecord {
   provider: string;
   program: string;
+  account_type?: string | null;
   account_size: number;
   account_size_source?: string | null;
   server?: string | null;
@@ -2161,6 +2555,22 @@ export interface AccountChallengeView {
   binding_conflict: boolean;
   baseline: ChallengeBaselineStatus;
   baseline_ambiguous: boolean;
+  execution_readiness: {
+    ready: boolean;
+    status: "BLOCKED" | "LIVE";
+    blockers: Array<{
+      code: string;
+      status: "blocked";
+      detail: string;
+      missing_rules?: string[];
+      origin?: string | null;
+      eligible_strategies?: string[];
+      enabled_binding_count?: number;
+      paper_stage_count?: number;
+    }>;
+    eligible_strategies: string[];
+    is_authorisation: false;
+  };
   durability?: Record<string, unknown>;
   is_authorisation: false;
   isolation?: {
@@ -2169,9 +2579,61 @@ export interface AccountChallengeView {
   };
 }
 
+export interface ForTradersPublicReference {
+  ok: boolean;
+  source_url: string;
+  fetched_at: string;
+  content: string;
+  reference_scope: "generic_public_tournament_guidance";
+  is_authorisation: false;
+  policy_imported: false;
+  trade_authority: "risk/governor.py";
+}
+
+export interface ForTradersAffiliateTrackingView {
+  ok: boolean;
+  provider_id: "fortraders";
+  affiliate_code: string;
+  redirect_path: string;
+  redirect_requests: number;
+  last_redirect_at: number | null;
+  click_tracking_only: true;
+  conversion_tracking: false;
+  is_authorisation: false;
+  read_only: true;
+  share_url: string;
+  share_url_error?: string;
+}
+
+export interface ForTradersAccountType {
+  id: string;
+  group: string;
+  program_type: "tournament" | "challenge" | "funded";
+  label_en: string;
+  label_ar: string;
+  availability: string;
+  mt5_compatibility: string;
+  fee_model_en: string;
+  fee_model_ar: string;
+  selection_enabled: boolean;
+  source_url: string;
+}
+
+export interface ForTradersAccountCatalog {
+  ok: boolean;
+  provider: string;
+  reviewed_at: string;
+  reference_scope: "curated_public_product_catalog";
+  account_types: ForTradersAccountType[];
+  sources: string[];
+  is_authorisation: false;
+  trade_authority: "risk/governor.py";
+}
+
 export interface ChallengePolicyRegistration {
   provider: string;
   program: string;
+  account_type?: string;
   policy_version: string;
   account_size: number;
   account_size_source: string;
@@ -2184,9 +2646,17 @@ export interface ChallengePolicyRegistration {
 }
 
 export interface EntitlementsStatus {
+  enforcement_active?: boolean;
+  actor?: string | null;
+  actor_email?: string | null;
+  actor_display_name?: string | null;
+  plan?: string | null;
   subscription_status?: string | null;
+  bootstrap?: boolean;
   entitlements?: Record<string, boolean>;
   owner_override?: boolean;
+  // Commercial product record, distinct from effective server-side authority.
+  product_entitlements?: string[];
 }
 
 export interface AccountRegistrationResult {
@@ -2254,7 +2724,12 @@ export interface OnboardingReport {
     venue_login: string;
     venue_server: string;
     provider: string;
+    provider_basis?: "probe" | "user_asserted" | "unknown";
+    provider_observed?: string;
     program: string;
+    provider_product_type?: string;
+    provider_program_type?: "tournament" | "challenge" | "funded" | "";
+    tournament_template_id?: string;
     display_name: string;
     currency: string;
   };
@@ -2286,6 +2761,24 @@ export interface OnboardingReport {
   };
   is_authorisation: false;
   trade_authority: string;
+}
+
+export interface OnboardingTournamentTemplate {
+  id: string;
+  label_en: string;
+  label_ar: string;
+  provider: string;
+  source: "mt5";
+  venue: "mt5";
+  account_kind: "demo";
+  recurrence: "monthly";
+  auto_register_after_verified_scan: boolean;
+  event_enrollment_required: boolean;
+  event_rules_are_instance_specific: boolean;
+  copies_previous_instance_rules: boolean;
+  creates_event_binding: boolean;
+  creates_baseline: boolean;
+  arms_trading: boolean;
 }
 
 export interface OnboardingScanView {
@@ -2455,6 +2948,36 @@ export interface ReaRegistrySummary {
   trade_authority: string;
 }
 
+export interface ReaAutoTargetView {
+  command: string;
+  target: string;
+  note: string;
+}
+
+export interface ReaAutoResultView {
+  command: string;
+  target: string;
+  job_id: string;
+  status: string;
+  outcome: string;
+  ok: boolean;
+  detail?: string;
+}
+
+export interface ReaAutoStatusView {
+  enabled: boolean;
+  running: boolean;
+  interval_seconds: number;
+  feed_evidence: boolean;
+  targets: ReaAutoTargetView[];
+  cycles: number;
+  last_at: number | null;
+  results: ReaAutoResultView[];
+  read_only: boolean;
+  is_authorisation: boolean;
+  trade_authority: string;
+}
+
 export interface ReaHealthView {
   available: boolean;
   node_bin: string;
@@ -2476,6 +2999,29 @@ export interface ReaCapabilitiesView {
   trade_authority: string;
 }
 
+export type ReaObservationDisposition =
+  | "unreviewed"
+  | "needs_verification"
+  | "needs_external_research"
+  | "dismissed";
+
+export interface ReaObservationReview {
+  review_id: string;
+  job_id: string;
+  observation_id: string;
+  disposition: Exclude<ReaObservationDisposition, "unreviewed">;
+  rationale: string;
+  reviewed_by: string;
+  created_at: string;
+}
+
+export interface ReaObservation {
+  observation_id: string;
+  text: string;
+  disposition: ReaObservationDisposition;
+  review_history?: ReaObservationReview[];
+}
+
 export interface ReaJobSummary {
   evidence_id?: string;
   operation?: string;
@@ -2483,6 +3029,8 @@ export interface ReaJobSummary {
   subject?: string;
   stdout_bytes?: number;
   limitations?: string[];
+  observations?: ReaObservation[];
+  inferences?: string[];
   unknowns?: string[];
 }
 
@@ -2533,6 +3081,36 @@ export interface ReaInvestigateResult {
   job: ReaJob;
   action: string;
   reason?: string;
+  is_authorisation: boolean;
+  trade_authority: string;
+}
+
+export interface ReaJobReadResult {
+  ok: boolean;
+  job: ReaJob;
+  read_only: boolean;
+  is_authorisation: boolean;
+  trade_authority: string;
+}
+
+export interface ReaObservationReviewResult {
+  ok: boolean;
+  job: ReaJob;
+  review: ReaObservationReview;
+  action: string;
+  is_authorisation: boolean;
+  trade_authority: string;
+}
+
+export interface ReaQueueAdmissionResult {
+  ok: boolean;
+  item: ResearchQueueItem;
+  action: string;
+  rea_origin: {
+    job_id: string;
+    observation_id: string;
+    review_id: string;
+  };
   is_authorisation: boolean;
   trade_authority: string;
 }

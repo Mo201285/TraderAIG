@@ -97,6 +97,7 @@ def _registry_entry(strategy_id, stage):
         "strategy_id": strategy_id, "variant_hash": "h",
         "family": StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL.value,
         "asset": "XAUUSD", "stage": stage.value,
+        "instrument_type": "commodity",
         "validation": None, "history": [f"{stage.value}#test"],
     }
 
@@ -125,3 +126,19 @@ def test_live_resolver_allows_strategy_now_on_disk(tmp_path):
     g = _governor(stage_resolver=registry_stage_resolver(data))
     d = g.veto_reason(_candidate(strategy_id="s1", strategy_stage="candidate"))
     assert d.kind == RiskDecisionKind.APPROVED
+
+
+def test_live_resolver_vetoes_unclassified_paper_strategy(tmp_path):
+    from research.strategy_lab.contracts import PromotionStage
+    from research.strategy_lab.priors import registry_stage_resolver
+
+    entry = _registry_entry("s:legacy", PromotionStage.PAPER)
+    entry.pop("instrument_type")
+    data = _disk_registry(tmp_path, entry)
+    g = _governor(stage_resolver=registry_stage_resolver(data))
+
+    d = g.veto_reason(
+        _candidate(strategy_id="s:legacy", strategy_stage="production"))
+
+    assert d.kind == RiskDecisionKind.VETOED
+    assert "strategy not promotion-cleared" in d.reason

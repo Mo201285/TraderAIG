@@ -79,6 +79,32 @@ def account(account_registry):
         owner_user_id=OWNER)
 
 
+def test_account_desk_auto_status_is_opt_in(client, monkeypatch):
+    class _Recovery:
+        def status(self):
+            return {
+                "enabled": False,
+                "running": False,
+                "cycles": 0,
+                "accounts": [],
+                "read_only": True,
+                "is_authorisation": False,
+                "trade_authority": "risk/governor.py",
+            }
+
+        def cycle(self):
+            return self.status() | {"cycles": 1}
+
+    monkeypatch.setattr("accounts.auto.account_desk_auto_recovery", _Recovery())
+    status = client.get("/accounts/desk-auto/status")
+    cycle = client.post("/accounts/desk-auto/cycle")
+    assert status.status_code == 200
+    assert status.json()["recovery"]["enabled"] is False
+    assert status.json()["recovery"]["is_authorisation"] is False
+    assert cycle.status_code == 200
+    assert cycle.json()["recovery"]["cycles"] == 1
+
+
 def test_binding_write_records_only_the_current_registry_version(
         client, account, account_registry, acting_as_owner, monkeypatch):
     from accounts import strategy_bindings
@@ -87,6 +113,7 @@ def test_binding_write_records_only_the_current_registry_version(
     monkeypatch.setattr(
         strategy_bindings, "registry_variant",
         lambda value: ({"strategy_id": strategy_id, "stage": "paper",
+                        "instrument_type": "fx",
                         "variant_hash": "current-v1"}
                        if value == strategy_id else None))
     url = f"/accounts/{account['account_id']}/bindings/{strategy_id}"
@@ -116,6 +143,7 @@ def test_binding_write_refuses_stale_variant(client, account,
     monkeypatch.setattr(
         strategy_bindings, "registry_variant",
         lambda _: {"strategy_id": strategy_id, "stage": "paper",
+                   "instrument_type": "fx",
                    "variant_hash": "current-v1"})
 
     response = client.put(
@@ -179,7 +207,8 @@ def test_decision_desk_start_and_reads_are_owner_scoped(
                           json={"symbols": ["EURUSD"], "timeframe": "M15"})
     assert started.status_code == 200
     assert calls[0] == ("start", account["account_id"], {
-        "symbols": ["EURUSD"], "timeframe": "M15", "interval": 30.0})
+        "symbols": ["EURUSD"], "timeframe": "M15", "interval": 30.0,
+        "paper": False})
 
     positions = client.get(f"/accounts/{account['account_id']}/positions")
     assert positions.status_code == 200
@@ -205,6 +234,31 @@ def test_decision_desk_start_rejects_unknown_fields(client, account,
     assert response.status_code == 400
     assert response.json()["detail"]["code"] == \
         "unknown_decision_desk_fields"
+
+
+def test_decision_desk_accepts_explicit_paper_mode(
+        client, account, acting_as_owner, monkeypatch):
+    calls = []
+
+    class Manager:
+        def start(self, account_id, **kwargs):
+            calls.append((account_id, kwargs))
+            return {"ok": True, "account_id": account_id,
+                    "running": True, "paper": kwargs["paper"]}
+
+    monkeypatch.setattr(
+        "operations.api._account_decision_desk_manager",
+        lambda: Manager(),
+    )
+
+    response = client.post(
+        f"/accounts/{account['account_id']}/decision-desk/start",
+        json={"symbols": ["EURUSD"], "paper": True},
+    )
+
+    assert response.status_code == 200
+    assert calls[0][1]["paper"] is True
+    assert response.json()["paper"] is True
 
 
 def test_account_learning_is_owner_scoped_and_exposes_sync_status(

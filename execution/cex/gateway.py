@@ -75,6 +75,7 @@ class CexGateway:
             tp=candidate.take_profit,
             candidate_id=candidate.candidate_id,
             strategy_id=getattr(candidate, "strategy_id", None),
+            risk_decision_id=getattr(decision, "decision_id", "") or "",
             venue=self._venue.name,
             status=OrderStatus.SUBMITTED,
             account_id=(self.account_id
@@ -351,6 +352,30 @@ class CexGateway:
             log.error("%s", self._last_error)
             return False
 
+        # Persist only the incremental quantity the venue actually reported.
+        # Both quantities/prices are cumulative from query_order; the derived
+        # incremental price uses the same arithmetic as apply_reconciliation.
+        applied_intent = applied["intent"]
+        prev_qty = float(current.get("filled_qty") or 0.0)
+        prev_price = float(current.get("avg_fill_price") or 0.0)
+        next_qty = float(applied_intent.get("filled_qty") or 0.0)
+        next_price = float(applied_intent.get("avg_fill_price") or 0.0)
+        delta_qty = max(0.0, next_qty - prev_qty)
+        if delta_qty > 1e-12 and next_price > 0:
+            incremental_price = (
+                (next_qty * next_price - prev_qty * prev_price) / delta_qty
+                if prev_qty > 1e-12 and prev_price > 0 else next_price
+            )
+            self._persist_venue_fill(
+                symbol=str(current.get("symbol") or ""),
+                side=str(current.get("side") or ""),  # intent side is the close side
+                qty=delta_qty, price=incremental_price, deal_kind="exit",
+                order_ref=str(applied_intent.get("venue_order_ref")
+                              or result.get("order_id") or ""),
+                cumulative_qty=next_qty,
+                venue_position_ref=str(applied["position"].get("venue_position_ref") or ""),
+            )
+
         position = self._position_from_record(applied["position"])
         state.update_position(position)
         state.risk.open_positions = len(state.open_positions())
@@ -507,6 +532,7 @@ class CexGateway:
                 error=str(result.get("error") or "awaiting venue fill"))
             return self._pending(order, result)
 
+        venue_filled = filled
         filled = min(filled, order.volume)
         order_status = (
             OrderStatus.FILLED
@@ -534,6 +560,12 @@ class CexGateway:
         self._save_durable_order(order, status=order_status.value,
                                  result=result)
         self._save_durable_position(position)
+        self._persist_venue_fill(
+            symbol=order.symbol,
+            side="buy" if order.direction == TradeDirection.LONG else "sell",
+            qty=filled, price=fill_price, deal_kind="entry",
+            order_ref=order.venue_order_ref, cumulative_qty=venue_filled,
+        )
         state.add_position(position)
         state.update_order(order)
 
@@ -615,6 +647,48 @@ class CexGateway:
             "swap": position.swap,
             "opened_at": position.open_time,
         })
+
+    def _persist_venue_fill(self, *, symbol: str, side: str, qty: float,
+                            price: float, deal_kind: str, order_ref: str,
+                            cumulative_qty: Optional[float] = None,
+                            venue_position_ref: str = "") -> None:
+        """Best-effort canonical deal row for an *observed* CEX fill.
+
+        The venue adapters expose an aggregate order id plus cumulative filled
+        quantity and average price, not per-execution trade ids. The key below
+        is therefore a deterministic *derived observation* key; `source` says so
+        explicitly and it is never presented as a venue trade id. Repeated
+        observations of the same cumulative fill dedupe via `venue_deal_ref`.
+        Measurements the venue did not report (fee, swap, P&L, fill time) stay
+        NULL rather than being defaulted.
+        """
+        if self._venue.mode == self._venue.PAPER or not self.account_id:
+            return
+        order_ref = str(order_ref or "").strip()
+        qty = float(qty or 0.0)
+        price = float(price or 0.0)
+        if not order_ref or qty <= 0 or price <= 0:
+            return
+        key_qty = float(cumulative_qty) if cumulative_qty is not None else qty
+        if key_qty <= 0:
+            return
+        try:
+            from execution.trade_persistence import persist_venue_deal
+
+            persist_venue_deal({
+                "venue": self._venue.name,
+                "venue_deal_ref": f"{order_ref}:{deal_kind}:{key_qty:.10g}",
+                "venue_order_ref": order_ref,
+                "venue_position_ref": str(venue_position_ref or "") or None,
+                "symbol": str(symbol or ""),
+                "side": str(side or ""),
+                "deal_kind": deal_kind,
+                "qty": qty,
+                "price": price,
+            }, account_id=self.account_id,
+                source=f"cex:{self._venue.name}:derived-observation")
+        except Exception:  # noqa: BLE001 - durability must never break execution
+            pass
 
     def _reject(self, order: OrderState, error: str) -> Any:
         from execution.engine import ExecutionStatus, OrderTicket

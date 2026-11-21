@@ -55,7 +55,7 @@ import threading
 import time
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 from urllib.parse import parse_qs, urlparse
 
 # Put the project root on sys.path before any project import, and resolve it from
@@ -65,6 +65,8 @@ from urllib.parse import parse_qs, urlparse
 _root = pathlib.Path(__file__).resolve().parents[1]
 if str(_root) not in sys.path:
     sys.path.insert(0, str(_root))
+
+from accounts import worker_lifecycle  # noqa: E402 - observability sidecar only
 
 
 #: The account whose credentials this worker should attach. Set by the
@@ -551,6 +553,46 @@ class WorkerState:
             pos.account_id = self.account_id
             pos.venue = "mt5"
             pos.venue_position_ref = str(pos.position_id)
+            if not getattr(pos, "strategy_id", None) and frame.get("strategy_id"):
+                setattr(pos, "strategy_id", frame["strategy_id"])
+            # Best-effort durable execution truth for worker-routed fills.
+            # Lineage comes from the pre-approved frame (candidate/thesis/strategy/
+            # account and, when provided, canonical order/risk decision ids). Never
+            # invent risk_decision_id here.
+            try:
+                from types import SimpleNamespace
+                from execution.trade_persistence import persist_order, persist_position
+                now_ts = time.time()
+                order_id = str(payload.get("order_id") or "").strip() or f"wk:{self.account_id}:{candidate_id}"
+                order = SimpleNamespace(
+                    order_id=order_id,
+                    account_id=self.account_id,
+                    venue="mt5",
+                    venue_order_ref=str(getattr(pos, "position_id", "") or ""),
+                    symbol=frame["symbol"],
+                    direction=(TradeDirection.LONG if frame["direction"] == "long"
+                               else TradeDirection.SHORT),
+                    order_type="market",
+                    status="filled",
+                    volume=frame["volume"],
+                    price=frame.get("entry") or None,
+                    filled_price=getattr(pos, "entry_price", None),
+                    currency="USD",
+                    commission=None,
+                    candidate_id=candidate_id,
+                    thesis_id=frame.get("thesis_id") or candidate_id,
+                    strategy_id=frame.get("strategy_id") or "",
+                    risk_decision_id=str(payload.get("risk_decision_id") or ""),
+                    created_at=now_ts,
+                    updated_at=now_ts,
+                )
+                persist_order(order, account_id=self.account_id, venue="mt5")
+                if not getattr(pos, "order_id", None):
+                    setattr(pos, "order_id", order.order_id)
+                persist_position(pos, account_id=self.account_id, venue="mt5")
+            except Exception:  # noqa: BLE001
+                pass
+
             result = {
                 "ok": True,
                 "status": 200,
@@ -568,7 +610,8 @@ class WorkerState:
         self._stop.set()
 
 
-def build_handler(state: WorkerState, *, token: str = "") -> type:
+def build_handler(state: WorkerState, *, token: str = "",
+                  shutdown: Optional[Callable[[], None]] = None) -> type:
     """A request handler bound to one `WorkerState`.
 
     Reads are health, open positions and a sync request. The one write is an
@@ -641,6 +684,23 @@ def build_handler(state: WorkerState, *, token: str = "") -> type:
             if not self._authorized():
                 return self._send(401, {"ok": False, "error": "unauthorized"})
             path = self.path.rstrip("/")
+            if path in ("/worker/shutdown", "/shutdown"):
+                if shutdown is None:
+                    return self._send(503, {
+                        "ok": False, "error": "shutdown_unavailable"})
+                self._send(202, {
+                    "ok": True,
+                    "account_id": state.account_id,
+                    "stopping": True,
+                    "is_authorisation": False,
+                })
+                state.stop()
+                threading.Thread(
+                    target=shutdown,
+                    name="account-worker-shutdown",
+                    daemon=True,
+                ).start()
+                return
             if path in ("/worker/order", "/order"):
                 body = self._read_json()
                 if body is None:
@@ -674,6 +734,7 @@ def build_handler(state: WorkerState, *, token: str = "") -> type:
             return self._send(404, {"ok": False, "error": "unknown route",
                                     "routes": ["/worker/health",
                                                "/worker/positions",
+                                               "/worker/shutdown",
                                                "/worker/order",
                                                "/worker/sync"]})
 
@@ -693,6 +754,30 @@ def build_handler(state: WorkerState, *, token: str = "") -> type:
     return _Handler
 
 
+def _rehydrate_identity() -> int:
+    """Load the identity mirror into this worker process (§55).
+
+    The Risk Governor's challenge gate resolves the acting principal through
+    `identity.principal_user_id()`, which reads the in-memory mirror. A worker
+    is a fresh process, so that mirror is empty until rehydrated, and every
+    candidate is vetoed `no_principal` even when a server principal is
+    configured (§54). This is the same boot step `main.py` performs -- not a
+    second authority, not a permission check, and not a client-supplied role.
+    `identity.rehydrate()` already no-ops when persistence is disabled.
+    """
+    try:
+        from governance.identity import identity
+
+        restored = identity.rehydrate()
+        print(f"account_worker: governance rehydrated: users={restored}",
+              file=sys.stderr)
+        return restored
+    except Exception as exc:  # noqa: BLE001
+        print(f"account_worker: identity rehydrate skipped: {exc}",
+              file=sys.stderr)
+        return 0
+
+
 def run(*, port: int, account_id: str, symbols: Optional[list] = None,
         interval: float = 5.0, watch: bool = True) -> int:
     """Attach the terminal, serve health/sync, watch until stopped.
@@ -703,6 +788,8 @@ def run(*, port: int, account_id: str, symbols: Optional[list] = None,
     canonical state, it just keeps the terminal warm and the venue data
     available on demand.
     """
+    _rehydrate_identity()
+
     if account_id:
         # Fills MT5_LOGIN/PASSWORD/SERVER from the vault only when they are not
         # already in the environment; the normal supervisor launch passes them,
@@ -715,6 +802,8 @@ def run(*, port: int, account_id: str, symbols: Optional[list] = None,
 
     state = WorkerState(account_id, host="127.0.0.1")
     if not state.attach(mt5_adapter):
+        worker_lifecycle.record(account_id, "attach_failed",
+                                error=str(state.last_error))
         print(f"account_worker: attach failed: {state.last_error}",
               file=sys.stderr)
         return 1
@@ -729,11 +818,27 @@ def run(*, port: int, account_id: str, symbols: Optional[list] = None,
                          daemon=True).start()
 
     token = os.getenv("TRADERAIG_WORKER_TOKEN", "")
-    handler = build_handler(state, token=token)
+    server_ref: Dict[str, ThreadingHTTPServer] = {}
+
+    def _shutdown_server() -> None:
+        server = server_ref.get("httpd")
+        if server is not None:
+            server.shutdown()
+
+    handler = build_handler(state, token=token, shutdown=_shutdown_server)
     httpd = ThreadingHTTPServer(("127.0.0.1", int(port)), handler)
     httpd.daemon_threads = True
+    server_ref["httpd"] = httpd
 
     def _shutdown(*_a: Any) -> None:
+        # Observability only: a graceful signal exit used to be silent in the
+        # worker log, indistinguishable from an external kill. The sidecar line
+        # is written first because stderr from a detached process is not
+        # reliably captured (see the silent-stop diagnosis in the acceptance
+        # report); the sidecar is opened and closed per event.
+        worker_lifecycle.record(account_id, "shutdown_signal", args=repr(_a))
+        print(f"account_worker: shutdown signal received args={_a!r}",
+              file=sys.stderr)
         state.stop()
         threading.Thread(target=httpd.shutdown, daemon=True).start()
 
@@ -743,11 +848,23 @@ def run(*, port: int, account_id: str, symbols: Optional[list] = None,
         except (ValueError, OSError):  # pragma: no cover - platform dependent
             pass
 
+    worker_lifecycle.record(account_id, "started", port=int(port),
+                            watch=bool(watch),
+                            attach_mode=str(getattr(mt5_adapter, 'attach_mode', None)))
     print(f"account_worker: hosting account {account_id!r} on "
           f"127.0.0.1:{port} (attach_mode={getattr(mt5_adapter, 'attach_mode', None)})")
     try:
         httpd.serve_forever()
+    except BaseException as exc:  # noqa: BLE001 - log the cause, then re-raise
+        worker_lifecycle.record(account_id, "loop_exception",
+                                error_type=type(exc).__name__, error=str(exc))
+        print(f"account_worker: serving loop exited via "
+              f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        raise
     finally:
+        worker_lifecycle.record(account_id, "loop_ended_cleanup")
+        print("account_worker: serving loop ended; starting cleanup",
+              file=sys.stderr)
         state.stop()
         try:
             mt5_adapter.disconnect()
@@ -779,12 +896,20 @@ def main(argv: Optional[list] = None) -> int:
         return 2
     symbols = [s.strip() for s in str(args.symbols).split(",") if s.strip()]
     try:
-        return run(port=args.port, account_id=args.account_id,
-                   symbols=symbols or None, interval=args.interval,
-                   watch=not args.no_watch)
+        rc = run(port=args.port, account_id=args.account_id,
+                 symbols=symbols or None, interval=args.interval,
+                 watch=not args.no_watch)
     except SystemExit as exc:
+        worker_lifecycle.record(args.account_id, "exit", return_code=2,
+                                cause=f"SystemExit: {exc}")
         print(f"account_worker: {exc}", file=sys.stderr)
         return 2
+    except BaseException as exc:  # noqa: BLE001 - the final cause must survive
+        worker_lifecycle.record(args.account_id, "exit", return_code=2,
+                                cause=f"{type(exc).__name__}: {exc}")
+        raise
+    worker_lifecycle.record(args.account_id, "exit", return_code=rc)
+    return rc
 
 
 if __name__ == "__main__":  # pragma: no cover - entrypoint

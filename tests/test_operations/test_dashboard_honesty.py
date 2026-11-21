@@ -126,6 +126,17 @@ def test_login_screen_authenticates_against_the_server():
         "to prevent")
 
 
+def test_onboarding_discloses_that_setup_choices_are_only_a_preview():
+    body = _strip_comments(_read(
+        DASH / "components" / "pages" / "OnboardingPage.tsx"))
+    assert "These choices are a local preview only." in body
+    assert "not saved to the server or applied to account risk policy" in body
+    assert "هذه الخيارات معاينة محلية فقط" in body
+    assert "لا تُحفظ في الخادم ولا تُطبَّق على سياسة مخاطر الحساب" in body
+    assert "Preview complete." in body
+    assert "Your workspace is ready." not in body
+
+
 def test_login_screen_surfaces_its_own_auth_state():
     """The honest state must be visible, not merely true.
 
@@ -144,6 +155,112 @@ def test_login_screen_surfaces_its_own_auth_state():
     assert "no authentication layer" not in body, (
         "the login screen still claims this build has no authentication layer, "
         "but reads and writes are gated behind a session")
+
+
+def test_login_controls_have_touch_targets_and_keyboard_focus():
+    login = _strip_comments(_read(DASH / "components" / "LoginPage.tsx"))
+    styles = _read(DASH / "index.css")
+
+    assert 'className="login-page"' in login
+    assert re.search(
+        r"\.login-page :where\(button, input\)\s*\{\s*min-height:\s*44px;",
+        styles,
+    )
+    assert re.search(
+        r"\.login-page :where\(button, input\):focus-visible\s*\{"
+        r"\s*outline:\s*2px solid var\(--ring\);",
+        styles,
+    )
+
+
+def test_login_screen_keeps_auth_policy_unknown_until_health_confirms_it():
+    body = _strip_comments(_read(DASH / "components" / "LoginPage.tsx"))
+    assert "enforcementActive: boolean | null" in body
+    assert "enforcementActive: null" in body
+    assert "typeof authPolicy.enforcement_enabled === \"boolean\"" in body
+    assert "ident.enforcementActive === null" in body
+    assert "session enforcement" in body
+    assert "فرض الجلسات" in body
+    assert '"unknown"' in body
+
+
+def test_system_health_reads_are_shared_and_polled_without_overlap():
+    api = _strip_comments(_read(DASH / "lib" / "api.ts"))
+    status = _strip_comments(_read(DASH / "lib" / "useData.ts"))
+
+    assert "if (systemHealthRequest) return systemHealthRequest;" in api
+    assert "if (systemHealthRequest === request) systemHealthRequest = null;" in api
+    assert "timer = window.setTimeout(() => {" in status
+    assert "setInterval(tick, pollMs)" not in status
+
+
+def test_large_dashboard_and_auth_surfaces_are_loaded_on_demand():
+    app = _strip_comments(_read(DASH / "App.tsx"))
+    shell = _strip_comments(_read(DASH / "components" / "AppShell.tsx"))
+
+    assert 'lazy(() => import("./components/LoginPage"))' in app
+    assert 'lazy(() => import("./components/pages/OnboardingPage"))' in app
+    assert 'import("./lib/firebase")' in app
+    assert not re.search(r'from ["\']\./lib/firebase["\']', app), (
+        "the app entry eagerly imports the Firebase SDK")
+    assert "Suspense" in app and "LoadingState" in app
+    assert 'lazy(() => import("./pages/ChartPage"))' in shell
+    assert "Suspense" in shell and "LoadingState" in shell
+
+
+def test_live_chart_keeps_ohlc_data_accessible_and_stacks_on_mobile():
+    chart = _strip_comments(
+        _read(DASH / "components" / "pages" / "ChartPage.tsx"))
+    styles = _read(DASH / "index.css")
+
+    assert "api.getChartContext(symbol, timeframe, 300)" in chart
+    assert "candles.map((c)" in chart
+    assert "role=\"img\"" in chart and "aria-label={accessibleLabel}" in chart
+    assert 'className="market-chart-layout"' in chart
+    assert "ctx?.technical_indicators" in chart
+    assert "t.indicatorsSub" in chart
+    assert 'indicators: "Technical indicators"' in chart
+    assert 'indicators: "المؤشرات الفنية"' in chart
+    assert "upColor: toneColors.ok" in chart
+    assert "downColor: toneColors.danger" in chart
+    assert re.search(
+        r"@media \(max-width: 920px\)\s*\{\s*\.market-chart-layout\s*\{"
+        r"\s*grid-template-columns: minmax\(0, 1fr\);",
+        styles,
+    )
+
+
+def test_chart_external_evidence_is_source_reported_bilingual_and_stateful():
+    chart = _strip_comments(
+        _read(DASH / "components" / "pages" / "ChartPage.tsx"))
+    service = _strip_comments(_read(DASH / "lib" / "api.ts"))
+    backend = _strip_comments(_read(REPO / "operations" / "api.py"))
+
+    assert "api.getChartExternalEvidence(symbol, 5)" in chart
+    assert "row.headline" in chart and "row.note" in chart
+    assert "row.created_at" in chart and "row.evidence_id" in chart
+    assert "LoadingState" in chart and "ErrorState" in chart
+    assert "EmptyState" in chart and "EvidenceGroup" in chart
+    assert 'externalEvidence: "External market evidence"' in chart
+    assert 'externalEvidence: "أدلة السوق الخارجية"' in chart
+    assert "externalEvidenceSub" in chart
+    assert (
+        'evidenceRouteUnavailable: "Chart evidence is not available in the active API version."'
+        in chart
+    )
+    assert (
+        'evidenceRouteUnavailable: "مسار أدلة الشارت غير متاح في نسخة الـAPI النشطة."'
+        in chart
+    )
+    assert 'externalEvidenceError.includes("HTTP 404")' in chart
+    assert "evidenceRouteUnavailableHint" in chart
+    assert 'routeUnavailable = error.includes("HTTP 404")' in chart
+    assert "if (!routeUnavailable && !document.hidden)" in chart
+    assert "Use Refresh after the update to retry." in chart
+    assert "استخدم «تحديث» بعد ذلك لإعادة المحاولة." in chart
+    assert "repeat(auto-fit, minmax(min(100%, 280px), 1fr))" in chart
+    assert "chart/external-evidence?symbol=" in service
+    assert '@app.get("/chart/external-evidence")' in backend
 
 
 def test_backend_reports_its_own_tenancy_model():
@@ -283,6 +400,129 @@ def test_the_five_research_surfaces_are_registered_in_the_shell():
             f"IntelligencePage is missing the {tab!r} surface tab")
 
 
+def test_fx_crypto_queue_context_is_rendered_from_the_api_item():
+    """Market research metadata is shown only when the live row carries it."""
+    page = _strip_comments(_read(INTELLIGENCE))
+    types = _read(DASH / "types" / "index.ts")
+    for field in ("market_type", "candidate_type", "symbol", "timeframe"):
+        assert f"{field}?" in types, (
+            f"ResearchQueueItem is missing optional {field} metadata")
+        assert f"q.{field}" in page, (
+            f"QueueRow does not render {field} from the live queue item")
+    assert "q.market_type && q.candidate_type && q.symbol && q.timeframe" in page
+    assert "price_context" in page and "event_driven" in page
+    assert "volatility_shift" in page and "session_structure" in page
+
+
+def test_market_evidence_queue_action_uses_the_registered_write_route():
+    """Only stored market bars expose the explicit scored-queue action."""
+    page = _strip_comments(_read(INTELLIGENCE))
+    service = _strip_comments(_read(DASH / "lib" / "api.ts"))
+    types = _read(DASH / "types" / "index.ts")
+    server = _read(REPO / "operations" / "api.py")
+    route = "/research/queue/from-market-evidence/{evidence_id}"
+
+    assert f'@app.post("{route}")' in server
+    assert "async enqueueResearchFromMarketEvidence(" in service
+    assert "`/research/queue/from-market-evidence/${encodeURIComponent(evidenceId)}`" \
+        in service
+    assert "return postJson(" in service
+    assert "market_data_available?" in types
+    assert "e.source_kind === \"market\" && e.market_data_available === true" \
+        in page
+    assert "api.enqueueResearchFromMarketEvidence(" in page
+    assert "postJson(" not in page, "the page posts outside the service layer"
+    assert "Read-only surface" not in page, (
+        "the intelligence banner still claims the page is read-only")
+    assert "Research-only actions; no trade authority." in page
+    for field in ("problem", "candidate_type", "expected_value",
+                  "data_availability", "research_cost", "risk", "novelty",
+                  "reproducibility"):
+        assert field in page, f"market queue form is missing {field}"
+    assert "expected_value: \"\"" in page, (
+        "the operator's priority dimension must not receive an invented default")
+    assert "data_availability: \"\"" in page
+    assert "research_cost: \"\"" in page
+    assert "risk: \"\"" in page
+    assert "novelty: \"\"" in page
+    assert "reproducibility: \"\"" in page
+
+
+def test_market_evidence_queue_form_is_bilingual_and_reports_outcomes():
+    page = _strip_comments(_read(INTELLIGENCE))
+    for key in ("queueMarketButton", "queueMarketHelp",
+                "queueMarketQuestion", "queueMarketCandidateType",
+                "queueMarketExpectedValue", "queueMarketDataAvailability",
+                "queueMarketResearchCost", "queueMarketRisk",
+                "queueMarketNovelty", "queueMarketReproducibility",
+                "queueMarketSubmit", "queueMarketSuccess",
+                "queueMarketFailed", "marketDataAvailable"):
+        assert page.count(f"{key}:") >= 2, (
+            f"market-evidence queue copy is not bilingual: {key}")
+    assert "t[label]" in page, (
+        "market-evidence score labels are not rendered from the bilingual copy")
+    for key in ("queueMarketButton", "queueMarketHelp",
+                "queueMarketQuestion", "queueMarketCandidateType",
+                "queueMarketSubmit", "queueMarketSuccess",
+                "queueMarketFailed", "marketDataAvailable"):
+        assert f"t.{key}" in page, (
+            f"market-evidence queue copy is not used by the interface: {key}")
+    assert "role=\"alert\"" in page
+    assert "role=\"status\"" in page
+    assert "min={0}" in page and "max={1}" in page
+    assert "required" in page
+
+
+def test_market_evidence_analysis_uses_registered_read_only_summary():
+    page = _strip_comments(_read(INTELLIGENCE))
+    service = _strip_comments(_read(DASH / "lib" / "api.ts"))
+    types = _read(DASH / "types" / "index.ts")
+    server = _read(REPO / "operations" / "api.py")
+    route = "/research/market-data/{evidence_id}/analysis"
+
+    assert f'@app.get("{route}")' in server
+    assert "async getResearchMarketAnalysis(" in service
+    assert "`/research/market-data/${encodeURIComponent(evidenceId)}/analysis`" \
+        in service
+    assert "e.source_kind === \"market\" && e.market_data_available === true" \
+        in page
+    assert "api.getResearchMarketAnalysis(evidenceId)" in page
+    assert "ResearchMarketAnalysis" in types
+    for metric in ("close_change_fraction", "mean_intrabar_range_fraction",
+                   "sample_std_close_change_fraction",
+                   "max_close_drawdown_fraction"):
+        assert metric in types and metric in page, (
+            f"the market analysis stopped exposing {metric}")
+    assert "market_data.bars" not in page, (
+        "the dashboard must not fetch or calculate from raw market bars")
+    assert "marketAnalysisNote" in page
+    assert "Descriptive only" in page
+    assert "is not sent to research models" in page
+    assert '"read_only": True' in server
+    assert "is_authorisation: False" in server
+    assert "risk/governor.py" in server
+
+
+def test_market_evidence_analysis_has_bilingual_copy_and_visible_states():
+    page = _strip_comments(_read(INTELLIGENCE))
+    keys = (
+        "marketAnalysisButton", "marketAnalysisClose", "marketAnalysisTitle",
+        "marketAnalysisLoading", "marketAnalysisUnavailable",
+        "marketAnalysisBars", "marketAnalysisCloseChange",
+        "marketAnalysisMeanRange", "marketAnalysisMeanAbsMove",
+        "marketAnalysisStdMove", "marketAnalysisDrawdown",
+        "marketAnalysisMethod", "marketAnalysisHash",
+        "marketAnalysisEvidenceHash", "marketAnalysisNote",
+    )
+    for key in keys:
+        assert page.count(f"{key}:") >= 2, (
+            f"market analysis copy is not bilingual: {key}")
+        assert f"t.{key}" in page, (
+            f"market analysis copy is not used by the interface: {key}")
+    assert "role=\"status\"" in page
+    assert "ErrorState" in page and "EmptyState" in page
+
+
 # -- Public journey + user home (row 755): UX-02 / UX-03 ----------------------
 
 LANDING = DASH / "components" / "pages" / "LandingPage.tsx"
@@ -347,6 +587,54 @@ def test_public_journey_is_the_eight_step_core_loop_and_is_interactive():
         "by step")
     assert "how: [" not in body, (
         "the old four-step `how` catalogue is back beside the eight-step loop")
+
+
+def test_landing_visual_is_illustrative_not_live_metrics():
+    """The public 3D scene is an illustration, never a fake live data view."""
+    assert LANDING.exists(), "LandingPage.tsx is missing"
+    body = _strip_comments(_read(LANDING))
+    for fabricated in ("98.2%", "2.1σ", "2,417", "LIVE / EVIDENCE"):
+        assert fabricated not in body, (
+            f"fabricated or misleading landing visual content: {fabricated}")
+    assert "t.visualCaption" in body, (
+        "the visual must say that it is illustrative and not live account data")
+    assert 'className="visual-pillars"' in body, (
+        "the visual should describe product workflow, not show fabricated metrics")
+    assert "useReducedMotion" in body, (
+        "the landing scene does not check the reduced-motion preference")
+    assert "useInView" in body and "sceneInView" in body, (
+        "the scene should track whether its frame is visible")
+    assert 'frameloop={reducedMotion || !sceneInView ? "demand" : "always"}' in body, (
+        "the 3D scene should pause off-screen and honor reduced motion")
+    assert "dpr={[1, 1.5]}" in body, (
+        "the landing scene should cap GPU resolution on high-density displays")
+    assert "VORTEX_CURVES" in body and "tubeGeometry" in body, (
+        "the illustrative candles should sit within a glowing vortex")
+    assert "pulseProgress = (state.clock.elapsedTime * 0.18) % 1" in body, (
+        "the candle glow should travel sequentially along the vortex")
+    assert "pulseLight.current.position.set(" in body, (
+        "the sequential glow should move through the candle path")
+    assert "pulseSpark.current?.position.copy(pulseLight.current.position)" in body, (
+        "the visible glow should stay synchronized with the sequential light")
+    assert (
+        "function AnimatedVortex" in body
+        and "group.current.rotation.y = state.clock.elapsedTime * 0.08" in body
+    ), (
+        "the vortex should turn gently around the candle path")
+    for key in (
+        "visualTitle",
+        "visualCaption",
+        "evidencePillar",
+        "evidenceValue",
+        "researchPillar",
+        "researchValue",
+        "governancePillar",
+        "governanceValue",
+    ):
+        assert body.count(f"{key}:") == 2, (
+            f"landing visual copy is not bilingual: {key}")
+        assert f"t.{key}" in body, (
+            f"landing visual copy is not rendered: {key}")
 
 
 def test_home_band_reads_only_routes_the_api_registers():
@@ -863,6 +1151,8 @@ def test_governance_center_tabs_are_bilingual_with_visible_states():
     keys = (
         "chain", "tabRequests", "tabAudit", "tabGates", "tabPromotions",
         "auditEmpty", "auditEmptyHint", "actor", "detail",
+        "refusalExpander", "refusalCode", "refusalReason",
+        "refusalMessage", "refusalFields",
         "gatesEmpty", "gatesEmptyHint", "samples", "expected", "failing",
         "promosEmpty", "promosEmptyHint", "byStage", "noEvents",
     )
@@ -878,6 +1168,43 @@ def test_governance_center_tabs_are_bilingual_with_visible_states():
     for state in ('source === "loading"', "EmptyState"):
         assert state in body, (
             f"the Governance Center lost the {state} state")
+
+
+def test_governance_audit_renders_structured_refusals_without_inventing_them():
+    """Audit rows expose a backend refusal's code/reason/fields, verbatim.
+
+    `/audit` rows carry a `details` object that frequently holds a structured
+    refusal (`code`, `reason`, `message`/`detail`, `fields`). The adapter used to
+    drop it, so a refused action read the same as a successful one in the audit
+    trail. The expander must derive every value from that payload, render only
+    when such a refusal exists, and never fall back to an `[object Object]` or
+    a fabricated code/field.
+    """
+    body = _strip_comments(_read(GOVERNANCE))
+    adapter = _strip_comments(_read(DASH / "lib" / "adapters.ts"))
+    types = _strip_comments(_read(DASH / "types" / "index.ts"))
+    # The view type carries the optional, payload-derived refusal.
+    assert "interface AuditEntryRefusal" in types, (
+        "the audit view type lost the structured refusal shape")
+    assert "refusal?: AuditEntryRefusal" in types, (
+        "AuditEntry stopped carrying a structured refusal")
+    # The adapter copies the recognised fields out of `details` and populates
+    # the view only when at least one is present.
+    for token in ("function auditRefusal", "details.code", "details.reason",
+                  "details.fields", "refusal: auditRefusal(e.details)"):
+        assert token in adapter, f"audit adapter stopped deriving refusal: {token}"
+    assert "Object.keys(refusal).length" in adapter, (
+        "an empty details object would render an empty expander")
+    # The page renders the expander only for rows with a refusal, and shows the
+    # code and fields from that payload -- not an invented placeholder.
+    assert "entry.refusal && (" in body, (
+        "the audit expander is not gated on a real structured refusal")
+    for token in ("<details", "<summary", "entry.refusal.code",
+                  "entry.refusal.reason", "entry.refusal.fields",
+                  "Object.entries(entry.refusal.fields)", "t.refusalExpander"):
+        assert token in body, f"audit expander lost a truthful line: {token}"
+    assert "[object Object]" not in body, (
+        "a structured refusal could still render as [object Object]")
 
 
 # -- UX-06 Research Experience (row 760) -------------------------------------------
@@ -976,7 +1303,12 @@ def test_research_missions_widget_is_bilingual_with_visible_states():
         "experiments", "nextStep", "stepAssigned", "stepRunning",
         "stepDelivered", "stepFailed", "routerTitle", "routerProbe",
         "routerConfigured", "routerTiers", "routerRoutes",
-        "cloudFallback", "routerEmpty",
+        "cloudFallback", "routerEmpty", "runMission", "runConfirm",
+        "runnerDisabled", "runnerChecking", "runnerStatusLabel",
+        "runnerRunning", "runnerEnabledNotRunning", "runnerStatusUnavailable",
+        "modelRequired", "runStatus",
+        "inputUnavailable", "sourceContentUnavailable",
+        "runError", "runDraft", "runDraftOnly", "runSubmitting",
     )
     missing = []
     for key in keys:
@@ -990,6 +1322,23 @@ def test_research_missions_widget_is_bilingual_with_visible_states():
     for state in ('source === "loading"', "EmptyState"):
         assert state in body, (
             f"the missions tab lost the {state} state")
+    assert "inputReadiness?.ready !== true" in body, (
+        "the mission run action is not gated on live input readiness")
+    assert "inputReadiness.reason === \"source_content_unavailable\"" in body, (
+        "unsupported market-only evidence has no explicit UI explanation")
+
+
+def test_research_mission_runner_uses_confirmed_registered_routes():
+    page = _strip_comments(_read(RESEARCH_PAGE))
+    service = _strip_comments(_read(DASH / "lib" / "api.ts"))
+    server = _read(REPO / "operations" / "api.py")
+    assert "api.getResearchMissionRun(m.mission_id)" in page
+    assert "api.runResearchMission(m.mission_id)" in page
+    assert "window.confirm(t.runConfirm)" in page
+    assert "run.result.draft" in page
+    assert "confirm_model_processing: true" in service
+    assert '@app.get("/research/missions/{mission_id}/run")' in server
+    assert '@app.post("/research/missions/{mission_id}/run")' in server
 
 
 # -- UX-07 Strategy Builder (row 761) -------------------------------------------
@@ -1904,6 +2253,8 @@ def test_ai_workforce_explorer_is_bilingual_with_visible_states_and_payload_fiel
         "reachableLabel", "unreachableLabel", "modelsLabel", "cloudLabel",
         "cloudWired", "cloudNotWired", "noModel", "missionsLabel",
         "missionsHint", "missionsTotal", "missionsOpen", "noMissions",
+        "runnerDisabled", "runnerStatusLabel", "runnerRunning",
+        "runnerEnabledNotRunning", "runnerStatusUnavailable",
         "missionModel", "crewLabel", "queueItemLabel", "priorityLabel",
         "packageLabel", "backedTrustLabel", "updatedLabel", "sourceLabel",
         "authority",
@@ -2098,8 +2449,8 @@ def test_risk_center_reads_the_registered_risk_routes_end_to_end():
     assert "postJson(" not in page, (
         "the Risk Center posts outside the service layer")
     shell = _strip_comments(_read(RISK_SHELL))
-    assert "import RiskCenterPage" in shell, (
-        "the shell no longer imports the Risk Center")
+    assert 'lazy(() => import("./pages/RiskCenterPage"))' in shell, (
+        "the shell no longer lazy-loads the Risk Center")
     assert 'page === "risk" && <RiskCenterPage' in shell, (
         "the Risk Center is imported but never rendered")
 
@@ -2131,6 +2482,41 @@ def test_risk_center_status_band_derives_from_payloads_and_blocks_honestly():
         assert state in body, f"the Risk Center lost the {state} state"
 
 
+def test_risk_center_clock_unknown_is_not_attributed_to_the_governor():
+    """An unknowable tournament clock/window is a distinct, fail-closed state.
+
+    `window_clock_unknown` (and `policy_unknown`) mean truth could not be
+    established, so no rule was evaluated. The Risk Center must show a separate
+    "not gradeable" tile sourced to the challenge window / broker clock -- not
+    the red "TRADE BLOCKED / Risk Governor / no override" tile, which falsely
+    claims a governor veto that never happened. A real veto or a knowable closed
+    window still uses the spec-7 blocked affordance, with honest attribution.
+    """
+    body = _strip_comments(_read(RISK_PAGE))
+    # Derived from the authoritative challenge fields, not invented locally.
+    for token in (".clock_known", '"window_clock_unknown"', '"policy_unknown"',
+                  "challengeUnverifiable"):
+        assert token in body, f"clock-unknown state stopped deriving truth: {token}"
+    # The distinct amber state exists, is gated on the unverifiable condition,
+    # and is sourced to the challenge status rather than the governor.
+    unknown_at = body.find("challengeUnverifiable && (")
+    blocked_at = body.find("blockedNow && !challengeUnverifiable")
+    assert 0 < unknown_at < blocked_at, (
+        "clock-unknown tile is not rendered before / distinct from the blocked tile")
+    amber = body[unknown_at:blocked_at]
+    for token in ("t.entryNotGradeable", "t.challengeSource",
+                  "t.clockUnknownAction", "t.blockedDetail"):
+        assert token in amber, f"clock-unknown tile lost an honest line: {token}"
+    assert "t.governorSource" not in amber and "t.noOverride" not in amber, (
+        "clock-unknown tile falsely claims a governor veto / no override")
+    # The generic blocked tile no longer hard-codes the governor as its source;
+    # it attributes vetoes to the governor and window closures to the challenge.
+    assert "blockedByGovernor ? t.governorSource : t.challengeSource" in body, (
+        "blocked tile still misattributes every block to the Risk Governor")
+    assert "blockedByGovernor ? t.noOverride : t.windowClosedAction" in body, (
+        "blocked tile lost truthful action attribution")
+
+
 def test_risk_center_is_bilingual_with_visible_states_and_mocks_retired():
     """The Risk Center ships EN + AR copy and retires its inline mocks.
 
@@ -2160,6 +2546,8 @@ def test_risk_center_is_bilingual_with_visible_states_and_mocks_retired():
         "governorLabel", "gatesSuffix", "challengeOpen", "challengeBlockedVal",
         "notManaged", "topLabel", "tradeBlocked", "blockedReason",
         "blockedSource", "blockedAction", "governorSource", "noOverride",
+        "challengeClockUnknownVal", "entryNotGradeable", "challengeSource",
+        "clockUnknownAction", "windowClosedAction", "blockedDetail",
         "loadingRisk", "emptyTitle", "emptyHint", "errorTitle", "errorHint",
         "updatedLabel", "sourceLabel", "authority",
     )
@@ -2209,8 +2597,8 @@ def test_execution_center_reads_the_registered_execution_truth_route_end_to_end(
     assert "postJson(" not in page, (
         "the Execution Center posts outside the service layer")
     shell = _strip_comments(_read(EXEC_SHELL))
-    assert "import ExecutionCenterPage" in shell, (
-        "the shell no longer imports the Execution Center")
+    assert 'lazy(() => import("./pages/ExecutionCenterPage"))' in shell, (
+        "the shell no longer lazy-loads the Execution Center")
     assert 'page === "execution" && <ExecutionCenterPage' in shell, (
         "the Execution Center is imported but never rendered")
 
@@ -2293,19 +2681,29 @@ def test_execution_center_is_bilingual_with_visible_states_and_no_inline_mocks()
 
 LEARN_PAGE = DASH / "components" / "pages" / "LearningPage.tsx"
 LEARN_SHELL = DASH / "components" / "AppShell.tsx"
-LEARN_ROUTES = ("/learning/split", "/monitoring/drift", "/recommendations")
-LEARN_LOADERS = ("getLearningSplit", "getMonitoringDrift", "getRecommendations")
+LEARN_ROUTES = (
+    "/learning/split",
+    "/monitoring/drift",
+    "/recommendations",
+    "/ops/autonomous/status",
+)
+LEARN_LOADERS = (
+    "getLearningSplit",
+    "getMonitoringDrift",
+    "getRecommendations",
+    "getAutonomousOpsStatus",
+)
 
 
 def test_learning_center_reads_only_registered_routes_end_to_end():
-    """The Learning Center's three reads are registered routes, end to end.
+    """The Learning Center reads are registered routes, end to end.
 
     UX-17 (spec section 7 line 120) surfaces what the system learned -- the
-    research/execution split, the market drift register, and the recommended
-    research queue -- all through the service layer. Every route the page
-    reads is a literal in `lib/api.ts`, is decorated with `@app.get` on the
-    server, and the page actually calls the loader; the shell still wires the
-    page, and nothing posts outside the service layer.
+    research/execution split, market drift register, recommended research
+    queue, and autonomous-review status -- all through the service layer.
+    Every route the page reads is a literal in `lib/api.ts`, is decorated with
+    `@app.get` on the server, and the page actually calls the loader; the shell
+    still wires the page, and nothing posts outside the service layer.
     """
     assert LEARN_PAGE.exists(), "LearningPage.tsx is missing"
     service = _strip_comments(_read(DASH / "lib" / "api.ts"))
@@ -2326,8 +2724,8 @@ def test_learning_center_reads_only_registered_routes_end_to_end():
     assert "postJson(" not in page, (
         "the Learning Center posts outside the service layer")
     shell = _strip_comments(_read(LEARN_SHELL))
-    assert "import LearningPage" in shell, (
-        "the shell no longer imports the Learning Center")
+    assert 'lazy(() => import("./pages/LearningPage"))' in shell, (
+        "the shell no longer lazy-loads the Learning Center")
     assert 'page === "learning" && <LearningPage' in shell, (
         "the Learning Center is imported but never rendered")
 
@@ -2338,9 +2736,9 @@ def test_learning_center_derives_every_metric_from_the_payload():
     The split (research + execution tracks), the strategy rows, the drift
     register, the quarantine proposals and the recommendation rows must all
     derive from registered-route payload fields -- nothing the spec or the
-    earlier surface illustrated may be hard-coded. The recommended-research
-    rail must carry the RESEARCH → VALIDATION → GOVERNANCE flow marker so the
-    reader sees that "recommended" never means "automatically applied".
+    earlier surface illustrated may be hard-coded. The recommendation rail
+    must explain the ReviewLoop path and the opt-in autonomous loop, without
+    suggesting that this page triggers changes.
     """
     body = _strip_comments(_read(LEARN_PAGE))
     for field in (".by_regime_edge", ".by_session_edge", ".profit_factor",
@@ -2354,6 +2752,12 @@ def test_learning_center_derives_every_metric_from_the_payload():
                   ".priority", ".title", ".detail", ".cta", ".page", ".note"):
         assert re.search(rf"{re.escape(field)}\b", body), (
             f"the Learning Center stopped deriving from the payload: {field}")
+    for field in (".enabled_by_env", ".running", ".interval_seconds",
+                  ".cycles", ".applied_total", ".last", ".queued",
+                  ".applied", ".deferred", ".refused", ".errors",
+                  ".error", ".at"):
+        assert re.search(rf"{re.escape(field)}\b", body), (
+            f"the Learning Center stopped deriving autonomous status: {field}")
     for literal in ('"Open MT5"', '"Place Order"', '"Instantly Applied"',
                     '"AUTO-APPLIED"'):
         assert literal not in body, (
@@ -2389,7 +2793,8 @@ def test_learning_center_is_bilingual_with_states_and_no_inline_mocks():
     en = body[en_at:ar_at]
     ar = body[ar_at:ar_end]
     keys = (
-        "recordsTab", "splitTab", "driftTab", "recommendationsTab",
+        "recordsTab", "splitTab", "driftTab", "autonomousTab",
+        "recommendationsTab",
         "recordsCount", "researchCount", "executionCount", "driftWatch",
         "researchTrack", "executionTrack", "strategiesLabel",
         "byRegimeLabel", "bySessionLabel", "winRateLabel",
@@ -2407,6 +2812,12 @@ def test_learning_center_is_bilingual_with_states_and_no_inline_mocks():
         "errorSplitHint", "errorDriftTitle", "errorDriftHint",
         "errorRecomTitle", "errorRecomHint", "errorRecordsTitle",
         "errorRecordsHint", "emptyRecordsTitle", "emptyRecordsHint",
+        "autonomousTitle", "autonomousHint", "loadingAutonomous",
+        "errorAutonomousTitle", "errorAutonomousHint", "enabledLabel",
+        "enabledState", "disabledState", "intervalLabel", "cyclesLabel",
+        "appliedTotalLabel", "lastCycleLabel", "noCycleTitle", "noCycleHint",
+        "lastErrorLabel", "reportedErrorsLabel", "noReportedErrors",
+        "appliedLabel", "deferredLabel", "refusedLabel", "queueCountLabel",
         "authority", "accountsLabel",
     )
     missing = []
@@ -2507,7 +2918,8 @@ def test_direct_account_registration_sends_no_credentials_and_is_gated():
     assert request, "the direct path must use the account API service"
     payload = request.group("payload")
     for field in ("venue:", "venue_login:", "venue_server:",
-                  "account_kind:", "provider:", "display_name:"):
+                  "account_kind:", "provider:", "provider_product_type:",
+                  "display_name:"):
         assert field in payload, f"direct registration omits {field}"
     for secret in ("password", "api_key", "api_secret", "passphrase",
                    "credentials", "secrets"):
@@ -2519,6 +2931,56 @@ def test_direct_account_registration_sends_no_credentials_and_is_gated():
     assert 'res.data?.entitlements?.can_trade === true' in page
     assert "uses its existing binding and policy" in page
     assert "it will not create or change them" in page
+
+
+def test_fortraders_account_type_channel_is_curated_unverified_and_mt5_only():
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "AccountsPage.tsx"))
+    service = _strip_comments(_read(DASH / "lib" / "api.ts"))
+    backend = _strip_comments(_read(REPO / "operations" / "api.py"))
+
+    assert "FORTRADERS · MT5 PRODUCT CHANNEL" in page
+    assert 'source === "mt5"' in page
+    assert "disabled={!item.selection_enabled}" in page
+    assert "not a live offer or price feed" in page
+    assert "does not prove purchase, enrollment, event fee, account kind, policy, or trading permission" in page
+    assert "provider_product_type: forTradersProductType" in page
+    assert "ForTraders type · unverified" in page
+    assert "report.identity.provider_product_type" in page
+    assert "forTradersTypes={forTradersCatalog.data?.account_types ?? []}" in page
+    assert 'report.identity.provider_basis === "probe"' in page
+    assert 'report.verification.status === "verified"' in page
+    assert "const autoRegisterForTraders = Boolean(" in page
+    assert "provider_product_type === forTradersProductType" in page
+    assert "await api.onboardingApprove({" in page
+    assert "const saveAndStartForTradersWorker = async () =>" in page
+    worker_start = re.search(
+        r"const saveAndStartForTradersWorker = async \(\) => \{"
+        r"(?P<body>.*?)\n  \};",
+        page,
+        flags=re.S,
+    )
+    assert worker_start
+    assert "api.setAccountCredentials(" in worker_start.group("body")
+    assert "api.startAccountRuntime(" in worker_start.group("body")
+    assert "decision-desk/start" not in worker_start.group("body")
+    assert "decision desk" in page
+    assert "async getForTradersAccountCatalog()" in service
+    assert "/challenge/providers/fortraders/account-catalog" in service
+    assert '@app.get("/challenge/providers/fortraders/account-catalog")' in backend
+
+
+def test_direct_challenge_registration_shows_read_only_registered_policy_options():
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "AccountsPage.tsx"))
+    assert re.search(
+        r'\{source === "mt5" && accountKind === "challenge" && \(\s*'
+        r'<div.*?REGISTERED COMPETITION POLICY',
+        page,
+        flags=re.S,
+    ), "direct MT5 challenge registration must show existing policy options"
+    assert "Choose only a policy already recorded for this provider/program." in page
+    assert "it does not create, change, or prove either." in page
 
 
 def test_owner_account_registration_defaults_to_direct_without_subscription_renewal():
@@ -2584,6 +3046,9 @@ def test_account_strategy_and_desk_controls_use_registered_owner_scoped_routes()
     assert "Risk Governor remains authoritative" in page
     assert "window.confirm(" in page
     assert "process_alive" in page and "hasEnabledBinding" in page
+    assert "execution_readiness" in page
+    assert "MT5 LIVE READINESS" in page
+    assert "blockers" in page
 
     for method, route in (
         ("get", "/accounts/{account_id}/decision-desk"),
@@ -2646,6 +3111,11 @@ def test_account_worker_start_is_confirmed_and_uses_the_runtime_route():
     assert 'trade_authority !== "risk/governor.py"' in start.group("body")
     assert "workerStartable" in page
     assert 'worker.status === "disconnected"' in page
+    assert "worker.pid == null" in page
+    assert "`/accounts/${encodeURIComponent(accountId)}/runtime/start`" in service
+    assert '@app.post("/accounts/{account_id}/runtime/start")' in server
+    assert "strategy.id.slice(0, 8)" in page
+    assert "strategy.variantHash?.slice(0, 12)" in page
 
 
 def test_competition_manager_uses_owned_account_routes_and_no_policy_defaults():
@@ -2673,12 +3143,16 @@ def test_competition_manager_uses_owned_account_routes_and_no_policy_defaults():
         "unbindAccountChallenge",
         "declareAccountChallengeBaseline",
         "registerChallengePolicy",
+        "getForTradersPublicReference",
     ):
         assert f"api.{action}(" in manager
         assert f"async {action}(" in service
     assert "status: \"unknown\"" in manager
     assert "status: \"not_applicable\"" in manager
     assert "source not recorded" in manager
+    assert 'selectedData?.binding_conflict' in manager
+    assert 'selectedData.binding.source !== bindingSource.trim()' in manager
+    assert 'sourceLine(en ? "Source" : "المصدر", item.source)' in manager
     assert "window.confirm(" in manager
     for method, route in (
         ("get", "/accounts/{account_id}/challenge"),
@@ -2688,8 +3162,221 @@ def test_competition_manager_uses_owned_account_routes_and_no_policy_defaults():
     ):
         assert f'@app.{method}("{route}")' in server
     assert "ChallengePolicyRegistration" in service
-    assert "worker.pid == null" in page
-    assert "`/accounts/${encodeURIComponent(accountId)}/runtime/start`" in service
-    assert '@app.post("/accounts/{account_id}/runtime/start")' in server
-    assert "strategy.id.slice(0, 8)" in page
-    assert "strategy.variantHash?.slice(0, 12)" in page
+
+
+def test_fortraders_public_reference_never_becomes_account_policy():
+    manager = _strip_comments(
+        _read(DASH / "components" / "pages" / "ChallengeManager.tsx"))
+    service = _strip_comments(_read(DASH / "lib" / "api.ts"))
+    server = _read(REPO / "operations" / "api.py")
+    fetcher = _read(REPO / "providers" / "fortraders_reference.py")
+
+    route = "/challenge/providers/fortraders/public-reference"
+    assert f'@app.get("{route}")' in server
+    assert route in service
+    assert "policy_imported" in fetcher
+    assert 'href="https://fortraders.com/tournaments-terms-conditions"' in manager
+    assert "Open Tournament Terms & Conditions" in manager
+    assert "never imports this text into an account policy" in manager
+    assert "setReferenceVersion" in manager
+    assert "fetched_at" in manager
+    assert "signed-in details" in manager
+    assert "is_authorisation" in fetcher
+    assert "_TrustedHostRedirectHandler" in fetcher
+
+
+def test_mt5_contest_probe_auto_selects_challenge_without_claiming_enrollment():
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "AccountsPage.tsx"))
+    assert 'res.data.report.kind_basis === "probe:trade_mode=1"' in page
+    assert 'setAccountKind("challenge")' in page
+    assert "setChallengeSetupConfirmed(false)" in page
+    assert "setStep(2)" in page
+    assert "does not identify a provider or competition" in page
+    assert "policy and enrollment" in page
+    assert "ForTraders says challenges can be customized" in _strip_comments(
+        _read(DASH / "components" / "pages" / "ChallengeManager.tsx"))
+
+
+def test_mt5_challenge_registration_options_come_from_live_policy_registry():
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "AccountsPage.tsx"))
+
+    assert "challengePolicies.source !== \"live\"" in page
+    assert "challengePolicies.data.detail" in page
+    assert "challengePolicyOptions" in page
+    assert "policy.provider.trim()" in page
+    assert "policy.program.trim()" in page
+    assert "policy.server?.trim()" in page
+    assert "policy.policy_version" in page
+    assert "policy.account_size_source" in page
+    assert "drawdown?.source" in page
+    assert "policy.effective_window_source" in page
+    assert "policy.missing_rules" in page
+    assert "setHint(option.provider)" in page
+    assert "setChallengeProgram(option.program)" in page
+    assert "setChallengeSetupConfirmed(false)" in page
+    assert "November Clash" not in page, (
+        "event terms must come from the sourced registry, not a hard-coded preset")
+    assert "api.registerChallengePolicy(" not in page, (
+        "account onboarding may select existing policy, not create/replace it")
+
+
+def test_offers_page_disables_status_actions_for_unknown_catalogue_status():
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "OffersPage.tsx"))
+
+    assert "const status = STATUSES.find((candidate) => candidate === o.status);" in page
+    assert "o.status.toUpperCase()" not in page
+    assert 'statusLabel("ERROR", lang)' in page
+    assert "Offer status is unavailable or invalid; status actions are disabled." in page
+    assert "حالة العرض غير متاحة أو غير صالحة؛ إجراءات الحالة معطّلة." in page
+
+
+def test_okx_daily_preview_is_structural_nonproduction_and_capture_is_explicit():
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "OKXEquityResearchPanel.tsx"))
+    service = _strip_comments(_read(DASH / "lib" / "api.ts"))
+    server = _read(REPO / "operations" / "api.py")
+
+    assert "api.getOkxEquityDailyValidation(marketId, 60)" in page
+    assert "STRUCTURALLY VALID · NOT A STRATEGY TEST" in page
+    assert "سليم بنيوياً · ليس اختباراً لاستراتيجية" in page
+    assert "production_asset_eligibility" in service or "production_asset_eligibility" in _read(
+        DASH / "types" / "index.ts")
+    assert "strategy_performance_validated: false" in _read(
+        DASH / "types" / "index.ts")
+    assert "This preview marks tokenized equity as not production eligible." in page
+    assert "تصنّف هذه المعاينة الأصل المرمّز بأنه غير مؤهل للإنتاج." in page
+    assert "UTC date gaps are observations only" in page
+    assert "فجوات تواريخ UTC ملاحظات فقط" in page
+    assert '`/research/equities/okx/daily-validation?${query.toString()}`' in service
+    assert '@app.get("/research/equities/okx/daily-validation")' in server
+    assert '`/research/equities/okx/daily-capture?${query.toString()}`' in service
+    assert '@app.post("/research/equities/okx/daily-capture")' in server
+    assert "api.captureOkxEquityDaily(marketId, 60)" in page
+    assert "okx-xstocks-public registered as tokenized_equity" in page
+    assert "المصدر okx-xstocks-public نشطاً ومسجلاً بنوع tokenized_equity" in page
+    assert "authorizedFetch(" in service
+    assert "postJson(" not in page
+
+
+def test_rea_observation_review_uses_registered_route_and_keeps_findings_unverified():
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "ReaPage.tsx"))
+    service = _strip_comments(_read(DASH / "lib" / "api.ts"))
+    server = _read(REPO / "operations" / "api.py")
+
+    route = (
+        "/rea/jobs/{job_id}/observations/"
+        "{observation_id}/review"
+    )
+    assert f'@app.post("{route}")' in server
+    assert "api.getReaJob(jobId)" in page
+    assert "api.reviewReaObservation(" in page
+    assert "observation.review_history" in page
+    assert "needs_verification" in page and "needs_external_research" in page
+    assert "/observations/${encodeURIComponent(observationId)}/review" in service
+    assert "not verified facts" in page and "ليست حقائق متحققة" in page
+    assert "لا يؤدي ذلك إلى إرسال المحتوى خارجيًا" in page
+    assert "Record review" in page and "سجّل المراجعة" in page
+
+
+def test_rea_observation_queue_admission_is_explicit_and_uses_registered_route():
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "ReaPage.tsx"))
+    service = _strip_comments(_read(DASH / "lib" / "api.ts"))
+    server = _read(REPO / "operations" / "api.py")
+
+    route = (
+        "/research/queue/from-rea-observation/"
+        "{job_id}/{observation_id}"
+    )
+    assert f'@app.post("{route}")' in server
+    assert "api.enqueueReaObservation(" in page
+    assert "async enqueueReaObservation(" in service
+    assert (
+        "/research/queue/from-rea-observation/"
+        "${encodeURIComponent(jobId)}/${encodeURIComponent(observationId)}"
+    ) in service
+    assert "latestReview?.disposition === \"needs_external_research\"" in page
+    assert "feed_evidence" in page
+    for field in (
+        "expected_value", "data_availability", "research_cost",
+        "risk", "novelty", "reproducibility",
+    ):
+        assert f"{field}:" in page
+    assert "none are inferred or prefilled" in page
+    assert "لا تُستنتج الدرجات ولا تُملأ مسبقاً" in page
+    assert "does not create a mission or authorize a trade" in page
+    assert "لا ينشئ مهمة ولا يجيز تداولاً" in page
+    assert "postJson(" not in page
+
+
+def test_chart_connection_flags_are_not_set_from_an_offline_response():
+    """A failed chart fetch must not claim to know MT5/CEX status.
+
+    `getChartContext()`'s catch branch carries `connected:false` and
+    `engine_running:false` placeholders. Reading those into local state used to
+    render a definitive red "MT5 · off" and a fabricated "CEX · binance · paper
+    · off" chip when nothing had been observed at all. Those flags are
+    authority, so only a live envelope may set them: an offline first load
+    reads unknown (null), and a failed silent refresh keeps the last live
+    reading while `error`/`provenance` mark the feed stale.
+    """
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "ChartPage.tsx"))
+    service = _strip_comments(_read(DASH / "lib" / "api.ts"))
+
+    # The offline fallback really does carry false placeholders -- that is why
+    # consuming it as truth was a lie rather than a harmless default.
+    assert "mt5_status: { connected: false" in service
+    assert "engine_running: false" in service
+
+    gated = re.search(
+        r'const statusLive = cr\.ok && cr\.source === "live";'
+        r'(?P<body>.*?)const fresh = cr\.ok && cr\.data\.ok;',
+        page,
+        flags=re.S,
+    )
+    assert gated, "chart status flags are no longer gated on a live envelope"
+    body = gated.group("body")
+    for live_set in ("setMt5Connected(cr.data.mt5_status.connected)",
+                     "applyCex(cr.data.cex_status)"):
+        assert live_set in body, f"live status setter left the live gate: {live_set}"
+    for unknown_set in ("setMt5Connected(null)", "setCexStatus(null)"):
+        assert unknown_set in body, f"offline load no longer reads unknown: {unknown_set}"
+
+    # No second, unconditional set of either flag anywhere on the page.
+    assert page.count("setMt5Connected(") == 2
+    assert page.count("setCexStatus(") == 2
+    assert page.count("applyCex(") == 1
+
+    # Unknown renders as a neutral "MT5 …" chip, not the definitive red "off".
+    assert 'mt5Connected === null ? "MT5 …"' in page
+    assert 'mt5Connected === null ? "#64748b" : mt5Connected ?' in page
+    assert "{cexStatus ? (" in page
+
+
+def test_operator_unverified_marker_is_a_shared_ui_backend_contract():
+    """The marker the UI uses to demote manual choices is the one the API refuses.
+
+    `ChallengeManager` forces operator-prefilled fields back to `unknown` using
+    a machine marker; `POST /challenge/policies` refuses that same marker as a
+    source so a direct API call cannot launder it into a known provider rule.
+    If either side changes its literal alone, the honesty check silently stops
+    working on one side, so the shared literal is pinned here.
+    """
+    manager = _strip_comments(
+        _read(DASH / "components" / "pages" / "ChallengeManager.tsx"))
+    server = _read(REPO / "operations" / "api.py")
+    matched = re.search(r'const OPERATOR_MANUAL_MARKER = "([^"]+)";', manager)
+    assert matched, "the dashboard's operator-unverified marker is missing"
+    marker = matched.group(1)
+    assert f'OPERATOR_UNVERIFIED_SOURCE_MARKER = "{marker}"' in server
+    assert "isOperatorManualSource(" in manager
+    assert "_reject_operator_unverified_sources(payload)" in server
+    # The binding is the per-account claim that decides which policy governs;
+    # it must refuse the same self-declared unverified source.
+    assert "OPERATOR_UNVERIFIED_SOURCE_MARKER.lower() in source.lower()" in server
+    assert '"code": "operator_unverified_binding_source"' in server

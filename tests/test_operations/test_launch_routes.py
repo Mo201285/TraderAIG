@@ -54,10 +54,10 @@ def test_mt5_live_flag_exposes_fail_closed_runtime_blockers(client, monkeypatch)
 
     failed = [{
         "id": "mt5_challenge_policy",
-        "label": "Challenge terms are fully resolved",
+        "label": "Challenge policy applies",
         "ok": False,
         "severity": "hard",
-        "detail": "no fully resolved policy applies",
+        "detail": "no challenge policy applies",
     }]
     monkeypatch.setenv("MT5_LIVE_TRADING", "1")
     monkeypatch.setattr(launch, "collect_mt5_runtime_checks",

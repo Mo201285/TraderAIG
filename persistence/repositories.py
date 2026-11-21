@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from governance.identity import (
@@ -487,8 +489,8 @@ class ChallengeRepository:
             row = session.execute(
                 select(ChallengeProgramBindingDB).where(
                     ChallengeProgramBindingDB.account_login == login,
-                    ChallengeProgramBindingDB.server
-                    == str(binding.get("server") or ""),
+                    func.lower(ChallengeProgramBindingDB.server)
+                    == str(binding.get("server") or "").lower(),
                 )).scalars().first()
             if row is None:
                 session.add(ChallengeProgramBindingDB(
@@ -518,15 +520,17 @@ class ChallengeRepository:
                               server: str = "") -> bool:
         """Forget a binding. Used by the route that unbinds an account."""
         with self._db() as session:
-            row = session.execute(
+            rows = session.execute(
                 select(ChallengeProgramBindingDB).where(
                     ChallengeProgramBindingDB.account_login
                     == str(account_login),
-                    ChallengeProgramBindingDB.server == str(server or ""),
-                )).scalars().first()
-            if row is None:
+                    func.lower(ChallengeProgramBindingDB.server)
+                    == str(server or "").lower(),
+                )).scalars().all()
+            if not rows:
                 return False
-            session.delete(row)
+            for row in rows:
+                session.delete(row)
             session.commit()
             return True
 
@@ -548,28 +552,33 @@ class ProductRepository:
     def __init__(self, session: Optional[Session] = None) -> None:
         self._session = session or make_live_session()
 
-    def save(self, ent: Any) -> None:
-        row = ProductEntitlementDB(
-            entitlement_id=str(ent.entitlement_id),
-            user_id=str(ent.user_id),
-            product_id=str(ent.product_id),
-            entitlement=str(ent.entitlement),
-            state=str(ent.state),
-            price_usd=float(ent.price_usd or 0.0),
-            currency=str(ent.currency or "USD"),
-            charge_id=str(ent.charge_id or ""),
-            started_at=float(ent.started_at or 0.0),
-            expires_at=float(ent.expires_at or 0.0),
-            grace_until=float(ent.grace_until or 0.0),
-            note=str(ent.note or ""),
-        )
-        self._session.merge(row)
-        self._session.commit()
+    @staticmethod
+    def _values(ent: Any) -> Dict[str, Any]:
+        # P1.4 Phase A: an empty event key is stored as SQL NULL so the unique
+        # index permits many keyless rows (legacy rows / sources without a
+        # stable event id, D5). charge_id stays a tracking field only
+        # (DD-P1.3-06).
+        source_event_key = (
+            str(getattr(ent, "source_event_key", "") or "").strip() or None)
+        return {
+            "entitlement_id": str(ent.entitlement_id),
+            "user_id": str(ent.user_id),
+            "product_id": str(ent.product_id),
+            "entitlement": str(ent.entitlement),
+            "state": str(ent.state),
+            "price_usd": float(ent.price_usd or 0.0),
+            "currency": str(ent.currency or "USD"),
+            "charge_id": str(ent.charge_id or ""),
+            "source_event_key": source_event_key,
+            "started_at": float(ent.started_at or 0.0),
+            "expires_at": float(ent.expires_at or 0.0),
+            "grace_until": float(ent.grace_until or 0.0),
+            "note": str(ent.note or ""),
+        }
 
-    def load_all(self) -> List[Dict[str, Any]]:
-        rows = self._session.execute(
-            select(ProductEntitlementDB)).scalars().all()
-        return [{
+    @staticmethod
+    def _row_to_dict(r: ProductEntitlementDB) -> Dict[str, Any]:
+        return {
             "entitlement_id": r.entitlement_id,
             "user_id": r.user_id,
             "product_id": r.product_id,
@@ -578,11 +587,77 @@ class ProductRepository:
             "price_usd": float(r.price_usd or 0.0),
             "currency": r.currency or "USD",
             "charge_id": r.charge_id or "",
+            "source_event_key": r.source_event_key or "",
             "started_at": float(r.started_at or 0.0),
             "expires_at": float(r.expires_at or 0.0),
             "grace_until": float(r.grace_until or 0.0),
             "note": r.note or "",
-        } for r in rows]
+        }
+
+    def save(self, ent: Any) -> None:
+        # Kept with merge() semantics: revoke/suspend/reinstate/roll all call
+        # save() with an existing entitlement_id and must update that same row.
+        row = ProductEntitlementDB(**self._values(ent))
+        self._session.merge(row)
+        self._session.commit()
+
+    def reserve(self, ent: Any) -> Dict[str, Any]:
+        """Atomically claim one entitlement row (P1.4 Phase A, D2/D3/D7).
+
+        ``on_conflict_do_nothing`` makes the claim idempotent across workers and
+        restarts once the two unique indexes exist. SQLite installs them through
+        ``ensure_schema``; PostgreSQL uses the explicit Phase B migration.
+        An unsupported dialect fails closed instead of silently losing that
+        guarantee (D7). On conflict the pre-existing row is returned unchanged —
+        a different event is never an implicit renewal (D3); the caller audits
+        and returns the original.
+        """
+        values = self._values(ent)
+        session = self._session
+        dialect = session.get_bind().dialect.name
+        if dialect == "sqlite":
+            insert = sqlite_insert(ProductEntitlementDB)
+        elif dialect == "postgresql":
+            insert = postgresql_insert(ProductEntitlementDB)
+        else:
+            raise RuntimeError(
+                f"unsupported product entitlement store dialect: {dialect}")
+        result = session.execute(insert.values(**values).on_conflict_do_nothing())
+        session.commit()
+        created = result.rowcount == 1
+
+        conflict = ""
+        record = None
+        source_event_key = values.get("source_event_key")
+        if source_event_key:
+            record = session.execute(
+                select(ProductEntitlementDB).where(
+                    ProductEntitlementDB.source_event_key == source_event_key)
+            ).scalars().first()
+            if record is not None:
+                conflict = "source_event_key"
+        if record is None:
+            record = session.execute(
+                select(ProductEntitlementDB).where(
+                    ProductEntitlementDB.user_id == values["user_id"],
+                    ProductEntitlementDB.product_id == values["product_id"],
+                )
+            ).scalars().first()
+            if record is not None:
+                conflict = "user_product"
+        if record is None:
+            raise RuntimeError(
+                "product entitlement reservation did not persist")
+        return {
+            "created": created,
+            "conflict": "" if created else conflict,
+            "record": self._row_to_dict(record),
+        }
+
+    def load_all(self) -> List[Dict[str, Any]]:
+        rows = self._session.execute(
+            select(ProductEntitlementDB)).scalars().all()
+        return [self._row_to_dict(r) for r in rows]
 
     def delete_for_user(self, user_id: str) -> int:
         rows = self._session.execute(

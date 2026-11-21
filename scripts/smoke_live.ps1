@@ -53,8 +53,16 @@ $env:TRADERAIG_STATE_REDIS = "0"
 # process env var wins over .env (dotenv does not override it).
 $env:TRADERAIG_AUTH = "0"
 
-$logOut = Join-Path $env:TEMP "tradraig-smoke-server.out.log"
-$logErr = Join-Path $env:TEMP "tradraig-smoke-server.err.log"
+$runId = [guid]::NewGuid().ToString("N")
+$logOut = Join-Path $env:TEMP "tradraig-smoke-$runId.out.log"
+$logErr = Join-Path $env:TEMP "tradraig-smoke-$runId.err.log"
+$resultLog = Join-Path $env:TEMP "tradraig-smoke-$runId-results.txt"
+$backupOut = Join-Path $env:TEMP "tradraig-smoke-$runId-backup"
+$backupSource = Join-Path $env:TEMP "tradraig-smoke-$runId-source"
+$proofDir = Join-Path $backupSource ".proofs"
+New-Item -ItemType Directory -Path $proofDir | Out-Null
+Set-Content -LiteralPath (Join-Path $proofDir "smoke.txt") `
+    -Value "isolated smoke data" -Encoding ASCII
 $server = Start-Process -FilePath $PY -ArgumentList @(
     "-m", "uvicorn", "operations.api:app",
     "--host", "127.0.0.1", "--port", "$API_PORT", "--log-level", "warning"
@@ -70,10 +78,7 @@ for ($i = 0; $i -lt 60; $i++) {
 }
 
 $results = [System.Collections.Generic.List[string]]::new()
-$resultLog = Join-Path $env:TEMP "tradraig-smoke-results.txt"
-Remove-Item $resultLog -ErrorAction SilentlyContinue
-function Step([string]$label, [string]$cmdLine, [int[]]$okCodes) {
-    $argsList = @($cmdLine -split "\s+")
+function Step([string]$label, [string[]]$argsList, [int[]]$okCodes) {
     $out = & $PY (Join-Path $ROOT "tools\tradraig.py") @argsList 2>&1
     $rc = $LASTEXITCODE
     $retried = $false
@@ -86,7 +91,7 @@ function Step([string]$label, [string]$cmdLine, [int[]]$okCodes) {
     $ok = if ($okCodes -contains $rc) { $true } else { $false }
     $tag = if ($retried) { " (retried)" } else { "" }
     $results.Add(("{0} | {1} | return {2}{3}" -f $(if ($ok) { "PASS" } else { "FAIL" }), $label, $rc, $tag))
-    Add-Content -Path $resultLog -Value ("{0} | {1} | command: tradraig {2}{3}" -f $(if ($ok) { "PASS" } else { "FAIL" }), $label, $cmdLine, $tag)
+    Add-Content -Path $resultLog -Value ("{0} | {1} | command: tradraig {2}{3}" -f $(if ($ok) { "PASS" } else { "FAIL" }), $label, ($argsList -join " "), $tag)
     foreach ($line in ($out | Select-Object -First 3)) { Add-Content -Path $resultLog -Value ("      " + $line) }
     Write-Output ("{0}{1}  {2}" -f $(if ($ok) { "[ok]" } else { "[!!]" }), $tag, $label)
     if (-not $ok) { $out | ForEach-Object { Write-Output ("      $_") } }
@@ -101,13 +106,28 @@ try {
     }
     Write-Output "server healthy on :$API_PORT"
 
-    Step "probe /system/health via console status"  "status"                    @(0)   | Out-Null
-    Step "probe all dashboard read-only feeds"      "board --json"              @(0)   | Out-Null
-    Step "submit a change request (kind=config)"    "change submit --kind config --target risk.max_daily_loss_pct --reason smoke" @(0) | Out-Null
-    Step "list change requests (pending)"           "change list --status pending" @(0) | Out-Null
-    Step "tail operations event feed (after=0)"     "events --after 0"          @(0)   | Out-Null
-    Step "copy-engine follower snapshot (json)"     "copy --json"               @(0)   | Out-Null
-    Step "backup dry target (isolated dir)"         "backup --out $env:TEMP\tradraig-smoke-backup --json" @(0) | Out-Null
+    $openApi = Invoke-RestMethod -Uri "http://127.0.0.1:$API_PORT/openapi.json" -TimeoutSec 5
+    $chartEvidenceRouteRegistered =
+        @($openApi.paths.PSObject.Properties.Name) -contains "/chart/external-evidence"
+    $chartEvidenceRouteLabel = if ($chartEvidenceRouteRegistered) { "PASS" } else { "FAIL" }
+    $results.Add(("{0} | chart external-evidence route is registered" -f $chartEvidenceRouteLabel))
+    $chartEvidenceRouteStatus = if ($chartEvidenceRouteRegistered) { "[ok]" } else { "[!!]" }
+    Write-Output ("{0}  chart external-evidence route is registered" -f $chartEvidenceRouteStatus)
+
+    Step "probe /system/health via console status" @("status") @(0) | Out-Null
+    Step "probe all dashboard read-only feeds" @("board", "--json") @(0) | Out-Null
+    Step "submit a change request (kind=config)" `
+        @("change", "submit", "--kind", "config", "--target",
+          "risk.max_daily_loss_pct", "--reason", "smoke") @(0) | Out-Null
+    Step "list change requests (pending)" `
+        @("change", "list", "--status", "pending") @(0) | Out-Null
+    Step "tail operations event feed (after=0)" `
+        @("events", "--after", "0") @(0) | Out-Null
+    Step "copy-engine follower snapshot (json)" @("copy", "--json") @(0) | Out-Null
+    # Keep the backup check isolated: backup checkpoints SQLite before copying.
+    Step "backup isolated smoke fixture" `
+        @("backup", "--root", $backupSource, "--out", $backupOut,
+          "--json") @(0) | Out-Null
 
     $fails = @($results | Where-Object { $_ -like "FAIL*" })
     Write-Output ""
@@ -119,6 +139,16 @@ finally {
     if ($server -and -not $server.HasExited) {
         Stop-Process -Id $server.Id -Force
         Write-Output "server stopped (pid $($server.Id))"
+    }
+    foreach ($path in @($backupOut, $backupSource)) {
+        if (Test-Path -LiteralPath $path) {
+            Remove-Item -LiteralPath $path -Recurse -Force
+        }
+    }
+    foreach ($path in @($logOut, $logErr, $resultLog)) {
+        if (Test-Path -LiteralPath $path) {
+            Remove-Item -LiteralPath $path -Force
+        }
     }
     Remove-Item Env:TRADERAIG_PERSIST -ErrorAction SilentlyContinue
     Remove-Item Env:TRADERAIG_STATE_REDIS -ErrorAction SilentlyContinue

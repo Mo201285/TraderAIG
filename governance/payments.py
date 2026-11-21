@@ -27,7 +27,7 @@ import urllib.request
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Protocol
 
 from core.config import settings
 from core.logging import get_logger
@@ -35,6 +35,19 @@ from governance.products import get_product
 
 
 log = get_logger("governance.payments")
+
+
+class PaymentWebhookEventStore(Protocol):
+    """The claim seam a durable replay guard must implement.
+
+    Kept as a protocol so the payment service stays persistence-agnostic: the
+    production singleton injects a DB-backed claim, tests can inject a fake, and
+    a service constructed alone keeps its in-memory fallback.
+    """
+
+    def claim(self, event_id: str, kind: str = "") -> bool:
+        """True if newly claimed, False if already seen. Store errors raise."""
+        ...
 
 
 class PaymentProviderKind(str, Enum):
@@ -52,6 +65,13 @@ class PaymentStatus(str, Enum):
 
 class PaymentLockedError(RuntimeError):
     """Raised when a live provider would move real money while the gate is off."""
+
+
+#: How far a signed webhook's timestamp may sit from ours. Same posture as the
+#: partner-webhook seam (`providers/webhooks.py`): a captured but correctly
+#: signed body must not be replayable hours later. A missing/stale timestamp is
+#: refused, never excused.
+WEBHOOK_MAX_SKEW_SECONDS = 300
 
 
 @dataclass
@@ -145,8 +165,14 @@ class SandboxPaymentProvider(PaymentProvider):
     name = PaymentProviderKind.SANDBOX.value
 
     def verify_webhook(self, payload: str, signature: str) -> bool:
+        # Sandbox charges confirm inline; there is no legitimate path where an
+        # unsigned sandbox webhook has to move money. Accepting one "just for
+        # simulation" let any caller that knew a charge id flip its status (and
+        # re-apply entitlement grants) through the public /payments/webhook
+        # route. Fail closed like a live provider: honour a sandbox event only
+        # when an operator actually enrolled a signing secret.
         if not self._webhook_secret:
-            return True  # no secret configured -> accept simulated events
+            return False
         return _verify_hs256(payload, signature, self._webhook_secret)
 
     def charge(self, amount_usd: float, description: str = "",
@@ -250,18 +276,35 @@ class PiPaymentProvider(PaymentProvider):
         return False
 
 
-def _verify_hs256(payload: str, signature: str, secret: str) -> bool:
-    """Verify a Stripe-style ``t=...,v1=...`` HMAC-SHA256 signature."""
+def _verify_hs256(payload: str, signature: str, secret: str,
+                  max_skew_seconds: int = WEBHOOK_MAX_SKEW_SECONDS,
+                  now: Optional[float] = None) -> bool:
+    """Verify a Stripe-style ``t=...,v1=...`` HMAC-SHA256 signature.
+
+    The timestamp is part of the security check, not decoration: a captured but
+    correctly signed body must not be replayable later, so it is bounded to our
+    clock before the MAC is compared. ``now`` is injectable so the skew window
+    is testable without sleeping.
+    """
     parts: Dict[str, str] = {}
     for token in signature.split(","):
         if "=" in token:
             k, _, v = token.partition("=")
             parts[k] = v
-    ts = parts.get("t", "")
+    ts_raw = parts.get("t", "")
     expect = parts.get("v1", "")
-    if not ts or not expect:
+    if not ts_raw or not expect:
         return False
-    computed = hmac.new(secret.encode(), f"{ts}.{payload}".encode(),
+    try:
+        ts = int(ts_raw)
+    except (TypeError, ValueError):
+        return False
+    current = time.time() if now is None else float(now)
+    if abs(current - ts) > int(max_skew_seconds):
+        return False
+    # Sign the exact timestamp string the provider sent, matching Stripe's
+    # ``f"{t}.{raw_body}"`` construction byte for byte.
+    computed = hmac.new(secret.encode(), f"{ts_raw}.{payload}".encode(),
                         hashlib.sha256).hexdigest()
     return hmac.compare_digest(computed, expect)
 
@@ -315,7 +358,8 @@ class PaymentService:
 
     def __init__(self, mode: Optional[str] = None,
                  live_allowed: Optional[bool] = None,
-                 provider: Optional[PaymentProvider] = None) -> None:
+                 provider: Optional[PaymentProvider] = None,
+                 event_store: Optional["PaymentWebhookEventStore"] = None) -> None:
         self._mode = (mode or settings.payments.mode).lower()
         if self._mode not in ("sandbox", "live"):
             self._mode = "sandbox"
@@ -324,6 +368,19 @@ class PaymentService:
         self._provider = provider or build_provider(settings.payments.provider)
         self._ledger: List[WalletEntry] = []
         self._last_error: str = ""
+        # Request-level idempotency for the money-moving routes. A client retry
+        # after a lost response must not invoke the provider a second time.
+        # These live alongside the in-memory ledger and share its lifetime; a
+        # durable store is a separate (DB-backed) follow-up.
+        self._idem_results: Dict[tuple[str, str], Dict[str, Any]] = {}
+        self._idem_inflight: set[tuple[str, str]] = set()
+        # Provider event ids already accepted. When a durable ``event_store`` is
+        # supplied (the production singleton has one), it is the replay guard:
+        # the atomic claim survives restarts and is shared across workers. The
+        # in-memory set remains the fallback for directly-constructed services
+        # (tests, factories) so their single-process behaviour is unchanged.
+        self._event_store = event_store
+        self._webhook_events: set[str] = set()
 
     def refresh_provider(self) -> None:
         """Re-derive the provider from the Secrets Vault (28.18) so a rotated
@@ -338,6 +395,47 @@ class PaymentService:
             log.warning("payment provider refresh failed; keeping previous provider")
         if self._provider.name != old.name:
             log.info("payment provider refreshed from the vault")
+
+    # -- Request idempotency -------------------------------------------
+    @staticmethod
+    def _idem_key(user_id: str, key: str) -> tuple[str, str]:
+        return (str(user_id or ""), str(key or "").strip())
+
+    def mutation_result(self, user_id: str, key: str) -> Optional[Dict[str, Any]]:
+        """A completed result for a previously-seen idempotency key, or None.
+
+        Returning the *stored* response makes a retry that follows a lost reply
+        a no-op instead of a second real charge.
+        """
+        k = self._idem_key(user_id, key)
+        if not k[1]:
+            return None
+        return self._idem_results.get(k)
+
+    def claim_mutation(self, user_id: str, key: str) -> bool:
+        """Reserve ``(user_id, key)`` before invoking a provider.
+
+        False means the key is already in flight (a concurrent duplicate) or
+        already completed; either way the caller must not start a new charge.
+        """
+        k = self._idem_key(user_id, key)
+        if not k[1]:
+            return True  # no key supplied: every call proceeds as before
+        if k in self._idem_inflight or k in self._idem_results:
+            return False
+        self._idem_inflight.add(k)
+        return True
+
+    def release_mutation(self, user_id: str, key: str,
+                         result: Optional[Dict[str, Any]]) -> None:
+        """Finish a claim. A definite result is cached; a None result (the
+        request failed before it could be described) frees the key to retry."""
+        k = self._idem_key(user_id, key)
+        if not k[1]:
+            return
+        self._idem_inflight.discard(k)
+        if result is not None:
+            self._idem_results[k] = result
 
     # -- Gate ----------------------------------------------------------
     @property
@@ -714,7 +812,36 @@ class PaymentService:
             event = json.loads(payload)
         except ValueError as exc:
             raise PaymentLockedError(f"invalid webhook payload: {exc}") from exc
+        # Replay protection: one provider event is processed at most once. The
+        # claim runs before any side effect, so a re-delivered (but correctly
+        # signed) event can never re-apply an entitlement grant or a refund.
+        # With a durable store the claim is an atomic primary-key insert shared
+        # by every worker and survives a restart; without one the in-memory set
+        # keeps the original single-process behaviour. A store failure raises
+        # here (fail closed): processing an event we cannot deduplicate is worse
+        # than refusing a signed delivery the provider will retry.
+        # Events without a stable id keep the idempotent-by-status behaviour
+        # below, so a provider that omits ids is not silently dropped.
+        event_id = str(event.get("id", "") or "").strip()
         kind = event.get("type", "")
+        if event_id:
+            if self._event_store is not None:
+                try:
+                    claimed = self._event_store.claim(event_id, str(kind))
+                except Exception as exc:  # noqa: BLE001
+                    raise PaymentLockedError(
+                        "webhook replay store unavailable; refusing an event "
+                        "whose delivery cannot be deduplicated") from exc
+                duplicate = not claimed
+            else:
+                duplicate = event_id in self._webhook_events
+                if not duplicate:
+                    self._webhook_events.add(event_id)
+            if duplicate:
+                return {"received": True, "kind": kind,
+                        "processed": False, "duplicate": True,
+                        "event_id": event_id,
+                        "reason": "duplicate event (already processed)"}
         obj = event.get("data", {}).get("object", {})
         charge_id = obj.get("id") or obj.get("charge") or ""
         if not charge_id:
@@ -736,7 +863,8 @@ class PaymentService:
                 product_activated = False
                 if product_id and not entry.details.get("product_activated"):
                     product_activated = self._activate_product(
-                        entry.user_id, product_id, charge_id)
+                        entry.user_id, product_id, charge_id,
+                        event_id=event_id)
                     entry.details["product_activated"] = True
                 self._after_charge(entry.user_id, charge_id,
                                    PaymentStatus.SUCCEEDED, prov.name, plan,
@@ -775,7 +903,7 @@ class PaymentService:
         return False
 
     def _activate_product(self, user_id: str, product_id: str,
-                          charge_id: str) -> bool:
+                          charge_id: str, *, event_id: str = "") -> bool:
         """Grant a paid product entitlement. Only ever reached from a SUCCEEDED
         charge (sandbox, or a verified webhook) — that is the whole point.
 
@@ -789,7 +917,9 @@ class PaymentService:
             from governance.products import products
 
             products.grant(user_id, product_id, charge_id=charge_id,
-                           actor="payments")
+                           actor="payments",
+                           source_event_key=(
+                               f"payment:{event_id}" if event_id else ""))
             return True
         except ValueError as exc:
             self._last_error = str(exc)
@@ -858,12 +988,40 @@ class PaymentService:
         return {"available": rows, "selected": self._provider.name}
 
 
-payments_service = PaymentService()
+def _production_webhook_event_store() -> Optional[PaymentWebhookEventStore]:
+    """The durable replay guard for the real ``/payments/webhook`` seam.
+
+    Imported lazily to keep the payment domain module free of a persistence
+    import at module load. A store-construction failure must not silently turn
+    the live replay guard back into an in-memory set: in that case the service
+    is given a store whose ``claim`` raises, so webhooks fail closed until the
+    store is healthy again.
+    """
+    try:
+        from persistence.repositories_accounts import (
+            PaymentWebhookEventRepository,
+        )
+        return PaymentWebhookEventRepository()
+    except Exception as exc:  # noqa: BLE001
+        detail = str(exc)
+        log.error("payment webhook event store unavailable: %s", detail)
+
+        class _FailingStore:
+            def claim(self, event_id: str, kind: str = "") -> bool:
+                raise PaymentLockedError(
+                    f"webhook replay store is unavailable: {detail}")
+
+        return _FailingStore()
+
+
+payments_service = PaymentService(event_store=_production_webhook_event_store())
 
 
 def build_payment_service(provider: Optional[PaymentProvider] = None,
                           mode: Optional[str] = None,
-                          live_allowed: Optional[bool] = None) -> PaymentService:
+                          live_allowed: Optional[bool] = None,
+                          event_store: Optional[PaymentWebhookEventStore] = None
+                          ) -> PaymentService:
     """Factory for tests / API wiring."""
     return PaymentService(provider=provider, mode=mode,
-                          live_allowed=live_allowed)
+                          live_allowed=live_allowed, event_store=event_store)

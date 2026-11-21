@@ -18,6 +18,7 @@ guarded here are:
 
 from pathlib import Path
 import sys
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -55,8 +56,54 @@ def partner_db(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _principal(monkeypatch):
+    """A real ACTIVE institutional principal for the guarded partner routes."""
+    import governance.identity as gov
+    from governance.identity import (
+        Subscription,
+        SubscriptionPlan,
+        SubscriptionStatus,
+        User,
+    )
+
+    idents = gov.identity
+    saved = (idents._users, idents._subscriptions, idents._audit)
+    idents._users = {}
+    idents._subscriptions = {}
+    idents._audit = []
+
+    user = User(user_id=OPERATOR, email=f"{OPERATOR}@x.co",
+                display_name="Partner route operator",
+                plan=SubscriptionPlan.INSTITUTIONAL,
+                subscription_status=SubscriptionStatus.ACTIVE)
+    user.grant_plan_entitlements()
+    idents._users[OPERATOR] = user
+    idents._subscriptions[OPERATOR] = Subscription(
+        subscription_id=f"test-sub-{OPERATOR}", user_id=OPERATOR,
+        plan=SubscriptionPlan.INSTITUTIONAL, status=SubscriptionStatus.ACTIVE,
+        started_at=time.time(), expires_at=time.time() + 3600)
+
     monkeypatch.setattr("operations.api.identity.principal_user_id",
                         lambda: OPERATOR)
+    yield OPERATOR
+    idents._users, idents._subscriptions, idents._audit = saved
+
+
+def _act_as_free_principal(monkeypatch):
+    """Downgrade the sole operator to FREE so `_guard` must refuse.
+
+    A second identity would flip the deployment into multi-tenant mode and turn
+    session enforcement back on, producing a 401 before the entitlement gate.
+    """
+    import governance.identity as gov
+    from governance.identity import SubscriptionPlan, SubscriptionStatus
+
+    user = gov.identity._users[OPERATOR]
+    user.plan = SubscriptionPlan.FREE
+    user.subscription_status = SubscriptionStatus.ACTIVE
+    user.grant_plan_entitlements()
+    gov.identity._subscriptions[OPERATOR].plan = SubscriptionPlan.FREE
+    monkeypatch.setattr("operations.api._acting_actor", lambda: OPERATOR)
+    return OPERATOR
 
 
 def _partner(**extra):
@@ -84,6 +131,19 @@ def test_onboarding_needs_a_principal(partner_db, monkeypatch):
                         lambda: None)
     assert TestClient(app).post("/research/partners",
                                 json=_partner()).status_code == 409
+
+
+def test_partner_mutations_require_the_risk_capability(client, monkeypatch):
+    """Registering and suspending a partner are governed control mutations."""
+    _act_as_free_principal(monkeypatch)
+    register = client.post("/research/partners", json=_partner())
+    assert register.status_code == 403, register.text
+    assert "entitlement 'can_manage_risk' required" in register.json()["detail"]
+
+    status = client.post("/research/partners/acme-research/status",
+                         json={"status": "suspended"})
+    assert status.status_code == 403, status.text
+    assert "entitlement 'can_manage_risk' required" in status.json()["detail"]
 
 
 def test_register_then_get(client):

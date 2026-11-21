@@ -8048,10 +8048,17 @@ def mt5_engine_start(payload: Dict) -> Dict:
         raise HTTPException(status_code=409,
                             detail=f"live engine refused to start: "
                                    f"{live_engine.status().get('errors')}")
+    # The launch gate's reconciliation evidence must come from the venue
+    # that actually trades: the account worker's terminal. Keep a backend
+    # pass polling the worker so the freshness check measures real passes.
+    from operations.worker_reconciliation import worker_reconciliation_loop
+
+    worker_reconciliation_loop.start()
     st = live_engine.status()
     return {"started": True, "interval": interval, "live": True,
             "account_id": account_id,
             "promotion_cleared": cleared,
+            "worker_reconciliation": worker_reconciliation_loop.status(),
             "symbols": st.get("symbols"), "status": st}
 
 
@@ -8059,6 +8066,9 @@ def mt5_engine_start(payload: Dict) -> Dict:
 def mt5_engine_stop() -> Dict:
     _guard(Entitlement.CAN_TRADE)
     from operations.live_engine import live_engine
+    from operations.worker_reconciliation import worker_reconciliation_loop
+
+    worker_reconciliation_loop.stop()
     live_engine.stop()
     return {"stopped": True, "status": live_engine.status()}
 

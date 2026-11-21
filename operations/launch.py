@@ -57,6 +57,7 @@ def _check(identifier: str, label: str, ok: bool, detail: str) -> Dict[str, Any]
 def collect_mt5_runtime_checks(*, settings=None, engine=None, accounts=None,
                                identity_service=None, challenge=None,
                                reconciliation=None, canonical_state=None,
+                               worker_probe=None,
                                enforcement: Optional[bool] = None,
                                risk_policy=None,
                                eligible_strategies: Optional[List[str]] = None,
@@ -276,30 +277,70 @@ def collect_mt5_runtime_checks(*, settings=None, engine=None, accounts=None,
         "no strategy has reached the paper or production stage"))
 
     if include_operational:
+        # The terminal session belongs to the account's worker when one is
+        # recorded; the backend's own adapter is the rail only in a
+        # single-process deployment. A recorded worker that cannot prove
+        # itself fails these checks closed -- measuring the local adapter
+        # instead would grade a different session than the one that trades.
         connected = False
         account_matches = False
         trade_allowed = False
-        try:
-            adapter = engine._adapter
-            status = adapter.status()
-            connected = status.get("connected") is True
-            trade_allowed = status.get("trade_allowed") is True
-            account_state = canonical_state.get_account()
-            account_matches = (
-                str(getattr(account_state, "login", "")).strip() == login
-                and str(getattr(account_state, "server", "")).strip() == server)
-        except Exception as exc:  # noqa: BLE001 - unverifiable state refuses launch
-            operational_error = type(exc).__name__
+        session_identity: Optional[Dict[str, Any]] = None
+        operational_error = ""
+        worker = None
+        account_id = str((account or {}).get("account_id") or "").strip()
+        if account_id:
+            probe = worker_probe
+            if probe is None:
+                from operations.worker_reconciliation import (
+                    probe_worker_session as probe,
+                )
+            try:
+                worker = probe(account_id, login=login, server=server)
+            except Exception as exc:  # noqa: BLE001 - probe failure is evidence
+                operational_error = type(exc).__name__
+        if worker is not None:
+            connected = worker.get("connected") is True
+            account_matches = worker.get("account_matches") is True
+            trade_allowed = worker.get("trade_allowed") is True
+            session_identity = worker.get("identity")
+        elif not operational_error:
+            try:
+                adapter = engine._adapter
+                status = adapter.status()
+                connected = status.get("connected") is True
+                trade_allowed = status.get("trade_allowed") is True
+                account_state = canonical_state.get_account()
+                account_matches = (
+                    str(getattr(account_state, "login", "")).strip() == login
+                    and str(getattr(account_state, "server", "")).strip()
+                    == server)
+                live_identity = getattr(engine._adapter, "live_identity", None)
+                session_identity = (
+                    live_identity() if callable(live_identity) else None)
+            except Exception as exc:  # noqa: BLE001 - unverifiable state refuses
+                operational_error = type(exc).__name__
+        if worker is not None:
+            connected_detail = (
+                "worker terminal is connected to the registered account "
+                "and permits trading"
+                if connected and account_matches and trade_allowed else
+                str(worker.get("detail")
+                    or "worker terminal session is not proven"))
+        elif operational_error:
+            connected_detail = (
+                f"terminal/account state unavailable ({operational_error})")
         else:
-            operational_error = ""
+            connected_detail = (
+                "terminal is connected to the registered account and "
+                "permits trading"
+                if connected and account_matches and trade_allowed else
+                "terminal is disconnected, account identity differs, or "
+                "trading is disabled")
         checks.append(_check(
             "mt5_account_connected", "Connected terminal matches account",
             bool(connected and account_matches and trade_allowed),
-            "terminal is connected to the registered account and permits trading"
-            if connected and account_matches and trade_allowed else (
-                f"terminal/account state unavailable ({operational_error})"
-                if operational_error else
-                "terminal is disconnected, account identity differs, or trading is disabled")))
+            connected_detail))
 
         session_authorized = False
         session_authorization_detail = (
@@ -307,10 +348,8 @@ def collect_mt5_runtime_checks(*, settings=None, engine=None, accounts=None,
         try:
             from accounts.live_authorization import account_live_authorizations
 
-            live_identity = getattr(engine._adapter, "live_identity", None)
             session_authorization = (
-                account_live_authorizations.session_status(live_identity())
-                if callable(live_identity) else {"authorized": False})
+                account_live_authorizations.session_status(session_identity))
             session_authorized = (
                 session_authorization.get("authorized") is True)
             if not session_authorized:

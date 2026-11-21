@@ -343,11 +343,18 @@ class WorkerState:
             detail = str(status.get("last_error") or "account sync failed")
             self.last_error = detail
             return {"ok": False, "error": detail}
+        # The session identity this terminal is actually bound to, in the
+        # shape the saved-consent check verifies. The worker owns the
+        # session, so it is the only process that can report this truth;
+        # the backend's launch gate consumes it from here.
+        live_identity = getattr(self._adapter, "live_identity", None)
+        identity = live_identity() if callable(live_identity) else None
         return {
             "ok": True,
             "account_id": self.account_id,
             "account": account.as_dict(),
             "trade_allowed": status.get("trade_allowed"),
+            "identity": identity,
         }
 
     def modify_position(self, payload: Dict[str, Any]) -> Dict[str, Any]:

@@ -674,6 +674,11 @@ def test_probe_gateway_models_uses_configured_auth(monkeypatch):
 def test_gateway_client_loads_dotenv_and_keeps_authorisation_read_only(monkeypatch):
     from ai.gateway import omniroute
 
+    # status() reports the *configured* model (module-level, from
+    # TRADERAIG_GATEWAY_MODEL / .env). On the dev box that value leaks in
+    # from the real .env, which a clean checkout does not have; pin it
+    # explicitly so the test means the same thing on every machine.
+    monkeypatch.setattr(omniroute, "MODEL", "grok-cli/grok-4.7-low")
     monkeypatch.setattr(omniroute, "_req", lambda path, timeout=2.0, **kwargs: {
         "data": [{"id": "grok-cli/grok-4.7-low"}]
     })

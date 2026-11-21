@@ -107,7 +107,7 @@ const UI: Record<string, Record<string, string>> = {
     signalsLabel: "Signals",
     bannerTitle: "Recommendation ≠ Authorization",
     bannerBody:
-      "Research drafts can be registered and tested here after confirmation. A passing test reaches Candidate only; governance controls later stages, and no action here places trades.",
+      "Research drafts can be registered and tested here after confirmation. A passing test reaches Candidate only; governance controls later stages, and no action here places trades. Every recommendation enters the RESEARCH → VALIDATION → GOVERNANCE rail before anything changes.",
     splitTitle: "Tracked learnings",
     driftTitle: "Market drift register",
     recommTitle: "Recommended research",
@@ -273,7 +273,7 @@ const UI: Record<string, Record<string, string>> = {
     signalsLabel: "الإشارات",
     bannerTitle: "التوصية لا تمنح صلاحية",
     bannerBody:
-      "يمكن تسجيل مسودات البحث واختبارها هنا بعد التأكيد. الاختبار الناجح يصل إلى مرحلة المرشح فقط؛ الحوكمة تتحكم في المراحل اللاحقة، ولا يرسل أي إجراء هنا صفقات.",
+      "يمكن تسجيل مسودات البحث واختبارها هنا بعد التأكيد. الاختبار الناجح يصل إلى مرحلة المرشح فقط؛ الحوكمة تتحكم في المراحل اللاحقة، ولا يرسل أي إجراء هنا صفقات. كل توصية تمر عبر RESEARCH → VALIDATION → GOVERNANCE قبل أي تغيير.",
     splitTitle: "التعلمات المتتبّعة",
     driftTitle: "سجل انجراف السوق",
     recommTitle: "البحث الموصى به",

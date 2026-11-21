@@ -199,6 +199,11 @@ def test_venue_refusal_is_filed_as_a_venue_error_in_the_ledger(monkeypatch):
     adapter = adapter_mod.MT5Adapter()
     adapter._initialized = True
     monkeypatch.setattr(adapter, "_gate", _PermissiveGate())
+    # The live-consent guard is not what this test exercises: without
+    # MT5_LIVE_TRADING and a persisted per-account authorization it refuses
+    # fail-closed (governance) before the venue is ever reached. Stub it out
+    # so the venue is the only thing left that can refuse.
+    monkeypatch.setattr(adapter, "_live_execution_refusal", lambda: None)
 
     before = len(ledger.all())
     assert adapter.place_position(_candidate(), RiskDecisionKind.APPROVED) is None

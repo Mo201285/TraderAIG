@@ -1,0 +1,197 @@
+"""The Host owns lifecycles: sequence, identity health, bounded recovery."""
+from __future__ import annotations
+
+import sys
+from types import SimpleNamespace
+
+sys.path.insert(0, ".")
+
+from operations.host import HostSupervisor  # noqa: E402
+
+ACCOUNT = {"account_id": "account-id", "login": "1234",
+           "server": "Broker-Challenge", "status": "active"}
+HEALTHY_PROBE = {"connected": True, "account_matches": True,
+                 "trade_allowed": True,
+                 "identity": {"venue_login": "1234",
+                              "venue_server": "Broker-Challenge",
+                              "trade_mode": 0},
+                 "detail": "worker terminal is attached"}
+
+
+class _Accounts:
+    def get_by_identity(self, venue, login, server):
+        assert (venue, login, server) == ("mt5", "1234", "Broker-Challenge")
+        return dict(ACCOUNT)
+
+
+class _Ensure:
+    def __init__(self, healthy=True):
+        self._healthy = healthy
+        self.calls = []
+
+    def backend_healthy(self):
+        self.calls.append("healthy?")
+        return self._healthy
+
+    def start_backend(self):
+        self.calls.append("start_backend")
+        self._healthy = True
+        return 4321
+
+    def wait_healthy(self):
+        self.calls.append("wait_healthy")
+        return True
+
+    def start_mt5_rail(self):
+        self.calls.append("rail")
+
+    def start_paper_watch(self):
+        self.calls.append("paper")
+
+    def start_cex_paper(self):
+        self.calls.append("cex")
+
+
+class _Supervisor:
+    def __init__(self, log, fail=False):
+        self._log = log
+        self._fail = fail
+
+    def start(self, account_id):
+        self._log.append(f"start:{account_id}")
+        if self._fail:
+            raise RuntimeError("boom")
+        return {"pid": 777, "account_id": account_id}
+
+
+def _settings():
+    return SimpleNamespace(mt5=SimpleNamespace(login=1234,
+                                               server="Broker-Challenge"))
+
+
+def _host(tmp_path, *, probe, ensure, sup_log, clock=None, sup_fail=False):
+    return HostSupervisor(
+        settings=_settings(), accounts=_Accounts(), probe=probe,
+        ensure=ensure, state_dir=tmp_path,
+        supervisor_factory=lambda: _Supervisor(sup_log, fail=sup_fail),
+        clock=clock or (lambda: 1000.0))
+
+
+def test_healthy_services_need_no_action(tmp_path):
+    ensure = _Ensure(healthy=True)
+    sup_log = []
+    host = _host(tmp_path, probe=lambda *a, **k: dict(HEALTHY_PROBE),
+                 ensure=ensure, sup_log=sup_log)
+
+    snapshot = host.run_once()
+
+    assert sup_log == []
+    assert ensure.calls == ["healthy?"]
+    assert all(s["healthy"] for s in snapshot["services"])
+    assert snapshot["events"] == []
+
+
+def test_a_missing_worker_is_started_before_the_backend_is_touched(tmp_path):
+    order = []
+
+    class _OrderedEnsure(_Ensure):
+        def backend_healthy(self):
+            order.append("backend")
+            return True
+
+    host = _host(tmp_path, probe=lambda *a, **k: None,
+                 ensure=_OrderedEnsure(), sup_log=order)
+
+    snapshot = host.run_once()
+
+    assert order == ["start:account-id", "backend"], (
+        "the worker must be ensured before the backend is even probed")
+    worker = snapshot["services"][0]
+    assert worker["action"] == "started pid=777"
+    assert [e["kind"] for e in snapshot["events"]] == ["start"]
+
+
+def test_a_foreign_session_is_escalated_never_killed(tmp_path):
+    sup_log = []
+    foreign = {"connected": True, "account_matches": False,
+               "trade_allowed": True,
+               "identity": {"venue_login": "9999"},
+               "detail": "attached to a different login/server"}
+    host = _host(tmp_path, probe=lambda *a, **k: foreign,
+                 ensure=_Ensure(), sup_log=sup_log)
+
+    snapshot = host.run_once()
+
+    assert sup_log == [], "a live foreign session must never be replaced"
+    worker = snapshot["services"][0]
+    assert worker["escalated"] is True
+    assert snapshot["events"][0]["kind"] == "escalated"
+
+
+def test_recovery_budget_bounds_restarts_and_escalates(tmp_path):
+    now = [1000.0]
+    host = _host(tmp_path, probe=lambda *a, **k: None, ensure=_Ensure(),
+                 sup_log=[], sup_fail=True, clock=lambda: now[0])
+
+    for _ in range(3):
+        host.run_once()
+        now[0] += 200.0  # past every backoff step, inside the window
+    snapshot = host.run_once()
+
+    worker = snapshot["services"][0]
+    assert worker["recovery_attempts"] == 3
+    assert worker["escalated"] is True
+    assert worker.get("action") is None, (
+        "a fourth attempt inside the window must not happen")
+
+
+def test_an_unhealthy_backend_is_started_with_its_rails(tmp_path):
+    ensure = _Ensure(healthy=False)
+    host = _host(tmp_path, probe=lambda *a, **k: dict(HEALTHY_PROBE),
+                 ensure=ensure, sup_log=[])
+
+    snapshot = host.run_once()
+
+    assert ensure.calls == ["healthy?", "start_backend", "wait_healthy",
+                            "rail", "paper", "cex"]
+    backend = snapshot["services"][-1]
+    assert backend["healthy"] is True
+    assert backend["action"] == "started pid=4321; healthy=True"
+
+
+def test_state_is_published_for_operator_surfaces(tmp_path):
+    host = _host(tmp_path, probe=lambda *a, **k: None, ensure=_Ensure(),
+                 sup_log=[])
+    host.run_once()
+
+    from operations.host import read_published_state
+
+    published = read_published_state(tmp_path)
+    assert published["cycle"] == 1
+    assert (tmp_path / "host_events.jsonl").exists()
+
+
+def test_host_lock_admits_one_owner_and_reclaims_the_dead(tmp_path):
+    import os
+
+    from operations.host import acquire_host_lock
+
+    assert acquire_host_lock(tmp_path) is True
+    assert acquire_host_lock(tmp_path) is True, "the owner re-acquiring is fine"
+
+    # A different live pid holding the lock refuses a second Host.
+    import subprocess
+    import sys as _sys
+
+    sleeper = subprocess.Popen([_sys.executable, "-c",
+                                "import time; time.sleep(30)"])
+    try:
+        (tmp_path / ".traderaig_host.lock").write_text(str(sleeper.pid))
+        assert acquire_host_lock(tmp_path) is False
+    finally:
+        sleeper.terminate()
+
+    # A dead pid's lock is reclaimed.
+    (tmp_path / ".traderaig_host.lock").write_text("99999999")
+    assert acquire_host_lock(tmp_path) is True
+    assert (tmp_path / ".traderaig_host.lock").read_text() == str(os.getpid())

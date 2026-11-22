@@ -193,6 +193,26 @@ class MT5Adapter:
         """Drop the cached id after a re-attach to a different login."""
         self._account_id_cache = None
 
+    def _scoped_account_id(self) -> str:
+        """The account whose durable trade record this adapter writes.
+
+        The worker injects `_account_scope_id` for its one account; the
+        backend adapter has no injector, so it falls back to
+        `account_id()` -- the registry identity of the terminal it is
+        attached to. History persistence (deals) and the durable sync
+        (round trips) gate on this: without the fallback, the backend's
+        history replay fed only the learning ledger, and the durable
+        deals/round_trips tables were never written outside a worker
+        process that happened to run a sync cycle.
+        """
+        scoped = str(getattr(self, "_account_scope_id", "") or "").strip()
+        if scoped:
+            return scoped
+        try:
+            return str(self.account_id() or "").strip()
+        except Exception:  # noqa: BLE001 - identity is optional metadata
+            return ""
+
     def _terminal_running(self) -> bool:
         """True when a terminal64 process is alive (session attach candidate)."""
         try:
@@ -989,7 +1009,7 @@ class MT5Adapter:
             self._sync_stats["experienced"] = (
                 self._sync_stats.get("experienced", 0) + 1)
         try:
-            acct = str(self._account_scope_id or "").strip()
+            acct = self._scoped_account_id()
             if acct:
                 from execution.trade_persistence import persist_mt5_deal
                 persist_mt5_deal(d, account_id=acct, strategy_id=str(sid or ""))
@@ -1123,7 +1143,7 @@ class MT5Adapter:
         part of the execution-truth gap by ensuring orders/positions/deals have a
         durable footprint and recomputable performance artifacts.
         """
-        acct = str(getattr(self, "_account_scope_id", "") or "").strip()
+        acct = self._scoped_account_id()
         if not acct:
             return
         now = time.time()

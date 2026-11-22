@@ -837,3 +837,67 @@ def test_close_partial_reduces_volume(monkeypatch, adapter):
     ok = adapter.close_partial("51", volume=0.1)
     assert ok is True
     assert abs(state.get_position("51").volume - 0.1) < 1e-6
+
+
+def test_deal_persistence_uses_registry_identity_when_unscoped(monkeypatch):
+    """The backend adapter has no injected `_account_scope_id`; its history
+    replay must still write durable deals, scoped by `account_id()` -- the
+    registry identity of its terminal. Without the fallback the deals and
+    round_trips tables were never written outside the worker process."""
+    adapter = MT5Adapter()
+    adapter._account_scope_id = ""
+    monkeypatch.setattr(adapter, "account_id", lambda: "account-backend")
+    monkeypatch.setattr("learning.experience.ledger.record",
+                        lambda rec: True, raising=False)
+    persisted = []
+    monkeypatch.setattr(
+        "execution.trade_persistence.persist_mt5_deal",
+        lambda deal, account_id="", strategy_id="": persisted.append(
+            (deal.ticket, account_id)) or True)
+    deal = SimpleNamespace(
+        deal=88, ticket=88, time=1500, symbol="BTCUSD", volume=0.1,
+        price=60000.0, type=1, entry=1, profit=-1.4, commission=0.0,
+        swap=0.0, magic=0, comment="", position=99)
+    adapter._deal_to_record(deal)
+    assert persisted == [(88, "account-backend")]
+
+
+def test_deal_persistence_skipped_when_identity_unknown(monkeypatch):
+    """No scope and no registry identity: still no durable write -- an
+    unattributed deal must not be filed under a guessed account."""
+    adapter = MT5Adapter()
+    adapter._account_scope_id = ""
+    monkeypatch.setattr(adapter, "account_id", lambda: "")
+    monkeypatch.setattr("learning.experience.ledger.record",
+                        lambda rec: True, raising=False)
+    persisted = []
+    monkeypatch.setattr(
+        "execution.trade_persistence.persist_mt5_deal",
+        lambda deal, account_id="", strategy_id="": persisted.append(1)
+        or True)
+    deal = SimpleNamespace(
+        deal=89, ticket=89, time=1500, symbol="BTCUSD", volume=0.1,
+        price=60000.0, type=0, entry=0, profit=0.0, commission=0.0,
+        swap=0.0, magic=0, comment="", position=99)
+    adapter._deal_to_record(deal)
+    assert persisted == []
+
+
+def test_injected_scope_wins_over_registry_identity(monkeypatch):
+    """The worker's injected scope stays authoritative where it exists."""
+    adapter = MT5Adapter()
+    adapter._account_scope_id = "account-worker"
+    monkeypatch.setattr(adapter, "account_id", lambda: "account-backend")
+    monkeypatch.setattr("learning.experience.ledger.record",
+                        lambda rec: True, raising=False)
+    persisted = []
+    monkeypatch.setattr(
+        "execution.trade_persistence.persist_mt5_deal",
+        lambda deal, account_id="", strategy_id="": persisted.append(
+            account_id) or True)
+    deal = SimpleNamespace(
+        deal=90, ticket=90, time=1500, symbol="BTCUSD", volume=0.1,
+        price=60000.0, type=1, entry=1, profit=1.0, commission=0.0,
+        swap=0.0, magic=0, comment="", position=99)
+    adapter._deal_to_record(deal)
+    assert persisted == ["account-worker"]

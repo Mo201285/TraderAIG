@@ -1562,3 +1562,49 @@ def test_rebuild_is_reproducible_after_restart():
             pass
         db2.close()
         db.close()
+
+
+def test_persist_mt5_deal_reads_position_id_field():
+    """Real MT5 deals expose `position_id`, not `position`: the durable
+    row must carry venue_position_ref or the round-trip rebuild (which
+    groups by it) can never pair the entry with the exit."""
+    from types import SimpleNamespace
+    import time
+
+    from execution.trade_persistence import (
+        persist_mt5_deal, rebuild_round_trips_and_cycles)
+    from persistence.db import make_live_session
+
+    acct = "acct-live-posid"
+    base = time.time()
+    db = make_live_session()
+    try:
+        _clean_live_trade_tables(db)
+        entry = SimpleNamespace(
+            ticket=2001, deal=2001, type=1, entry=0, order=6001,
+            position_id=8001,
+            symbol="BTCUSD", volume=0.10, price=60000.0, commission=0.0,
+            swap=0.0, profit=0.0, time=base, currency="USD",
+        )
+        exit_ = SimpleNamespace(
+            ticket=2002, deal=2002, type=0, entry=1, order=6002,
+            position_id=8001,
+            symbol="BTCUSD", volume=0.10, price=59900.0, commission=0.0,
+            swap=0.0, profit=10.0, time=base + 120, currency="USD",
+        )
+        assert persist_mt5_deal(entry, account_id=acct) is True
+        assert persist_mt5_deal(exit_, account_id=acct) is True
+
+        rows = TradeDealRepository(db).list_deals(acct, limit=10)
+        assert len(rows) == 2
+        assert all(r["venue_position_ref"] == "8001" for r in rows)
+
+        result = rebuild_round_trips_and_cycles(acct)
+        assert result.get("ok") is True
+        assert result.get("round_trips_upserted", 0) >= 1
+    finally:
+        try:
+            _clean_live_trade_tables(db)
+        except Exception:  # noqa: BLE001
+            pass
+        db.close()

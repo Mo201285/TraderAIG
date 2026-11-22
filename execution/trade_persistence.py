@@ -524,7 +524,13 @@ def persist_mt5_deal(deal: Any, *, account_id: str = "",
             deal_kind = "other"
 
         order_ref = getattr(deal, "order", None)
-        position_ref = getattr(deal, "position", None)
+        # The MT5 API names the field `position_id`; `position` is kept as
+        # a fallback for deal-shaped test doubles. Reading only `position`
+        # silently dropped the position link on every real deal, which
+        # starved the round-trip rebuild (it groups by venue_position_ref).
+        position_ref = getattr(deal, "position_id", None)
+        if position_ref is None:
+            position_ref = getattr(deal, "position", None)
         venue_order_ref = _s(order_ref) if order_ref else ""
         venue_position_ref = _s(position_ref) if position_ref else ""
         executed_at = _safe_float(getattr(deal, "time", None))

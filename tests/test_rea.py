@@ -26,6 +26,8 @@ import sys
 import threading
 from pathlib import Path
 
+from datetime import datetime, timezone
+
 import pytest
 from sqlalchemy import delete, select
 
@@ -597,3 +599,59 @@ def test_real_engine_runs_against_a_tiny_javascript_tree(tmp_path):
     assert evidence.get("operation") == "analyze_javascript_application"
     assert result["progress"], "the engine streams a progress log"
     assert result["is_authorisation"] is False
+
+
+def test_observation_reviews_in_one_clock_tick_stay_in_append_order(
+        session, monkeypatch):
+    """Two reviews written inside a single clock tick must still read
+    back in append order. Reviews are ordered by (created_at,
+    review_id) and review_id is a random uuid, so equal stamps made the
+    "current" disposition a coin flip -- the failure CI caught and a
+    fast local clock usually hides. The write path keeps each job's
+    stamps strictly increasing; this freezes the clock to prove it."""
+    import persistence.repositories_accounts as rea_repo_module
+
+    frozen = datetime(2026, 11, 22, 12, 0, 0, tzinfo=timezone.utc)
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return frozen
+
+    monkeypatch.setattr(rea_repo_module, "datetime", FrozenDateTime)
+
+    stub = _StubAdapter({"outcome": "completed", "ok": True,
+                         "evidence": _FAKE_EVIDENCE, "stdout_bytes": 10,
+                         "progress": []})
+    service = ReaService(
+        adapter=stub,
+        jobs=ReaJobRepository(session),
+        evidence=EvidencePlaneService(EvidenceRepository(session)),
+    )
+    job = service.investigate(
+        command="analyze-javascript-application",
+        target="C:/tmp/app",
+    )
+    observation_id = job["summary"]["observations"][0]["observation_id"]
+    service.review_observation(
+        job_id=job["job_id"],
+        observation_id=observation_id,
+        disposition="needs_verification",
+        rationale="Reproduce with a focused route test.",
+        reviewed_by="operator-1",
+    )
+    service.review_observation(
+        job_id=job["job_id"],
+        observation_id=observation_id,
+        disposition="dismissed",
+        rationale="The route is guarded by the shared principal dependency.",
+        reviewed_by="operator-2",
+    )
+
+    reviewed = service.get(job["job_id"])
+    observation = reviewed["summary"]["observations"][0]
+    assert observation["disposition"] == "dismissed"
+    history = observation["review_history"]
+    assert [item["disposition"] for item in history] == [
+        "needs_verification", "dismissed"]
+    assert history[0]["created_at"] < history[1]["created_at"]

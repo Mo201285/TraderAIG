@@ -3834,6 +3834,25 @@ class ReaJobRepository:
                     for item in observations):
                 raise ValueError("unknown REA observation")
 
+            # Append-only means the read side takes the LAST review by
+            # created_at as the current disposition. Two reviews inside
+            # one clock tick would tie there and fall to the random
+            # review_id as tie-break -- a coin flip over which review is
+            # "current". Keep the per-job timeline strictly increasing:
+            # a review never carries a stamp at or before the previous
+            # review for the same job.
+            now = datetime.now(timezone.utc)
+            latest = session.execute(
+                select(func.max(ReaObservationReviewRecord.created_at))
+                .where(ReaObservationReviewRecord.job_id == job.job_id)
+            ).scalar()
+            if latest:
+                try:
+                    latest_dt = datetime.fromisoformat(str(latest))
+                except ValueError:
+                    latest_dt = None
+                if latest_dt is not None and now <= latest_dt:
+                    now = latest_dt + timedelta(microseconds=1)
             row = ReaObservationReviewRecord(
                 review_id=uuid.uuid4().hex,
                 job_id=job.job_id,
@@ -3841,7 +3860,7 @@ class ReaJobRepository:
                 disposition=clean_disposition,
                 rationale=clean_rationale,
                 reviewed_by=clean_reviewer,
-                created_at=datetime.now(timezone.utc).isoformat(),
+                created_at=now.isoformat(),
             )
             session.add(row)
             session.commit()

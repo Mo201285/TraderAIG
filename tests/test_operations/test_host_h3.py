@@ -58,6 +58,9 @@ class _Ensure:
     def start_cex_paper(self):
         self.calls.append("cex")
 
+    def http_get(self, url, timeout=5.0):
+        return getattr(self, "engine_body", None)
+
 
 class _World:
     """A worker that attaches/detaches as the supervisor commands."""
@@ -261,6 +264,70 @@ def test_stop_all_stops_the_backend_before_the_worker(tmp_path):
 
     assert world.calls == ["backend_kill", "worker_stop"]
     assert _results(tmp_path, "cmd-1")["outcome"] == "ok"
+
+
+def test_engine_guard_reads_the_nested_status_running(tmp_path):
+    """GET /mt5/engine nests the engine fields under "status"."""
+    world = _World()
+    ensure = _Ensure()
+    ensure.engine_body = {"would_start": False,
+                          "status": {"running": True}}
+    kills = []
+    host = _host(tmp_path, world, ensure=ensure,
+                 backend_kill=lambda: kills.append(1) or True)
+    host.run_once()
+
+    _write_command(tmp_path, service="backend")
+    host.run_once()
+
+    assert kills == [], "the nested running flag must trigger the guard"
+    assert _results(tmp_path, "cmd-1")["outcome"] == "refused"
+
+
+def test_a_commanded_start_bypasses_an_exhausted_recovery_budget(tmp_path):
+    world = _World()
+    world.attached = False
+    failing = {"on": True}
+
+    class _FlakySupervisor:
+        def start(self, account_id):
+            world.calls.append("worker_start")
+            if failing["on"]:
+                raise RuntimeError("boom")
+            world.attached = True
+            return {"pid": 777}
+
+        def stop(self, account_id, reason=""):
+            world.calls.append("worker_stop")
+            return {"stopped": True}
+
+    now = [NOW]
+    host = HostSupervisor(
+        settings=_settings(), accounts=_Accounts(), probe=world.probe,
+        ensure=_Ensure(), state_dir=tmp_path,
+        supervisor_factory=lambda: _FlakySupervisor(),
+        sleep=lambda s: None, clock=lambda: now[0])
+    for _ in range(4):
+        host.run_once()
+        now[0] += 200.0  # past every backoff step, inside the window
+    assert host.status()["last"]["services"][0]["escalated"] is True
+
+    failing["on"] = False
+    _write_command(tmp_path, id="cmd-7", action="start", ts=now[0])
+    snapshot = host.run_once()
+
+    assert _results(tmp_path, "cmd-7")["outcome"] == "ok"
+    assert snapshot["services"][0]["healthy"] is True
+
+
+def test_pid_alive_helper():
+    import os
+
+    from operations.host import _pid_alive
+
+    assert _pid_alive(os.getpid()) is True
+    assert _pid_alive(99999999) is False
+    assert _pid_alive(0) is False
 
 
 def test_the_lock_owner_is_published_with_the_worker_state(tmp_path):

@@ -101,6 +101,24 @@ def real_python() -> str:
     return sys.executable
 
 
+def _pid_alive(pid: int) -> bool:
+    """Best-effort liveness of one pid (the lock file's own pattern)."""
+    if not pid:
+        return False
+    try:
+        if os.name == "nt":
+            import subprocess
+
+            out = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                capture_output=True, text=True, timeout=5)
+            return str(pid) in (out.stdout or "")
+        os.kill(pid, 0)
+        return True
+    except Exception:  # noqa: BLE001 - a probe, not a verdict
+        return False
+
+
 def spawn_worker(plan: Any) -> int:
     """The supervisor spawn seam: same launcher, real interpreter."""
     from tools.tradraig import _start_detached
@@ -162,6 +180,15 @@ class _RecoveryBudget:
 
     def attempts(self, key: str, now: float) -> int:
         return len(self._recent(key, now))
+
+    def reset(self, key: str) -> None:
+        """Forget a service's attempts (an operator command arrived).
+
+        The budget bounds AUTOMATED recovery; an explicit operator
+        start/restart is a human decision and is never refused by it.
+        """
+        self._attempts.pop(key, None)
+        self._last_attempt.pop(key, None)
 
 
 class HostSupervisor:
@@ -369,7 +396,12 @@ class HostSupervisor:
     # -- engine / backend process seams (command execution only) ---------
 
     def _engine_state(self) -> Optional[Dict[str, Any]]:
-        """The live engine's state as the backend reports it, or None."""
+        """The live engine's state as the backend reports it, or None.
+
+        GET /mt5/engine nests the engine's own fields under "status"
+        (``status.running``); the top level carries the gate view
+        (``would_start``, ``armed``). Normalize to {"running": bool}.
+        """
         if self._engine_probe_fn is not None:
             return self._engine_probe_fn()
         ensure = self._ensure_module()
@@ -380,7 +412,13 @@ class HostSupervisor:
             body = http_get("http://127.0.0.1:8000/mt5/engine")
         except Exception:  # noqa: BLE001 - unreadable is not "stopped"
             return None
-        return body if isinstance(body, dict) else None
+        if not isinstance(body, dict):
+            return None
+        status = body.get("status")
+        running = body.get("running")
+        if running is None and isinstance(status, dict):
+            running = status.get("running")
+        return {"running": bool(running)}
 
     def _stop_engine(self) -> bool:
         """Gracefully stop the live engine through the backend API."""
@@ -398,7 +436,12 @@ class HostSupervisor:
         return status in (200, 201)
 
     def _kill_backend(self) -> bool:
-        """End the backend process on :8000; True when the port is free."""
+        """End the backend process on :8000; True when THAT pid is dead.
+
+        Judged by the pid, not the port: until slice H4 retires it,
+        the legacy watchdog can re-listen on :8000 within seconds, and
+        a new listener must not make a successful kill read as failed.
+        """
         if self._backend_kill_fn is not None:
             return bool(self._backend_kill_fn())
         try:
@@ -417,10 +460,10 @@ class HostSupervisor:
 
                 os.kill(pid, signal.SIGTERM)
             for _ in range(10):
-                if pid_on_port(8000) is None:
+                if not _pid_alive(pid):
                     return True
                 self._sleep(0.5)
-            return pid_on_port(8000) is None
+            return not _pid_alive(pid)
         except Exception:  # noqa: BLE001 - a failed kill is evidence
             return False
 
@@ -835,6 +878,8 @@ class HostSupervisor:
         key = f"worker:{account['account_id']}"
         if action == "start":
             self._set_desired(key, True)
+            self._budget.reset(key)
+            self._escalated_announced.discard(key)
             state = self._ensure_worker(account, self._clock(), events)
             if state.get("healthy"):
                 return "ok", f"worker running: {state.get('detail', '')}"
@@ -845,6 +890,8 @@ class HostSupervisor:
             self._set_desired(key, False)
             return self._stop_worker_now(account, events)
         self._set_desired(key, True)
+        self._budget.reset(key)
+        self._escalated_announced.discard(key)
         _outcome, _detail = self._stop_worker_now(account, events)
         state = self._ensure_worker(account, self._clock(), events)
         if state.get("healthy"):
@@ -857,6 +904,8 @@ class HostSupervisor:
                     events: List[Dict[str, Any]]):
         if action == "start":
             self._set_desired("backend", True)
+            self._budget.reset("backend")
+            self._escalated_announced.discard("backend")
             state = self._ensure_backend(self._clock(), events)
             if state.get("healthy"):
                 return "ok", "backend running on :8000"
@@ -879,6 +928,8 @@ class HostSupervisor:
             self._set_desired("backend", False)
         else:
             self._set_desired("backend", True)
+            self._budget.reset("backend")
+            self._escalated_announced.discard("backend")
         if not self._kill_backend():
             return "failed", "the backend process did not end"
         if action == "stop":

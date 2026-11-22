@@ -38,6 +38,8 @@ def make_candidate() -> TradeCandidate:
         size=0.01,
         risk_reward=2.0,
         confidence=0.65,
+        strategy_id="xauusd:ict_liquidity_sweep_reversal:v1",
+        strategy_stage="paper",
     )
 
 

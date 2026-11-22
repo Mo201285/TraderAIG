@@ -1366,6 +1366,30 @@ class LiveMT5Executor:
                         f"({decision.kind.value}); abort")
             return None
 
+        if not str(getattr(candidate, "strategy_id", "") or "").strip():
+            # Early abstention. The adapter's hard gate refuses an
+            # unlinked candidate deterministically at the last stop
+            # (require_strategy_linkage): no live-stage prior was
+            # resolved for its asset/regime/session, which is the
+            # strategies' own evidence saying "not here". Creating the
+            # order first made that abstention read as a venue
+            # rejection and sent a doomed order across the worker rail;
+            # abstain here instead -- no order, no round-trip -- and
+            # let the pipeline record a governance decision.
+            rejection = RejectionReason.governance(
+                "no live-eligible strategy prior resolved for this "
+                "candidate; abstaining before order creation",
+                code="no_live_strategy_linkage")
+            ticket = OrderTicket(str(uuid.uuid4()), "",
+                                 ExecutionStatus.REJECTED,
+                                 note=rejection.reason)
+            ticket.rejection_class = rejection.rejection_class.value
+            ticket.rejection_code = rejection.code
+            log.info(
+                f"MT5 execution abstained for {candidate.candidate_id[:8]} "
+                f"({candidate.symbol}): no live strategy linkage")
+            return ticket
+
         order = OrderState(
             order_id=str(uuid.uuid4()),
             symbol=candidate.symbol,

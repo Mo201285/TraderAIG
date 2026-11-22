@@ -135,7 +135,9 @@ def _candidate():
     return TradeCandidate(
         candidate_id="cand-1", thesis_id="thesis-1", symbol="BTCUSD",
         direction=TradeDirection.LONG, entry=100.0, stop_loss=99.0,
-        take_profit=102.0, size=0.1, risk_reward=2.0, confidence=0.8)
+        take_profit=102.0, size=0.1, risk_reward=2.0, confidence=0.8,
+        strategy_id="btcusd:ict_liquidity_sweep_reversal:v1",
+        strategy_stage="paper")
 
 
 def _approved() -> RiskDecision:
@@ -355,3 +357,62 @@ def test_a_python_fill_does_not_publish_a_second_ea_order(monkeypatch):
     assert loop._published == []
     assert board.updated[0].history[-1]["status"] == "executed"
     assert ledger_ref.records[0].metadata["filled"] is True
+
+
+# -- early abstention --------------------------------------------------------
+
+
+class _CountingAdapter(_RefusingAdapter):
+    """A refusing terminal that remembers whether it was ever asked."""
+
+    def __init__(self, reason: str = "Invalid stops") -> None:
+        super().__init__(reason)
+        self.place_calls = 0
+
+    def place_position(self, candidate, decision_kind):
+        self.place_calls += 1
+        return super().place_position(candidate, decision_kind)
+
+
+def _unlinked_candidate():
+    cand = _candidate()
+    cand.strategy_id = None
+    cand.strategy_stage = None
+    return cand
+
+
+def test_unlinked_candidate_abstains_before_any_order_exists():
+    """No live-stage prior resolved -> the executor abstains as a
+    governance decision: no order is created, the terminal is never
+    asked, and the refusal is NOT filed as a venue rejection."""
+    adapter = _CountingAdapter()
+    executor = LiveMT5Executor(adapter, account_id=ACCOUNT)
+
+    ticket = executor.execute(_unlinked_candidate(), _approved())
+
+    assert ticket is not None
+    assert ticket.status == ExecutionStatus.REJECTED
+    assert ticket.rejection_class == "governance"
+    assert ticket.rejection_code == "no_live_strategy_linkage"
+    assert adapter.place_calls == 0
+    assert list(state.orders.values()) == []
+
+
+def test_unlinked_candidate_never_reaches_the_worker_rail():
+    """With a worker recorded for the account, an unlinked candidate
+    abstains before the worker endpoint is even resolved."""
+    resolved = []
+
+    def resolver(account_id):
+        resolved.append(account_id)
+        raise AssertionError("worker rail must not be consulted")
+
+    executor = LiveMT5Executor(_CountingAdapter(), account_id=ACCOUNT,
+                               endpoint_resolver=resolver)
+
+    ticket = executor.execute(_unlinked_candidate(), _approved())
+
+    assert ticket is not None
+    assert ticket.rejection_code == "no_live_strategy_linkage"
+    assert resolved == []
+    assert list(state.orders.values()) == []

@@ -472,10 +472,14 @@ class LiveEngine:
         # Scoped to this terminal's account: positions mirrored from another
         # account's worker are not "missing remotely" just because this login
         # cannot see them, and each worker's own sync owns their closure.
+        # Venue positions only, for the same reason as reconcile_once:
+        # simulated desks sharing this state tag theirs venue="paper"/""
+        # and they can never exist at the venue.
         acct = self._account_id
         before = {p.position_id: p.as_dict()
                   for p in self._state.open_positions()
-                  if not acct or not p.account_id or p.account_id == acct}
+                  if (not acct or not p.account_id or p.account_id == acct)
+                  and getattr(p, "venue", "") == "mt5"}
         sync_positions = getattr(self._adapter, "sync_positions", None)
         if not callable(sync_positions):
             return

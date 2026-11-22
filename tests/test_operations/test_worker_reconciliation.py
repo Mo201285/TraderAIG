@@ -133,9 +133,10 @@ class _Engine:
 
 
 class _Position:
-    def __init__(self, position_id, account_id=""):
+    def __init__(self, position_id, account_id="", venue="mt5"):
         self.position_id = position_id
         self.account_id = account_id
+        self.venue = venue
 
     def as_dict(self):
         return {"position_id": self.position_id, "volume": 0.1,
@@ -166,6 +167,30 @@ def test_reconcile_once_records_a_real_comparison():
     assert seen_remote == remote
     # The other account's position is not this terminal's to reconcile.
     assert set(baseline) == {"t-1", "t-3"}
+
+
+def test_reconcile_once_ignores_simulated_positions():
+    """Simulated desks sharing the canonical state (paper desk, market
+    exercise) tag their positions venue="paper"/"" -- they can never exist
+    at the venue, so counting them would record phantom missing_remote
+    mismatches and poison the live-start freshness gate."""
+    engine = _Engine()
+    venue_pos = _Position("t-1", account_id="account-id")
+    paper_pos = _Position("sim-1", account_id="account-id", venue="paper")
+    untagged = _Position("sim-2", account_id="account-id", venue="")
+    remote = [{"position_id": "t-1", "volume": 0.1, "entry_price": 100.0}]
+    client = _Client(positions={
+        "ok": True, "account_id": "account-id", "positions": remote})
+
+    result = reconcile_once(
+        "account-id", login="1234", server="Broker-Challenge",
+        client=client, engine=engine,
+        state=_state([venue_pos, paper_pos, untagged]))
+
+    assert result["ok"] is True and result["recorded"] is True
+    assert result["local_positions"] == 1
+    _, baseline = engine.calls[0]
+    assert set(baseline) == {"t-1"}
 
 
 def test_reconcile_once_records_nothing_when_the_venue_cannot_be_read():

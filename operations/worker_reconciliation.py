@@ -166,10 +166,18 @@ def reconcile_once(account_id: str, *, login: Any = "", server: Any = "",
         return {"ok": False, "recorded": False,
                 "error": f"worker positions read failed: {detail or 'unknown'}"}
     remote: List[Dict[str, Any]] = list(positions_payload.get("positions") or [])
+    # Venue positions only. Simulated desks that share the canonical state
+    # (the paper desk, the synthetic market exercise) tag their positions
+    # venue="paper"/"" and those positions can never exist at the venue --
+    # counting them here guarantees phantom "missing_remote" mismatches
+    # that poison the live-start freshness gate. Real venue positions are
+    # always tagged venue="mt5": adapter sync, the worker mirror and live
+    # fills all set it.
     before = {
         p.position_id: p.as_dict()
         for p in state.open_positions()
-        if not getattr(p, "account_id", "") or p.account_id == account_id
+        if (not getattr(p, "account_id", "") or p.account_id == account_id)
+        and getattr(p, "venue", "") == "mt5"
     }
     ok = engine.verify(remote, baseline=before)
     return {"ok": bool(ok), "recorded": True,

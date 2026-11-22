@@ -256,7 +256,7 @@ def test_live_engine_reconciles_positions():
     state.add_position(PositionState(
         position_id="mt5-pos-77", symbol="XAUUSD",
         direction=contracts.TradeDirection.LONG, volume=0.01,
-        entry_price=4350.21, current_price=4350.21))
+        entry_price=4350.21, current_price=4350.21, venue="mt5"))
 
     assert engine.cycle() == 1
     assert recon_engine.verify(
@@ -279,7 +279,7 @@ def test_live_engine_reconcile_uses_presync_baseline(monkeypatch):
     state.add_position(PositionState(
         position_id="mt5-pos-77", symbol="XAUUSD",
         direction=contracts.TradeDirection.LONG, volume=0.01,
-        entry_price=4350.21, current_price=4350.21))
+        entry_price=4350.21, current_price=4350.21, venue="mt5"))
 
     captured = {}
     real_verify = recon_engine.verify
@@ -295,6 +295,44 @@ def test_live_engine_reconcile_uses_presync_baseline(monkeypatch):
     assert captured["baseline"]["mt5-pos-77"]["volume"] == 0.01
 
 
+def test_live_engine_reconcile_excludes_simulated_positions(monkeypatch):
+    """Simulated positions sharing the canonical state (paper desk, market
+    exercise) are tagged venue="paper"/"" and can never exist at the venue;
+    the reconciliation baseline must exclude them or every cycle records
+    phantom missing_remote mismatches."""
+    from core.pipeline import recon_engine
+    from operations.live_engine import LiveEngine
+    from core.state import PositionState
+
+    adapter = FakeAdapter(FakePos())
+    adapter.fetch_candles.return_value = []
+    engine = LiveEngine(symbols=["XAUUSD"], adapter=adapter)
+    for p in state.open_positions():
+        state.close_position(p.position_id, p.entry_price)
+    state.add_position(PositionState(
+        position_id="mt5-pos-77", symbol="XAUUSD",
+        direction=contracts.TradeDirection.LONG, volume=0.01,
+        entry_price=4350.21, current_price=4350.21, venue="mt5"))
+    state.add_position(PositionState(
+        position_id="paper-pos-1", symbol="XAUUSD",
+        direction=contracts.TradeDirection.LONG, volume=0.01,
+        entry_price=4350.21, current_price=4350.21, venue="paper"))
+
+    captured = {}
+    real_verify = recon_engine.verify
+
+    def wrapped(remote, baseline=None):
+        captured["baseline"] = dict(baseline or {})
+        return real_verify(remote, baseline=baseline)
+
+    monkeypatch.setattr(recon_engine, "verify", wrapped)
+
+    assert engine.cycle() == 1
+    assert "mt5-pos-77" in captured["baseline"]
+    assert "paper-pos-1" not in captured["baseline"]
+    state.close_position("paper-pos-1", 4350.21)
+
+
 def test_live_cycle_detects_external_close_before_sync_mutates_state(monkeypatch):
     """A cycle must reconcile against its pre-sync snapshot, not one already
     rewritten by the initial venue sync."""
@@ -308,7 +346,7 @@ def test_live_cycle_detects_external_close_before_sync_mutates_state(monkeypatch
     state.add_position(PositionState(
         position_id="externally-closed", symbol="XAUUSD",
         direction=contracts.TradeDirection.LONG, volume=0.01,
-        entry_price=4350.21, current_price=4350.21))
+        entry_price=4350.21, current_price=4350.21, venue="mt5"))
 
     captured = {}
     verify = recon_engine.verify

@@ -474,11 +474,18 @@ class TradingLoop:
 
     def _attach_governed_prior(self, candidate: TradeCandidate,
                                prior: Any) -> TradeCandidate:
-        """Attach a live prior only when it is production-cleared.
+        """Attach a live prior only when it is promotion-cleared for live.
 
-        An `candidate.strategy_id` from a school or thesis is never inferred
-        from the asset name or UI. PriorEdge resolution is the only writer:
-        it must already be live-only and, here, Production-stage.
+        A candidate's strategy_id is never inferred from the asset name or
+        UI: PriorEdge resolution is the only writer. The attach floor is the
+        system's own live-eligibility rule -- the same one resolution
+        applies (live_only) and the Risk Governor enforces
+        (_PROMOTION_FLOOR = "paper"): paper and production attach, anything
+        below paper is stripped so an un-cleared prior can never reach an
+        order. Demanding production here instead would silently raise the
+        floor above every other gate in the system: the engine starts on
+        paper-cleared strategies and the governor accepts them, yet no
+        school candidate could ever carry their linkage to execution.
         """
         if prior is None:
             candidate.strategy_id = None
@@ -486,7 +493,10 @@ class TradingLoop:
             return candidate
         stage = str(getattr(prior, "stage", "") or "").strip().lower()
         sid = str(getattr(prior, "strategy_id", "") or "").strip()
-        if stage != "production" or not sid:
+        live_eligible = getattr(prior, "is_live_eligible", None)
+        if live_eligible is None:
+            live_eligible = stage in ("paper", "production")
+        if not live_eligible or not sid:
             candidate.strategy_id = None
             candidate.strategy_stage = None
             return candidate

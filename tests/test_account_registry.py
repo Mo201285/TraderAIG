@@ -328,6 +328,94 @@ def test_heartbeat_does_not_change_status(session):
     assert row["last_heartbeat_at"] is not None
 
 
+def _transient_readonly():
+    from sqlalchemy.exc import OperationalError
+
+    return OperationalError(
+        "UPDATE account_connections SET ...", {},
+        Exception("attempt to write a readonly database"))
+
+
+def test_connection_record_write_retries_a_transient_readonly_error(
+        session, monkeypatch):
+    """Worker starts cluster with backend/Host restarts, when the shared
+    WAL database may still be recovering from an unclean shutdown; the
+    first record UPDATE can fail "readonly" although the database is
+    healthy. The record write must retry briefly instead of failing the
+    whole worker start."""
+    import time as time_module
+
+    from persistence.repositories_accounts import AccountConnectionRepository
+
+    monkeypatch.setattr(time_module, "sleep", lambda _s: None)
+    conns = AccountConnectionRepository(session)
+    conns.register(account_id="a3", connection_kind=MT5_TERMINAL)
+
+    real_once = conns._set_runtime_once
+    calls = {"n": 0}
+
+    def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise _transient_readonly()
+        return real_once(*args, **kwargs)
+
+    monkeypatch.setattr(conns, "_set_runtime_once", flaky)
+    assert conns.set_runtime("a3", MT5_TERMINAL, pid=4321, port=8100,
+                             status="starting") is True
+    assert calls["n"] == 2
+    row = conns.get("a3", MT5_TERMINAL)
+    assert row["pid"] == 4321 and row["status"] == "starting"
+
+
+def test_connection_record_write_does_not_retry_a_permanent_error(
+        session, monkeypatch):
+    import time as time_module
+
+    from sqlalchemy.exc import OperationalError
+
+    from persistence.repositories_accounts import AccountConnectionRepository
+
+    monkeypatch.setattr(time_module, "sleep", lambda _s: None)
+    conns = AccountConnectionRepository(session)
+    conns.register(account_id="a4", connection_kind=MT5_TERMINAL)
+    calls = {"n": 0}
+
+    def broken(*args, **kwargs):
+        calls["n"] += 1
+        raise OperationalError(
+            "UPDATE account_connections SET ...", {},
+            Exception("no such table: account_connections"))
+
+    monkeypatch.setattr(conns, "_set_runtime_once", broken)
+    with pytest.raises(OperationalError):
+        conns.set_runtime("a4", MT5_TERMINAL, pid=1)
+    assert calls["n"] == 1
+
+
+def test_connection_record_write_gives_up_after_three_transient_failures(
+        session, monkeypatch):
+    import time as time_module
+
+    from sqlalchemy.exc import OperationalError
+
+    from persistence.repositories_accounts import AccountConnectionRepository
+
+    monkeypatch.setattr(time_module, "sleep", lambda _s: None)
+    conns = AccountConnectionRepository(session)
+    conns.register(account_id="a5", connection_kind=MT5_TERMINAL)
+    calls = {"n": 0}
+
+    def always_transient(*args, **kwargs):
+        calls["n"] += 1
+        raise _transient_readonly()
+
+    monkeypatch.setattr(conns, "_set_runtime_once", always_transient)
+    with pytest.raises(OperationalError):
+        conns.set_runtime("a5", MT5_TERMINAL, pid=1)
+    assert calls["n"] == 3
+
+
 def test_degraded_connection_is_not_reported_connected(repo):
     """A live socket serving stale prices is reachable and untrustworthy."""
     account = AccountRegistry(repo).register(

@@ -37,7 +37,7 @@ import time
 import uuid
 
 from sqlalchemy import func, or_, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from persistence.db import make_live_session
@@ -1914,6 +1914,26 @@ class ReferralRepository:
             return True
 
 
+_TRANSIENT_DB_MARKERS = (
+    "readonly database", "database is locked", "database table is locked",
+)
+
+
+def _is_transient_db_error(exc: BaseException) -> bool:
+    """True for the SQLite contention/recovery errors a retry can cure.
+
+    These are properties of the moment -- a WAL recovery still in progress
+    after an unclean shutdown, a writer holding the lock past the busy
+    timeout -- not of the write itself; the identical write succeeds
+    seconds later. Anything else (a schema error, a constraint problem
+    surfacing as OperationalError) is permanent and must not be retried.
+    """
+    if not isinstance(exc, OperationalError):
+        return False
+    message = str(exc).lower()
+    return any(marker in message for marker in _TRANSIENT_DB_MARKERS)
+
+
 class AccountConnectionRepository:
     """Durable record of how each account is reached."""
 
@@ -1931,6 +1951,29 @@ class AccountConnectionRepository:
             yield session
         finally:
             session.close()
+
+    def _write(self, operation, *args, **kwargs):
+        """Run one connection-record write, retrying transient DB contention.
+
+        Worker starts cluster with backend/Host restarts, when the shared
+        WAL database may still be recovering from an unclean shutdown; the
+        first record UPDATE then fails with "attempt to write a readonly
+        database" even though the database is healthy -- and a failed
+        record write fails the whole worker start. busy_timeout covers
+        lock waits, not recovery, so these short writes retry briefly
+        (three attempts over ~1.6 s). Non-transient errors propagate at
+        once, and the final attempt's error propagates unchanged.
+        """
+        delays = (0.0, 0.4, 1.2)
+        for attempt, delay in enumerate(delays):
+            if delay:
+                time.sleep(delay)
+            try:
+                return operation(*args, **kwargs)
+            except OperationalError as exc:
+                if attempt == len(delays) - 1 or not _is_transient_db_error(exc):
+                    raise
+        raise AssertionError("unreachable")  # pragma: no cover
 
     def register(self, *, account_id: str, connection_kind: str,
                  credential_slot: str = "") -> Dict[str, Any]:
@@ -1990,6 +2033,11 @@ class AccountConnectionRepository:
 
     def set_status(self, account_id: str, connection_kind: str, status: str,
                    *, last_error: Optional[str] = None) -> bool:
+        return self._write(self._set_status_once, account_id, connection_kind,
+                           status, last_error=last_error)
+
+    def _set_status_once(self, account_id: str, connection_kind: str, status: str,
+                   *, last_error: Optional[str] = None) -> bool:
         """Record reachability, and when it was last true.
 
         `last_connected_at` is only advanced on a connected status. Writing it
@@ -2018,6 +2066,9 @@ class AccountConnectionRepository:
             return True
 
     def heartbeat(self, account_id: str, connection_kind: str) -> bool:
+        return self._write(self._heartbeat_once, account_id, connection_kind)
+
+    def _heartbeat_once(self, account_id: str, connection_kind: str) -> bool:
         """Refresh liveness only. Never changes status.
 
         Deliberately not a status write: a heartbeat says the socket is alive, and
@@ -2066,6 +2117,13 @@ class AccountConnectionRepository:
                     pid: Optional[int] = None, port: Optional[int] = None,
                     instance: Optional[str] = None,
                     status: Optional[str] = None) -> bool:
+        return self._write(self._set_runtime_once, account_id, connection_kind,
+                           pid=pid, port=port, instance=instance, status=status)
+
+    def _set_runtime_once(self, account_id: str, connection_kind: str, *,
+                    pid: Optional[int] = None, port: Optional[int] = None,
+                    instance: Optional[str] = None,
+                    status: Optional[str] = None) -> bool:
         """Record (or refresh) the engine process for a connection.
 
         Only the fields passed are written, so a heartbeat that carries a new
@@ -2098,6 +2156,13 @@ class AccountConnectionRepository:
             return True
 
     def clear_runtime(self, account_id: str, connection_kind: str, *,
+                      status: str = "disconnected",
+                      last_error: Optional[str] = None) -> bool:
+        return self._write(self._clear_runtime_once, account_id,
+                           connection_kind, status=status,
+                           last_error=last_error)
+
+    def _clear_runtime_once(self, account_id: str, connection_kind: str, *,
                       status: str = "disconnected",
                       last_error: Optional[str] = None) -> bool:
         """Forget the engine process for a connection, honestly.

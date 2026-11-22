@@ -15,14 +15,18 @@ checks reported a live worker as dead.
 
 The Host is the one process that owns those lifecycles:
 
-* **Sequence is law.** Workers are ensured before the backend, so a
-  worker always claims the terminal lock first; the backend then runs
-  its file-bridge feed, exactly as the deployment is designed to run.
-  When the backend already owns the lock, the Host hands it over
-  first: it asks the backend to disconnect (``POST /mt5/disconnect``),
-  waits for the lock to be free, and only then starts the worker.
-  A worker that was just started is given an attach grace before it
-  is judged -- a starting worker is not a dead one.
+* **Sequence is law.** Workers are ensured before the backend. A
+  worker with its own configured terminal
+  (``TRADERAIG_WORKER_MT5_TERMINAL_PATH``, the deployment's normal
+  shape) claims that terminal's lock and never contends with the
+  backend, whose adapter owns the configured terminal for the live
+  engine's read/execution rail. Only when worker and backend share
+  one terminal does ownership matter: then, when the backend already
+  owns the lock, the Host hands it over first -- it asks the backend
+  to disconnect (``POST /mt5/disconnect``), waits for the lock to be
+  free, and only then starts the worker. A worker that was just
+  started is given an attach grace before it is judged -- a starting
+  worker is not a dead one.
 * **Health is identity, not pid.** A worker is healthy when its
   authenticated handshake proves the configured account, not when a
   recorded pid happens to be alive. Workers are also spawned through
@@ -221,7 +225,40 @@ class HostSupervisor:
             return self._supervisor_factory()
         from accounts.supervisor import AccountSupervisor
 
-        return AccountSupervisor.with_launcher(spawn=spawn_worker)
+        # Mirror operations/api.py: the deployment may give workers
+        # their own terminal (TRADERAIG_WORKER_MT5_TERMINAL_PATH) so a
+        # worker never contends with the backend's adapter for the
+        # configured terminal. Without this the Host -- the process
+        # that actually starts workers -- silently reverts the
+        # deployment to the shared-terminal shape.
+        return AccountSupervisor.with_launcher(
+            spawn=spawn_worker,
+            worker_terminal_path=os.getenv(
+                "TRADERAIG_WORKER_MT5_TERMINAL_PATH", ""))
+
+    def _worker_terminal_path(self) -> str:
+        return str(os.getenv(
+            "TRADERAIG_WORKER_MT5_TERMINAL_PATH", "") or "").strip()
+
+    def _worker_shares_backend_terminal(self) -> bool:
+        """True when the worker targets the backend's own terminal.
+
+        The lock handover exists for the shared-terminal shape only:
+        with a dedicated worker terminal, the backend owning its lock
+        is the designed steady state, not a contention to resolve.
+        """
+        worker_path = self._worker_terminal_path()
+        if not worker_path:
+            return True
+        try:
+            from core.config import settings as _settings
+
+            backend_path = str(
+                getattr(_settings.mt5, "terminal_path", "") or "")
+        except Exception:  # noqa: BLE001 - unknown backend path: share
+            return True
+        return (worker_path.casefold().rstrip("\\/") ==
+                backend_path.casefold().rstrip("\\/"))
 
     def _ensure_module(self) -> Any:
         if self._ensure is not None:
@@ -363,8 +400,11 @@ class HostSupervisor:
         # A worker start is doomed when the backend owns the terminal:
         # it would refuse at attach and burn an attempt. Hand the lock
         # over first; the backend's own rail is refused by design while
-        # the worker owns it, so nothing of value is lost.
-        if self._lock_held_by_backend():
+        # the worker owns it, so nothing of value is lost. Shared
+        # terminals only -- with a dedicated worker terminal there is
+        # no contention to hand over.
+        if self._worker_shares_backend_terminal() \
+                and self._lock_held_by_backend():
             events.append(self._event(
                 "handover", service,
                 "backend owns the terminal lock; asking it to release "

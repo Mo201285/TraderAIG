@@ -181,7 +181,8 @@ def test_start_waits_for_the_attach_grace(tmp_path):
     assert worker["action"] == "started pid=777; attached"
 
 
-def test_handover_releases_the_backend_lock(tmp_path):
+def test_handover_releases_the_backend_lock(tmp_path, monkeypatch):
+    monkeypatch.delenv("TRADERAIG_WORKER_MT5_TERMINAL_PATH", raising=False)
     held = [True]
     dis_log = []
 
@@ -211,7 +212,9 @@ def test_handover_releases_the_backend_lock(tmp_path):
     assert "attached" in worker["action"]
 
 
-def test_handover_escalates_when_the_backend_keeps_the_lock(tmp_path):
+def test_handover_escalates_when_the_backend_keeps_the_lock(
+        tmp_path, monkeypatch):
+    monkeypatch.delenv("TRADERAIG_WORKER_MT5_TERMINAL_PATH", raising=False)
     sup_log = []
     host = _host(tmp_path, probe=lambda *a, **k: None, ensure=_Ensure(),
                  sup_log=sup_log, disconnect=lambda: True,
@@ -262,3 +265,49 @@ def test_host_lock_admits_one_owner_and_reclaims_the_dead(tmp_path):
     (tmp_path / ".traderaig_host.lock").write_text("99999999")
     assert acquire_host_lock(tmp_path) is True
     assert (tmp_path / ".traderaig_host.lock").read_text() == str(os.getpid())
+
+
+def test_no_handover_when_the_worker_has_its_own_terminal(
+        tmp_path, monkeypatch):
+    monkeypatch.setenv("TRADERAIG_WORKER_MT5_TERMINAL_PATH",
+                       r"C:\terms\worker\terminal64.exe")
+    dis_log = []
+    sup_log = []
+    host = _host(tmp_path,
+                 probe=lambda *a, **k: dict(HEALTHY_PROBE) if sup_log else None,
+                 ensure=_Ensure(), sup_log=sup_log,
+                 disconnect=lambda: dis_log.append(1) or True,
+                 lock_owner=lambda: {"owner": {"kind": "backend", "pid": 123},
+                                     "owner_alive": True})
+
+    snapshot = host.run_once()
+
+    assert dis_log == [], (
+        "the backend owning its own terminal is the designed steady "
+        "state when the worker has a dedicated one; nothing to hand over")
+    assert sup_log == ["start:account-id"]
+    kinds = [e["kind"] for e in snapshot["events"]]
+    assert "handover" not in kinds
+    assert snapshot["services"][0]["healthy"] is True
+
+
+def test_supervisor_wiring_passes_the_worker_terminal_path(
+        tmp_path, monkeypatch):
+    monkeypatch.setenv("TRADERAIG_WORKER_MT5_TERMINAL_PATH",
+                       r"C:\terms\worker\terminal64.exe")
+    captured = {}
+
+    import accounts.supervisor as supervisor_module
+
+    def _fake_with_launcher(**kwargs):
+        captured.update(kwargs)
+        return "supervisor-double"
+
+    monkeypatch.setattr(supervisor_module.AccountSupervisor,
+                        "with_launcher",
+                        classmethod(lambda cls, **kw: _fake_with_launcher(**kw)))
+    host = HostSupervisor(state_dir=tmp_path)
+
+    assert host._supervisor() == "supervisor-double"
+    assert captured["worker_terminal_path"] == \
+        r"C:\terms\worker\terminal64.exe"

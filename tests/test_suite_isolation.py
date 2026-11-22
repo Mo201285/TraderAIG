@@ -42,18 +42,23 @@ def test_the_live_sqlite_path_is_recognised_however_it_is_spelled():
     assert _live("sqlite:///D:\\One\\.data\\traderaig.db")
 
 
-def test_a_temp_database_is_not_the_live_one():
+def test_a_temp_database_is_not_the_live_one(monkeypatch):
+    # A SQLite-branch case: with POSTGRES_HOST set the rule answers for
+    # Postgres before any path is looked at (see the cases below), so
+    # this case clears it to test the branch it means to test.
+    monkeypatch.delenv("POSTGRES_HOST", raising=False)
     assert not _live(
         "sqlite:///C:/Users/x/AppData/Local/Temp/traderaig-test-db-abc/test.db")
 
 
-def test_a_database_that_merely_mentions_the_name_is_still_caught():
+def test_a_database_that_merely_mentions_the_name_is_still_caught(monkeypatch):
     """`traderaig.db.bak-...` sits beside the live file and is a copy of it.
 
     Restoring from a backup of the live database is a reasonable thing for an
     operator to do and an unreasonable thing for a test run to do, so a path that
     merely contains the name is treated as live rather than waved through.
     """
+    monkeypatch.delenv("POSTGRES_HOST", raising=False)
     assert _live(
         "sqlite:///D:/One/.data/traderaig.db.bak-20261003-213158")
 

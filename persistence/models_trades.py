@@ -271,7 +271,12 @@ class RoundTripRecord(Base):
 
     __tablename__ = "round_trips"
 
-    round_trip_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    # The id is derived, not chosen: `rt:{account}:{position_ref}:{entry
+    # deal id}:{exit deal id}:{part}` with real account ids (32 chars) and
+    # venue deal ids (`mt5:{account}:{ticket}`) runs to ~140 characters.
+    # String(64) survived on SQLite, which does not enforce VARCHAR
+    # lengths; PostgreSQL does, and refused the insert outright.
+    round_trip_id: Mapped[str] = mapped_column(String(255), primary_key=True)
     account_id: Mapped[str] = mapped_column(String(64), index=True)
     venue: Mapped[str] = mapped_column(String(32), index=True)
     symbol: Mapped[str] = mapped_column(String(64), index=True)

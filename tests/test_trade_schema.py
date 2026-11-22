@@ -1608,3 +1608,49 @@ def test_persist_mt5_deal_reads_position_id_field():
         except Exception:  # noqa: BLE001
             pass
         db.close()
+
+
+def test_rebuild_round_trip_id_fits_a_production_shaped_account():
+    """The derived round_trip_id embeds the account id twice over (once
+    directly, once inside each `mt5:{account}:{ticket}` deal id), so for
+    a real 32-character account id it runs well past 64 characters.
+    SQLite never enforced the old VARCHAR(64); PostgreSQL refused the
+    insert and the rebuild silently upserted nothing. This is the
+    contract that column width has to honour."""
+    from types import SimpleNamespace
+    import time
+
+    from execution.trade_persistence import (
+        persist_mt5_deal, rebuild_round_trips_and_cycles)
+    from persistence.db import make_live_session
+
+    acct = "2d66b964819943988a249bb9efa5e85e"
+    base = time.time()
+    db = make_live_session()
+    try:
+        _clean_live_trade_tables(db)
+        entry = SimpleNamespace(
+            ticket=3001, deal=3001, type=1, entry=0, order=7001,
+            position_id=9001,
+            symbol="BTCUSD", volume=0.10, price=60000.0, commission=0.0,
+            swap=0.0, profit=0.0, time=base, currency="USD",
+        )
+        exit_ = SimpleNamespace(
+            ticket=3002, deal=3002, type=0, entry=1, order=7002,
+            position_id=9001,
+            symbol="BTCUSD", volume=0.10, price=59900.0, commission=0.0,
+            swap=0.0, profit=10.0, time=base + 120, currency="USD",
+        )
+        assert persist_mt5_deal(entry, account_id=acct) is True
+        assert persist_mt5_deal(exit_, account_id=acct) is True
+
+        result = rebuild_round_trips_and_cycles(acct)
+        assert result.get("ok") is True
+        assert result.get("round_trips_upserted", 0) >= 1
+
+        rts = RoundTripRepository(db).list_round_trips(acct, limit=10)
+        assert len(rts) == 1
+        assert len(rts[0]["round_trip_id"]) > 64
+    finally:
+        _clean_live_trade_tables(db)
+        db.close()

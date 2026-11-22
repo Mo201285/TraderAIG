@@ -1,0 +1,322 @@
+"""H3: the Host executes operator commands from its local channel.
+
+The surface (``tradraig services``) only writes command records; the
+Host -- the single lifecycle owner -- executes them, holds services
+down on a persisted desired state, refuses stale or unsafe commands,
+and publishes every outcome against the command's id.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from types import SimpleNamespace
+
+sys.path.insert(0, ".")
+
+from operations.host import HostSupervisor  # noqa: E402
+
+ACCOUNT = {"account_id": "account-id", "login": "1234",
+           "server": "Broker-Challenge", "status": "active"}
+HEALTHY_PROBE = {"connected": True, "account_matches": True,
+                 "trade_allowed": True,
+                 "identity": {"venue_login": "1234",
+                              "venue_server": "Broker-Challenge",
+                              "trade_mode": 0},
+                 "detail": "worker terminal is attached"}
+NOW = 1000.0
+
+
+class _Accounts:
+    def get_by_identity(self, venue, login, server):
+        return dict(ACCOUNT)
+
+
+class _Ensure:
+    def __init__(self, healthy=True):
+        self._healthy = healthy
+        self.calls = []
+
+    def backend_healthy(self):
+        self.calls.append("healthy?")
+        return self._healthy
+
+    def start_backend(self):
+        self.calls.append("start_backend")
+        self._healthy = True
+        return 4321
+
+    def wait_healthy(self):
+        self.calls.append("wait_healthy")
+        return True
+
+    def start_mt5_rail(self):
+        self.calls.append("rail")
+
+    def start_paper_watch(self):
+        self.calls.append("paper")
+
+    def start_cex_paper(self):
+        self.calls.append("cex")
+
+
+class _World:
+    """A worker that attaches/detaches as the supervisor commands."""
+
+    def __init__(self):
+        self.attached = True
+        self.calls = []
+
+    def probe(self, *args, **kwargs):
+        return dict(HEALTHY_PROBE) if self.attached else None
+
+    def supervisor(self):
+        world = self
+
+        class _Supervisor:
+            def start(self, account_id):
+                world.calls.append("worker_start")
+                world.attached = True
+                return {"pid": 777, "account_id": account_id}
+
+            def stop(self, account_id, reason=""):
+                world.calls.append("worker_stop")
+                world.attached = False
+                return {"stopped": True}
+
+        return _Supervisor()
+
+
+def _settings():
+    return SimpleNamespace(mt5=SimpleNamespace(login=1234,
+                                               server="Broker-Challenge"))
+
+
+def _host(tmp_path, world, **seams):
+    return HostSupervisor(
+        settings=_settings(), accounts=_Accounts(), probe=world.probe,
+        ensure=seams.pop("ensure", _Ensure()), state_dir=tmp_path,
+        supervisor_factory=world.supervisor,
+        sleep=lambda s: None, clock=lambda: NOW, **seams)
+
+
+def _write_command(tmp_path, **overrides):
+    cmd = {"id": "cmd-1", "ts": NOW, "actor": "tester",
+           "action": "stop", "service": "worker", "force": False,
+           "reason": "drill"}
+    cmd.update(overrides)
+    with open(tmp_path / "host_commands.jsonl", "a",
+              encoding="utf-8") as handle:
+        handle.write(json.dumps(cmd) + "\n")
+    return cmd
+
+
+def _results(tmp_path, command_id):
+    from operations.host_commands import find_command_result
+
+    return find_command_result(tmp_path, command_id)
+
+
+def _events(tmp_path):
+    path = tmp_path / "host_events.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in
+            path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def test_commands_written_before_the_host_starts_are_never_executed(
+        tmp_path):
+    world = _World()
+    _write_command(tmp_path)  # a stop waiting before the Host exists
+    host = _host(tmp_path, world)
+
+    host.run_once()
+    host.run_once()
+
+    assert world.calls == [], "a pre-existing command must not execute"
+    assert any(e.get("outcome") == "skipped_stale" for e in _events(tmp_path))
+
+
+def test_stop_worker_command_holds_it_down_across_cycles(tmp_path):
+    world = _World()
+    host = _host(tmp_path, world)
+    host.run_once()  # baseline: intake offset established, all healthy
+
+    _write_command(tmp_path)
+    snapshot = host.run_once()
+
+    assert world.calls == ["worker_stop"]
+    result = _results(tmp_path, "cmd-1")
+    assert result["outcome"] == "ok"
+    assert result["actor"] == "tester"
+    worker = snapshot["services"][0]
+    assert worker["held"] is True and worker["desired"] is False
+
+    host.run_once()
+    assert world.calls == ["worker_stop"], "a held worker is never restarted"
+    desired = json.loads(
+        (tmp_path / "host_desired.json").read_text(encoding="utf-8"))
+    assert desired == {"worker:account-id": False}
+
+
+def test_start_worker_command_releases_the_hold(tmp_path):
+    world = _World()
+    host = _host(tmp_path, world)
+    host.run_once()
+    _write_command(tmp_path)
+    host.run_once()
+    assert world.attached is False
+
+    _write_command(tmp_path, id="cmd-2", action="start")
+    snapshot = host.run_once()
+
+    assert world.calls == ["worker_stop", "worker_start"]
+    assert _results(tmp_path, "cmd-2")["outcome"] == "ok"
+    assert snapshot["services"][0]["healthy"] is True
+
+
+def test_a_stale_command_is_refused_not_executed(tmp_path):
+    world = _World()
+    host = _host(tmp_path, world)
+    host.run_once()
+
+    _write_command(tmp_path, ts=NOW - 10_000.0)
+    host.run_once()
+
+    assert world.calls == []
+    assert _results(tmp_path, "cmd-1")["outcome"] == "refused_stale"
+
+
+def test_a_duplicate_command_executes_exactly_once(tmp_path):
+    world = _World()
+    host = _host(tmp_path, world)
+    host.run_once()
+
+    _write_command(tmp_path)
+    _write_command(tmp_path)  # same id, appended twice
+    host.run_once()
+
+    assert world.calls == ["worker_stop"]
+
+
+def test_restart_worker_command_stops_then_starts(tmp_path):
+    world = _World()
+    host = _host(tmp_path, world)
+    host.run_once()
+
+    _write_command(tmp_path, action="restart")
+    snapshot = host.run_once()
+
+    assert world.calls == ["worker_stop", "worker_start"]
+    assert _results(tmp_path, "cmd-1")["outcome"] == "ok"
+    assert snapshot["services"][0]["healthy"] is True
+
+
+def test_stop_backend_is_refused_while_the_engine_runs(tmp_path):
+    world = _World()
+    kills = []
+    host = _host(tmp_path, world,
+                 engine_probe=lambda: {"running": True},
+                 engine_stop=lambda: True,
+                 backend_kill=lambda: kills.append(1) or True)
+    host.run_once()
+
+    _write_command(tmp_path, service="backend")
+    host.run_once()
+
+    assert kills == [], "an unforced backend stop must not kill anything"
+    assert _results(tmp_path, "cmd-1")["outcome"] == "refused"
+
+
+def test_forced_stop_backend_stops_the_engine_first(tmp_path):
+    world = _World()
+    order = []
+    host = _host(tmp_path, world,
+                 engine_probe=lambda: {"running": True},
+                 engine_stop=lambda: order.append("engine_stop") or True,
+                 backend_kill=lambda: order.append("backend_kill") or True)
+    host.run_once()
+
+    _write_command(tmp_path, id="cmd-9", service="backend", force=True)
+    snapshot = host.run_once()
+
+    assert order == ["engine_stop", "backend_kill"]
+    result = _results(tmp_path, "cmd-9")
+    assert result["outcome"] == "ok"
+    assert "not restarted" in result["detail"]
+    backend = snapshot["services"][-1]
+    assert backend["held"] is True
+
+
+def test_stop_all_stops_the_backend_before_the_worker(tmp_path):
+    world = _World()
+    host = _host(tmp_path, world,
+                 engine_probe=lambda: None,
+                 backend_kill=lambda: world.calls.append("backend_kill")
+                 or True)
+    host.run_once()
+
+    _write_command(tmp_path, service="all")
+    host.run_once()
+
+    assert world.calls == ["backend_kill", "worker_stop"]
+    assert _results(tmp_path, "cmd-1")["outcome"] == "ok"
+
+
+def test_the_lock_owner_is_published_with_the_worker_state(tmp_path):
+    world = _World()
+    host = _host(tmp_path, world,
+                 lock_owner=lambda: {"owner": {"kind": "backend",
+                                               "pid": 4242},
+                                     "owner_alive": True})
+
+    snapshot = host.run_once()
+
+    assert snapshot["services"][0]["lock_owner"] == {
+        "kind": "backend", "pid": 4242, "alive": True}
+
+
+# -- the surface's file-format half ---------------------------------------
+
+
+def test_command_round_trip_through_the_files(tmp_path):
+    from operations import host_commands
+
+    cmd = host_commands.build_command("restart", "backend", actor="op",
+                                      force=True, reason="deploy",
+                                      now=NOW)
+    host_commands.append_command(tmp_path, cmd)
+    lines = (tmp_path / "host_commands.jsonl").read_text(
+        encoding="utf-8").splitlines()
+    assert json.loads(lines[0])["id"] == cmd["id"]
+
+    with open(tmp_path / "host_events.jsonl", "a",
+              encoding="utf-8") as handle:
+        handle.write(json.dumps({
+            "at": NOW, "kind": "command", "service": "backend",
+            "detail": "backend restarted", "command_id": cmd["id"],
+            "outcome": "ok"}) + "\n")
+    found = host_commands.find_command_result(tmp_path, cmd["id"])
+    assert found["outcome"] == "ok"
+    assert host_commands.find_command_result(tmp_path, "nope") is None
+
+
+def test_render_status_shows_state_identity_and_lock(tmp_path):
+    from operations import host_commands
+
+    state = {"generated_at": NOW, "cycle": 7, "services": [
+        {"service": "worker:2d66b964", "kind": "account_worker",
+         "healthy": False, "held": True, "desired": False,
+         "identity": None, "detail": "held down by operator command",
+         "recovery_attempts": 0,
+         "lock_owner": {"kind": "worker", "pid": 777, "alive": True}},
+        {"service": "backend", "kind": "backend", "healthy": True,
+         "identity": None, "detail": "healthy on :8000",
+         "recovery_attempts": 0},
+    ]}
+    text = host_commands.render_status(state, [], now=NOW)
+
+    assert "HELD (operator)" in text
+    assert "HEALTHY" in text
+    assert "worker pid=777" in text
+    assert "cycle 7" in text

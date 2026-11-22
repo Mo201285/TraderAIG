@@ -765,6 +765,58 @@ def cmd_stop(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_services(args: argparse.Namespace) -> int:
+    """Host-managed services (H3): one surface, the Host executes.
+
+    status/log read the Host's published state; start/stop/restart
+    append a command to the Host's local channel and wait for the
+    outcome the Host publishes -- this console never starts or stops
+    a service process itself, so the Host stays the single lifecycle
+    owner the design requires.
+    """
+    import getpass
+    from pathlib import Path
+
+    from operations import host_commands
+    from operations.host import read_published_state
+
+    state_dir = Path(LOG_DIR)
+    if args.action == "status":
+        state = read_published_state(state_dir)
+        if args.json:
+            print(json.dumps(state, indent=1, default=str))
+            return 0
+        events = host_commands.read_events(state_dir, tail=200)
+        print(host_commands.render_status(state, events))
+        return 0
+    if args.action == "log":
+        events = host_commands.read_events(state_dir, tail=args.tail)
+        print(host_commands.render_log(events))
+        return 0
+    command = host_commands.build_command(
+        args.action, args.service, actor=getpass.getuser(),
+        force=bool(getattr(args, "force", False)),
+        reason=args.reason or "")
+    host_commands.append_command(state_dir, command)
+    print(f"command {command['id'][:8]} sent to the Host: "
+          f"{args.action} {args.service}"
+          + (" (forced)" if command["force"] else ""))
+    deadline = time.time() + float(args.wait)
+    while time.time() < deadline:
+        result = host_commands.find_command_result(state_dir, command["id"])
+        if result is not None:
+            outcome = str(result.get("outcome", ""))
+            print(f"{args.action} {args.service}: {outcome} -- "
+                  f"{result.get('detail', '')}")
+            return {"ok": 0, "refused": 3, "refused_stale": 3}.get(
+                outcome, 1)
+        time.sleep(2.0)
+    print(f"no outcome from the Host within {int(args.wait)}s -- "
+          "is the Host running? `tradraig services status` shows the "
+          "last snapshot's age.")
+    return 4
+
+
 def cmd_test(args: argparse.Namespace) -> int:
     pytest = [sys.executable, "-m", "pytest"]
     if args.fast:
@@ -2222,6 +2274,25 @@ def _parser() -> argparse.ArgumentParser:
     vf.add_argument("archive", help="path to a tradraig-backup-*.zip")
     vf.add_argument("--json", action="store_true")
     vf.set_defaults(fn=cmd_verify)
+
+    svc = sub.add_parser("services", help="Host-managed services (H3): status/log/start/stop/restart -- executed by the Host, never by this console")
+    svca = svc.add_subparsers(dest="action", required=True)
+    svs = svca.add_parser("status", help="the Host's published service table")
+    svs.add_argument("--json", action="store_true")
+    svs.set_defaults(fn=cmd_services)
+    svl = svca.add_parser("log", help="the Host's recent events and decisions")
+    svl.add_argument("--tail", type=int, default=20)
+    svl.set_defaults(fn=cmd_services)
+    for _verb in ("start", "stop", "restart"):
+        svv = svca.add_parser(_verb, help=f"{_verb} a service via the Host")
+        svv.add_argument("service", help="backend | worker | all")
+        svv.add_argument("--force", action="store_true",
+                         help="backend stop/restart: also stop the live engine (the Host never restarts it)")
+        svv.add_argument("--reason", default="",
+                         help="recorded with the command in the Host's event log")
+        svv.add_argument("--wait", type=float, default=240.0,
+                         help="seconds to wait for the Host's outcome")
+        svv.set_defaults(fn=cmd_services)
     return p
 
 

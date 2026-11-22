@@ -44,6 +44,19 @@ The Host is the one process that owns those lifecycles:
 State is published to ``<log dir>/host_state.json`` and every decision
 to ``<log dir>/host_events.jsonl``, so an operator (or the dashboard)
 reads one truth instead of five logs.
+
+Operator commands (slice H3) arrive through one local channel only:
+``tradraig services start|stop|restart`` appends a record to
+``<log dir>/host_commands.jsonl`` and this loop -- the single lifecycle
+owner -- executes it through the same ensure paths, holding a service
+down only when an operator command says so (the desired state is
+persisted in ``<log dir>/host_desired.json``). Commands found already
+waiting when the Host starts are never executed blind: they are
+skipped as stale, as is any command older than
+``COMMAND_MAX_AGE_SECONDS`` when read. A backend stop/restart refuses
+while the live engine runs inside that process unless the operator
+forced it -- and even then the Host stops the engine gracefully and
+never restarts it: starting an engine stays a human API action.
 """
 from __future__ import annotations
 
@@ -65,6 +78,9 @@ HANDOVER_WAIT_SECONDS = 20.0
 
 STATE_FILENAME = "host_state.json"
 EVENTS_FILENAME = "host_events.jsonl"
+COMMANDS_FILENAME = "host_commands.jsonl"
+DESIRED_FILENAME = "host_desired.json"
+COMMAND_MAX_AGE_SECONDS = 180.0
 
 
 def real_python() -> str:
@@ -158,6 +174,9 @@ class HostSupervisor:
                  ensure: Any = None,
                  disconnect: Optional[Callable[[], bool]] = None,
                  lock_owner: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
+                 engine_probe: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
+                 engine_stop: Optional[Callable[[], bool]] = None,
+                 backend_kill: Optional[Callable[[], bool]] = None,
                  sleep: Optional[Callable[[float], None]] = None,
                  clock: Optional[Callable[[], float]] = None,
                  state_dir: Optional[Path] = None) -> None:
@@ -176,9 +195,15 @@ class HostSupervisor:
         self._ensure = ensure
         self._disconnect = disconnect
         self._lock_owner_fn = lock_owner
+        self._engine_probe_fn = engine_probe
+        self._engine_stop_fn = engine_stop
+        self._backend_kill_fn = backend_kill
         self._sleep = sleep or time.sleep
         self._clock = clock or time.time
         self._state_dir = Path(state_dir) if state_dir else _log_dir()
+        self._desired: Dict[str, bool] = self._load_desired()
+        self._cmd_offset: Optional[int] = None
+        self._cmd_seen: set = set()
         self._budget = _RecoveryBudget()
         self._escalated_announced: set = set()
         self._stop = threading.Event()
@@ -288,6 +313,117 @@ class HostSupervisor:
         return bool(owner.get("kind") == "backend"
                     and desc.get("owner_alive"))
 
+    def _published_lock_owner(self) -> Optional[Dict[str, Any]]:
+        """The worker terminal's lock owner, compacted for the state file.
+
+        The status surface shows who owns the terminal lock; the Host
+        already reads it for the handover, it only has to publish it.
+        With a dedicated worker terminal that terminal's lock is the
+        one the worker's health turns on.
+        """
+        desc = None
+        worker_path = self._worker_terminal_path()
+        if worker_path and self._lock_owner_fn is None:
+            try:
+                from execution import terminal_ownership
+
+                desc = terminal_ownership.describe(worker_path)
+            except Exception:  # noqa: BLE001 - display only
+                desc = None
+        if desc is None:
+            desc = self._lock_owner()
+        if not desc:
+            return None
+        owner = desc.get("owner") or {}
+        return {"kind": owner.get("kind"), "pid": owner.get("pid"),
+                "alive": bool(desc.get("owner_alive"))}
+
+    # -- operator desired state -------------------------------------------
+
+    def _load_desired(self) -> Dict[str, bool]:
+        try:
+            data = json.loads(
+                (self._state_dir / DESIRED_FILENAME).read_text(
+                    encoding="utf-8"))
+            if isinstance(data, dict):
+                return {str(k): bool(v) for k, v in data.items()}
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    def _set_desired(self, key: str, on: bool) -> None:
+        self._desired[key] = bool(on)
+        try:
+            self._state_dir.mkdir(parents=True, exist_ok=True)
+            path = self._state_dir / DESIRED_FILENAME
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._desired, indent=1),
+                           encoding="utf-8")
+            tmp.replace(path)
+        except OSError:
+            pass  # the in-memory state still governs this Host's life
+
+    def _desired_on(self, key: str) -> bool:
+        return self._desired.get(key, True)
+
+    # -- engine / backend process seams (command execution only) ---------
+
+    def _engine_state(self) -> Optional[Dict[str, Any]]:
+        """The live engine's state as the backend reports it, or None."""
+        if self._engine_probe_fn is not None:
+            return self._engine_probe_fn()
+        ensure = self._ensure_module()
+        http_get = getattr(ensure, "http_get", None)
+        if not callable(http_get):
+            return None
+        try:
+            body = http_get("http://127.0.0.1:8000/mt5/engine")
+        except Exception:  # noqa: BLE001 - unreadable is not "stopped"
+            return None
+        return body if isinstance(body, dict) else None
+
+    def _stop_engine(self) -> bool:
+        """Gracefully stop the live engine through the backend API."""
+        if self._engine_stop_fn is not None:
+            return bool(self._engine_stop_fn())
+        ensure = self._ensure_module()
+        http_post = getattr(ensure, "http_post", None)
+        if not callable(http_post):
+            return False
+        try:
+            status, _body = http_post("http://127.0.0.1:8000/mt5/engine/stop",
+                                      {})
+        except Exception:  # noqa: BLE001
+            return False
+        return status in (200, 201)
+
+    def _kill_backend(self) -> bool:
+        """End the backend process on :8000; True when the port is free."""
+        if self._backend_kill_fn is not None:
+            return bool(self._backend_kill_fn())
+        try:
+            from tools.traderaig import pid_on_port
+
+            pid = pid_on_port(8000)
+            if pid is None:
+                return True
+            if os.name == "nt":
+                import subprocess
+
+                subprocess.run(["taskkill", "/PID", str(pid), "/F"],
+                               capture_output=True, timeout=10)
+            else:
+                import signal
+
+                os.kill(pid, signal.SIGTERM)
+            for _ in range(10):
+                if pid_on_port(8000) is None:
+                    return True
+                self._sleep(0.5)
+            return pid_on_port(8000) is None
+        except Exception:  # noqa: BLE001 - a failed kill is evidence
+            return False
+
     def _disconnect_backend(self) -> bool:
         """Ask the backend to release the terminal (new /mt5/disconnect)."""
         if self._disconnect is not None:
@@ -366,6 +502,21 @@ class HostSupervisor:
                        events: List[Dict[str, Any]]) -> Dict[str, Any]:
         service = f"worker:{account['account_id'][:8]}"
         key = f"worker:{account['account_id']}"
+        if not self._desired_on(key):
+            # An operator command holds this worker down: never start
+            # it, but keep measuring so the state stays truthful.
+            probe = self._probe_worker(account)
+            attached = bool(probe and probe.get("connected"))
+            return {
+                "service": service, "kind": "account_worker",
+                "account_id": account["account_id"], "healthy": False,
+                "desired": False, "held": True,
+                "identity": (probe or {}).get("identity"),
+                "detail": ("held down by operator command; a session is "
+                           "still attached" if attached else
+                           "held down by operator command"),
+                "recovery_attempts": self._budget.attempts(key, now),
+            }
         probe = self._probe_worker(account)
         healthy = bool(probe and probe.get("connected")
                        and probe.get("account_matches")
@@ -442,6 +593,16 @@ class HostSupervisor:
     def _ensure_backend(self, now: float,
                         events: List[Dict[str, Any]]) -> Dict[str, Any]:
         service = "backend"
+        if not self._desired_on(service):
+            answering = bool(self._ensure_module().backend_healthy())
+            return {
+                "service": service, "kind": "backend", "healthy": False,
+                "desired": False, "held": True,
+                "detail": ("held down by operator command; still "
+                           "answering on :8000" if answering else
+                           "held down by operator command"),
+                "recovery_attempts": self._budget.attempts(service, now),
+            }
         ensure = self._ensure_module()
         healthy = bool(ensure.backend_healthy())
         state: Dict[str, Any] = {
@@ -485,14 +646,263 @@ class HostSupervisor:
         state["recovery_attempts"] = self._budget.attempts(service, now)
         return state
 
+    # -- operator commands (H3) -------------------------------------------
+
+    def _command_event(self, cmd: Dict[str, Any], outcome: str,
+                       detail: str, events: List[Dict[str, Any]]) -> None:
+        event = self._event("command", str(cmd.get("service") or ""),
+                            detail)
+        event.update({
+            "command_id": str(cmd.get("id") or ""),
+            "action": str(cmd.get("action") or ""),
+            "outcome": outcome,
+            "actor": str(cmd.get("actor") or ""),
+            "reason": str(cmd.get("reason") or ""),
+        })
+        events.append(event)
+
+    def _poll_commands(self, events: List[Dict[str, Any]]) -> None:
+        """Execute new operator commands; never act on stale ones.
+
+        The intake is a plain append-only file the operator surface
+        writes; this loop is its only reader, so every command is
+        executed exactly once, by the lifecycle owner, in order.
+        """
+        path = self._state_dir / COMMANDS_FILENAME
+        if self._cmd_offset is None:
+            # First poll of this Host's life: anything already in the
+            # file predates it and is never executed blind.
+            try:
+                size = path.stat().st_size
+            except OSError:
+                self._cmd_offset = 0
+                return
+            skipped = 0
+            try:
+                with open(path, "rb") as handle:
+                    skipped = sum(1 for line in handle if line.strip())
+            except OSError:
+                skipped = 0
+            self._cmd_offset = size
+            if skipped:
+                event = self._event(
+                    "command", "",
+                    f"skipped {skipped} command(s) written before this "
+                    "Host started; not executed")
+                event.update({"command_id": "", "action": "",
+                              "outcome": "skipped_stale", "actor": "",
+                              "reason": ""})
+                events.append(event)
+            return
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return
+        if size < self._cmd_offset:  # truncated/rotated: start over
+            self._cmd_offset = 0
+        if size == self._cmd_offset:
+            return
+        try:
+            with open(path, "rb") as handle:
+                handle.seek(self._cmd_offset)
+                chunk = handle.read()
+        except OSError:
+            return
+        raw_lines = chunk.split(b"\n")
+        if chunk.endswith(b"\n"):
+            complete, consumed = raw_lines[:-1], len(chunk)
+        else:  # the tail may be a line still being written
+            complete = raw_lines[:-1]
+            consumed = len(chunk) - len(raw_lines[-1])
+        self._cmd_offset += consumed
+        now = self._clock()
+        for raw in complete:
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                cmd = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(cmd, dict):
+                continue
+            cmd_id = str(cmd.get("id") or "")
+            if not cmd_id or cmd_id in self._cmd_seen:
+                continue
+            self._cmd_seen.add(cmd_id)
+            try:
+                ts = float(cmd.get("ts") or 0.0)
+            except (TypeError, ValueError):
+                ts = 0.0
+            if now - ts > COMMAND_MAX_AGE_SECONDS:
+                self._command_event(
+                    cmd, "refused_stale",
+                    f"{cmd.get('action')} {cmd.get('service')} refused: "
+                    f"the command is {int(now - ts)}s old "
+                    f"(limit {int(COMMAND_MAX_AGE_SECONDS)}s)", events)
+                continue
+            try:
+                self._execute_command(cmd, events)
+            except Exception as exc:  # noqa: BLE001 - report, never crash
+                self._command_event(cmd, "failed",
+                                    f"command failed: {exc}", events)
+
+    def _execute_command(self, cmd: Dict[str, Any],
+                         events: List[Dict[str, Any]]) -> None:
+        action = str(cmd.get("action") or "")
+        service = str(cmd.get("service") or "")
+        if action not in ("start", "stop", "restart"):
+            self._command_event(cmd, "refused",
+                                f"unknown action {action!r}", events)
+            return
+        account = self._configured_account()
+        if service == "all":
+            outcome, detail = self._do_all(action, cmd, account, events)
+        elif service == "backend":
+            outcome, detail = self._do_backend(action, cmd, events)
+        elif service == "worker" or service.startswith("worker:"):
+            if not account or not account["account_id"]:
+                outcome, detail = "failed", "no configured account"
+            elif service.startswith("worker:") and service[7:] not in (
+                    account["account_id"], account["account_id"][:8]):
+                outcome, detail = (
+                    "refused",
+                    "the Host manages the configured account's worker only")
+            else:
+                outcome, detail = self._do_worker(action, cmd, account,
+                                                  events)
+        else:
+            outcome, detail = "refused", f"unknown service {service!r}"
+        self._command_event(cmd, outcome, detail, events)
+
+    def _do_one(self, action: str, target: str, cmd: Dict[str, Any],
+                account: Optional[Dict[str, Any]],
+                events: List[Dict[str, Any]]):
+        if target == "backend":
+            return self._do_backend(action, cmd, events)
+        if not account or not account["account_id"]:
+            return "failed", "no configured account for the worker"
+        return self._do_worker(action, cmd, account, events)
+
+    def _do_all(self, action: str, cmd: Dict[str, Any],
+                account: Optional[Dict[str, Any]],
+                events: List[Dict[str, Any]]):
+        results: List[str] = []
+        if action == "restart":
+            for target in ("backend", "worker"):  # stop: backend first
+                outcome, detail = self._do_one("stop", target, cmd,
+                                               account, events)
+                results.append(f"{target} stop: {detail}")
+                if outcome == "refused":
+                    return "refused", "; ".join(results)
+            for target in ("worker", "backend"):  # start: worker first
+                outcome, detail = self._do_one("start", target, cmd,
+                                               account, events)
+                results.append(f"{target} start: {detail}")
+                if outcome != "ok":
+                    return "failed", "; ".join(results)
+            return "ok", "; ".join(results)
+        order = ("worker", "backend") if action == "start" \
+            else ("backend", "worker")
+        for target in order:
+            outcome, detail = self._do_one(action, target, cmd, account,
+                                           events)
+            results.append(f"{target}: {detail}")
+            if outcome == "refused":
+                return "refused", "; ".join(results)
+            if outcome != "ok":
+                return "failed", "; ".join(results)
+        return "ok", "; ".join(results)
+
+    def _stop_worker_now(self, account: Dict[str, Any],
+                         events: List[Dict[str, Any]]):
+        try:
+            self._supervisor().stop(
+                account["account_id"],
+                reason="tradraig services operator command")
+        except Exception as exc:  # noqa: BLE001 - a failed stop is evidence
+            return "failed", f"worker stop failed: {exc}"
+        for _ in range(15):
+            probe = self._probe_worker(account)
+            if not probe or not probe.get("connected"):
+                return "ok", "worker stopped"
+            self._sleep(2.0)
+        return "failed", "worker session still attached after the stop"
+
+    def _do_worker(self, action: str, cmd: Dict[str, Any],
+                   account: Dict[str, Any],
+                   events: List[Dict[str, Any]]):
+        key = f"worker:{account['account_id']}"
+        if action == "start":
+            self._set_desired(key, True)
+            state = self._ensure_worker(account, self._clock(), events)
+            if state.get("healthy"):
+                return "ok", f"worker running: {state.get('detail', '')}"
+            return ("failed",
+                    f"worker not healthy after start: "
+                    f"{state.get('detail', '')}")
+        if action == "stop":
+            self._set_desired(key, False)
+            return self._stop_worker_now(account, events)
+        self._set_desired(key, True)
+        _outcome, _detail = self._stop_worker_now(account, events)
+        state = self._ensure_worker(account, self._clock(), events)
+        if state.get("healthy"):
+            return "ok", f"worker restarted: {state.get('detail', '')}"
+        return ("failed",
+                f"worker not healthy after restart: "
+                f"{state.get('detail', '')}")
+
+    def _do_backend(self, action: str, cmd: Dict[str, Any],
+                    events: List[Dict[str, Any]]):
+        if action == "start":
+            self._set_desired("backend", True)
+            state = self._ensure_backend(self._clock(), events)
+            if state.get("healthy"):
+                return "ok", "backend running on :8000"
+            return ("failed",
+                    f"backend not healthy after start: "
+                    f"{state.get('detail', '')}")
+        engine = self._engine_state()
+        engine_note = ""
+        if engine and engine.get("running"):
+            if not cmd.get("force"):
+                return ("refused",
+                        "the live engine is running inside the backend "
+                        "process; re-run with --force to stop it too")
+            if not self._stop_engine():
+                return ("failed",
+                        "the engine stop was not confirmed by the backend")
+            engine_note = ("the engine was stopped by this command and "
+                           "not restarted (the Host never starts engines)")
+        if action == "stop":
+            self._set_desired("backend", False)
+        else:
+            self._set_desired("backend", True)
+        if not self._kill_backend():
+            return "failed", "the backend process did not end"
+        if action == "stop":
+            return "ok", "backend stopped" + (
+                f"; {engine_note}" if engine_note else "")
+        state = self._ensure_backend(self._clock(), events)
+        if state.get("healthy"):
+            return "ok", "backend restarted on :8000" + (
+                f"; {engine_note}" if engine_note else "")
+        return ("failed",
+                f"backend not healthy after restart: "
+                f"{state.get('detail', '')}")
+
     def run_once(self) -> Dict[str, Any]:
-        """One supervision pass: workers first, then the backend."""
+        """One supervision pass: commands, workers, then the backend."""
         now = self._clock()
         events: List[Dict[str, Any]] = []
+        self._poll_commands(events)
         services: List[Dict[str, Any]] = []
         account = self._configured_account()
         if account and account["account_id"]:
-            services.append(self._ensure_worker(account, now, events))
+            worker_state = self._ensure_worker(account, now, events)
+            worker_state["lock_owner"] = self._published_lock_owner()
+            services.append(worker_state)
         services.append(self._ensure_backend(now, events))
         self._cycles += 1
         snapshot = {

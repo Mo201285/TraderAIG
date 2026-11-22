@@ -286,7 +286,11 @@ class AuditRecordDB(Base):
     actor: Mapped[str] = mapped_column(String(128), default="")
     action: Mapped[str] = mapped_column(String(128), index=True)
     object_type: Mapped[str] = mapped_column(String(64), default="")
-    object_id: Mapped[str] = mapped_column(String(64), default="")
+    # An audit row names whatever object an action touched -- ids from
+    # outside this schema included -- and real rows already run to 74
+    # characters. String(64) survived on SQLite, which does not enforce
+    # VARCHAR lengths; PostgreSQL refused the copy outright.
+    object_id: Mapped[str] = mapped_column(String(255), default="")
     # Which account the audited action concerned, when it concerned one. Nullable
     # and additive: rows written before the account registry existed have no
     # account to name, and leaving that NULL is the honest record. It is separate

@@ -256,10 +256,7 @@ export default function Dashboard({ lang, user }: Props) {
         </Card>
       </div>
 
-      {/* Your Investment Intelligence (row 755, UX-03) */}
-      <InvestmentIntelligence lang={lang} />
-
-      <Card style={{ background: "rgba(59,130,246,0.04)", borderColor: "rgba(59,130,246,0.22)" }}>
+            <Card style={{ background: "rgba(59,130,246,0.04)", borderColor: "rgba(59,130,246,0.22)" }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
           <CardLabel ff={ff}>{isRtl ? "غلاف التحكم التشغيلي" : "Operational Control Envelope"}</CardLabel>
           <StateChip label={isRtl ? "تدقيق مستمر" : "continuous review"} color="#3b82f6" />
@@ -287,9 +284,6 @@ export default function Dashboard({ lang, user }: Props) {
             : "This envelope keeps operational visibility, analysis, and governance decisions inside the control plane while execution authority remains outside the interface until explicit human authorization is granted."}
         </p>
       </Card>
-
-      {/* Research Loop — no growth without measurement (row 768/749) */}
-      <ResearchLoopStrip lang={lang} />
 
       {/* Top row */}
       <div className="command-center__market-grid" style={{ display: "grid", gap: "1rem" }}>
@@ -387,6 +381,12 @@ export default function Dashboard({ lang, user }: Props) {
       </div>
 
       {/* Middle row */}
+      {/* Research Loop — no growth without measurement (row 768/749) */}
+      <ResearchLoopStrip lang={lang} />
+
+{/* Your Investment Intelligence (row 755, UX-03) */}
+      <InvestmentIntelligence lang={lang} />
+
       <div className="command-center__main-grid" style={{ display: "grid", gap: "1rem" }}>
         {/* Active theses */}
         <Card>

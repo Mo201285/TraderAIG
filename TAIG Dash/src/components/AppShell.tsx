@@ -82,6 +82,28 @@ const NAV_AR = [
   { id: "developer", label: "بوابة المطوّر" },
 ] as const;
 
+// The 20 destinations above, arranged into operator groups. The flat
+// list was the dashboard's main source of clutter: every destination
+// sat at one level. Grouping changes presentation only -- ids, labels,
+// icons and routing are untouched, and "in development" destinations
+// stay reachable but visually quiet at the bottom.
+const NAV_GROUPS = [
+  { id: "command", labelEn: "Command", labelAr: "القيادة", muted: false,
+    items: ["dashboard", "chart"] },
+  { id: "trading", labelEn: "Trading", labelAr: "التداول", muted: false,
+    items: ["accounts", "execution", "paper", "ops"] },
+  { id: "strategies", labelEn: "Strategies", labelAr: "الاستراتيجيات", muted: false,
+    items: ["strategy-lab", "builder"] },
+  { id: "risk-governance", labelEn: "Risk & Governance", labelAr: "المخاطر والحوكمة", muted: false,
+    items: ["risk", "governance", "system"] },
+  { id: "research-learning", labelEn: "Research & Learning", labelAr: "البحث والتعلم", muted: false,
+    items: ["research", "intelligence", "learning"] },
+  { id: "services-growth", labelEn: "Services & Growth", labelAr: "الخدمات والنمو", muted: false,
+    items: ["subscriber", "services", "offers"] },
+  { id: "in-development", labelEn: "In Development", labelAr: "قيد التطوير", muted: true,
+    items: ["rea", "economy", "developer"] },
+] as const;
+
 function GridIcon() {
   return <svg width="15" height="15" viewBox="0 0 15 15" fill="none"><rect x="1" y="1" width="5.5" height="5.5" rx="1" stroke="currentColor" strokeWidth="1.2"/><rect x="8.5" y="1" width="5.5" height="5.5" rx="1" stroke="currentColor" strokeWidth="1.2"/><rect x="1" y="8.5" width="5.5" height="5.5" rx="1" stroke="currentColor" strokeWidth="1.2"/><rect x="8.5" y="8.5" width="5.5" height="5.5" rx="1" stroke="currentColor" strokeWidth="1.2"/></svg>;
 }
@@ -239,10 +261,24 @@ export default function AppShell({ user, lang, onLangToggle, onLogout }: Props) 
           aria-label={isRtl ? "التنقل الرئيسي" : "Primary navigation"}
           style={{ flex: 1, padding: "8px 0", overflowY: "auto" }}
         >
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = page === item.id;
+          {NAV_GROUPS.map((group) => {
+            const groupItems = group.items
+              .map((id) => navItems.find((n) => n.id === id))
+              .filter((n): n is (typeof navItems)[number] => Boolean(n));
+            if (groupItems.length === 0) return null;
             return (
+              <div key={group.id} style={{ marginTop: 10, opacity: group.muted ? 0.62 : 1 }}>
+                {collapsed ? (
+                  <div aria-hidden="true" style={{ height: 1, background: "var(--border)", margin: "4px 12px 6px" }} />
+                ) : (
+                  <div style={{ padding: "2px 16px 4px", fontSize: "0.62rem", letterSpacing: isRtl ? "0" : "0.08em", textTransform: isRtl ? "none" : "uppercase", color: "var(--muted-foreground)", fontFamily: isRtl ? "var(--font-arabic)" : "var(--font-body)", fontWeight: 600, whiteSpace: "nowrap" }}>
+                    {isRtl ? group.labelAr : group.labelEn}
+                  </div>
+                )}
+                {groupItems.map((item) => {
+                  const Icon = item.icon;
+                  const active = page === item.id;
+                  return (
               <button
                 key={item.id}
                 type="button"
@@ -279,6 +315,9 @@ export default function AppShell({ user, lang, onLangToggle, onLogout }: Props) 
                 <Icon />
                 {!collapsed && item.labelDisplay}
               </button>
+                  );
+                })}
+              </div>
             );
           })}
         </nav>

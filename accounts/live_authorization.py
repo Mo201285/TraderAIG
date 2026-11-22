@@ -47,9 +47,23 @@ def verify_mt5_credentials(account: Dict[str, Any],
         server=str(account.get("venue_server") or ""),
     )
     if not probe.ok:
+        reason = str(probe.reason or "")
+        if reason == "mt5_probe_disabled":
+            # Distinct from a probe fault: verification is switched off by
+            # configuration on this deployment. Callers that may store
+            # unverified (the credential enrolment route) branch on this
+            # code; callers that must verify (the live-authorization
+            # grant) treat it as the failure it is for them.
+            raise LiveAuthorizationError(
+                "mt5_identity_probe_disabled",
+                "MT5 identity verification is disabled on this deployment "
+                "(TRADERAIG_MT5_PROBE is off), so the credentials cannot "
+                "be independently verified",
+                503,
+            )
         unavailable = (
             probe.probe_available is False
-            or str(probe.reason or "").startswith("mt5_probe_")
+            or reason.startswith("mt5_probe_")
         )
         raise LiveAuthorizationError(
             "mt5_identity_probe_unavailable" if unavailable

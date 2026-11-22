@@ -2017,6 +2017,14 @@ def set_account_credentials(account_id: str, payload: Dict) -> Dict:
 
     `_guard(API_ACCESS)` matches `/secrets/{slot}`: enrolling trading
     credentials is the same class of decision as enrolling a venue key.
+
+    When the MT5 identity probe is disabled by configuration
+    (TRADERAIG_MT5_PROBE off), MT5 credentials are stored UNVERIFIED and
+    the response says so (`verified: false`): verification is deferred,
+    not waived -- the live-authorization grant and the engine start
+    re-verify independently, and a wrong credential fails closed at
+    connect time. A probe that is configured but failing still refuses
+    the store (503), as does an identity mismatch (409).
     """
     from accounts import isolation
     from accounts.registry import CredentialService
@@ -2044,6 +2052,7 @@ def set_account_credentials(account_id: str, payload: Dict) -> Dict:
     venue = str(account.get("venue") or "").strip().lower()
     service = CredentialService()
     credential_values = payload or {}
+    verified = None
     if venue == "mt5":
         required = service.required_fields(venue)
         missing = [field for field in required
@@ -2057,11 +2066,18 @@ def set_account_credentials(account_id: str, payload: Dict) -> Dict:
             verify_mt5_credentials,
         )
 
+        verified = True
         try:
             verify_mt5_credentials(account, credential_values)
         except LiveAuthorizationError as exc:
-            raise HTTPException(status_code=exc.status_code, detail={
-                "code": exc.code, "message": str(exc)}) from exc
+            if exc.code != "mt5_identity_probe_disabled":
+                raise HTTPException(status_code=exc.status_code, detail={
+                    "code": exc.code, "message": str(exc)}) from exc
+            # The probe is switched off by configuration: store the
+            # credentials unverified (the onboarding scan's degraded mode,
+            # applied to enrolment) instead of refusing with a 503 that
+            # reads as a server fault and deadlocks account setup.
+            verified = False
     try:
         result = service.set_credentials(venue, account_id, credential_values)
     except ValueError as exc:
@@ -2071,12 +2087,17 @@ def set_account_credentials(account_id: str, payload: Dict) -> Dict:
 
     identity.record_audit(principal or "api", "account.credentials.set",
                           "Account", account_id,
-                          {"venue": venue, "fields": result["fields"]})
-    return {"ok": True, "account_id": account_id, "venue": venue,
-            "set": True, "fields": result["fields"],
-            "status": service.status(venue, account_id),
-            "is_authorisation": False,
-            "trade_authority": "risk/governor.py"}
+                          {"venue": venue, "fields": result["fields"],
+                           "verified": verified})
+    response = {"ok": True, "account_id": account_id, "venue": venue,
+                "set": True, "fields": result["fields"],
+                "status": service.status(venue, account_id),
+                "verified": verified,
+                "is_authorisation": False,
+                "trade_authority": "risk/governor.py"}
+    if verified is False:
+        response["verification"] = "stored_unverified_probe_disabled"
+    return response
 
 
 @app.get("/accounts/{account_id}/credentials")

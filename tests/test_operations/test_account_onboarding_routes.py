@@ -246,8 +246,12 @@ def test_credentials_on_an_unowned_account_are_refused(client, registry,
 
 @pytest.mark.skipif(__import__("os").name != "nt",
                     reason="DPAPI backend requires Windows")
-def test_mt5_credentials_are_not_stored_when_identity_probe_is_unavailable(
+def test_mt5_credentials_are_stored_unverified_when_probe_disabled(
         client, registry, temp_vault, acting_as_operator, monkeypatch):
+    """Probe off by configuration: enrolment stores the credentials and
+    says they are unverified, instead of deadlocking account setup with
+    a 503. Verification is deferred, not waived: the grant (below) and
+    the engine start still verify independently."""
     monkeypatch.delenv("TRADERAIG_MT5_PROBE", raising=False)
     account = _register_mt5(client).json()["account"]
     monkeypatch.setattr(
@@ -261,9 +265,77 @@ def test_mt5_credentials_are_not_stored_when_identity_probe_is_unavailable(
               "server": "FTTrading-Server"},
     )
 
+    assert response.status_code == 200
+    body = response.json()
+    assert body["verified"] is False
+    assert body["verification"] == "stored_unverified_probe_disabled"
+    assert body["status"]["complete"] is True
+    assert temp_vault.exists(
+        f"mt5.{account['account_id']}.password") is True
+
+
+@pytest.mark.skipif(__import__("os").name != "nt",
+                    reason="DPAPI backend requires Windows")
+def test_mt5_credentials_are_not_stored_when_identity_probe_is_missing(
+        client, registry, temp_vault, acting_as_operator, monkeypatch):
+    """A configured-but-broken probe is a real fault, not a degraded
+    mode: the store is still refused with 503 and nothing is written."""
+    account = _register_mt5(client).json()["account"]
+    monkeypatch.setattr(
+        "accounts.live_authorization.verify_mt5_credentials",
+        _verify_mt5_credentials,
+    )
+
+    class _MissingProbe:
+        def verify(self, **kwargs):
+            return SimpleNamespace(
+                ok=False, probe_available=False, login="", server="",
+                trade_mode=None, reason="mt5_probe_missing")
+
+    monkeypatch.setattr("accounts.onboarding.MT5Probe", _MissingProbe)
+    response = client.put(
+        f"/accounts/{account['account_id']}/credentials",
+        json={"login": "TEST-ACCT-1", "password": "pw",
+              "server": "FTTrading-Server"},
+    )
+
     assert response.status_code == 503
+    assert response.json()["detail"]["code"] == \
+        "mt5_identity_probe_unavailable"
     assert temp_vault.exists(
         f"mt5.{account['account_id']}.password") is False
+
+
+@pytest.mark.skipif(__import__("os").name != "nt",
+                    reason="DPAPI backend requires Windows")
+def test_live_authorization_grant_still_requires_the_probe(
+        client, registry, temp_vault, acting_as_operator, monkeypatch):
+    """The enrolment degraded mode must not leak into the grant: with
+    the probe disabled, stored-unverified credentials cannot be granted
+    live authorization."""
+    account = _register_mt5(client).json()["account"]
+    assert client.put(
+        f"/accounts/{account['account_id']}/credentials",
+        json={"login": "TEST-ACCT-1", "password": "pw",
+              "server": "FTTrading-Server"},
+    ).status_code == 200
+
+    monkeypatch.delenv("TRADERAIG_MT5_PROBE", raising=False)
+    monkeypatch.setattr(
+        "accounts.live_authorization.verify_mt5_credentials",
+        _verify_mt5_credentials,
+    )
+    response = client.put(
+        f"/accounts/{account['account_id']}/live-authorization",
+        json={"consent": True},
+    )
+
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == \
+        "mt5_identity_probe_disabled"
+    from persistence.repositories_accounts import AccountRegistryRepository
+    assert AccountRegistryRepository().get_live_authorization(
+        account["account_id"]) == {}
 
 
 @pytest.mark.skipif(__import__("os").name != "nt",

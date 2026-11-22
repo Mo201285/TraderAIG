@@ -55,12 +55,16 @@ def _wait_ready(host: str, port: int, user: str, password: str, tries: int = 60)
 
 def _ensure_database(host: str, port: int, user: str, password: str, name: str) -> None:
     engine = _connect(host, port, user, password, "postgres")
-    with engine.begin() as conn:
+    with engine.connect() as conn:
         exists = conn.execute(sa.text(
             "SELECT 1 FROM pg_database WHERE datname = :n"
         ), {"n": name}).scalar()
-        if not exists:
-            conn.execute(sa.text("COMMIT"))
+    if not exists:
+        # CREATE DATABASE cannot run inside a transaction block; the old
+        # in-band COMMIT text statement does not end the SQLAlchemy
+        # transaction, so use an AUTOCOMMIT connection for the DDL.
+        with engine.execution_options(
+                isolation_level="AUTOCOMMIT").connect() as conn:
             conn.execute(sa.text(f'CREATE DATABASE "{name}"'))
     engine.dispose()
 

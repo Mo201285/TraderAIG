@@ -183,12 +183,20 @@ class ChallengePolicyDB(Base):
     program: Mapped[str] = mapped_column(String(128), index=True)
     policy_version: Mapped[str] = mapped_column(String(64))
     payload: Mapped[str] = mapped_column(Text)
+    # The uniqueness below is over the payload's SHA-256, not the payload
+    # itself: the document runs to kilobytes, and a PostgreSQL btree
+    # index entry is capped near 2,704 bytes, so indexing the text made
+    # large policies uninsertable there. The hash distinguishes exactly
+    # what the text did -- same version, different document (a second
+    # account size) is a second row; the identical document is the same.
+    payload_hash: Mapped[str] = mapped_column(String(64), default="")
     registered_at: Mapped[float] = mapped_column(
         Float, default=lambda: datetime.now(timezone.utc).timestamp())
 
     __table_args__ = (
-        UniqueConstraint("provider", "program", "policy_version", "payload",
-                         name="uq_challenge_policy_version_payload"),
+        UniqueConstraint("provider", "program", "policy_version",
+                         "payload_hash",
+                         name="uq_challenge_policy_version_payload_hash"),
     )
 
 

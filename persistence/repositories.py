@@ -6,6 +6,7 @@ leaking SQLAlchemy into business logic.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 import json
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -426,10 +427,13 @@ class ChallengeRepository:
         `key` folds in account size and server scope, so registering the same
         version for two account sizes produces two rows with one version label.
         That is correct -- they are two different policies -- and it means
-        `payload` is part of the uniqueness constraint rather than an
-        afterthought.
+        the payload is part of the uniqueness constraint rather than an
+        afterthought. The constraint itself is over the payload's SHA-256
+        (`payload_hash`): the document is kilobytes long, past the index
+        entry limit of a PostgreSQL btree.
         """
         payload = json.dumps(policy, sort_keys=True, default=str)
+        payload_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
         with self._db() as session:
             existing = session.execute(
                 select(ChallengePolicyDB).where(
@@ -447,7 +451,8 @@ class ChallengeRepository:
                 provider=str(policy.get("provider") or ""),
                 program=str(policy.get("program") or ""),
                 policy_version=str(policy.get("policy_version") or ""),
-                payload=payload))
+                payload=payload,
+                payload_hash=payload_hash))
             session.commit()
 
     def load_policies(self) -> List[Dict]:

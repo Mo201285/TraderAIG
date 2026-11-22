@@ -1285,3 +1285,54 @@ def test_a_binding_naming_no_login_is_refused(db):
         svc.bind_program("  ", provider="For Traders", program="challenge",
                          server="FTTrading-Server", source="signup confirmation")
     assert _isolated_service(db).program_bindings() == []
+
+
+def _policy_dict(account_size: float) -> dict:
+    return {
+        "provider": "For Traders",
+        "program": "November Clash",
+        "policy_version": "2099-01-v1",
+        "account_size": account_size,
+    }
+
+
+def test_same_version_at_two_sizes_is_two_rows_with_hashes(tmp_path):
+    """The documented identity rule, carried by the payload hash: one
+    version label, two account sizes, two policies -- and each row's
+    fingerprint is populated and distinct, because on PostgreSQL the
+    uniqueness constraint sits on the hash, not the multi-kilobyte
+    payload text its btree could not index."""
+    import hashlib
+
+    db_path = tmp_path / "policies.db"
+    repo = _tmp_repo(db_path)
+    repo.save_policy(_policy_dict(100000.0))
+    repo.save_policy(_policy_dict(10000.0))
+
+    conn = sqlite3.connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT payload, payload_hash FROM challenge_policies "
+            "ORDER BY id").fetchall()
+    finally:
+        conn.close()
+    assert len(rows) == 2
+    for payload, payload_hash in rows:
+        assert payload_hash == hashlib.sha256(
+            payload.encode("utf-8")).hexdigest()
+    assert rows[0][1] != rows[1][1]
+
+
+def test_identical_policy_saved_twice_stays_one_row(tmp_path):
+    db_path = tmp_path / "policies-one.db"
+    repo = _tmp_repo(db_path)
+    repo.save_policy(_policy_dict(100000.0))
+    repo.save_policy(_policy_dict(100000.0))
+
+    conn = sqlite3.connect(db_path)
+    try:
+        count = conn.execute(
+            "SELECT count(*) FROM challenge_policies").fetchone()[0]
+    finally:
+        conn.close()
+    assert count == 1

@@ -122,6 +122,7 @@ def _required_schema() -> dict[str, dict[str, str]]:
     """
     return {
         "experiences": {"metadata_json": "TEXT DEFAULT '{}'", "owner_user_id": "TEXT"},
+        "challenge_policies": {"payload_hash": "VARCHAR(64) DEFAULT ''"},
         "users": {"password_hash": "TEXT", "password_set_at": "FLOAT"},
         # Per-account risk overrides; an empty object means the account inherits
         # its owner's policy. Additive so existing account ownership is intact.
@@ -232,6 +233,25 @@ def _patch_sqlite_schema() -> None:
                 conn.execute(text(
                     f"ALTER TABLE {table_name} ADD COLUMN {column} {ddl_type}"))
                 print(f"schema: added {table_name}.{column}")
+        if inspector.has_table("challenge_policies"):
+            # Backfill the payload fingerprint for rows written before
+            # the column existed, so the uniqueness constraint that is
+            # expressed over the hash sees the same identities the old
+            # payload-text constraint saw.
+            import hashlib as _hashlib
+            rows = conn.execute(text(
+                "SELECT id, payload FROM challenge_policies "
+                "WHERE payload_hash IS NULL OR payload_hash = ''")).all()
+            for row_id, payload_text in rows:
+                conn.execute(
+                    text("UPDATE challenge_policies SET payload_hash = :h "
+                         "WHERE id = :i"),
+                    {"h": _hashlib.sha256(
+                        (payload_text or "").encode("utf-8")).hexdigest(),
+                     "i": row_id})
+            if rows:
+                print(f"schema: backfilled payload_hash on {len(rows)} "
+                      "challenge_policies rows")
         if inspector.has_table("research_queue_items"):
             conn.execute(text(
                 "CREATE UNIQUE INDEX IF NOT EXISTS "

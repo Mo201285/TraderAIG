@@ -83,3 +83,40 @@ def test_the_suite_does_not_log_into_the_live_desk_log_file():
     assert suite != live, "the suite logs into the live desk's logs directory"
     assert live not in suite.parents, (
         "the suite's log directory is inside the live desk's logs directory")
+
+
+def test_a_loopback_deploytest_database_is_disposable(monkeypatch):
+    """The one approved exception: the deployment-verification harness
+    runs the suite against a scratch server on this machine, in a
+    database whose name carries the `_deploytest` marker."""
+    monkeypatch.setenv("POSTGRES_HOST", "127.0.0.1")
+    try:
+        assert not _live(
+            "postgresql+psycopg://u@127.0.0.1:5432/traderaig_deploytest")
+        assert not _live(
+            "postgresql+psycopg://u@localhost:5432/x_deploytest")
+    finally:
+        monkeypatch.delenv("POSTGRES_HOST", raising=False)
+
+
+def test_a_production_shaped_name_on_loopback_stays_live(monkeypatch):
+    """Loopback alone is not enough: the name must carry the marker."""
+    monkeypatch.setenv("POSTGRES_HOST", "127.0.0.1")
+    try:
+        assert _live("postgresql+psycopg://u@127.0.0.1:5432/traderaig")
+        assert _live("postgresql+psycopg://u@127.0.0.1:5432/traderaig_test")
+    finally:
+        monkeypatch.delenv("POSTGRES_HOST", raising=False)
+
+
+def test_a_deploytest_name_off_loopback_stays_live(monkeypatch):
+    """The marker alone is not enough either: off this machine, a
+    database called *_deploytest can still be somebody's production."""
+    monkeypatch.setenv("POSTGRES_HOST", "db.internal")
+    try:
+        assert _live(
+            "postgresql+psycopg://u@db.internal:5432/traderaig_deploytest")
+        assert _live(
+            "postgresql+psycopg://u@10.0.0.9:5432/traderaig_deploytest")
+    finally:
+        monkeypatch.delenv("POSTGRES_HOST", raising=False)

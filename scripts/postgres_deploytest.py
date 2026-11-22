@@ -79,7 +79,10 @@ def main() -> int:
     port = args.port
     user = os.getenv("POSTGRES_USER", "postgres")
     password = os.getenv("POSTGRES_PASSWORD", "")
-    db = os.getenv("POSTGRES_DB", "traderaig")
+    # The scratch database carries the `_deploytest` marker: the suite's
+    # live-database guard (tests/suite_isolation.py) refuses any Postgres
+    # run that is not a marked database on loopback, by design.
+    db = os.getenv("POSTGRES_DB", "traderaig_deploytest")
 
     os.environ["POSTGRES_HOST"] = host
     os.environ["POSTGRES_PORT"] = str(port)

@@ -18,6 +18,11 @@ The Host is the one process that owns those lifecycles:
 * **Sequence is law.** Workers are ensured before the backend, so a
   worker always claims the terminal lock first; the backend then runs
   its file-bridge feed, exactly as the deployment is designed to run.
+  When the backend already owns the lock, the Host hands it over
+  first: it asks the backend to disconnect (``POST /mt5/disconnect``),
+  waits for the lock to be free, and only then starts the worker.
+  A worker that was just started is given an attach grace before it
+  is judged -- a starting worker is not a dead one.
 * **Health is identity, not pid.** A worker is healthy when its
   authenticated handshake proves the configured account, not when a
   recorded pid happens to be alive. Workers are also spawned through
@@ -50,6 +55,9 @@ DEFAULT_INTERVAL_SECONDS = 15.0
 MAX_RECOVERY_ATTEMPTS = 3
 RECOVERY_WINDOW_SECONDS = 900.0
 BACKOFF_SECONDS = (0.0, 30.0, 120.0, 300.0)
+ATTACH_GRACE_SECONDS = 30.0
+ATTACH_POLL_SECONDS = 5.0
+HANDOVER_WAIT_SECONDS = 20.0
 
 STATE_FILENAME = "host_state.json"
 EVENTS_FILENAME = "host_events.jsonl"
@@ -144,6 +152,9 @@ class HostSupervisor:
                  probe: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
                  supervisor_factory: Optional[Callable[[], Any]] = None,
                  ensure: Any = None,
+                 disconnect: Optional[Callable[[], bool]] = None,
+                 lock_owner: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
+                 sleep: Optional[Callable[[float], None]] = None,
                  clock: Optional[Callable[[], float]] = None,
                  state_dir: Optional[Path] = None) -> None:
         if interval is None:
@@ -159,6 +170,9 @@ class HostSupervisor:
         self._probe = probe
         self._supervisor_factory = supervisor_factory
         self._ensure = ensure
+        self._disconnect = disconnect
+        self._lock_owner_fn = lock_owner
+        self._sleep = sleep or time.sleep
         self._clock = clock or time.time
         self._state_dir = Path(state_dir) if state_dir else _log_dir()
         self._budget = _RecoveryBudget()
@@ -215,6 +229,66 @@ class HostSupervisor:
         from scripts import ensure_backend
 
         return ensure_backend
+
+    def _lock_owner(self) -> Optional[Dict[str, Any]]:
+        """The terminal lock's describe() record, or None when unreadable."""
+        if self._lock_owner_fn is not None:
+            return self._lock_owner_fn()
+        try:
+            from core.config import settings as _settings
+            from execution import terminal_ownership
+
+            return terminal_ownership.describe(
+                str(getattr(_settings.mt5, "terminal_path", "") or ""))
+        except Exception:  # noqa: BLE001 - an unreadable lock is not a free one
+            return None
+
+    def _lock_held_by_backend(self) -> bool:
+        desc = self._lock_owner()
+        if not desc:
+            return False
+        owner = desc.get("owner") or {}
+        return bool(owner.get("kind") == "backend"
+                    and desc.get("owner_alive"))
+
+    def _disconnect_backend(self) -> bool:
+        """Ask the backend to release the terminal (new /mt5/disconnect)."""
+        if self._disconnect is not None:
+            return bool(self._disconnect())
+        ensure = self._ensure_module()
+        http_post = getattr(ensure, "http_post", None)
+        boot_headers = getattr(ensure, "mt5_boot_headers", None)
+        if not callable(http_post) or not callable(boot_headers):
+            return False
+        try:
+            status, _body = http_post(
+                "http://127.0.0.1:8000/mt5/disconnect",
+                credential_headers=boot_headers())
+        except Exception:  # noqa: BLE001 - a failed release is evidence
+            return False
+        return status in (200, 201)
+
+    def _handover_lock(self) -> bool:
+        """Hand the terminal lock from the backend to the next worker."""
+        if not self._disconnect_backend():
+            return False
+        for _ in range(int(HANDOVER_WAIT_SECONDS // 2)):
+            if not self._lock_held_by_backend():
+                return True
+            self._sleep(2.0)
+        return not self._lock_held_by_backend()
+
+    def _wait_for_attach(self, account: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Give a just-started worker its attach grace before judging it."""
+        polls = max(1, int(ATTACH_GRACE_SECONDS // ATTACH_POLL_SECONDS))
+        for _ in range(polls):
+            self._sleep(ATTACH_POLL_SECONDS)
+            probe = self._probe_worker(account)
+            if probe and probe.get("connected") \
+                    and probe.get("account_matches") \
+                    and probe.get("identity"):
+                return probe
+        return None
 
     # -- events and state --------------------------------------------------
 
@@ -286,10 +360,38 @@ class HostSupervisor:
                 self._announce_escalation(key, service, events)
             return state
         self._budget.record(key, now)
+        # A worker start is doomed when the backend owns the terminal:
+        # it would refuse at attach and burn an attempt. Hand the lock
+        # over first; the backend's own rail is refused by design while
+        # the worker owns it, so nothing of value is lost.
+        if self._lock_held_by_backend():
+            events.append(self._event(
+                "handover", service,
+                "backend owns the terminal lock; asking it to release "
+                "before starting the worker"))
+            if not self._handover_lock():
+                state["escalated"] = True
+                state["action"] = "handover failed: backend kept the lock"
+                events.append(self._event("escalated", service,
+                                          state["action"]))
+                state["recovery_attempts"] = self._budget.attempts(key, now)
+                return state
+            events.append(self._event("handover", service,
+                                      "terminal lock is free"))
         try:
             result = self._supervisor().start(account["account_id"])
-            state["action"] = f"started pid={result.get('pid')}"
+            started_pid = result.get("pid")
+            state["action"] = f"started pid={started_pid}"
             events.append(self._event("start", service, state["action"]))
+            probe = self._wait_for_attach(account)
+            if probe:
+                state["healthy"] = True
+                state["identity"] = probe.get("identity")
+                state["detail"] = probe.get("detail", "")
+                state["action"] = f"started pid={started_pid}; attached"
+            else:
+                state["action"] = (
+                    f"started pid={started_pid}; not attached yet")
         except Exception as exc:  # noqa: BLE001 - a failed start is evidence
             state["action"] = f"start failed: {exc}"
             events.append(self._event("start_failed", service,

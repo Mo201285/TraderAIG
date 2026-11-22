@@ -128,6 +128,7 @@ WEBHOOK_OPEN_EXCLUDES = frozenset({"/webhooks/deliveries"})
 # mutation needs a real session.
 SERVICE_TOKEN_PATHS = frozenset({
     "/mt5/connect",
+    "/mt5/disconnect",
     "/mt5/sync",
     "/mt5/watcher",
     "/mt5/engine/start",
@@ -142,6 +143,7 @@ SERVICE_TOKEN_PATHS = frozenset({
 # starting its in-process data watcher. It cannot read status or control engines.
 MT5_BOOT_TOKEN_PATHS = frozenset({
     "/mt5/connect",
+    "/mt5/disconnect",
     "/mt5/watcher",
 })
 

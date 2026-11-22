@@ -8560,6 +8560,22 @@ def mt5_connect() -> Dict:
     return mt5_adapter.status()
 
 
+@app.post("/mt5/disconnect")
+def mt5_disconnect() -> Dict:
+    """Release the MT5 terminal (and its ownership lock) from the backend.
+
+    The TraderAIG Host calls this with the boot token when the backend
+    owns the terminal lock and an account worker must claim it: the
+    backend's own rail is refused by design while a worker owns the
+    terminal, so disconnecting it loses no live capability. Idempotent:
+    disconnecting an unconnected adapter is a no-op.
+    """
+    _guard(Entitlement.CAN_TRADE)
+    mt5_adapter.disconnect()
+    return {"disconnected": True,
+            "connected": bool(getattr(mt5_adapter, "connected", False))}
+
+
 @app.post("/mt5/sync")
 def mt5_sync(payload: Dict) -> Dict:
     _guard(Entitlement.CAN_TRADE)

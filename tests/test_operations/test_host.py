@@ -69,11 +69,14 @@ def _settings():
                                                server="Broker-Challenge"))
 
 
-def _host(tmp_path, *, probe, ensure, sup_log, clock=None, sup_fail=False):
+def _host(tmp_path, *, probe, ensure, sup_log, clock=None, sup_fail=False,
+          disconnect=None, lock_owner=None):
     return HostSupervisor(
         settings=_settings(), accounts=_Accounts(), probe=probe,
         ensure=ensure, state_dir=tmp_path,
         supervisor_factory=lambda: _Supervisor(sup_log, fail=sup_fail),
+        disconnect=disconnect, lock_owner=lock_owner,
+        sleep=lambda s: None,
         clock=clock or (lambda: 1000.0))
 
 
@@ -107,7 +110,7 @@ def test_a_missing_worker_is_started_before_the_backend_is_touched(tmp_path):
     assert order == ["start:account-id", "backend"], (
         "the worker must be ensured before the backend is even probed")
     worker = snapshot["services"][0]
-    assert worker["action"] == "started pid=777"
+    assert worker["action"] == "started pid=777; not attached yet"
     assert [e["kind"] for e in snapshot["events"]] == ["start"]
 
 
@@ -157,6 +160,70 @@ def test_an_unhealthy_backend_is_started_with_its_rails(tmp_path):
     backend = snapshot["services"][-1]
     assert backend["healthy"] is True
     assert backend["action"] == "started pid=4321; healthy=True"
+
+
+def test_start_waits_for_the_attach_grace(tmp_path):
+    calls = []
+
+    def _probe(*a, **k):
+        calls.append(1)
+        return [None, None, dict(HEALTHY_PROBE)][min(len(calls) - 1, 2)]
+
+    sup_log = []
+    host = _host(tmp_path, probe=_probe, ensure=_Ensure(), sup_log=sup_log)
+
+    snapshot = host.run_once()
+
+    assert sup_log == ["start:account-id"], (
+        "one start, then the grace wait -- never a twin")
+    worker = snapshot["services"][0]
+    assert worker["healthy"] is True
+    assert worker["action"] == "started pid=777; attached"
+
+
+def test_handover_releases_the_backend_lock(tmp_path):
+    held = [True]
+    dis_log = []
+
+    def _lock_owner():
+        return {"owner": {"kind": "backend", "pid": 123} if held[0] else None,
+                "owner_alive": held[0]}
+
+    def _disconnect():
+        dis_log.append(1)
+        held[0] = False
+        return True
+
+    sup_log = []
+    host = _host(tmp_path,
+                 probe=lambda *a, **k: dict(HEALTHY_PROBE) if sup_log else None,
+                 ensure=_Ensure(), sup_log=sup_log,
+                 disconnect=_disconnect, lock_owner=_lock_owner)
+
+    snapshot = host.run_once()
+
+    assert dis_log == [1]
+    assert sup_log == ["start:account-id"]
+    kinds = [e["kind"] for e in snapshot["events"]]
+    assert "handover" in kinds
+    worker = snapshot["services"][0]
+    assert worker["healthy"] is True
+    assert "attached" in worker["action"]
+
+
+def test_handover_escalates_when_the_backend_keeps_the_lock(tmp_path):
+    sup_log = []
+    host = _host(tmp_path, probe=lambda *a, **k: None, ensure=_Ensure(),
+                 sup_log=sup_log, disconnect=lambda: True,
+                 lock_owner=lambda: {"owner": {"kind": "backend"},
+                                     "owner_alive": True})
+
+    snapshot = host.run_once()
+
+    assert sup_log == [], "no worker start into a lock that never freed"
+    worker = snapshot["services"][0]
+    assert worker["escalated"] is True
+    assert worker["action"] == "handover failed: backend kept the lock"
 
 
 def test_state_is_published_for_operator_surfaces(tmp_path):

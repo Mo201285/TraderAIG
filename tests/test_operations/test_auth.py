@@ -1189,6 +1189,7 @@ def test_service_token_paths_is_pinned(client):
 
     assert SERVICE_TOKEN_PATHS == frozenset({
         "/mt5/connect",
+        "/mt5/disconnect",
         "/mt5/sync",
         "/mt5/watcher",
         "/mt5/engine/start",
@@ -1262,21 +1263,23 @@ def test_service_token_allowed_behaviour(client):
         "POST", "/rea/investigatx") is False
 
 
-def test_mt5_boot_token_is_limited_to_connect_and_watcher(client, monkeypatch):
+def test_mt5_boot_token_is_limited_to_the_terminal_rails(client, monkeypatch):
     from governance.auth import auth as auth_svc, MT5_BOOT_TOKEN_PATHS
 
     monkeypatch.setenv("AUTH_MT5_BOOT_TOKEN", "mt5-boot-only")
-    assert MT5_BOOT_TOKEN_PATHS == frozenset({"/mt5/connect", "/mt5/watcher"})
+    assert MT5_BOOT_TOKEN_PATHS == frozenset(
+        {"/mt5/connect", "/mt5/disconnect", "/mt5/watcher"})
     assert auth_svc.mt5_boot_token_configured() is True
     assert auth_svc.check_mt5_boot_token("mt5-boot-only") is True
     assert auth_svc.mt5_boot_token_allowed("POST", "/mt5/connect") is True
+    assert auth_svc.mt5_boot_token_allowed("POST", "/mt5/disconnect") is True
     assert auth_svc.mt5_boot_token_allowed("POST", "/mt5/watcher/") is True
     assert auth_svc.mt5_boot_token_allowed("GET", "/mt5/status") is False
     assert auth_svc.mt5_boot_token_allowed("POST", "/mt5/engine/start") is False
     assert auth_svc.mt5_boot_token_allowed("POST", "/mt5/connect/../sync") is False
 
 
-def test_mt5_boot_token_authenticates_only_its_two_rails(client, monkeypatch):
+def test_mt5_boot_token_authenticates_only_its_terminal_rails(client, monkeypatch):
     from operations import api
 
     _operator(client, monkeypatch, plan="institutional")
@@ -1290,9 +1293,11 @@ def test_mt5_boot_token_authenticates_only_its_two_rails(client, monkeypatch):
                                  "account_id": "registered-mt5-account"})
     monkeypatch.setattr(api.mt5_adapter, "start_watcher",
                         lambda **_kwargs: True)
+    monkeypatch.setattr(api.mt5_adapter, "disconnect", lambda: None)
     headers = {"X-MT5-Boot-Token": "mt5-boot-only"}
 
     assert client.post("/mt5/connect", headers=headers).status_code == 200
+    assert client.post("/mt5/disconnect", headers=headers).status_code == 200
     assert client.post("/mt5/watcher", json={}, headers=headers).status_code == 200
     assert client.get("/mt5/status", headers=headers).status_code == 401
     assert client.post("/mt5/engine/start", headers=headers).status_code == 401

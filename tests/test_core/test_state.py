@@ -107,3 +107,34 @@ def test_close_accumulates_partial_realized_plus_swap_once():
     closed = s.get_position("p1")
     assert closed.realized_pnl == pytest.approx(0.7)  # 0.6 partial + 0.1 final
     assert s.risk.daily_pnl == pytest.approx(0.6 + 0.1 - 0.3)  # no double count
+
+
+def test_close_position_with_venue_realized_pnl():
+    """The venue figure replaces the price estimate: a short whose last
+    synced price implied +1.46 actually stopped out at -1.40."""
+    s = make_state()
+    pos = PositionState(
+        position_id="p1", symbol="BTCUSD", direction=TradeDirection.SHORT,
+        volume=0.1, entry_price=60845.0, current_price=60830.4,
+    )
+    s.add_position(pos)
+    s.close_position("p1", 60830.4, realized_pnl=-1.40)
+    closed = s.get_position("p1")
+    assert closed.realized_pnl == pytest.approx(-1.40)
+    assert s.risk.daily_pnl == pytest.approx(-1.40)
+
+
+def test_close_position_venue_total_respects_partial_settlements():
+    """Partials already settled are not double-counted: the venue total
+    for the whole position is what the position ends up reporting."""
+    s = make_state()
+    pos = PositionState(
+        position_id="p1", symbol="XAUUSD", direction=TradeDirection.LONG,
+        volume=0.2, entry_price=2000.0, current_price=2000.0,
+    )
+    s.add_position(pos)
+    s.settle_realized("p1", 3.0)
+    s.close_position("p1", 2001.0, realized_pnl=10.0)
+    closed = s.get_position("p1")
+    assert closed.realized_pnl == pytest.approx(10.0)
+    assert s.risk.daily_pnl == pytest.approx(10.0)

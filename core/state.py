@@ -310,7 +310,8 @@ class CanonicalState:
             self.positions[position_id] = pos
             self.risk.daily_pnl += amount
 
-    def close_position(self, position_id: str, close_price: float) -> None:
+    def close_position(self, position_id: str, close_price: float,
+                       realized_pnl: float = None) -> None:
         with self._lock:
             self.roll_risk_day()
             pos = self.positions.get(position_id)
@@ -325,6 +326,15 @@ class CanonicalState:
             # lot. Only the *final* piece is added to daily_pnl (partials were
             # already settled) plus the swap, which is booked exactly once.
             final = self._calc_pnl(pos)
+            if realized_pnl is not None:
+                # The venue's own total for the whole position (e.g. the
+                # sum of its exit deals' profit) replaces the price
+                # estimate, which is only as good as the last synced
+                # price before the position vanished -- a stop-out can
+                # fill far from it, even on the other side of the entry.
+                # Book only the not-yet-settled remainder so partial
+                # closes already settled stay counted exactly once.
+                final = float(realized_pnl) - pos.realized_pnl
             pos.realized_pnl += final
             pos.unrealized_pnl = 0.0
             self.risk.open_positions = len([p for p in self.positions.values()

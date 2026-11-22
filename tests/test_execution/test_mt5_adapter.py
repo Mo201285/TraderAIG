@@ -901,3 +901,60 @@ def test_injected_scope_wins_over_registry_identity(monkeypatch):
         swap=0.0, magic=0, comment="", position=99)
     adapter._deal_to_record(deal)
     assert persisted == ["account-worker"]
+
+
+def test_sync_close_books_venue_realized_pnl(monkeypatch, adapter):
+    """A position that vanishes between syncs (a stop-out) must book the
+    venue's exit-deal profit, not an estimate from the last synced price
+    -- the two can disagree even in sign."""
+    _live_creds(monkeypatch)
+    fake = _make_fake_mt5()
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    calls = {"n": 0}
+
+    def positions_get():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return [SimpleNamespace(
+                ticket=9101, symbol="BTCUSD", type=1, volume=0.1,
+                price_open=60845.0, price_current=60830.4, sl=60845.0,
+                tp=0.0, time=1000, profit=1.46, swap=0.0)]
+        return []
+
+    fake.positions_get = positions_get
+    fake.history_deals_get = lambda position=None, **kw: [SimpleNamespace(
+        deal=555, ticket=555, position_id=9101, entry=1, type=0,
+        profit=-1.40, commission=0.0, swap=0.0)]
+    adapter.sync_positions()
+    adapter.sync_positions()
+    closed = state.get_position("9101")
+    assert closed is not None
+    assert closed.status.value == "closed"
+    assert closed.realized_pnl == pytest.approx(-1.40)
+
+
+def test_sync_close_falls_back_to_price_estimate_without_deals(
+        monkeypatch, adapter):
+    """No exit deals from the terminal: the previous price-estimate
+    behaviour is preserved rather than inventing a figure."""
+    _live_creds(monkeypatch)
+    fake = _make_fake_mt5()
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    calls = {"n": 0}
+
+    def positions_get():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return [SimpleNamespace(
+                ticket=9102, symbol="XAUUSD", type=0, volume=0.1,
+                price_open=2000.0, price_current=2005.0, sl=1990.0,
+                tp=2020.0, time=1000, profit=50.0, swap=0.0)]
+        return []
+
+    fake.positions_get = positions_get
+    fake.history_deals_get = lambda position=None, **kw: []
+    adapter.sync_positions()
+    adapter.sync_positions()
+    closed = state.get_position("9102")
+    assert closed is not None
+    assert closed.realized_pnl == pytest.approx(0.5)

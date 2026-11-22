@@ -450,7 +450,14 @@ class MT5Adapter:
             if local.account_id and acct and local.account_id != acct:
                 continue
             if local.position_id not in remote:
-                state.close_position(local.position_id, local.current_price)
+                venue_pnl = self._venue_realized_pnl(local.position_id)
+                if venue_pnl is not None:
+                    state.close_position(local.position_id,
+                                         local.current_price,
+                                         realized_pnl=venue_pnl)
+                else:
+                    state.close_position(local.position_id,
+                                         local.current_price)
                 closed = state.get_position(local.position_id)
                 try:
                     from execution.trade_persistence import persist_position as _persist_position
@@ -897,6 +904,30 @@ class MT5Adapter:
             self._strategy_by_position[int(ticket)] = str(sid)
         except (TypeError, ValueError):
             pass
+
+    def _venue_realized_pnl(self, position_id: str) -> Optional[float]:
+        """The venue's realized profit for one position, from its deals.
+
+        Sums the profit of the position's exit deals (OUT/INOUT/OUT_BY)
+        exactly as the terminal reports them, using the position-keyed
+        history query (calendar-free). Returns None when the terminal
+        cannot answer, so callers fall back to their price estimate
+        instead of inventing a figure.
+        """
+        try:
+            deals = _mt5().history_deals_get(position=int(position_id))
+        except Exception:  # noqa: BLE001 - history is best-effort truth
+            return None
+        if not deals:
+            return None
+        total = 0.0
+        found = False
+        for d in deals:
+            if int(getattr(d, "entry", 0) or 0) not in (1, 2, 3):
+                continue
+            total += float(getattr(d, "profit", 0.0) or 0.0)
+            found = True
+        return total if found else None
 
     def _strategy_of_position(self, row: Any) -> Optional[str]:
         """Best-effort strategy provenance for a history row (deal/order)."""
@@ -1632,8 +1663,19 @@ class LiveMT5Executor:
                 if local.account_id != account_id:
                     continue
                 if local.position_id not in seen:
-                    self._state.close_position(local.position_id,
-                                               local.current_price)
+                    venue_pnl = None
+                    try:
+                        venue_pnl = self._adapter._venue_realized_pnl(
+                            local.position_id)
+                    except Exception:  # noqa: BLE001 - estimate fallback
+                        venue_pnl = None
+                    if venue_pnl is not None:
+                        self._state.close_position(
+                            local.position_id, local.current_price,
+                            realized_pnl=venue_pnl)
+                    else:
+                        self._state.close_position(local.position_id,
+                                                   local.current_price)
             mirrored.append({"account_id": account_id, "positions": len(seen)})
         return mirrored
 

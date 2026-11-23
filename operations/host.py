@@ -119,6 +119,13 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+#: How many 0.5 s polls _kill_backend waits for the target pid to die
+#: (20 s). The first live drill (2026-11-23) outlasted the old 5 s
+#: window while a manual taskkill succeeded instantly, so the window
+#: is generous now and the kill's own output is kept as evidence.
+BACKEND_KILL_POLLS = 40
+
+
 def spawn_worker(plan: Any) -> int:
     """The supervisor spawn seam: same launcher, real interpreter."""
     from tools.tradraig import _start_detached
@@ -225,6 +232,7 @@ class HostSupervisor:
         self._engine_probe_fn = engine_probe
         self._engine_stop_fn = engine_stop
         self._backend_kill_fn = backend_kill
+        self._last_kill_detail = ""
         self._sleep = sleep or time.sleep
         self._clock = clock or time.time
         self._state_dir = Path(state_dir) if state_dir else _log_dir()
@@ -441,11 +449,16 @@ class HostSupervisor:
         Judged by the pid, not the port: until slice H4 retires it,
         the legacy watchdog can re-listen on :8000 within seconds, and
         a new listener must not make a successful kill read as failed.
+        The kill's own output is kept in ``_last_kill_detail`` so a
+        failure names its cause instead of reporting a bare timeout:
+        the first live drill outlasted the old 5 s window for a
+        reason nothing had recorded.
         """
+        self._last_kill_detail = ""
         if self._backend_kill_fn is not None:
             return bool(self._backend_kill_fn())
         try:
-            from tools.traderaig import pid_on_port
+            from tools.tradraig import pid_on_port
 
             pid = pid_on_port(8000)
             if pid is None:
@@ -453,18 +466,31 @@ class HostSupervisor:
             if os.name == "nt":
                 import subprocess
 
-                subprocess.run(["taskkill", "/PID", str(pid), "/F"],
-                               capture_output=True, timeout=10)
+                proc = subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/F"],
+                    capture_output=True, text=True, timeout=15)
+                output = " ".join(
+                    (proc.stdout or proc.stderr or "").split())
+                self._last_kill_detail = (
+                    f"taskkill pid={pid} rc={proc.returncode}"
+                    + (f" out={output[:200]}" if output else ""))
             else:
                 import signal
 
                 os.kill(pid, signal.SIGTERM)
-            for _ in range(10):
+                self._last_kill_detail = f"sigterm pid={pid}"
+            for _ in range(BACKEND_KILL_POLLS):
                 if not _pid_alive(pid):
                     return True
                 self._sleep(0.5)
-            return not _pid_alive(pid)
-        except Exception:  # noqa: BLE001 - a failed kill is evidence
+            alive = _pid_alive(pid)
+            if alive:
+                self._last_kill_detail += (
+                    f"; pid still alive after {BACKEND_KILL_POLLS} polls")
+            return not alive
+        except Exception as exc:  # noqa: BLE001 - a failed kill is evidence
+            self._last_kill_detail = (
+                f"{self._last_kill_detail} exception={exc}".strip())
             return False
 
     def _disconnect_backend(self) -> bool:
@@ -931,7 +957,10 @@ class HostSupervisor:
             self._budget.reset("backend")
             self._escalated_announced.discard("backend")
         if not self._kill_backend():
-            return "failed", "the backend process did not end"
+            detail = "the backend process did not end"
+            if self._last_kill_detail:
+                detail += f" ({self._last_kill_detail})"
+            return "failed", detail
         if action == "stop":
             return "ok", "backend stopped" + (
                 f"; {engine_note}" if engine_note else "")

@@ -387,3 +387,57 @@ def test_render_status_shows_state_identity_and_lock(tmp_path):
     assert "HEALTHY" in text
     assert "worker pid=777" in text
     assert "cycle 7" in text
+
+
+def _patch_kill_rail(monkeypatch, alive, taskkill_rc=0,
+                     taskkill_out="SUCCESS: terminated"):
+    """Drive the real _kill_backend against a scripted pid/taskkill."""
+    import subprocess
+
+    import operations.host as host_module
+    import tools.tradraig as tradraig_module
+
+    monkeypatch.setattr(host_module, "_pid_alive", alive)
+    monkeypatch.setattr(tradraig_module, "pid_on_port", lambda port: 4321)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: SimpleNamespace(
+        returncode=taskkill_rc, stdout=taskkill_out, stderr=""))
+
+
+def test_kill_backend_waits_beyond_the_old_five_second_window(
+        tmp_path, monkeypatch):
+    host = _host(tmp_path, _World())
+    calls = {"n": 0}
+
+    def alive(pid):
+        calls["n"] += 1
+        return calls["n"] <= 12  # dies on the 13th probe: past 10 polls
+
+    _patch_kill_rail(monkeypatch, alive)
+    assert host._kill_backend() is True
+    assert calls["n"] > 11, "the old window would have given up by now"
+
+
+def test_kill_backend_failure_keeps_the_taskkill_output(
+        tmp_path, monkeypatch):
+    host = _host(tmp_path, _World())
+    _patch_kill_rail(monkeypatch, lambda pid: True, taskkill_rc=1,
+                     taskkill_out="ERROR: could not be terminated")
+
+    assert host._kill_backend() is False
+    assert "could not be terminated" in host._last_kill_detail
+    assert "still alive" in host._last_kill_detail
+
+
+def test_restart_backend_failure_reports_the_kill_diagnostics(
+        tmp_path, monkeypatch):
+    world = _World()
+    host = _host(tmp_path, world)
+    host.run_once()  # baseline: intake offset established
+
+    _patch_kill_rail(monkeypatch, lambda pid: True)
+    _write_command(tmp_path, action="restart", service="backend")
+    host.run_once()
+
+    result = _results(tmp_path, "cmd-1")
+    assert result["outcome"] == "failed"
+    assert "taskkill pid=4321" in result["detail"]

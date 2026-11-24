@@ -329,7 +329,11 @@ def test_running_live_engine_does_not_bypass_a_failed_gate(monkeypatch):
     monkeypatch.setattr(engine, "stop", lambda: stopped.append(True))
 
     assert engine.start() is False
-    assert stopped == [True]
+    # 2026-11-24 (commit 99786c5): a refused re-start is a
+    # re-validation, never a kill -- the running loop must keep
+    # running, so stop() is never called on this path.
+    assert stopped == []
+    assert engine._thread.is_alive()
     assert "mt5_reconciliation_fresh" in engine._errors[-1]
 
 

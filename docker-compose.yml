@@ -14,8 +14,8 @@ services:
     ports:
       - "8000:8000"
     volumes:
-      - ./logs:/app/logs
-      - ./bridge:/app/bridge
+      - logs:/app/logs
+      - bridge:/app/bridge
     depends_on:
       postgres:
         condition: service_healthy
@@ -60,6 +60,8 @@ services:
 
 volumes:
   pgdata:
+  logs:
+  bridge:
 
 networks:
   traderaig:

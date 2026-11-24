@@ -584,3 +584,114 @@ def test_worker_lookup_failure_never_falls_back_to_local_terminal(fresh_state):
     assert "worker endpoint lookup failed" in ticket.note
     assert fresh_state.open_positions() == []
     assert fresh_state.get_order(ticket.order_id).status.value == "rejected"
+
+
+# -- lost-reply recovery ----------------------------------------------------
+
+
+def test_place_order_uses_a_longer_timeout_than_reads():
+    seen = {}
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return b'{"ok": true}'
+
+    def opener(req, timeout=None):
+        seen[req.full_url] = timeout
+        return _Resp()
+
+    client = WorkerClient(WorkerEndpoint(ACCOUNT_B, 8100), opener=opener)
+    client.place_order(_frame())
+    client.positions()
+    assert seen["http://127.0.0.1:8100/worker/order"] >= 30.0
+    assert seen["http://127.0.0.1:8100/worker/positions"] == 5.0
+
+
+def test_executor_recovers_a_fill_whose_reply_was_lost(
+        fresh_state, worker_server, monkeypatch):
+    """Trade #11 (2026-11-23): the worker filled the order but the reply
+    timed out, so the executor recorded a rejection and the position was
+    orphaned. The executor must re-ask once; the worker's recorded outcome
+    (idempotent by candidate_id) turns the retry into the fill, and the
+    venue still sees exactly one send."""
+    import execution.worker_client as worker_client_module
+
+    worker_adapter = FakeAdapter()
+    worker = WorkerState(ACCOUNT_B)
+    worker.attach(worker_adapter)
+    port = worker_server(worker)
+    endpoint = WorkerEndpoint(ACCOUNT_B, port)
+
+    real_client = worker_client_module.WorkerClient
+    attempts = {"n": 0}
+
+    class LostFirstReply(real_client):
+        def place_order(self, frame):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                super().place_order(frame)  # the worker DOES process it
+                raise WorkerError("worker unreachable: timed out")
+            return super().place_order(frame)
+
+    monkeypatch.setattr(worker_client_module, "WorkerClient", LostFirstReply)
+    monkeypatch.setattr(mt5_module.time, "sleep", lambda *_a: None)
+
+    class LocalMustNotTrade(FakeAdapter):
+        def place_position(self, candidate, decision_kind):  # pragma: no cover
+            raise AssertionError("local terminal must not trade for ACCOUNT_B")
+
+        def _lazy_connect_if_possible(self):  # pragma: no cover
+            raise AssertionError("local terminal must not be used")
+
+    executor = LiveMT5Executor(LocalMustNotTrade(), account_id=ACCOUNT_B,
+                               endpoint_resolver=lambda _aid: endpoint)
+    ticket = executor.execute(_candidate(),
+                              SimpleNamespace(kind=RiskDecisionKind.APPROVED))
+
+    assert ticket.status == ExecutionStatus.FILLED
+    assert attempts["n"] == 2
+    assert len(worker_adapter.calls) == 1  # exactly one venue send
+    pos = fresh_state.get_position("555")
+    assert pos is not None and pos.account_id == ACCOUNT_B
+    order = fresh_state.get_order(ticket.order_id)
+    assert order is not None and order.status.value == "filled"
+    assert order.venue_order_ref == "555"
+
+
+def test_executor_still_fails_closed_when_the_worker_is_truly_down(
+        fresh_state, monkeypatch):
+    """Both the first send and the re-ask fail in transport: the order is
+    declared unreachable, nothing is routed to the local terminal, and no
+    position appears."""
+    import socket
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    dead_port = int(sock.getsockname()[1])
+    sock.close()
+
+    monkeypatch.setattr(mt5_module.time, "sleep", lambda *_a: None)
+
+    class LocalMustNotTrade(FakeAdapter):
+        def place_position(self, candidate, decision_kind):  # pragma: no cover
+            raise AssertionError("local terminal must not trade for ACCOUNT_B")
+
+        def _lazy_connect_if_possible(self):  # pragma: no cover
+            raise AssertionError("local terminal must not be used")
+
+    executor = LiveMT5Executor(
+        LocalMustNotTrade(), account_id=ACCOUNT_B,
+        endpoint_resolver=lambda _aid: WorkerEndpoint(ACCOUNT_B, dead_port))
+    ticket = executor.execute(_candidate(),
+                              SimpleNamespace(kind=RiskDecisionKind.APPROVED))
+
+    assert ticket.status == ExecutionStatus.ERROR
+    assert ticket.rejection_code == "worker_unreachable"
+    assert fresh_state.open_positions() == []
+    assert fresh_state.get_order(ticket.order_id).status.value == "rejected"

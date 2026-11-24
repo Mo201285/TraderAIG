@@ -1520,13 +1520,28 @@ class LiveMT5Executor:
             result = WorkerClient(endpoint).place_order(
                 self._order_frame(candidate, decision=decision, order=order))
         except WorkerError as exc:
-            ticket = OrderTicket(str(uuid.uuid4()), order.order_id,
-                                 ExecutionStatus.ERROR, note=str(exc))
-            self._finish(order, ticket, filled=False,
-                         rejection=RejectionReason.transport(
-                             str(exc), code="worker_unreachable"))
-            log.error(f"worker order failed for {candidate.symbol}: {exc}")
-            return ticket
+            # A transport failure means NO ANSWER, not "no fill": the worker
+            # may have received the frame and filled it while this side was
+            # still waiting (2026-11-23, trade #11: the reply timed out and
+            # the fill landed seconds later, orphaned, and the orphan cost
+            # the round trip its strategy attribution). The worker
+            # serializes orders under its lock and records each outcome by
+            # candidate_id, so re-asking with the identical frame is safe:
+            # it returns the recorded outcome instead of sending twice.
+            # Only when the retry also fails in transport is the order
+            # declared unreachable.
+            log.warning(f"worker order reply lost for {candidate.symbol} "
+                        f"({exc}); re-asking the worker for the outcome")
+            result = self._reask_worker_order(endpoint, order, candidate,
+                                              decision)
+            if result is None:
+                ticket = OrderTicket(str(uuid.uuid4()), order.order_id,
+                                     ExecutionStatus.ERROR, note=str(exc))
+                self._finish(order, ticket, filled=False,
+                             rejection=RejectionReason.transport(
+                                 str(exc), code="worker_unreachable"))
+                log.error(f"worker order failed for {candidate.symbol}: {exc}")
+                return ticket
 
         if not result.get("ok"):
             note = str(result.get("error") or "worker rejected the order")
@@ -1593,6 +1608,35 @@ class LiveMT5Executor:
                   f"worker={endpoint.account_id})"))
         self._tickets[order.order_id] = ticket
         return ticket
+
+    def _reask_worker_order(self, endpoint: Any, order: Any,
+                            candidate: TradeCandidate,
+                            decision: Optional[RiskDecision] = None
+                            ) -> Optional[Dict[str, Any]]:
+        """Re-ask the worker for one order whose reply was lost in transport.
+
+        Returns the worker's result dict, or None when the re-ask also
+        fails in transport. Idempotency lives in the worker: sends are
+        serialized under its orders lock and each outcome is recorded by
+        candidate_id, so the identical frame can never place the order
+        twice -- a processed frame returns its recorded outcome flagged
+        ``duplicate``.
+        """
+        from execution.worker_client import WorkerClient, WorkerError
+
+        time.sleep(2.0)
+        try:
+            result = WorkerClient(endpoint).place_order(
+                self._order_frame(candidate, decision=decision, order=order))
+        except WorkerError as exc:
+            log.error(f"worker order re-ask also failed for "
+                      f"{candidate.symbol}: {exc}")
+            return None
+        if result.get("duplicate"):
+            log.info(f"worker order outcome recovered after a lost reply: "
+                     f"candidate {candidate.candidate_id[:8]} was already "
+                     f"processed by the worker")
+        return result
 
     def _order_frame(self, candidate: TradeCandidate,
                      decision: Optional[RiskDecision] = None,

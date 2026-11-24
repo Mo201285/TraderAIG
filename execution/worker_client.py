@@ -189,7 +189,14 @@ class WorkerClient:
         return self._request("GET", f"/worker/quotes?{query}")
 
     def place_order(self, frame: Dict[str, Any]) -> Dict[str, Any]:
-        return self._request("POST", "/worker/order", frame)
+        # An order send is not a read: the worker holds its orders lock
+        # while the terminal answers, and on a loaded host a fill can take
+        # far longer than the 5 s read default (2026-11-23: a fill landed
+        # ~19 s after the frame was sent). Timing the order call out early
+        # makes a slow fill look like a lost worker, so the order call gets
+        # the same floor treatment as history().
+        return self._request("POST", "/worker/order", frame,
+                             timeout=max(self.timeout, 30.0))
 
     def modify_position(self, position_id: str, *,
                         new_sl: Optional[float] = None,

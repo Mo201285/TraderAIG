@@ -7892,16 +7892,28 @@ def paper_engine_start(payload: Dict) -> Dict:
     approved candidate is filled on paper and no order path to the venue is
     ever constructed.
 
-    Starting the paper desk stops a running live desk. One account is traded
-    once: leaving both up over the same symbols would consume each opportunity
-    twice and report paper fills against a live account that never took them.
+    Starting the paper desk refuses while a live desk is running: one
+    account is traded once, and a routine re-assert (boot, Host rails)
+    must never silently kill the live engine. Stop the live desk first,
+    or pass force=true to switch desks explicitly. A paper desk that is
+    already running is a no-op.
     """
     _guard(Entitlement.CAN_TRADE)
     from operations.live_engine import live_engine, paper_engine
     interval = float(payload.get("interval", 30))
+    if paper_engine is not None and paper_engine.status().get("running"):
+        st = paper_engine.status()
+        return {"started": True, "interval": interval,
+                "symbols": st.get("symbols"), "status": st}
     if live_engine is not None and live_engine is not paper_engine:
         if live_engine.status().get("running"):
-            live_engine.stop()
+            if not bool(payload.get("force")):
+                raise HTTPException(
+                    status_code=409,
+                    detail="live engine is running; stop it first "
+                           "(or pass force=true to switch desks)")
+            live_engine.stop(reason="paper desk requested with force",
+                             caller="paper-start")
     started = paper_engine.start(interval)
     st = paper_engine.status()
     return {"started": started, "interval": interval,
@@ -8090,7 +8102,8 @@ def mt5_engine_stop() -> Dict:
     from operations.worker_reconciliation import worker_reconciliation_loop
 
     worker_reconciliation_loop.stop()
-    live_engine.stop()
+    live_engine.stop(reason="operator stop via API",
+                     caller="api:/mt5/engine/stop")
     return {"stopped": True, "status": live_engine.status()}
 
 

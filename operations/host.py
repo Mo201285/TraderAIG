@@ -210,6 +210,8 @@ class HostSupervisor:
                  lock_owner: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
                  engine_probe: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
                  engine_stop: Optional[Callable[[], bool]] = None,
+                 engine_start: Optional[Callable[[str], bool]] = None,
+                 port_owner: Optional[Callable[[int], Optional[int]]] = None,
                  backend_kill: Optional[Callable[[], bool]] = None,
                  sleep: Optional[Callable[[float], None]] = None,
                  clock: Optional[Callable[[], float]] = None,
@@ -231,6 +233,10 @@ class HostSupervisor:
         self._lock_owner_fn = lock_owner
         self._engine_probe_fn = engine_probe
         self._engine_stop_fn = engine_stop
+        self._engine_start_fn = engine_start
+        self._port_owner_fn = port_owner
+        self._engine_budget = _RecoveryBudget(max_attempts=3, window=3600.0)
+        self._engine_last_auto_restart: Optional[float] = None
         self._backend_kill_fn = backend_kill
         self._last_kill_detail = ""
         self._sleep = sleep or time.sleep
@@ -408,7 +414,8 @@ class HostSupervisor:
 
         GET /mt5/engine nests the engine's own fields under "status"
         (``status.running``); the top level carries the gate view
-        (``would_start``, ``armed``). Normalize to {"running": bool}.
+        (``would_start``, ``armed``). Normalize to {"running",
+        "would_start", "last_stop"}.
         """
         if self._engine_probe_fn is not None:
             return self._engine_probe_fn()
@@ -424,9 +431,16 @@ class HostSupervisor:
             return None
         status = body.get("status")
         running = body.get("running")
-        if running is None and isinstance(status, dict):
-            running = status.get("running")
-        return {"running": bool(running)}
+        last_stop = None
+        if isinstance(status, dict):
+            if running is None:
+                running = status.get("running")
+            stop = status.get("last_stop")
+            if isinstance(stop, dict):
+                last_stop = stop
+        return {"running": bool(running),
+                "would_start": body.get("would_start"),
+                "last_stop": last_stop}
 
     def _stop_engine(self) -> bool:
         """Gracefully stop the live engine through the backend API."""
@@ -439,6 +453,33 @@ class HostSupervisor:
         try:
             status, _body = http_post("http://127.0.0.1:8000/mt5/engine/stop",
                                       {})
+        except Exception:  # noqa: BLE001
+            return False
+        return status in (200, 201)
+
+    def _port_owner(self, port: int) -> Optional[int]:
+        """The pid listening on a port, or None (test seam included)."""
+        if self._port_owner_fn is not None:
+            return self._port_owner_fn(port)
+        try:
+            from tools.tradraig import pid_on_port
+
+            return pid_on_port(port)
+        except Exception:  # noqa: BLE001 - unknown owner is not "free"
+            return None
+
+    def _start_engine(self, account_id: str) -> bool:
+        """Start the live engine through the backend API (gate decides)."""
+        if self._engine_start_fn is not None:
+            return bool(self._engine_start_fn(account_id))
+        ensure = self._ensure_module()
+        http_post = getattr(ensure, "http_post", None)
+        if not callable(http_post):
+            return False
+        try:
+            status, _body = http_post(
+                "http://127.0.0.1:8000/mt5/engine/start",
+                {"account_id": account_id})
         except Exception:  # noqa: BLE001
             return False
         return status in (200, 201)
@@ -682,6 +723,27 @@ class HostSupervisor:
         if healthy:
             self._escalated_announced.discard(service)
             return state
+        # A slow health endpoint under load is not a dead backend:
+        # re-probe once, and never spawn a second backend while :8000
+        # still has a listener. (2026-11-24: phantom restarts on
+        # transiently-slow checks ran the rails, whose paper start
+        # stopped the live engine.)
+        self._sleep(2.0)
+        healthy = bool(ensure.backend_healthy())
+        if healthy:
+            self._escalated_announced.discard(service)
+            state["healthy"] = True
+            state["detail"] = "healthy on :8000 (slow first probe)"
+            return state
+        owner = self._port_owner(8000)
+        if owner is not None:
+            state["healthy"] = False
+            state["detail"] = ("backend not answering but :8000 is owned "
+                               f"by pid {owner}; not restarting")
+            state["action"] = "slow backend held, no spawn"
+            events.append(self._event("slow_backend", service,
+                                      state["detail"]))
+            return state
         if not self._budget.allowed(service, now):
             state["escalated"] = bool(self._budget.exhausted(service, now))
             if state["escalated"]:
@@ -691,6 +753,19 @@ class HostSupervisor:
         try:
             pid = ensure.start_backend()
             ok = bool(ensure.wait_healthy())
+            owner = self._port_owner(8000)
+            if ok and owner is not None and owner != pid:
+                # Phantom: the new process never bound :8000; the old
+                # backend is still answering. Never run the rails.
+                state["healthy"] = True
+                state["detail"] = ("restart was phantom: :8000 still owned "
+                                   f"by pid {owner}, not pid {pid}")
+                state["action"] = f"phantom start pid={pid}; rails skipped"
+                events.append(self._event("start_phantom", service,
+                                          state["action"]))
+                state["recovery_attempts"] = self._budget.attempts(
+                    service, now)
+                return state
             state["healthy"] = ok
             state["action"] = f"started pid={pid}; healthy={ok}"
             events.append(self._event(
@@ -713,6 +788,67 @@ class HostSupervisor:
             events.append(self._event("start_failed", service,
                                       state["action"]))
         state["recovery_attempts"] = self._budget.attempts(service, now)
+        return state
+
+    def _ensure_engine(self, account: Optional[Dict[str, Any]], now: float,
+                       events: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Keep the live engine running when it stops unexpectedly.
+
+        Only the launch gate may arm a start: the engine restarts only
+        while ``would_start`` is true, and only three times per hour —
+        then it escalates and waits for an operator. A stop the operator
+        asked for (the API stop route) is respected, never overridden.
+        Returns None when the engine cannot be read (no supervision).
+        """
+        if account is None or not account.get("account_id"):
+            return None
+        if not self._desired_on("backend"):
+            return None
+        engine = self._engine_state()
+        if engine is None:
+            return None
+        state: Dict[str, Any] = {
+            "service": "engine", "kind": "live_engine",
+            "healthy": bool(engine.get("running")),
+            "running": bool(engine.get("running")),
+            "would_start": engine.get("would_start"),
+            "last_stop": engine.get("last_stop"),
+            "auto_restarts": self._engine_budget.attempts("engine", now),
+            "escalated": "engine" in self._escalated_announced,
+        }
+        if state["running"]:
+            self._escalated_announced.discard("engine")
+            state["detail"] = "live engine running"
+            return state
+        last_stop = engine.get("last_stop") or {}
+        if str(last_stop.get("caller") or "") == "api:/mt5/engine/stop":
+            state["detail"] = ("engine stopped by an operator API stop; "
+                               "not auto-restarted")
+            return state
+        if engine.get("would_start") is not True:
+            state["detail"] = "engine stopped; launch gate is not green"
+            return state
+        if not self._engine_budget.allowed("engine", now):
+            state["escalated"] = True
+            if "engine" not in self._escalated_announced:
+                self._announce_escalation("engine", "engine", events)
+            state["detail"] = ("engine stopped; auto-restart budget "
+                               "exhausted (3/hour)")
+            return state
+        self._engine_budget.record("engine", now)
+        self._engine_last_auto_restart = now
+        started = self._start_engine(str(account["account_id"]))
+        state["auto_restarts"] = self._engine_budget.attempts("engine", now)
+        if started:
+            events.append(self._event(
+                "engine_restart", "engine",
+                "live engine auto-restarted (gate green)"))
+            state["detail"] = "live engine auto-restarted"
+        else:
+            events.append(self._event(
+                "engine_restart_failed", "engine",
+                "live engine auto-restart refused by the backend"))
+            state["detail"] = "live engine auto-restart refused"
         return state
 
     # -- operator commands (H3) -------------------------------------------
@@ -948,8 +1084,13 @@ class HostSupervisor:
             if not self._stop_engine():
                 return ("failed",
                         "the engine stop was not confirmed by the backend")
-            engine_note = ("the engine was stopped by this command and "
-                           "not restarted (the Host never starts engines)")
+            if action == "stop":
+                engine_note = ("the engine was stopped by this command "
+                               "and not restarted")
+            else:
+                engine_note = ("the engine was stopped by this command; "
+                               "supervision restarts it when the launch "
+                               "gate is green")
         if action == "stop":
             self._set_desired("backend", False)
         else:
@@ -983,7 +1124,12 @@ class HostSupervisor:
             worker_state = self._ensure_worker(account, now, events)
             worker_state["lock_owner"] = self._published_lock_owner()
             services.append(worker_state)
-        services.append(self._ensure_backend(now, events))
+        backend_state = self._ensure_backend(now, events)
+        services.append(backend_state)
+        if account and account["account_id"] and backend_state.get("healthy"):
+            engine_state = self._ensure_engine(account, now, events)
+            if engine_state is not None:
+                services.append(engine_state)
         self._cycles += 1
         snapshot = {
             "generated_at": now, "cycle": self._cycles,

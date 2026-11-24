@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+from pathlib import Path
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
@@ -31,6 +32,15 @@ from schools.board import school_board
 
 
 log = get_logger("live")
+
+
+def _stop_record_path() -> Path:
+    """Durable path for the last engine stop record (beside system.log)."""
+    try:
+        directory = Path(str(getattr(settings.logging, "directory", "logs")))
+    except Exception:  # noqa: BLE001 - logging must never break the engine
+        directory = Path("logs")
+    return directory / "engine_last_stop.json"
 
 #: Stages the risk governor will accept a candidate from.
 #: Mirrors `RiskGovernor._stage_order` / `_PROMOTION_FLOOR`; kept as literals
@@ -235,6 +245,8 @@ class LiveEngine:
         self._thread: Optional[threading.Thread] = None
         self._cycles: int = 0
         self._errors: List[str] = []
+        self._last_stop: Optional[Dict[str, Any]] = None
+        self._last_error: Optional[Dict[str, Any]] = None
         self._reconciled_once = False
 
     # -- Bootstrap ------------------------------------------------------
@@ -609,13 +621,16 @@ class LiveEngine:
     # -- Background loop ------------------------------------------------
     def start(self, interval: float = 30.0) -> bool:
         if self._thread and self._thread.is_alive():
+            # A re-start on a running engine is a re-validation, never a
+            # kill: every refusal below returns WITHOUT stopping the loop.
+            # (2026-11-24: a start attempt with a transiently-red check
+            # used to stop the running engine.)
             if not self._paper:
                 if not mt5_live_armed():
                     log.error("LiveEngine live start refused: "
                               "MT5_LIVE_TRADING is not enabled")
                     self._errors.append(
                         "live start refused: MT5_LIVE_TRADING not enabled")
-                    self.stop()
                     return False
                 try:
                     self._require_live_authorization()
@@ -625,7 +640,6 @@ class LiveEngine:
                     self._errors.append(
                         "live start refused: account authorization could not be "
                         f"verified ({type(exc).__name__}: {exc})")
-                    self.stop()
                     return False
                 current_checks = self._launch_checks(include_operational=True)
                 blockers = [check["id"] for check in current_checks
@@ -637,8 +651,8 @@ class LiveEngine:
                     self._errors.append(
                         "live engine stopped: launch evidence failed "
                         f"({reason})")
-                    self.stop()
                     return False
+            self._clear_stop_record()
             return True
         if not self._paper:
             # The arming check lives HERE, not only on the route, because this
@@ -768,6 +782,8 @@ class LiveEngine:
                     # log. exc_info renders the whole chain, cause included.
                     log.error(f"LiveEngine loop: {exc}", exc_info=True)
                     self._errors.append(str(exc))
+                    self._last_error = {"at": time.time(),
+                                        "error": str(exc)}
                 elapsed = time.time() - started
                 self._stop.wait(max(1.0, interval - elapsed))
 
@@ -775,9 +791,61 @@ class LiveEngine:
                                         daemon=True)
         self._thread.start()
         log.info(f"LiveEngine background loop started (interval={interval}s)")
+        self._clear_stop_record()
         return True
 
-    def stop(self) -> None:
+    def _record_stop(self, reason: str, caller: str,
+                     was_running: bool) -> None:
+        """Persist the last stop (reason/caller/time) beside system.log.
+
+        Best-effort and silent: recording must never break a stop, and it
+        deliberately bypasses the logging pipeline — the 2026-11-24
+        investigation proved the shared system.log can freeze (rotation
+        falls back to per-process sidecars), so the stop reason lives in
+        its own file the Host can publish.
+        """
+        record = {
+            "at": time.time(),
+            "reason": reason or "unspecified",
+            "caller": caller or "unknown",
+            "cycles": self._cycles,
+            "was_running": bool(was_running),
+        }
+        self._last_stop = record
+        try:
+            path = _stop_record_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(record, indent=1), encoding="utf-8")
+            tmp.replace(path)
+        except OSError:
+            pass
+
+    def _clear_stop_record(self) -> None:
+        """A successful start supersedes the previous stop record.
+
+        Otherwise an operator stop undone by a manual start would
+        block supervised restarts forever on a stale caller.
+        """
+        self._last_stop = None
+        try:
+            _stop_record_path().unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _read_last_stop() -> Optional[Dict[str, Any]]:
+        """The previous process's stop record, or None when absent."""
+        try:
+            data = json.loads(
+                _stop_record_path().read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    def stop(self, reason: str = "", caller: str = "") -> None:
+        self._record_stop(reason, caller,
+                          bool(self._thread and self._thread.is_alive()))
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=5)
@@ -796,6 +864,8 @@ class LiveEngine:
             "account_id": self._account_id,
             "errors": self._errors[-5:],
             "running": bool(self._thread and self._thread.is_alive()),
+            "last_stop": self._last_stop or self._read_last_stop(),
+            "last_error": self._last_error,
             "macro": macro_updater.status(),
         })
         if self._paper:

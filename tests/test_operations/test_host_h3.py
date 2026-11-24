@@ -95,6 +95,7 @@ def _settings():
 
 
 def _host(tmp_path, world, **seams):
+    seams.setdefault("port_owner", lambda port: None)
     return HostSupervisor(
         settings=_settings(), accounts=_Accounts(), probe=world.probe,
         ensure=seams.pop("ensure", _Ensure()), state_dir=tmp_path,

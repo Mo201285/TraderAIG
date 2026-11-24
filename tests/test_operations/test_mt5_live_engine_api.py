@@ -353,21 +353,152 @@ def test_a_refusal_from_the_engine_is_reported_not_swallowed(
 
 # -- one account, one desk ----------------------------------------------
 
-def test_starting_paper_stops_a_running_live_desk(client, monkeypatch):
-    """Otherwise one opportunity is consumed twice and paper fills are reported
-    against an account that never took them."""
+def test_starting_paper_refuses_while_a_live_desk_runs(client, monkeypatch):
+    """A routine re-assert must never silently kill the live engine.
+
+    2026-11-24: the Host's rails re-started the paper desk after every
+    phantom backend restart, and the paper route stopped the live engine
+    each time. The route now refuses (409); the desk switch is explicit.
+    """
     from operations.live_engine import live_engine, paper_engine
 
-    running = {"live": True}
     stopped = {"live": False}
 
-    monkeypatch.setattr(live_engine, "status", lambda: {"running": running["live"]})
-    monkeypatch.setattr(live_engine, "stop", lambda: stopped.update(live=False))
-    monkeypatch.setattr(paper_engine, "status", lambda: {"running": False, "paper": True})
+    monkeypatch.setattr(live_engine, "status", lambda: {"running": True})
+    monkeypatch.setattr(live_engine, "stop",
+                        lambda *a, **k: stopped.update(live=True))
+    monkeypatch.setattr(paper_engine, "status",
+                        lambda: {"running": False, "paper": True})
+
+    resp = client.post("/paper/engine/start", json={"interval": 3600})
+    assert resp.status_code == 409
+    assert stopped["live"] is False, "the live desk must keep running"
+
+
+def test_starting_paper_with_force_switches_desks_explicitly(
+        client, monkeypatch):
+    """force=true is the deliberate desk switch; nothing else may do it."""
+    from operations.live_engine import live_engine, paper_engine
+
+    stopped = {"live": False}
+    monkeypatch.setattr(live_engine, "status", lambda: {"running": True})
+    monkeypatch.setattr(live_engine, "stop",
+                        lambda *a, **k: stopped.update(live=True))
+    monkeypatch.setattr(paper_engine, "status",
+                        lambda: {"running": False, "paper": True})
+    monkeypatch.setattr(paper_engine, "start", lambda interval=30.0: True)
+
+    resp = client.post("/paper/engine/start",
+                       json={"interval": 3600, "force": True})
+    assert resp.status_code == 200
+    assert stopped["live"] is True
+
+
+def test_starting_paper_is_a_noop_when_it_already_runs(client, monkeypatch):
+    """A re-assert of a running paper desk touches nothing at all."""
+    from operations.live_engine import live_engine, paper_engine
+
+    monkeypatch.setattr(live_engine, "status", lambda: {"running": False})
+    monkeypatch.setattr(paper_engine, "status",
+                        lambda: {"running": True, "paper": True,
+                                 "symbols": ["XAUUSD"]})
 
     resp = client.post("/paper/engine/start", json={"interval": 3600})
     assert resp.status_code == 200
-    assert stopped["live"] is False, "live desk was left running alongside paper"
+    assert resp.json()["started"] is True
+
+
+def test_a_successful_start_clears_the_stop_record(tmp_path, monkeypatch):
+    """An operator stop undone by a manual start must not block supervision.
+
+    The record answers "why is it stopped NOW"; once the engine runs again
+    it is stale, and a later silent death must not be misread as the old
+    operator stop.
+    """
+    from execution.mt5_adapter import mt5_adapter
+
+    import operations.live_engine as le
+
+    paper_engine = le.paper_engine
+    monkeypatch.setattr(le, "_stop_record_path",
+                        lambda: tmp_path / "engine_last_stop.json")
+    monkeypatch.setattr(mt5_adapter, "connect", lambda: True)
+    monkeypatch.setattr(paper_engine, "cycle", lambda: 0)
+    monkeypatch.setattr(paper_engine, "_reconcile", lambda: None)
+
+    paper_engine.stop(reason="operator stop via API",
+                      caller="api:/mt5/engine/stop")
+    assert (tmp_path / "engine_last_stop.json").exists()
+
+    assert paper_engine.start() is True
+    assert paper_engine._last_stop is None
+    assert not (tmp_path / "engine_last_stop.json").exists()
+    assert paper_engine.status()["last_stop"] is None
+
+    paper_engine.stop()
+
+
+def test_a_refused_restart_never_stops_a_running_live_desk():
+    """A start attempt whose checks fail must refuse, not kill the loop.
+
+    2026-11-24: the alive-branch called self.stop() on every refusal, so a
+    re-start with a transiently-red check killed the running engine.
+    """
+    import threading
+
+    from operations.live_engine import LiveEngine
+
+    keep_running = threading.Event()
+    engine = LiveEngine.__new__(LiveEngine)
+    engine._paper = False
+    engine._errors = []
+    thread = threading.Thread(target=keep_running.wait, daemon=True)
+    thread.start()
+    engine._thread = thread
+    try:
+        assert engine.start() is False
+        assert thread.is_alive(), "a refused re-start must not stop the loop"
+    finally:
+        keep_running.set()
+        thread.join(timeout=5)
+
+
+def test_stop_records_its_reason_and_caller(tmp_path, monkeypatch):
+    """The last stop must be readable after the fact, without the log."""
+    import json
+    import threading
+    from types import SimpleNamespace
+
+    import operations.live_engine as le
+
+    monkeypatch.setattr(le, "_stop_record_path",
+                        lambda: tmp_path / "engine_last_stop.json")
+    engine = le.LiveEngine.__new__(le.LiveEngine)
+    engine._cycles = 7
+    engine._thread = None
+    engine._stop = threading.Event()
+    engine._adapter = SimpleNamespace(
+        disconnect=lambda: None, status=lambda: {})
+    engine._last_stop = None
+    engine._last_error = None
+    engine._symbols = ["XAUUSD"]
+    engine._timeframe = "M15"
+    engine._htf_timeframe = "H1"
+    engine._paper = False
+    engine._account_id = "test"
+    engine._errors = []
+
+    engine.stop(reason="operator stop via API",
+                caller="api:/mt5/engine/stop")
+
+    record = engine._last_stop
+    assert record["reason"] == "operator stop via API"
+    assert record["caller"] == "api:/mt5/engine/stop"
+    assert record["cycles"] == 7
+    assert record["was_running"] is False
+    on_disk = json.loads((tmp_path / "engine_last_stop.json").read_text())
+    assert on_disk == record
+    assert engine.status()["last_stop"] == record
 
 
 def test_starting_live_stops_a_running_paper_desk(client, cleared, stub_live_start,

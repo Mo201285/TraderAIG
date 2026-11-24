@@ -70,12 +70,14 @@ def _settings():
 
 
 def _host(tmp_path, *, probe, ensure, sup_log, clock=None, sup_fail=False,
-          disconnect=None, lock_owner=None):
+          disconnect=None, lock_owner=None, port_owner=None):
     return HostSupervisor(
         settings=_settings(), accounts=_Accounts(), probe=probe,
         ensure=ensure, state_dir=tmp_path,
         supervisor_factory=lambda: _Supervisor(sup_log, fail=sup_fail),
         disconnect=disconnect, lock_owner=lock_owner,
+        port_owner=port_owner if port_owner is not None
+        else (lambda port: None),
         sleep=lambda s: None,
         clock=clock or (lambda: 1000.0))
 
@@ -155,8 +157,8 @@ def test_an_unhealthy_backend_is_started_with_its_rails(tmp_path):
 
     snapshot = host.run_once()
 
-    assert ensure.calls == ["healthy?", "start_backend", "wait_healthy",
-                            "rail", "paper", "cex"]
+    assert ensure.calls == ["healthy?", "healthy?", "start_backend",
+                            "wait_healthy", "rail", "paper", "cex"]
     backend = snapshot["services"][-1]
     assert backend["healthy"] is True
     assert backend["action"] == "started pid=4321; healthy=True"

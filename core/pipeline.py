@@ -572,7 +572,7 @@ class TradingLoop:
     def _resolve_position_size(self, candidate: TradeCandidate, delib: Deliberation) -> float:
         mode = os.getenv("TRADERAIG_SIZING_MODE", "dynamic").strip().lower()
         fixed_size = self._env_float("TRADERAIG_FIXED_SIZE", 0.0)
-        pilot_max = self._env_float("TRADERAIG_PILOT_MAX_SIZE", 0.25)
+        pilot_max = self._pilot_max_lots(candidate)
         single_source_mult = self._env_float("TRADERAIG_SINGLE_SOURCE_SIZE_MULTIPLIER", 0.5)
 
         if mode == "fixed" and fixed_size > 0:
@@ -593,6 +593,42 @@ class TradingLoop:
         setattr(candidate, "requested_size", fixed_size if mode == "fixed" and fixed_size > 0 else None)
         setattr(candidate, "resolved_size", candidate.size)
         return candidate.size
+
+    def _pilot_max_lots(self, candidate: TradeCandidate) -> float:
+        """Per-account pilot cap: 6% of equity in notional terms, in lots.
+
+        The pilot cap is a fraction of the account, not a fixed lot size, so
+        every account size gets its own calculation:
+
+            pilot_max_lots = equity * TRADERAIG_PILOT_MAX_NOTIONAL_FRACTION
+                             / entry price
+
+        At the tournament account (equity ~100,000, BTCUSD ~60,000) the
+        default fraction 0.06 reproduces the previous fixed cap of 0.10 lots
+        exactly. The legacy fixed-lot TRADERAIG_PILOT_MAX_SIZE is ignored: a
+        stale .env cannot silently re-impose a fixed cap, and the direction
+        is fail-closed because the formula always produces a cap. A
+        non-positive fraction falls back to the conservative 0.10 lots;
+        there is no uncapped setting.
+        """
+        fraction = self._env_float("TRADERAIG_PILOT_MAX_NOTIONAL_FRACTION", 0.06)
+        equity = self._account_equity()
+        try:
+            price = float(getattr(candidate, "entry", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            price = 0.0
+        if fraction > 0 and equity > 0 and price > 0:
+            return equity * fraction / price
+        # Conservative fallback (the live pilot value) when equity or price
+        # is unavailable.
+        return 0.10
+
+    def _account_equity(self) -> float:
+        """Live account equity, from the same state the risk budget uses."""
+        try:
+            return float(self._governor._state.account.equity or 0.0)
+        except Exception:
+            return 0.0
 
     @staticmethod
     def _env_float(name: str, default: float) -> float:

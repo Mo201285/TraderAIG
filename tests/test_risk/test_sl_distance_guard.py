@@ -1,0 +1,128 @@
+"""Tests for the minimum stop-loss distance guard (SL-distance bundle).
+
+The sweep pattern sets SL = zone edge ∓ 0.5×FVG size, so a razor-thin FVG
+yields an SL at the entry itself (trip #16: BTCUSD long 60177.8, SL
+~60177.75, distance ~0.05, closed at breakeven -0.37). The guard is a
+governor veto: SL distance must be at least max(SPREADS × spread,
+TICKS × tick_size), from the live market state.
+"""
+
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from core.contracts import TradeDirection
+from core.state import AccountState, CanonicalState, MarketState
+from decision.candidate import TradeCandidate
+from risk.governor import RiskGovernor, RiskDecisionKind
+
+
+def _governor(spread=12.9, tick_size=0.1, symbol="BTCUSD", price=60373.45):
+    s = CanonicalState()
+    s.set_account(AccountState(login=1, balance=100000.0, equity=100000.0))
+    s.upsert_market(MarketState(symbol=symbol, bid=price - spread / 2,
+                                ask=price + spread / 2, spread=spread,
+                                last_price=price, last_tick_time=1.0,
+                                tick_size=tick_size, tick_value=0.1,
+                                volume_min=0.01, volume_step=0.01,
+                                volume_max=100.0))
+    return RiskGovernor(state_ref=s)
+
+
+def _candidate(symbol="BTCUSD", entry=60373.45, stop_loss=60250.0,
+               direction=TradeDirection.LONG):
+    return TradeCandidate(
+        candidate_id="c1", thesis_id="t1", symbol=symbol,
+        direction=direction, entry=entry, stop_loss=stop_loss,
+        take_profit=entry + 150.0, size=0.1, risk_reward=2.0, confidence=0.8,
+    )
+
+
+def _sl_check(decision):
+    return next(c for c in decision.checks if c["name"] == "sl_distance")
+
+
+def test_vetoes_trip_16_regression(monkeypatch):
+    """Trip #16's numbers (entry 60177.8, SL 60177.75) must be vetoed."""
+    monkeypatch.setenv("TRADERAIG_MIN_SL_DISTANCE_SPREADS", "2.0")
+    monkeypatch.setenv("TRADERAIG_MIN_SL_DISTANCE_TICKS", "10")
+    g = _governor(spread=12.9, tick_size=0.1)
+    d = g.veto_reason(_candidate(entry=60177.8, stop_loss=60177.75))
+    assert d.kind == RiskDecisionKind.VETOED
+    assert "sl distance below floor" in d.reason
+    check = _sl_check(d)
+    assert check["passed"] is False
+    # floor = max(2×12.9, 10×0.1) = 25.8; distance 0.05
+    assert check["detail"]["floor"] == pytest.approx(25.8)
+    assert check["detail"]["sl_distance"] == pytest.approx(0.05)
+
+
+def test_approves_normal_distance(monkeypatch):
+    """Trip #11's numbers (distance 114.8) pass comfortably."""
+    monkeypatch.setenv("TRADERAIG_MIN_SL_DISTANCE_SPREADS", "2.0")
+    monkeypatch.setenv("TRADERAIG_MIN_SL_DISTANCE_TICKS", "10")
+    g = _governor(spread=12.9, tick_size=0.1)
+    d = g.veto_reason(_candidate(entry=61283.7, stop_loss=61168.9))
+    assert d.kind == RiskDecisionKind.APPROVED
+    assert _sl_check(d)["passed"] is True
+
+
+def test_tick_backstop_applies_when_spread_missing(monkeypatch):
+    """No spread read: the tick term alone is the floor (10×0.01 = 0.1)."""
+    monkeypatch.setenv("TRADERAIG_MIN_SL_DISTANCE_SPREADS", "2.0")
+    monkeypatch.setenv("TRADERAIG_MIN_SL_DISTANCE_TICKS", "10")
+    g = _governor(spread=0.0, tick_size=0.01, symbol="XAUUSD", price=3635.68)
+    near = _candidate(symbol="XAUUSD", entry=3635.68, stop_loss=3635.63)
+    assert g.veto_reason(near).kind == RiskDecisionKind.VETOED
+    clear = _candidate(symbol="XAUUSD", entry=3635.68, stop_loss=3635.0)
+    assert g.veto_reason(clear).kind == RiskDecisionKind.APPROVED
+
+
+def test_passes_when_floor_unmeasurable(monkeypatch):
+    """Neither spread nor tick size is measurable: fail-open, like the
+    price-quality check — the market data itself is absent."""
+    monkeypatch.setenv("TRADERAIG_MIN_SL_DISTANCE_SPREADS", "2.0")
+    monkeypatch.setenv("TRADERAIG_MIN_SL_DISTANCE_TICKS", "10")
+    g = _governor(spread=0.0, tick_size=0.0)
+    d = g.veto_reason(_candidate(entry=60177.8, stop_loss=60177.75))
+    assert d.kind == RiskDecisionKind.APPROVED
+    assert _sl_check(d)["detail"]["floor"] == 0.0
+
+
+def test_zero_distance_is_vetoed(monkeypatch):
+    """SL exactly at the entry is below any positive floor."""
+    monkeypatch.setenv("TRADERAIG_MIN_SL_DISTANCE_SPREADS", "2.0")
+    monkeypatch.setenv("TRADERAIG_MIN_SL_DISTANCE_TICKS", "10")
+    g = _governor(spread=12.9, tick_size=0.1)
+    d = g.veto_reason(_candidate(entry=60177.8, stop_loss=60177.8))
+    assert d.kind == RiskDecisionKind.VETOED
+    assert "sl distance below floor" in d.reason
+
+
+def test_env_override_changes_the_floor(monkeypatch):
+    """A 1.0-spread multiplier (floor 12.9) passes the 14-point SL that
+    2.0 (floor 25.8) vetoes — the multiplier is the live decision.
+    (Trip #1's numbers: a short, entry 60845.0, SL 60859.0.)"""
+    g = _governor(spread=12.9, tick_size=0.1)
+    monkeypatch.setenv("TRADERAIG_MIN_SL_DISTANCE_SPREADS", "1.0")
+    monkeypatch.setenv("TRADERAIG_MIN_SL_DISTANCE_TICKS", "10")
+
+    def _short():
+        return _candidate(entry=60845.0, stop_loss=60859.0,
+                          direction=TradeDirection.SHORT)
+
+    assert g.veto_reason(_short()).kind == RiskDecisionKind.APPROVED
+    monkeypatch.setenv("TRADERAIG_MIN_SL_DISTANCE_SPREADS", "2.0")
+    assert g.veto_reason(_short()).kind == RiskDecisionKind.VETOED
+
+
+def test_malformed_env_falls_back_to_defaults(monkeypatch):
+    monkeypatch.setenv("TRADERAIG_MIN_SL_DISTANCE_SPREADS", "not-a-number")
+    monkeypatch.setenv("TRADERAIG_MIN_SL_DISTANCE_TICKS", "also-bad")
+    g = _governor(spread=12.9, tick_size=0.1)
+    d = g.veto_reason(_candidate(entry=60177.8, stop_loss=60177.75))
+    assert d.kind == RiskDecisionKind.VETOED
+    assert _sl_check(d)["detail"]["floor"] == pytest.approx(25.8)

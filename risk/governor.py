@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional
 import math
+import os
 
 from core.events import Event, EventType, bus
 from core.logging import get_logger
@@ -142,6 +143,25 @@ class RiskDecision:
         }
 
 
+def _sl_guard_params() -> tuple[float, float]:
+    """Minimum stop-loss distance guard parameters (SL-distance bundle).
+
+    TRADERAIG_MIN_SL_DISTANCE_SPREADS (default 2.0): the SL distance must
+    be at least this many current spreads. TRADERAIG_MIN_SL_DISTANCE_TICKS
+    (default 10): ... at least this many tick sizes. Malformed values fall
+    back to the defaults; a zero/negative value disables that term.
+    """
+    try:
+        spreads = float(os.getenv("TRADERAIG_MIN_SL_DISTANCE_SPREADS", "2.0"))
+    except (TypeError, ValueError):
+        spreads = 2.0
+    try:
+        ticks = float(os.getenv("TRADERAIG_MIN_SL_DISTANCE_TICKS", "10"))
+    except (TypeError, ValueError):
+        ticks = 10.0
+    return (spreads if spreads > 0 else 0.0, ticks if ticks > 0 else 0.0)
+
+
 class RiskGovernor:
     """Hard gate for every trade. Cannot be bypassed by other components."""
 
@@ -193,6 +213,7 @@ class RiskGovernor:
         self._state.roll_risk_day()
 
         checks.append(self._check_stop_loss(candidate, limit, reasons))
+        checks.append(self._check_sl_distance(candidate, reasons))
         checks.append(self._check_open_positions(limit, reasons))
         checks.append(self._check_daily_loss(limit, reasons))
         checks.append(self._check_drawdown(limit, reasons))
@@ -265,6 +286,36 @@ class RiskGovernor:
             reasons.append("no stop loss")
         return {"name": "stop_loss", "passed": ok,
                 "detail": {"sl": candidate.stop_loss}}
+    def _check_sl_distance(self, candidate: TradeCandidate,
+                           reasons: List[str]) -> Dict:
+        """Minimum stop-loss distance guard (SL-distance bundle, 2026-11-24).
+
+        The sweep pattern sets SL = zone edge ∓ 0.5×FVG size, so a
+        razor-thin FVG yields an SL at the entry itself (trip #16: distance
+        ~0.05, closed at breakeven -0.37). The floor is
+        max(spread_mult × spread, tick_floor × tick_size) from the live
+        market state. When neither term is measurable the check passes:
+        fail-open, like _check_price_quality — the market data itself is
+        absent, and live markets always carry both fields when the feed
+        is up.
+        """
+        sl_distance = abs(candidate.entry - candidate.stop_loss)
+        mk = self._state.get_market(candidate.symbol)
+        spread_mult, tick_floor = _sl_guard_params()
+        floor = 0.0
+        if mk is not None:
+            if mk.spread > 0:
+                floor = max(floor, spread_mult * mk.spread)
+            if mk.tick_size > 0:
+                floor = max(floor, tick_floor * mk.tick_size)
+        ok = True
+        if floor > 0 and sl_distance < floor:
+            reasons.append("sl distance below floor")
+            ok = False
+        return {"name": "sl_distance", "passed": ok,
+                "detail": {"sl_distance": sl_distance, "floor": floor,
+                           "spread": mk.spread if mk else None,
+                           "tick_size": mk.tick_size if mk else None}}
 
     def _check_open_positions(self, limit: Dict, reasons: List[str]) -> Dict:
         open_pos = len(self._state.open_positions())

@@ -122,3 +122,17 @@ def test_pilot_cap_falls_back_when_equity_or_price_unavailable(monkeypatch):
     monkeypatch.setattr(loop, "_account_equity", lambda: 100000.0)
     c = _candidate(entry=0.0, symbol="BTCUSD")
     assert loop._resolve_position_size(c, _delib("multi_source")) == 0.10
+
+
+def test_zero_volume_from_governor_is_not_revived_to_minimum(monkeypatch):
+    """A deliberate zero from compute_volume (margin cap, zero SL distance)
+    stays zero: the late veto's size check rejects it instead of the
+    pipeline flooring it back up to the 0.01 broker minimum."""
+    monkeypatch.setenv("TRADERAIG_SIZING_MODE", "dynamic")
+    monkeypatch.setenv("TRADERAIG_PILOT_MAX_NOTIONAL_FRACTION", "0.06")
+    loop = TradingLoop("XAUUSD", enable_execution=True, use_school_board=True)
+    monkeypatch.setattr(loop, "_account_equity", lambda: 100000.0)
+    c = _candidate()
+    monkeypatch.setattr("core.pipeline.risk_governor.compute_volume", lambda candidate: 0.0)
+    assert loop._resolve_position_size(c, _delib("multi_source")) == 0.0
+    assert c.size == 0.0

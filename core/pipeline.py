@@ -587,7 +587,14 @@ class TradingLoop:
             reason += ":single_source_discount"
 
         size = min(size, pilot_max) if pilot_max > 0 else size
-        candidate.size = max(0.01, round(size, 2))
+        if size <= 0:
+            # A zero from compute_volume is deliberate (margin cap, zero SL
+            # distance): do not revive it to the 0.01 broker minimum. The
+            # late veto's size check rejects it cleanly instead.
+            resolved = 0.0
+        else:
+            resolved = max(0.01, round(size, 2))
+        candidate.size = resolved
         setattr(candidate, "sizing_mode", mode if mode == "fixed" and fixed_size > 0 else "dynamic")
         setattr(candidate, "size_reason", reason)
         setattr(candidate, "requested_size", fixed_size if mode == "fixed" and fixed_size > 0 else None)

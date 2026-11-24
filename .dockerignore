@@ -1,0 +1,30 @@
+# Build/deploy source exclusions for TraderAIG (Cloud Build + Docker context).
+# The cloud image is the API surface only: no terminals, no local state,
+# no credentials, no VCS, no frontend build tree.
+.git
+.gitignore
+.gcloudignore
+.dockerignore
+.venv
+__pycache__
+*.pyc
+.env
+.env.*
+!.env.example
+.data
+logs
+_runtime
+_llm
+mt5-dev
+mt5-portable
+*.zip
+*.log
+TAIG Dash/node_modules
+TAIG Dash/dist
+TAIG Dash/.firebase
+tests
+docs
+egm
+dataconnect
+serviceAccountKey.json
+**/serviceAccountKey*.json

@@ -14,7 +14,7 @@ alembic==1.13.2
 redis==5.0.8
 
 # MT5 live terminal binding (Windows only)
-MetaTrader5==5.0.6180
+MetaTrader5==5.0.6180; sys_platform == "win32"
 
 # AI/ML
 numpy==1.26.4

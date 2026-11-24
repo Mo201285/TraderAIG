@@ -15,4 +15,4 @@ RUN useradd --create-home --uid 1000 traderaig \
     && chown -R traderaig:traderaig /app
 USER traderaig
 
-CMD ["uvicorn", "operations.api:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["sh", "-c", "uvicorn operations.api:app --host 0.0.0.0 --port ${PORT:-8000}"]

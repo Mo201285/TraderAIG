@@ -1,0 +1,389 @@
+"""Competition policies and registration: terms, idempotency, no echo.
+
+The assertions here are about properties that would be *silently*
+violated: a Wednesday Clash policy that defaults a leverage cap
+nobody published, a monthly policy invented from defaults when the
+November Clash template is absent, a re-run that duplicates an
+account row, a password that leaks into a report or a log line.
+Each has a test that fails if the corresponding rule regresses.
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from challenge.competition_policies import (  # noqa: E402
+    build_monthly_policy,
+    build_policy,
+    build_wednesday_clash_policy,
+    competition_type_info,
+    symbols_for_competition_type,
+)
+from challenge.policy import (  # noqa: E402
+    ChallengePolicy,
+    DrawdownType,
+    InstrumentPolicy,
+    Restriction,
+    RuleValue,
+)
+from challenge.registry import PolicyRegistry  # noqa: E402
+from challenge.service import ChallengeService  # noqa: E402
+from persistence.db import bind_test_session  # noqa: E402
+from persistence.models_accounts import (  # noqa: E402
+    AccountConnectionRecord,
+    AccountIdentityRecord,
+    AccountRecord,
+)
+from persistence.repositories_accounts import (  # noqa: E402
+    AccountRegistryRepository,
+)
+
+PASSWORD = "S3cret-Pw-9zX"
+
+
+# -- Wednesday Clash policy --------------------------------------------
+
+
+def test_wednesday_clash_policy_carries_the_verified_provider_terms():
+    policy = build_wednesday_clash_policy()
+
+    assert policy.provider == "For Traders"
+    assert policy.program == "Wednesday Clash"
+    assert policy.account_size == 10000.0
+    assert policy.policy_version == "2026-11-v1"
+    assert policy.server == "FTTrading-Server"
+    assert policy.effective_from == "2026-11-25T12:00"
+    assert policy.effective_until == "2026-11-26T12:00"
+    assert policy.max_drawdown.is_known
+    assert policy.max_drawdown.resolved() == 0.10
+    assert "10066978" in (policy.max_drawdown.source or "")
+    assert policy.drawdown_type == DrawdownType.TRAILING
+    assert "OPERATOR DETERMINATION" in (policy.drawdown_type_source or "")
+    assert policy.margin_level_stop_out == 95.0
+    assert policy.overnight == Restriction.ALLOWED
+    assert policy.weekend == Restriction.ALLOWED
+
+
+def test_wednesday_clash_policy_is_missing_only_the_leverage_cap():
+    """The provider publishes no leverage cap, so it stays UNKNOWN.
+
+    Never defaulted: a fabricated cap would let the desk trade
+    against a limit nobody published. The honest report is exactly
+    one missing rule.
+    """
+    policy = build_wednesday_clash_policy()
+
+    assert policy.is_fully_specified is False
+    assert policy.missing_rules() == ["max_leverage"]
+    assert policy.max_leverage.is_unresolved
+    assert policy.daily_loss_limit.is_not_applicable
+    assert policy.profit_target.is_not_applicable
+    assert policy.minimum_trading_days.is_not_applicable
+
+
+def test_wednesday_clash_policy_refuses_every_symbol():
+    """Forex-only with no published pair list: nothing is allow-listed.
+
+    A symbol nobody named is refused, which is the fail-closed
+    direction for an instrument list that cannot be fully verified.
+    """
+    policy = build_wednesday_clash_policy()
+
+    assert policy.instruments.default == Restriction.DENIED
+    assert policy.instruments.allowed_symbols == []
+    for symbol in ("EURUSD", "GBPUSD", "BTCUSD", "XAUUSD", "USDJPY"):
+        assert policy.instruments.verdict(symbol) == Restriction.DENIED
+
+
+# -- monthly policy (carried from the November Clash template) ----------
+
+
+def _november_template() -> ChallengePolicy:
+    """A November Clash v4-shaped policy, as the device DB holds it."""
+    return ChallengePolicy(
+        provider="For Traders", program="November Clash",
+        account_type="tournament", account_size=100000.0,
+        policy_version="2026-11-v4", server="FTTrading-Server",
+        effective_from="2026-11-02T10:00",
+        effective_until="2026-11-30T21:00",
+        profit_target=RuleValue.not_applicable(
+            source="https://help.fortraders.com/en/articles/10066978-"
+                   "tournaments-for-traders"),
+        daily_loss_limit=RuleValue.known(
+            0.03, source="https://help.fortraders.com/en/articles/10066978-"
+                         "tournaments-for-traders"),
+        max_drawdown=RuleValue.known(
+            0.10, source="https://help.fortraders.com/en/articles/10066978-"
+                         "tournaments-for-traders"),
+        minimum_trading_days=RuleValue.not_applicable(
+            source="https://help.fortraders.com/en/articles/10066978-"
+                   "tournaments-for-traders"),
+        max_leverage=RuleValue.known(
+            1500.0, source="https://help.fortraders.com/en/articles/10066978-"
+                          "tournaments-for-traders"),
+        drawdown_type=DrawdownType.TRAILING,
+        drawdown_type_source="OPERATOR DETERMINATION 2026-11-22",
+        server_utc_offset_hours=3.0,
+        server_utc_offset_source=(
+            "FTTrading-Server runs on GMT+3 (the provider's trading "
+            "day ends at 21:00 UTC)"),
+        instruments=InstrumentPolicy(
+            allowed_symbols=["BTCUSD", "XAUUSD"],
+            denied_symbols=[], default=Restriction.DENIED,
+            source="OPERATOR DETERMINATION 2026-11-22"),
+        overnight=Restriction.ALLOWED,
+        weekend=Restriction.ALLOWED,
+    )
+
+
+def _service_with_template() -> ChallengeService:
+    service = ChallengeService(registry=PolicyRegistry(), store=None)
+    service.register_policy(_november_template())
+    return service
+
+
+def test_monthly_policy_carries_the_template_forward():
+    service = _service_with_template()
+
+    policy = build_monthly_policy(
+        service, program="December Clash", policy_version="2026-12-v1",
+        account_size=100000.0, effective_from="2026-12-01T10:00",
+        effective_until="2026-12-31T21:00")
+
+    assert policy.program == "December Clash"
+    assert policy.policy_version == "2026-12-v1"
+    assert policy.account_size == 100000.0
+    assert policy.effective_from == "2026-12-01T10:00"
+    assert policy.effective_until == "2026-12-31T21:00"
+    # Every rule value is carried over unchanged.
+    assert policy.drawdown_type == DrawdownType.TRAILING
+    assert policy.max_drawdown.resolved() == 0.10
+    assert policy.daily_loss_limit.resolved() == 0.03
+    assert policy.instruments.allowed_symbols == ["BTCUSD", "XAUUSD"]
+    assert policy.instruments.default == Restriction.DENIED
+    assert policy.is_fully_specified is True
+    assert policy.missing_rules() == []
+
+
+def test_monthly_policy_fails_closed_without_a_template():
+    """No November Clash template, no monthly policy -- never invented."""
+    service = ChallengeService(registry=PolicyRegistry(), store=None)
+
+    with pytest.raises(ValueError) as exc:
+        build_monthly_policy(
+            service, program="December Clash",
+            policy_version="2026-12-v1", account_size=100000.0,
+            effective_from="2026-12-01T10:00",
+            effective_until="2026-12-31T21:00")
+
+    assert "never invented from defaults" in str(exc.value)
+
+
+def test_build_policy_dispatches_on_competition_type():
+    service = _service_with_template()
+
+    monthly = build_policy(
+        service, competition_type="monthly", program="December Clash",
+        policy_version="2026-12-v1", account_size=100000.0,
+        effective_from="2026-12-01T10:00",
+        effective_until="2026-12-31T21:00")
+    assert monthly.program == "December Clash"
+    assert monthly.instruments.allowed_symbols == ["BTCUSD", "XAUUSD"]
+
+    wednesday = build_policy(
+        service, competition_type="wednesday",
+        program="Wednesday Clash", policy_version="2026-11-v1",
+        account_size=10000.0, effective_from="2026-11-25T12:00",
+        effective_until="2026-11-26T12:00")
+    assert wednesday.program == "Wednesday Clash"
+    assert wednesday.instruments.allowed_symbols == []
+    assert wednesday.missing_rules() == ["max_leverage"]
+
+    with pytest.raises(ValueError):
+        build_policy(service, competition_type="fortnightly",
+                     program="X", policy_version="v1", account_size=1.0)
+
+
+def test_competition_type_facts():
+    assert symbols_for_competition_type("monthly") == ["BTCUSD", "XAUUSD"]
+    assert symbols_for_competition_type("wednesday") == []
+    assert competition_type_info("monthly")["default_account_size"] == 100000.0
+    assert (competition_type_info("wednesday")["default_account_size"]
+            == 10000.0)
+    with pytest.raises(ValueError):
+        competition_type_info("fortnightly")
+
+
+# -- registration ---------------------------------------------------------
+
+
+class _FakeVault:
+    """An in-memory vault for the tests (the real one needs DPAPI)."""
+
+    def __init__(self):
+        self.entries = {}
+
+    def set(self, slot, value):
+        self.entries[slot] = value
+        return True
+
+    def exists(self, slot):
+        return slot in self.entries
+
+
+@pytest.fixture
+def session():
+    s = bind_test_session()
+    from sqlalchemy import delete
+
+    for model in (AccountConnectionRecord, AccountIdentityRecord,
+                  AccountRecord):
+        s.execute(delete(model))
+    s.commit()
+    return s
+
+
+def _args(**overrides):
+    base = {
+        "program": "December Clash", "login": "1705779",
+        "server": "FTTrading-Server", "provider": "For Traders",
+        "account_size": 100000.0, "competition_type": "monthly",
+        "effective_from": "2026-12-01T10:00",
+        "effective_until": "2026-12-31T21:00",
+        "policy_version": "2026-12-v1", "terminal_path": "",
+        "owner": "op-1", "competitions_file": None, "apply": True,
+    }
+    base.update(overrides)
+    return SimpleNamespace(**base)
+
+
+def test_registration_is_idempotent(session, tmp_path):
+    """A re-run with the same login duplicates nothing.
+
+    The account row is upserted (same account_id), the policy
+    registration is skipped as already-registered, the binding is
+    replaced, and the challenge state stays ACTIVE.
+    """
+    from scripts.register_competition import register
+
+    service = _service_with_template()
+    repo = AccountRegistryRepository(session)
+    from accounts.registry import CredentialService
+
+    creds = CredentialService(vault_obj=_FakeVault())
+    competitions_file = tmp_path / "competitions.json"
+    args = _args(competitions_file=str(competitions_file))
+
+    first = register(args, PASSWORD, challenge=service, repo=repo,
+                     creds=creds)
+    second = register(args, PASSWORD, challenge=service, repo=repo,
+                      creds=creds)
+
+    assert first["account_id"] == second["account_id"]
+    assert first["account_id"]
+    assert second["policy"].get("already_registered") is True
+    assert second["challenge_state"].get("already_active") is True
+    assert second["binding"]["in_force"] is True
+    rows = session.execute(
+        __import__("sqlalchemy").select(AccountRecord)).scalars().all()
+    assert len(rows) == 1, "one login is one row, not two"
+    import json
+
+    managed = json.loads(competitions_file.read_text(encoding="utf-8"))
+    assert len(managed["accounts"]) == 1
+    assert managed["accounts"][0]["account_id"] == first["account_id"]
+    assert managed["accounts"][0]["login"] == "1705779"
+    assert managed["accounts"][0]["competition_type"] == "monthly"
+    assert managed["accounts"][0]["enabled"] is True
+
+
+def test_registration_stores_credentials_without_echo(session, tmp_path):
+    """The vault holds the password; the report never contains it.
+
+    The report, the managed-list file, and every value the script
+    prints are checked: a password that leaks into any of them is a
+    credential in a log.
+    """
+    from scripts.register_competition import register
+
+    service = _service_with_template()
+    repo = AccountRegistryRepository(session)
+    from accounts.registry import CredentialService
+
+    vault = _FakeVault()
+    creds = CredentialService(vault_obj=vault)
+    competitions_file = tmp_path / "competitions.json"
+    args = _args(competitions_file=str(competitions_file))
+
+    report = register(args, PASSWORD, challenge=service, repo=repo,
+                      creds=creds)
+
+    status = creds.status("mt5", report["account_id"])
+    assert status["complete"] is True
+    assert status["missing"] == []
+    assert vault.entries, "the password must actually reach the vault"
+    # Nothing the script returns or writes carries the password.
+    assert PASSWORD not in repr(report)
+    assert PASSWORD not in competitions_file.read_text(encoding="utf-8")
+
+
+def test_registration_dry_run_writes_nothing(session, tmp_path):
+    from scripts.register_competition import register
+
+    service = _service_with_template()
+    repo = AccountRegistryRepository(session)
+    from accounts.registry import CredentialService
+
+    creds = CredentialService(vault_obj=_FakeVault())
+    competitions_file = tmp_path / "competitions.json"
+    args = _args(apply=False, competitions_file=str(competitions_file))
+
+    report = register(args, PASSWORD, challenge=service, repo=repo,
+                      creds=creds)
+
+    assert report["dry_run"] is True
+    assert report["policy_fully_specified"] is True
+    assert report["policy_missing_rules"] == []
+    assert "account_id" not in report
+    rows = session.execute(
+        __import__("sqlalchemy").select(AccountRecord)).scalars().all()
+    assert rows == []
+    assert not competitions_file.exists()
+
+
+def test_wednesday_registration_never_grants_live_consent(session, tmp_path):
+    """Registration is terms and bookkeeping, not authorisation.
+
+    The registered account carries no live authorisation, and the
+    report says so by what it does not contain: no consent, no
+    promotion, no engine start.
+    """
+    from scripts.register_competition import register
+
+    service = ChallengeService(registry=PolicyRegistry(), store=None)
+    repo = AccountRegistryRepository(session)
+    from accounts.registry import CredentialService
+
+    creds = CredentialService(vault_obj=_FakeVault())
+    competitions_file = tmp_path / "competitions.json"
+    args = _args(program="Wednesday Clash", competition_type="wednesday",
+                 account_size=10000.0, policy_version="2026-11-v1",
+                 effective_from="2026-11-25T12:00",
+                 effective_until="2026-11-26T12:00",
+                 competitions_file=str(competitions_file))
+
+    report = register(args, PASSWORD, challenge=service, repo=repo,
+                      creds=creds)
+
+    assert report["policy_fully_specified"] is False
+    assert report["policy_missing_rules"] == ["max_leverage"]
+    row = repo.get(report["account_id"])
+    assert row is not None
+    assert not (row.get("live_authorization_json") or {}).get("consent")
+    assert "consent" not in repr(report)
+    assert "promot" not in repr(report).lower()

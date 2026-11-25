@@ -1,0 +1,291 @@
+"""Competition policy builders: Wednesday Clash and the monthly Clash.
+
+One place that turns a competition's published terms into a
+``ChallengePolicy`` the registry can hold, so the registration script
+and the Host's managed list never re-derive the same numbers in two
+places and drift.
+
+Two competition types, and the distinction is load-bearing:
+
+* ``monthly`` -- the month-named tournament (October Clash, November
+  Clash, December Clash, ...). Its terms are the November Clash
+  policy (2026-11-v4) carried forward: trailing drawdown, BTCUSD /
+  XAUUSD, 3% daily, 10% max, $100,000. Only the month name, the
+  account login, and the password change. The builder therefore
+  resolves the November Clash template from the registry and
+  replaces the program, version, size, and window -- it never
+  re-types the numbers, so a correction to v4 flows forward.
+* ``wednesday`` -- Wednesday Clash, Forex-only, $10,000, 10% max
+  drawdown, every Wednesday year-round. Its terms are built
+  explicitly from the provider's tournament card and help article
+  10066978, because there is no earlier Wednesday Clash policy to
+  carry forward. Rules the provider does not publish stay UNKNOWN
+  (never defaulted); rules the provider establishes do not exist
+  are NOT_APPLICABLE with the document cited.
+
+The default competition type is ``monthly``: when no type is given,
+a registration is a monthly competition (BTCUSD/XAUUSD, $100,000).
+
+Nothing here grants live consent or promotes a strategy. A policy
+is terms, not authorisation: a Forex-only account governed by a
+Wednesday Clash policy stays in monitoring until a Forex strategy
+is promoted through governance, because no Forex strategy is
+promotion-cleared.
+"""
+from __future__ import annotations
+
+import dataclasses
+from typing import Any, Dict, List, Optional
+
+from challenge.policy import (
+    ChallengePolicy,
+    DrawdownType,
+    InstrumentPolicy,
+    Restriction,
+    RuleValue,
+)
+
+PROVIDER = "For Traders"
+SERVER = "FTTrading-Server"
+HELP_ARTICLE_URL = (
+    "https://help.fortraders.com/en/articles/10066978-"
+    "tournaments-for-traders"
+)
+
+DEFAULT_COMPETITION_TYPE = "monthly"
+COMPETITION_TYPES = ("monthly", "wednesday")
+
+MONTHLY_TEMPLATE_PROGRAM = "November Clash"
+MONTHLY_TEMPLATE_VERSION = "2026-11-v4"
+MONTHLY_ACCOUNT_SIZE = 100000.0
+MONTHLY_SYMBOLS = ("BTCUSD", "XAUUSD")
+
+WEDNESDAY_PROGRAM = "Wednesday Clash"
+WEDNESDAY_ACCOUNT_SIZE = 10000.0
+
+#: Per-type facts the registration script and the operator surface
+#: read instead of re-deriving them. ``symbols`` is the explicit
+#: allow-list for the type; an empty list means the provider
+#: publishes no pair list, so nothing is allow-listed (fail-closed).
+COMPETITION_TYPE_INFO: Dict[str, Dict[str, Any]] = {
+    "monthly": {
+        "label": "Monthly Clash",
+        "default_account_size": MONTHLY_ACCOUNT_SIZE,
+        "symbols": list(MONTHLY_SYMBOLS),
+        "symbols_note": (
+            "BTCUSD/XAUUSD -- the symbols the account is provisioned "
+            "and strategy-validated for"),
+    },
+    "wednesday": {
+        "label": "Wednesday Clash",
+        "default_account_size": WEDNESDAY_ACCOUNT_SIZE,
+        "symbols": [],
+        "symbols_note": (
+            "Forex only; the provider publishes no pair list, so no "
+            "symbol is allow-listed and every symbol is refused until "
+            "one is published"),
+    },
+}
+
+
+def competition_type_info(competition_type: str) -> Dict[str, Any]:
+    """The per-type facts for ``competition_type``.
+
+    Raises ValueError on an unknown type rather than defaulting:
+    a registration that names a type nobody defined is a guess
+    about which terms govern a real balance.
+    """
+    key = str(competition_type or "").strip().lower()
+    if key not in COMPETITION_TYPE_INFO:
+        raise ValueError(
+            f"unknown competition type {competition_type!r}; known types "
+            f"are {sorted(COMPETITION_TYPE_INFO)}")
+    return dict(COMPETITION_TYPE_INFO[key])
+
+
+def symbols_for_competition_type(competition_type: str) -> List[str]:
+    """The symbols a competition type trades (the allow-list).
+
+    Empty for Wednesday Clash: Forex-only with no published pair
+    list, so nothing is allow-listed.
+    """
+    return list(competition_type_info(competition_type)["symbols"])
+
+
+def build_wednesday_clash_policy(
+        *, account_size: float = WEDNESDAY_ACCOUNT_SIZE,
+        policy_version: str = "2026-11-v1",
+        effective_from: str = "2026-11-25T12:00",
+        effective_until: str = "2026-11-26T12:00",
+        server: str = SERVER) -> ChallengePolicy:
+    """The Wednesday Clash policy, from the provider's published terms.
+
+    Verified provider facts (tournament card + help article 10066978,
+    re-checked 2026-11-25): starting balance $10,000, max drawdown
+    10%, instruments Forex, one account per player, fee free, fixed
+    start/end, open strategy (trade anytime, any strategy, including
+    around news), 18+, hedging / margin-release techniques
+    prohibited. This event: Start Nov 25, 12:00 -> End Nov 26, 12:00
+    (24h).
+
+    Rules the provider does not publish stay UNKNOWN, never
+    defaulted: ``max_leverage`` is unknown because the provider
+    terms state no leverage cap, so ``is_fully_specified`` is False
+    and ``missing_rules()`` is exactly ``["max_leverage"]``. That is
+    the honest report, not a gap to paper over: the account cannot
+    be graded on a leverage rule nobody published, and it stays in
+    monitoring regardless, because no Forex strategy is cleared.
+
+    Two operator determinations, recorded as such (never dressed as
+    provider terms): drawdown_type TRAILING (the provider states
+    "Max Drawdown 10%" without specifying the basis; TRAILING is the
+    strictest, matching the November Clash v4 precedent) and the
+    instrument policy (Forex-only with no published pair list, so
+    no symbol is allow-listed and default DENIED refuses everything).
+    """
+    return ChallengePolicy(
+        provider=PROVIDER,
+        program=WEDNESDAY_PROGRAM,
+        account_type="tournament",
+        account_size=float(account_size),
+        policy_version=policy_version,
+        server=server,
+        server_source=(
+            "the account's MT5 server, verified from the terminal"),
+        effective_from=effective_from,
+        effective_until=effective_until,
+        effective_window_source=(
+            HELP_ARTICLE_URL + " (tournament card: Start Nov 25, 12:00 "
+            "-> End Nov 26, 12:00, 24h)"),
+        account_size_source=HELP_ARTICLE_URL,
+        profit_target=RuleValue.not_applicable(
+            source=HELP_ARTICLE_URL,
+            note=("a tournament ranks on balance; there is no profit "
+                  "target to pass")),
+        daily_loss_limit=RuleValue.not_applicable(
+            source=HELP_ARTICLE_URL,
+            note=("no daily loss limit is published for this "
+                  "tournament")),
+        max_drawdown=RuleValue.known(0.10, source=HELP_ARTICLE_URL),
+        minimum_trading_days=RuleValue.not_applicable(
+            source=HELP_ARTICLE_URL,
+            note=("a tournament ranks on balance; there is no "
+                  "minimum-days rule")),
+        max_leverage=RuleValue.unknown(
+            note=("the provider terms state no leverage cap for this "
+                  "tournament; never defaulted")),
+        drawdown_type=DrawdownType.TRAILING,
+        drawdown_type_source=(
+            "OPERATOR DETERMINATION 2026-11-25: For Traders' public "
+            "Wednesday Clash documents state 'Max Drawdown 10%' without "
+            "specifying the measurement basis (tournament card; help "
+            "article 10066978). The operator adopts TRAILING, the "
+            "strictest basis, so the desk halts before a breach under "
+            "either reading. Precedent: the provider's November Clash "
+            "2026 policy, verified from provider documents and "
+            "registered in this system, uses drawdown_type=trailing. "
+            "Yields to any provider document that states the basis."),
+        margin_level_stop_out=95.0,
+        margin_level_stop_out_source=HELP_ARTICLE_URL,
+        instruments=InstrumentPolicy(
+            allowed_symbols=[],
+            denied_symbols=[],
+            default=Restriction.DENIED,
+            source=(
+                "OPERATOR DETERMINATION 2026-11-25: the provider states "
+                "the tournament is Forex-only ('It may include all forex "
+                "instruments or only selected pairs') and publishes no "
+                "pair list, so no symbol is allow-listed; default DENIED "
+                "refuses every symbol until a pair list is published. "
+                "A Forex-only account stays in monitoring until a Forex "
+                "strategy is promoted through governance."),
+        ),
+        overnight=Restriction.ALLOWED,
+        overnight_source=HELP_ARTICLE_URL,
+        weekend=Restriction.ALLOWED,
+        weekend_source=HELP_ARTICLE_URL,
+        notes=(
+            "Wednesday Clash (Forex-only, $10,000, 10% max drawdown). "
+            "Built explicitly from the provider's tournament card and "
+            "help article 10066978; no earlier Wednesday Clash policy "
+            "exists to carry forward. A Forex-only account governed by "
+            "this policy stays in monitoring -- no live trading -- until "
+            "a Forex strategy is promoted through governance."),
+    )
+
+
+def build_monthly_policy(service: Any, *, program: str,
+                         policy_version: str,
+                         account_size: float = MONTHLY_ACCOUNT_SIZE,
+                         effective_from: Optional[str] = None,
+                         effective_until: Optional[str] = None,
+                         server: str = SERVER) -> ChallengePolicy:
+    """A monthly Clash policy, carried forward from November Clash v4.
+
+    The monthly competition is the same data as November Clash with
+    only the month name changed (October Clash -> November Clash ->
+    December Clash -> ...), so the builder resolves the November
+    Clash template from the registry -- ignoring its window, so a
+    December registration still finds it after November ends -- and
+    replaces only the program, version, size, and window. Every rule
+    value is carried over unchanged.
+
+    Raises ValueError when the template does not resolve: a monthly
+    policy is never invented from defaults. Register the November
+    Clash policy first.
+    """
+    resolution = service.resolve_ex(
+        PROVIDER, MONTHLY_TEMPLATE_PROGRAM, server=server,
+        ignore_window=True)
+    template = getattr(resolution, "policy", None)
+    if template is None:
+        raise ValueError(
+            f"no {MONTHLY_TEMPLATE_PROGRAM} template policy resolves "
+            f"for {PROVIDER}/{server}; a monthly policy is never "
+            "invented from defaults -- register the November Clash "
+            "policy first")
+    return dataclasses.replace(
+        template,
+        program=program,
+        policy_version=policy_version,
+        account_size=float(account_size),
+        effective_from=effective_from,
+        effective_until=effective_until,
+        effective_window_source=(
+            f"the {program} tournament window, as published by the "
+            "provider"),
+        notes=(
+            f"Derived from the {MONTHLY_TEMPLATE_PROGRAM} "
+            f"{template.policy_version} template by "
+            "challenge.competition_policies.build_monthly_policy; "
+            "program, version, size, and window replaced, all rule "
+            "values carried over unchanged."),
+    )
+
+
+def build_policy(service: Any, *, competition_type: str, program: str,
+                 policy_version: str, account_size: float,
+                 effective_from: Optional[str] = None,
+                 effective_until: Optional[str] = None,
+                 server: str = SERVER) -> ChallengePolicy:
+    """Build the policy for one competition registration.
+
+    Dispatches on ``competition_type``: ``monthly`` carries the
+    November Clash template forward, ``wednesday`` builds explicitly
+    from the provider's published terms.
+    """
+    key = str(competition_type or "").strip().lower()
+    if key == "wednesday":
+        return build_wednesday_clash_policy(
+            account_size=account_size, policy_version=policy_version,
+            effective_from=effective_from or "2026-11-25T12:00",
+            effective_until=effective_until or "2026-11-26T12:00",
+            server=server)
+    if key == "monthly":
+        return build_monthly_policy(
+            service, program=program, policy_version=policy_version,
+            account_size=account_size, effective_from=effective_from,
+            effective_until=effective_until, server=server)
+    raise ValueError(
+        f"unknown competition type {competition_type!r}; known types "
+        f"are {sorted(COMPETITION_TYPE_INFO)}")

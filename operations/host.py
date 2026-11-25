@@ -41,6 +41,19 @@ The Host is the one process that owns those lifecycles:
   arms ``MT5_LIVE_TRADING``, never grants account consent, and never
   starts a live engine.
 
+* **One worker per managed account (Option B).** The Host reads
+  ``competitions.json`` in the repo root every cycle and supervises
+  one worker per enabled account, each on its own terminal path
+  (``terminal_path`` in the entry, else the env default). The
+  configured account (settings.mt5) is always supervised even when
+  the file is absent, so the single-account deployment is unchanged.
+  Recovery is bounded per account (3 attempts / 15 min), the
+  desired state and the command channel are per
+  ``worker:<account_id>``, and the engine is supervised only for
+  the configured account -- the backend's engine is a singleton
+  bound to settings.mt5, so a second account gets worker
+  supervision (monitoring) and never an engine auto-restart.
+
 State is published to ``<log dir>/host_state.json`` and every decision
 to ``<log dir>/host_events.jsonl``, so an operator (or the dashboard)
 reads one truth instead of five logs.
@@ -82,6 +95,14 @@ EVENTS_FILENAME = "host_events.jsonl"
 COMMANDS_FILENAME = "host_commands.jsonl"
 DESIRED_FILENAME = "host_desired.json"
 COMMAND_MAX_AGE_SECONDS = 180.0
+
+#: The managed account list (Option B): one worker per listed
+#: account, each on its own terminal. Lives in the repo root; the
+#: registration script (``scripts/register_competition.py``) appends
+#: to it, and the Host reads it every cycle. Absent or empty, the
+#: Host falls back to the single configured account, so the current
+#: live deployment is unchanged.
+COMPETITIONS_FILENAME = "competitions.json"
 
 
 def real_python() -> str:
@@ -242,7 +263,8 @@ class HostSupervisor:
                  backend_kill: Optional[Callable[[], bool]] = None,
                  sleep: Optional[Callable[[float], None]] = None,
                  clock: Optional[Callable[[], float]] = None,
-                 state_dir: Optional[Path] = None) -> None:
+                 state_dir: Optional[Path] = None,
+                 competitions_file: Optional[Path] = None) -> None:
         if interval is None:
             try:
                 interval = float(os.getenv(
@@ -275,6 +297,10 @@ class HostSupervisor:
         self._sleep = sleep or time.sleep
         self._clock = clock or time.time
         self._state_dir = Path(state_dir) if state_dir else _log_dir()
+        self._competitions_file = (Path(competitions_file)
+                                   if competitions_file else None)
+        self._supervisors: Dict[str, Any] = {}
+        self._managed_load_error = ""
         self._desired: Dict[str, bool] = self._load_desired()
         self._cmd_offset: Optional[int] = None
         self._cmd_seen: set = set()
@@ -370,7 +396,115 @@ class HostSupervisor:
         server = str(getattr(settings.mt5, "server", "") or "").strip()
         return (str(account.get("login") or "").strip() == login
                 and str(account.get("server") or "").strip() == server)
+    # -- managed account list (Option B) --------------------------------
+    #
+    # The Host supervises one worker per listed account, each on its
+    # own terminal. The list lives in competitions.json in the repo
+    # root (written by scripts/register_competition.py --apply) and is
+    # re-read every cycle, so a registration is picked up without a
+    # restart. A missing, unreadable, or malformed file is not a Host
+    # failure: the Host falls back to the single configured account,
+    # so a bad config can never take the live desk down.
 
+    def _competitions_path(self) -> Path:
+        """Where the managed account list lives."""
+        if self._competitions_file is not None:
+            return Path(self._competitions_file)
+        override = os.getenv("TRADERAIG_COMPETITIONS_FILE", "").strip()
+        if override:
+            return Path(override)
+        repo_root = Path(__file__).resolve().parent.parent
+        return repo_root / COMPETITIONS_FILENAME
+
+    def _load_managed_accounts(self) -> List[Dict[str, Any]]:
+        """The managed account list, validated, or [] when absent.
+
+        A single bad entry is skipped, not fatal: the rest of the
+        list still supervises, and the error is recorded for the
+        snapshot so the operator sees it instead of wondering why an
+        account never started.
+        """
+        path = self._competitions_path()
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except OSError:
+            self._managed_load_error = ""
+            return []
+        except ValueError:
+            self._managed_load_error = (
+                f"competitions.json is not valid JSON ({path})")
+            return []
+        if not isinstance(raw, dict):
+            self._managed_load_error = (
+                f"competitions.json is not an object ({path})")
+            return []
+        entries = raw.get("accounts")
+        if not isinstance(entries, list):
+            self._managed_load_error = (
+                "competitions.json has no 'accounts' list")
+            return []
+        self._managed_load_error = ""
+        accounts: List[Dict[str, Any]] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            account_id = str(entry.get("account_id") or "").strip()
+            login = str(entry.get("login") or "").strip()
+            server = str(entry.get("server") or "").strip()
+            if not account_id or not login or not server:
+                continue
+            accounts.append({
+                "account_id": account_id, "login": login,
+                "server": server,
+                "status": str(entry.get("status") or "active"),
+                "program": str(entry.get("program") or ""),
+                "competition_type": str(
+                    entry.get("competition_type") or ""),
+                "terminal_path": str(
+                    entry.get("terminal_path") or "").strip(),
+                "enabled": bool(entry.get("enabled", True)),
+            })
+        return accounts
+
+    def _accounts_to_supervise(self) -> List[Dict[str, Any]]:
+        """Every account this cycle supervises, in order.
+
+        The managed list first, then the configured account when it
+        is not already listed. The configured account is always
+        supervised even when the file is absent, so the current live
+        deployment is unchanged. Each entry carries ``configured``:
+        True for the account settings.mt5 names, which is the one
+        the backend's singleton engine is bound to.
+        """
+        managed = self._load_managed_accounts()
+        seen = {a["account_id"] for a in managed}
+        accounts = list(managed)
+        configured = self._configured_account()
+        configured_id = ""
+        if configured and configured.get("account_id"):
+            configured_id = str(configured["account_id"])
+            if configured_id not in seen:
+                accounts.append({
+                    **configured,
+                    "program": "", "competition_type": "",
+                    "terminal_path": "", "enabled": True,
+                })
+        for account in accounts:
+            account["configured"] = (
+                bool(configured_id)
+                and account["account_id"] == configured_id)
+        return accounts
+
+    def _account_by_id(self, account_id: str) -> Optional[Dict[str, Any]]:
+        """A supervised account by its full id or its 8-char prefix."""
+        wanted = str(account_id or "").strip()
+        if not wanted:
+            return None
+        for account in self._accounts_to_supervise():
+            full = str(account["account_id"])
+            if wanted == full or wanted == full[:8]:
+                return account
+        return None
     def _probe_worker(self, account: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if self._probe is not None:
             return self._probe(account["account_id"], login=account["login"],
@@ -382,33 +516,72 @@ class HostSupervisor:
                                     server=account["server"])
 
     def _supervisor(self) -> Any:
+        """The supervisor for the configured account (the legacy seam).
+
+        Preserved so existing callers keep working. The supervision
+        loop uses ``_supervisor_for`` per account instead.
+        """
+        return self._supervisor_for(None)
+
+    def _supervisor_for(self, account: Optional[Dict[str, Any]]) -> Any:
+        """One AccountSupervisor per account, each with its own terminal.
+
+        The supervisor is cached per account_id so a worker's recorded
+        port and terminal survive across cycles. The terminal path is
+        the account's own (from the managed list) when set, else the
+        env default -- an empty path means "inherit the parent's
+        path", the historical single-terminal behaviour. The factory
+        seam is preserved for tests: when set, it is called once per
+        account and the result cached the same way.
+        """
+        key = str((account or {}).get("account_id") or "") or "__default__"
+        cached = self._supervisors.get(key)
+        if cached is not None:
+            return cached
+        terminal_path = str((account or {}).get("terminal_path") or "").strip()
+        if not terminal_path:
+            terminal_path = self._worker_terminal_path()
         if self._supervisor_factory is not None:
-            return self._supervisor_factory()
-        from accounts.supervisor import AccountSupervisor
+            supervisor = self._supervisor_factory()
+        else:
+            from accounts.supervisor import AccountSupervisor
 
-        # Mirror operations/api.py: the deployment may give workers
-        # their own terminal (TRADERAIG_WORKER_MT5_TERMINAL_PATH) so a
-        # worker never contends with the backend's adapter for the
-        # configured terminal. Without this the Host -- the process
-        # that actually starts workers -- silently reverts the
-        # deployment to the shared-terminal shape.
-        return AccountSupervisor.with_launcher(
-            spawn=spawn_worker,
-            worker_terminal_path=os.getenv(
-                "TRADERAIG_WORKER_MT5_TERMINAL_PATH", ""))
+            # Mirror operations/api.py: the deployment may give workers
+            # their own terminal (TRADERAIG_WORKER_MT5_TERMINAL_PATH) so a
+            # worker never contends with the backend's adapter for the
+            # configured terminal. Without this the Host -- the process
+            # that actually starts workers -- silently reverts the
+            # deployment to the shared-terminal shape.
+            supervisor = AccountSupervisor.with_launcher(
+                spawn=spawn_worker,
+                worker_terminal_path=terminal_path)
+        self._supervisors[key] = supervisor
+        return supervisor
 
-    def _worker_terminal_path(self) -> str:
+    def _worker_terminal_path(
+            self, account: Optional[Dict[str, Any]] = None) -> str:
+        """The terminal path for one account, or the env default.
+
+        An account's own path (from the managed list) wins; an empty
+        one falls back to TRADERAIG_WORKER_MT5_TERMINAL_PATH, the
+        deployment's normal shape.
+        """
+        if account:
+            path = str(account.get("terminal_path") or "").strip()
+            if path:
+                return path
         return str(os.getenv(
             "TRADERAIG_WORKER_MT5_TERMINAL_PATH", "") or "").strip()
 
-    def _worker_shares_backend_terminal(self) -> bool:
+    def _worker_shares_backend_terminal(
+            self, account: Optional[Dict[str, Any]] = None) -> bool:
         """True when the worker targets the backend's own terminal.
 
         The lock handover exists for the shared-terminal shape only:
         with a dedicated worker terminal, the backend owning its lock
         is the designed steady state, not a contention to resolve.
         """
-        worker_path = self._worker_terminal_path()
+        worker_path = self._worker_terminal_path(account)
         if not worker_path:
             return True
         try:
@@ -449,16 +622,19 @@ class HostSupervisor:
         return bool(owner.get("kind") == "backend"
                     and desc.get("owner_alive"))
 
-    def _published_lock_owner(self) -> Optional[Dict[str, Any]]:
+    def _published_lock_owner(
+            self, account: Optional[Dict[str, Any]] = None
+    ) -> Optional[Dict[str, Any]]:
         """The worker terminal's lock owner, compacted for the state file.
 
         The status surface shows who owns the terminal lock; the Host
         already reads it for the handover, it only has to publish it.
         With a dedicated worker terminal that terminal's lock is the
-        one the worker's health turns on.
+        one the worker's health turns on. The account's own terminal
+        is described; without one, the env default's.
         """
         desc = None
-        worker_path = self._worker_terminal_path()
+        worker_path = self._worker_terminal_path(account)
         if worker_path and self._lock_owner_fn is None:
             try:
                 from execution import terminal_ownership
@@ -715,6 +891,22 @@ class HostSupervisor:
                        events: List[Dict[str, Any]]) -> Dict[str, Any]:
         service = f"worker:{account['account_id'][:8]}"
         key = f"worker:{account['account_id']}"
+        if account.get("enabled") is False:
+            # The managed list holds this account down: never start
+            # it, but keep measuring so the state stays truthful.
+            probe = self._probe_worker(account)
+            attached = bool(probe and probe.get("connected"))
+            return {
+                "service": service, "kind": "account_worker",
+                "account_id": account["account_id"], "healthy": False,
+                "desired": False, "held": True,
+                "held_by": "competitions.json",
+                "identity": (probe or {}).get("identity"),
+                "detail": ("held down by the managed list; a session is "
+                           "still attached" if attached else
+                           "held down by the managed list"),
+                "recovery_attempts": self._budget.attempts(key, now),
+            }
         if not self._desired_on(key):
             # An operator command holds this worker down: never start
             # it, but keep measuring so the state stays truthful.
@@ -767,7 +959,7 @@ class HostSupervisor:
         # the worker owns it, so nothing of value is lost. Shared
         # terminals only -- with a dedicated worker terminal there is
         # no contention to hand over.
-        if self._worker_shares_backend_terminal() \
+        if self._worker_shares_backend_terminal(account) \
                 and self._lock_held_by_backend():
             events.append(self._event(
                 "handover", service,
@@ -783,7 +975,8 @@ class HostSupervisor:
             events.append(self._event("handover", service,
                                       "terminal lock is free"))
         try:
-            result = self._supervisor().start(account["account_id"])
+            result = self._supervisor_for(account).start(
+                account["account_id"])
             started_pid = result.get("pid")
             state["action"] = f"started pid={started_pid}"
             events.append(self._event("start", service, state["action"]))
@@ -1077,17 +1270,23 @@ class HostSupervisor:
             return
         account = self._configured_account()
         if service == "all":
-            outcome, detail = self._do_all(action, cmd, account, events)
+            outcome, detail = self._do_all(action, cmd, events)
         elif service == "backend":
             outcome, detail = self._do_backend(action, cmd, events)
         elif service == "worker" or service.startswith("worker:"):
-            if not account or not account["account_id"]:
+            if service.startswith("worker:"):
+                # A named worker: any supervised account, by full id
+                # or its 8-char prefix -- not only the configured one.
+                target = self._account_by_id(service[7:])
+                if target is None:
+                    outcome, detail = (
+                        "refused",
+                        f"no supervised account {service[7:]!r}")
+                else:
+                    outcome, detail = self._do_worker(action, cmd, target,
+                                                      events)
+            elif not account or not account["account_id"]:
                 outcome, detail = "failed", "no configured account"
-            elif service.startswith("worker:") and service[7:] not in (
-                    account["account_id"], account["account_id"][:8]):
-                outcome, detail = (
-                    "refused",
-                    "the Host manages the configured account's worker only")
             else:
                 outcome, detail = self._do_worker(action, cmd, account,
                                                   events)
@@ -1095,49 +1294,79 @@ class HostSupervisor:
             outcome, detail = "refused", f"unknown service {service!r}"
         self._command_event(cmd, outcome, detail, events)
 
-    def _do_one(self, action: str, target: str, cmd: Dict[str, Any],
-                account: Optional[Dict[str, Any]],
-                events: List[Dict[str, Any]]):
-        if target == "backend":
-            return self._do_backend(action, cmd, events)
-        if not account or not account["account_id"]:
-            return "failed", "no configured account for the worker"
-        return self._do_worker(action, cmd, account, events)
-
     def _do_all(self, action: str, cmd: Dict[str, Any],
-                account: Optional[Dict[str, Any]],
                 events: List[Dict[str, Any]]):
+        """Apply one action to every supervised worker and the backend.
+
+        Ordering is the same as before, extended to the list: a
+        restart stops the backend first, then every worker, and
+        starts the workers first, then the backend. A start runs
+        workers before the backend; a stop runs the backend first.
+        """
+        accounts = self._accounts_to_supervise()
         results: List[str] = []
-        if action == "restart":
-            for target in ("backend", "worker"):  # stop: backend first
-                outcome, detail = self._do_one("stop", target, cmd,
-                                               account, events)
-                results.append(f"{target} stop: {detail}")
+
+        def _stop_workers() -> Optional[str]:
+            for acct in accounts:
+                outcome, detail = self._do_worker("stop", cmd, acct, events)
+                results.append(
+                    f"worker:{acct['account_id'][:8]} stop: {detail}")
                 if outcome == "refused":
-                    return "refused", "; ".join(results)
-            for target in ("worker", "backend"):  # start: worker first
-                outcome, detail = self._do_one("start", target, cmd,
-                                               account, events)
-                results.append(f"{target} start: {detail}")
+                    return "; ".join(results)
+            return None
+
+        def _start_workers() -> Optional[str]:
+            for acct in accounts:
+                outcome, detail = self._do_worker("start", cmd, acct, events)
+                results.append(
+                    f"worker:{acct['account_id'][:8]} start: {detail}")
                 if outcome != "ok":
-                    return "failed", "; ".join(results)
+                    return "; ".join(results)
+            return None
+
+        if action == "restart":
+            outcome, detail = self._do_backend("stop", cmd, events)
+            results.append(f"backend stop: {detail}")
+            if outcome == "refused":
+                return "refused", "; ".join(results)
+            refused = _stop_workers()
+            if refused is not None:
+                return "refused", refused
+            failed = _start_workers()
+            if failed is not None:
+                return "failed", failed
+            outcome, detail = self._do_backend("start", cmd, events)
+            results.append(f"backend start: {detail}")
+            if outcome != "ok":
+                return "failed", "; ".join(results)
             return "ok", "; ".join(results)
-        order = ("worker", "backend") if action == "start" \
-            else ("backend", "worker")
-        for target in order:
-            outcome, detail = self._do_one(action, target, cmd, account,
-                                           events)
-            results.append(f"{target}: {detail}")
+        if action == "start":
+            failed = _start_workers()
+            if failed is not None:
+                return "failed", failed
+            outcome, detail = self._do_backend("start", cmd, events)
+            results.append(f"backend start: {detail}")
             if outcome == "refused":
                 return "refused", "; ".join(results)
             if outcome != "ok":
                 return "failed", "; ".join(results)
+            return "ok", "; ".join(results)
+        # stop: backend first, then every worker.
+        outcome, detail = self._do_backend("stop", cmd, events)
+        results.append(f"backend stop: {detail}")
+        if outcome == "refused":
+            return "refused", "; ".join(results)
+        if outcome != "ok":
+            return "failed", "; ".join(results)
+        refused = _stop_workers()
+        if refused is not None:
+            return "refused", refused
         return "ok", "; ".join(results)
 
     def _stop_worker_now(self, account: Dict[str, Any],
                          events: List[Dict[str, Any]]):
         try:
-            self._supervisor().stop(
+            self._supervisor_for(account).stop(
                 account["account_id"],
                 reason="tradraig services operator command")
         except Exception as exc:  # noqa: BLE001 - a failed stop is evidence
@@ -1229,20 +1458,40 @@ class HostSupervisor:
                 f"{state.get('detail', '')}")
 
     def run_once(self) -> Dict[str, Any]:
-        """One supervision pass: commands, workers, then the backend."""
+        """One supervision pass: commands, workers, then the backend.
+
+        Workers first, one per supervised account, each on its own
+        terminal; then the backend; then the engine, but only for
+        the configured account -- the backend's engine is a
+        singleton bound to settings.mt5, so no other account gets an
+        engine auto-restart. A Forex-only account is supervised for
+        monitoring (its worker) and never gets a live engine start
+        from the Host: the launch gate is never green for it, because
+        no Forex strategy is promotion-cleared.
+        """
         now = self._clock()
         events: List[Dict[str, Any]] = []
         self._poll_commands(events)
         services: List[Dict[str, Any]] = []
-        account = self._configured_account()
-        if account and account["account_id"]:
+        accounts = self._accounts_to_supervise()
+        for account in accounts:
             worker_state = self._ensure_worker(account, now, events)
-            worker_state["lock_owner"] = self._published_lock_owner()
+            worker_state["lock_owner"] = self._published_lock_owner(account)
             services.append(worker_state)
         backend_state = self._ensure_backend(now, events)
         services.append(backend_state)
         if backend_state.get("healthy"):
+            # A managed-list hold-down (enabled=False) also holds the
+            # engine: the branch's held-down test requires no engine
+            # auto-restart for a held-down configured account, and
+            # main's multi-engine loop (Option A Phase 2) must not
+            # override it.
+            held_down = {str(a.get("account_id") or "")
+                         for a in accounts
+                         if a.get("enabled") is False}
             for engine_account in self._trading_accounts():
+                if str(engine_account.get("account_id") or "") in held_down:
+                    continue
                 engine_state = self._ensure_engine(engine_account, now,
                                                    events)
                 if engine_state is not None:
@@ -1256,6 +1505,8 @@ class HostSupervisor:
             "services": services,
             "events": events,
         }
+        if self._managed_load_error:
+            snapshot["managed_accounts_error"] = self._managed_load_error
         self._snapshot = snapshot
         self._publish(snapshot, events)
         return snapshot

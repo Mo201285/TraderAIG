@@ -58,6 +58,38 @@ except Exception:  # noqa: BLE001
     jwt = None  # type: ignore[assignment]
     InvalidTokenError = Exception  # type: ignore[assignment,misc]
 
+try:  # cryptography is PyJWT[crypto]'s backend; absent means certs stay raw
+    from cryptography import x509 as _x509
+    from cryptography.hazmat.primitives import serialization as _serialization
+except Exception:  # noqa: BLE001
+    _x509 = None  # type: ignore[assignment]
+    _serialization = None  # type: ignore[assignment]
+
+
+def _public_key_pem(pem: str) -> str:
+    """Return a usable public-key PEM for a value that may be an X.509 cert.
+
+    Google publishes its Firebase signing keys as X.509 certificates, but
+    this deployment's PyJWT cannot parse a certificate PEM as a public key
+    (``jwt.decode`` raises ``InvalidKeyError``, which is not an
+    ``InvalidTokenError``, so the failure escaped the verifier as an
+    unhandled 500 instead of a refusal). Extract the public key from the
+    certificate. A value that is already a public key, or that cannot be
+    parsed, is returned unchanged so verification still fails closed.
+    """
+    if not isinstance(pem, str) or "BEGIN CERTIFICATE" not in pem:
+        return pem
+    if _x509 is None or _serialization is None:
+        return pem
+    try:
+        cert = _x509.load_pem_x509_certificate(pem.encode("utf-8"))
+        return cert.public_key().public_bytes(
+            _serialization.Encoding.PEM,
+            _serialization.PublicFormat.SubjectPublicKeyInfo,
+        ).decode("utf-8")
+    except Exception:  # noqa: BLE001
+        return pem
+
 # Google publishes the keys Firebase uses to sign ID tokens here. This is the
 # authoritative endpoint named by the Firebase Admin SDK documentation.
 CERTIFICATES_URL = (
@@ -178,7 +210,7 @@ def _fetch_certificates(timeout: float = 5.0) -> tuple[Dict[str, str], int]:
     parsed = json.loads(raw.decode("utf-8"))
     if not isinstance(parsed, dict) or not parsed:
         raise ValueError("certificate endpoint returned no keys")
-    certs = {str(kid): str(pem) for kid, pem in parsed.items() if pem}
+    certs = {str(kid): _public_key_pem(str(pem)) for kid, pem in parsed.items() if pem}
     if not certs:
         raise ValueError("certificate endpoint returned no usable keys")
     return certs, max_age
@@ -279,6 +311,7 @@ def verify_id_token(
         raise FirebaseAuthError("id_token_signing_key_unknown")
 
     issuer = f"{ISSUER_PREFIX}{expected_project}"
+    key = _public_key_pem(key) if isinstance(key, str) else key
     try:
         claims = jwt.decode(
             token,
@@ -289,10 +322,11 @@ def verify_id_token(
             leeway=CLOCK_LEEWAY_SECONDS,
             options={"require": ["exp", "iat", "sub", "aud", "iss"]},
         )
-    except InvalidTokenError:
-        # Deliberately one message for expiry, audience, issuer and signature:
-        # the caller already holds the token, and naming which check failed only
-        # helps someone probing how the deployment is configured.
+    except Exception:
+        # Deliberately one message for expiry, audience, issuer, signature
+        # and key problems: the caller already holds the token, and naming
+        # which check failed only helps someone probing how the deployment
+        # is configured. Any failure to verify is a refusal, never a 500.
         raise FirebaseAuthError("id_token_not_accepted") from None
 
     if not isinstance(claims, dict):

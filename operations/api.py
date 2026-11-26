@@ -8016,7 +8016,7 @@ def mt5_engine_start(payload: Dict) -> Dict:
         raise HTTPException(status_code=400, detail="account_id is required")
     principal, _ = _account_risk_policy_access(account_id)
     _guard(Entitlement.CAN_TRADE, owner_user_id=principal)
-    from operations.live_engine import (live_engine, mt5_live_armed,
+    from operations.live_engine import (mt5_live_armed,
                                         promotion_cleared_strategies,
                                         resolve_live_engine)
     from accounts.live_authorization import (

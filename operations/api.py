@@ -93,6 +93,18 @@ async def _lifespan(_app: FastAPI):
     is started. Never raises — a market poller must not block the boot, and the
     poller is a daemon thread so it never delays shutdown either.
     """
+    # Governance identity rehydrates here (not only in main.py): the live
+    # host boots as `uvicorn operations.api:app`, which never runs main.py,
+    # so without this the in-memory user map stays empty after every restart
+    # and POST /auth/cognito refuses every existing user with
+    # `linked_account_missing` (409). Same call main.py makes; never raises.
+    try:
+        from governance.identity import identity
+
+        restored = identity.rehydrate()
+        log.info(f"Governance rehydrated: users={restored}")
+    except Exception:  # noqa: BLE001
+        log.warning("Governance rehydrate failed (continuing in-memory)")
     mission_runner = None
     try:
         from research.missions.runner import (
@@ -6586,7 +6598,7 @@ def firebase_policy() -> Dict:
 
 
 @app.post("/auth/firebase")
-def firebase_session(payload: Dict, request: Request) -> Dict:
+async def firebase_session(request: Request) -> Dict:
     """Exchange a Firebase ID token for the deployment's own session token.
 
     Firebase authenticates the person; this API still authorises them. The ID
@@ -6611,7 +6623,16 @@ def firebase_session(payload: Dict, request: Request) -> Dict:
         identity.record_audit("api", "auth.firebase.throttled", "User",
                               "unknown", {})
         return _auth_rate_refuse(retry)
-    token = payload.get("id_token")
+    # Accept a JSON body under any Content-Type (incl. text/plain)
+    # so a browser can send this as a CORS simple request (no preflight).
+    try:
+        _raw = await request.body()
+        _payload = json.loads(_raw.decode("utf-8")) if _raw else {}
+    except Exception:
+        _payload = {}
+    if not isinstance(_payload, dict):
+        raise HTTPException(status_code=422, detail="Input should be a valid dictionary")
+    token = _payload.get("id_token")
     try:
         claims = firebase_auth.verify_id_token(token)
     except firebase_auth.FirebaseAuthError as exc:

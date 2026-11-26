@@ -36,7 +36,14 @@ def _parse_iso(value: Optional[str]) -> Optional[datetime]:
         return None
     text = str(value).strip().replace("Z", "+00:00")
     try:
-        return datetime.fromisoformat(text)
+        parsed = datetime.fromisoformat(text)
+        # Windows are naive wall-clock values by design (see broker_local_now):
+        # normalise any aware result to its UTC wall-clock so a "Z"-suffixed
+        # window compares against the naive broker-local moment instead of
+        # raising TypeError (offset-naive vs offset-aware).
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+        return parsed
     except ValueError:
         try:
             return datetime.fromisoformat(text + "T00:00:00")

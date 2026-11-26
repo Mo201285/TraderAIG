@@ -331,7 +331,13 @@ class AuthService:
                 return self._secret
             from core.secrets_vault import vault
 
-            existing = vault.read("auth.token_secret")
+            # resolve(), not read(): read() only returns DPAPI-decrypted
+            # vault entries and is None without an encryption backend
+            # (Linux), so it never saw the AUTH_TOKEN_SECRET env fallback
+            # and a fresh ephemeral secret was generated on every start,
+            # invalidating all session tokens on each restart. resolve()
+            # honours the env fallback (the bootstrap contract).
+            existing = vault.resolve("auth.token_secret") or None
             if existing:
                 self._secret = existing.encode("utf-8")
                 self._secret_persistent = vault.is_persistable()

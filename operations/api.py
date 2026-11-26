@@ -32,7 +32,7 @@ from execution.mt5_adapter import mt5_adapter
 from governance.auth import (AuthError, Session, auth, current_caller,
                               reset_current_caller, set_current_caller)
 from governance.api_tokens import api_tokens, looks_like_api_token
-from governance import firebase_auth, firebase_login
+from governance import cognito_auth, cognito_login, firebase_auth, firebase_login
 from governance.identity import (
     Entitlement,
     RiskPolicy,
@@ -50,6 +50,7 @@ log = get_logger("operations.api")
 
 _SUBSCRIPTION_EXPIRY_CHECK_INTERVAL_SECONDS = 60.0
 _FIREBASE_PASSWORD_RECOVERY_MAX_AUTH_AGE_SECONDS = 600.0
+_COGNITO_PASSWORD_RECOVERY_MAX_AUTH_AGE_SECONDS = 600.0
 
 # Evidence webhooks are external ingestion seams: the URL pins the source kind,
 # and the signature authenticates the sender. They are not user sessions and do
@@ -348,9 +349,15 @@ app.add_middleware(
         "http://localhost:5173",
         "https://light-mountain-364518.firebaseapp.com",
         "https://light-mountain-364518.web.app",
+        "https://d3hjgigs1uzgvq.cloudfront.net",
+        # CloudFront origin (distribution E7C3JUZ6AI9XD, created 2026-11-26).
+        # The regex below also allows any *.cloudfront.net origin; this
+        # explicit entry pins the exact origin. (TODO resolved: the
+        # distribution now exists and this is its real domain.)
     ],
     allow_origin_regex=(
         r"https://([A-Za-z0-9-]+\.)*(web\.app|firebaseapp\.com)"
+        r"|https://([A-Za-z0-9-]+\.)*cloudfront\.net"
         r"|http://(127\.0\.0\.1|localhost):\d+"
     ),
     allow_credentials=True,
@@ -6375,16 +6382,20 @@ def set_own_password(payload: Dict, request: Request) -> Dict:
 
 @app.post("/auth/password/recover")
 def recover_primary_owner_password(payload: Dict, request: Request) -> Dict:
-    """Recover the configured owner's deployment password with Firebase proof.
+    """Recover the configured owner's deployment password with provider proof.
 
     This is deliberately separate from `/auth/password`: ordinary changes still
     require the current password. Recovery requires a fresh, server-verified,
-    email-verified Firebase identity for the configured primary owner, and the
-    normal Firebase linking rules must resolve it to that same local user.
+    email-verified identity for the configured primary owner, and the normal
+    linking rules must resolve it to that same local user. The proof may be a
+    Firebase ID token (the original path, unchanged) or a Cognito ID token
+    (``"provider": "cognito"``). The Firebase path below is kept intact for the
+    transition; only the verifier, the login function and the audit subject
+    key change between providers.
 
     This endpoint can reset the deployment owner's credential, so it carries a
     deployment-wide failure budget in addition to the source-IP one. Every
-    refusal -- malformed password, bad Firebase proof, stale auth, owner
+    refusal -- malformed password, bad provider proof, stale auth, owner
     mismatch -- spends it; a successful recovery leaves it intact. Another
     failed recovery instantly returns 429, with no signal about which check it
     failed beyond the audit trail.
@@ -6404,9 +6415,32 @@ def recover_primary_owner_password(payload: Dict, request: Request) -> Dict:
             status_code=400,
             detail="password required, minimum 12 characters")
 
+    provider = str(payload.get("provider") or "firebase").strip().lower()
+    if provider not in ("firebase", "cognito"):
+        limiter.record_failure(*keys)
+        raise HTTPException(status_code=400,
+                            detail="provider must be firebase or cognito")
+
+    if provider == "cognito":
+        verifier = cognito_auth.verify_id_token
+        verifier_error = cognito_auth.CognitoAuthError
+        login_fn = cognito_login.login
+        login_error = cognito_login.CognitoLoginError
+        fresh_detail = "fresh_verified_cognito_auth_required"
+        max_auth_age = _COGNITO_PASSWORD_RECOVERY_MAX_AUTH_AGE_SECONDS
+        method = "cognito_verified_owner"
+    else:
+        verifier = firebase_auth.verify_id_token
+        verifier_error = firebase_auth.FirebaseAuthError
+        login_fn = firebase_login.login
+        login_error = firebase_login.FirebaseLoginError
+        fresh_detail = "fresh_verified_firebase_auth_required"
+        max_auth_age = _FIREBASE_PASSWORD_RECOVERY_MAX_AUTH_AGE_SECONDS
+        method = "firebase_verified_owner"
+
     try:
-        claims = firebase_auth.verify_id_token(payload.get("id_token"))
-    except firebase_auth.FirebaseAuthError as exc:
+        claims = verifier(payload.get("id_token"))
+    except verifier_error as exc:
         limiter.record_failure(*keys)
         identity.record_audit(
             "api", "auth.password.recovery.failed", "User", "unknown",
@@ -6414,24 +6448,27 @@ def recover_primary_owner_password(payload: Dict, request: Request) -> Dict:
         raise HTTPException(status_code=exc.status_code,
                             detail=exc.detail) from None
 
+    subject_id = claims.sub if provider == "cognito" else claims.uid
+    subject_key = "cognito_sub" if provider == "cognito" else "firebase_uid"
+
     now = time.time()
     auth_time = claims.auth_time
     if not claims.email_verified:
         limiter.record_failure(*keys)
         identity.record_audit(
             "api", "auth.password.recovery.failed", "User", "unknown",
-            {"reason": "email_not_verified", "firebase_uid": claims.uid})
+            {"reason": "email_not_verified", subject_key: subject_id})
         raise HTTPException(status_code=403, detail="email_not_verified")
     if (not isinstance(auth_time, (int, float))
             or not math.isfinite(auth_time)
             or auth_time > now + 60
-            or now - auth_time > _FIREBASE_PASSWORD_RECOVERY_MAX_AUTH_AGE_SECONDS):
+            or now - auth_time > max_auth_age):
         limiter.record_failure(*keys)
         identity.record_audit(
             "api", "auth.password.recovery.failed", "User", "unknown",
-            {"reason": "fresh_verified_firebase_auth_required"})
+            {"reason": fresh_detail})
         raise HTTPException(status_code=403,
-                            detail="fresh_verified_firebase_auth_required")
+                            detail=fresh_detail)
 
     configured_email = os.environ.get(
         "IDENTITY_PRIMARY_EMAIL", "").strip().lower()
@@ -6450,16 +6487,16 @@ def recover_primary_owner_password(payload: Dict, request: Request) -> Dict:
         identity.record_audit(
             "api", "auth.password.recovery.failed", "User", "unknown",
             {"reason": "owner_email_mismatch",
-             "firebase_uid": claims.uid})
+             subject_key: subject_id})
         raise HTTPException(status_code=403, detail="owner_email_mismatch")
 
     try:
-        result = firebase_login.login(claims)
-    except firebase_login.FirebaseLoginError as exc:
+        result = login_fn(claims)
+    except login_error as exc:
         limiter.record_failure(*keys)
         identity.record_audit(
             "api", "auth.password.recovery.failed", "User", owner_id,
-            {"reason": exc.detail, "firebase_uid": claims.uid})
+            {"reason": exc.detail, subject_key: subject_id})
         raise HTTPException(status_code=exc.status_code,
                             detail=exc.detail) from None
     if result.user.user_id != owner_id:
@@ -6467,14 +6504,14 @@ def recover_primary_owner_password(payload: Dict, request: Request) -> Dict:
         identity.record_audit(
             "api", "auth.password.recovery.failed", "User", owner_id,
             {"reason": "owner_email_mismatch",
-             "firebase_uid": claims.uid})
+             subject_key: subject_id})
         raise HTTPException(status_code=403, detail="owner_email_mismatch")
 
     identity.set_password(owner_id, password)
     identity.record_audit(
         "api", "auth.password.recovered", "User", owner_id,
-        {"method": "firebase_verified_owner",
-         "firebase_uid": claims.uid})
+        {"method": method,
+         subject_key: subject_id})
     return {"password_set": True, "recovered": True, "user_id": owner_id}
 
 
@@ -6613,6 +6650,89 @@ def firebase_session(payload: Dict, request: Request) -> Dict:
         "plan": result.user.plan.value,
         "session": session.as_dict(),
         "firebase": result.as_dict(),
+    }
+
+
+@app.get("/auth/cognito/policy")
+def cognito_policy() -> Dict:
+    """What Cognito login this deployment will accept, stated honestly.
+
+    Open by necessity -- a caller cannot hold a session before signing in -- and
+    safe to be: it names configuration, never a key or a token. `configured:
+    false` is the truthful answer on a deployment that has not set
+    `COGNITO_USER_POOL_ID` / `COGNITO_CLIENT_ID`, and the dashboard shows that
+    instead of a sign-in form that cannot work.
+    """
+    return {"ok": True, **cognito_auth.policy()}
+
+
+@app.post("/auth/cognito")
+def cognito_session(payload: Dict, request: Request) -> Dict:
+    """Exchange a Cognito ID token for the deployment's own session token.
+
+    Cognito authenticates the person; this API still authorises them. The ID
+    token is verified HERE, server-side, before anything is created or linked --
+    a client-supplied email or sub is never read as identity. On success the
+    response is deliberately the same shape as `POST /auth/login` and
+    `POST /auth/firebase`, because every route behind this one understands that
+    session and nothing else. Only an ID token is accepted: an access token
+    carries no email and is refused by the verifier.
+
+    A new Cognito account becomes a `free` / `pending` local user: registered,
+    not entitled, not armed. Contributions of accounts and credentials stay in
+    onboarding, behind their own gates.
+
+    Verification costs a JWKS lookup, so the failure budget is checked before it
+    and keyed by source IP only -- a sub cannot be trusted until after the token
+    is verified, and unverified claims make a spoofable limiter key. Bad tokens
+    and rejected logins both spend the budget.
+    """
+    limiter = _auth_attempt_limiter()
+    keys = _auth_rate_keys("cognito", request)
+    retry = limiter.is_limited(*keys)
+    if retry is not None:
+        identity.record_audit("api", "auth.cognito.throttled", "User",
+                              "unknown", {})
+        return _auth_rate_refuse(retry)
+    token = payload.get("id_token")
+    try:
+        claims = cognito_auth.verify_id_token(token)
+    except cognito_auth.CognitoAuthError as exc:
+        limiter.record_failure(*keys)
+        # The token itself is never recorded -- not even truncated. The reason is
+        # enough to diagnose a misconfigured deployment without turning the audit
+        # trail into a credential store.
+        identity.record_audit(
+            "api", "auth.cognito.failed", "User", "unknown",
+            {"reason": exc.detail})
+        raise HTTPException(status_code=exc.status_code,
+                            detail=exc.detail) from None
+
+    try:
+        result = cognito_login.login(claims)
+    except cognito_login.CognitoLoginError as exc:
+        limiter.record_failure(*keys)
+        identity.record_audit(
+            "api", "auth.cognito.failed", "User",
+            claims.sub, {"reason": exc.detail,
+                         "provider": claims.sign_in_provider})
+        raise HTTPException(status_code=exc.status_code,
+                            detail=exc.detail) from None
+
+    token_out, session = auth.issue(result.user.user_id)
+    identity.record_audit(
+        "api", "auth.cognito.ok", "User", result.user.user_id,
+        {"provider": claims.sign_in_provider,
+         "created": result.created,
+         "linked_by_email": result.linked_by_email})
+    return {
+        "token": token_out,
+        "token_type": "Bearer",
+        "user_id": result.user.user_id,
+        "email": result.user.email,
+        "plan": result.user.plan.value,
+        "session": session.as_dict(),
+        "cognito": result.as_dict(),
     }
 
 

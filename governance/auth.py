@@ -77,6 +77,8 @@ OPEN_PATHS = frozenset({
     "/auth/login",
     "/auth/firebase",
     "/auth/firebase/policy",
+    "/auth/cognito",
+    "/auth/cognito/policy",
     "/auth/rate-limit",
     "/auth/session",
     "/auth/password",
@@ -126,6 +128,10 @@ WEBHOOK_OPEN_EXCLUDES = frozenset({"/webhooks/deliveries"})
 # host) this scope has no effect, because nothing is gated; with it ON, a service
 # token satisfies the session requirement ONLY on these rails, and every other
 # mutation needs a real session.
+# NOTE (cognito-migration): `/auth/cognito` and `/auth/cognito/policy` are
+# deliberately NOT added to SERVICE_TOKEN_PATHS below. They are user login
+# routes, not machine rails: a service token must never be able to mint a
+# user session.
 SERVICE_TOKEN_PATHS = frozenset({
     "/mt5/connect",
     "/mt5/disconnect",

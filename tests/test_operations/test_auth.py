@@ -199,6 +199,8 @@ def test_the_open_path_list_is_pinned_and_no_longer_than_it_needs_to_be(client):
         "/auth/login",          # cannot authenticate with a session you lack
         "/auth/firebase",       # same: an ID token is exchanged for a session
         "/auth/firebase/policy",  # states whether Firebase is configured; no secret
+        "/auth/cognito",        # same: a Cognito ID token is exchanged for a session
+        "/auth/cognito/policy",  # states whether Cognito is configured; no secret
         "/auth/rate-limit",     # read-only failure budget; no secret; explains 429
         "/auth/session",        # must answer "who am I", including when: nobody
         "/auth/password",       # the credential bootstrap; the route decides

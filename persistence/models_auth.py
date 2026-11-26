@@ -46,6 +46,36 @@ class FirebaseIdentityRecord(Base):
     last_login_at: Mapped[float] = mapped_column(Float, default=_now_ts)
 
 
+class CognitoIdentityRecord(Base):
+    """One verified Cognito subject bound to one local user.
+
+    The Cognito twin of `FirebaseIdentityRecord`, same shape and same
+    uniqueness: one row per local user (`user_id` unique) and one per Cognito
+    subject (`cognito_sub` primary key). The subject is the Cognito ``sub``
+    claim of the ID token -- never an access token, which carries no email.
+    The old `firebase_identities` rows are left untouched by this table;
+    reusing them would 409, because a Firebase UID is never a Cognito ``sub``.
+
+    It stores no credential -- no password, no refresh token, no ID token.
+    The ``sub``, email and provider are identifiers, and the row is only ever
+    read after `governance.cognito_auth` has verified a token signed by
+    Amazon. Nothing in the trade path consults this table: being able to sign
+    in is not being allowed to trade, and the Risk Governor still decides the
+    latter.
+    """
+
+    __tablename__ = "cognito_identities"
+
+    cognito_sub: Mapped[str] = mapped_column(String(128), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String(64), unique=True, index=True)
+    email: Mapped[str] = mapped_column(String(255), default="")
+    sign_in_provider: Mapped[str] = mapped_column(String(64), default="")
+    email_verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[float] = mapped_column(Float, default=_now_ts)
+    last_login_at: Mapped[float] = mapped_column(Float, default=_now_ts)
+
+
 class AuthRateAttemptRecord(Base):
     """One failed public-auth attempt, shared across workers and restarts.
 

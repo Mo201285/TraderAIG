@@ -7933,7 +7933,7 @@ def paper_engine_stop() -> Dict:
 # ---------------------------------------------------------------------------
 
 @app.get("/mt5/engine")
-def mt5_engine_status() -> Dict:
+def mt5_engine_status(account_id: Optional[str] = None) -> Dict:
     """Whether real MT5 execution is armed, and what would let it trade.
 
     Read-only and not entitlement-gated, for the same reason as
@@ -7945,25 +7945,31 @@ def mt5_engine_status() -> Dict:
     `would_start` is true only when the arm flag, an eligible strategy, and all
     measured launch evidence pass. The evidence checks are read-only and the
     endpoint never arms or starts the engine.
+
+    `account_id` (optional query) names the engine to report (Option A
+    registry). Without it the configured account's singleton engine is
+    reported, exactly as before.
     """
     from operations.live_engine import (ORDER_ELIGIBLE_STAGES, live_engine,
                                         mt5_live_armed,
                                         promotion_cleared_strategies,
-                                        quarantined_strategies)
+                                        quarantined_strategies,
+                                        resolve_live_engine)
     from operations.launch import collect_mt5_runtime_checks
     from accounts.live_authorization import account_live_authorizations
-    from core.config import settings
 
+    engine = (resolve_live_engine(account_id) if account_id
+              else live_engine)
     cleared = promotion_cleared_strategies()
     quarantined = quarantined_strategies()
     armed = mt5_live_armed()
     account_authorization = account_live_authorizations.configured_status(
-        login=settings.mt5.login,
-        server=settings.mt5.server,
+        login=engine.adapter.login,
+        server=engine.adapter.server,
     )
     launch_checks = (
         collect_mt5_runtime_checks(
-            engine=live_engine, eligible_strategies=cleared)
+            engine=engine, eligible_strategies=cleared)
         if armed and cleared else [])
     launch_blockers = [check for check in launch_checks if not check["ok"]]
     refusals = ([] if armed else ["MT5_LIVE_TRADING is not enabled"])
@@ -7992,7 +7998,7 @@ def mt5_engine_status() -> Dict:
             "reason": account_authorization["reason"],
         },
         "refusals": refusals,
-        "status": live_engine.status(),
+        "status": engine.status(),
     }
 
 
@@ -8011,19 +8017,23 @@ def mt5_engine_start(payload: Dict) -> Dict:
     principal, _ = _account_risk_policy_access(account_id)
     _guard(Entitlement.CAN_TRADE, owner_user_id=principal)
     from operations.live_engine import (live_engine, mt5_live_armed,
-                                        promotion_cleared_strategies)
+                                        promotion_cleared_strategies,
+                                        resolve_live_engine)
     from accounts.live_authorization import (
         LiveAuthorizationError,
         account_live_authorizations,
     )
-    from core.config import settings
 
+    # Option A registry: a registered engine for this account wins; the
+    # singleton serves the configured account (and, when no engine is
+    # registered, any id -- the pre-existing behaviour).
+    engine = resolve_live_engine(account_id)
     try:
         account_live_authorizations.require_for_start(
             account_id,
             owner_user_id=principal,
-            login=settings.mt5.login,
-            server=settings.mt5.server,
+            login=engine.adapter.login,
+            server=engine.adapter.server,
         )
     except LiveAuthorizationError as exc:
         raise HTTPException(status_code=exc.status_code, detail={
@@ -8045,7 +8055,7 @@ def mt5_engine_start(payload: Dict) -> Dict:
     from operations.launch import collect_mt5_runtime_checks
 
     static_checks = collect_mt5_runtime_checks(
-        engine=live_engine, eligible_strategies=cleared,
+        engine=engine, eligible_strategies=cleared,
         include_operational=False)
     static_blockers = [
         check["id"] for check in static_checks if not check["ok"]]
@@ -8061,7 +8071,7 @@ def mt5_engine_start(payload: Dict) -> Dict:
             raise HTTPException(status_code=400,
                                 detail="symbols must be a list")
         try:
-            live_engine.configure_symbols(configured_symbols)
+            engine.configure_symbols(configured_symbols)
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(
                 status_code=409 if isinstance(exc, RuntimeError) else 400,
@@ -8073,21 +8083,21 @@ def mt5_engine_start(payload: Dict) -> Dict:
     # never took it is worse than either desk being plainly off.
     from operations.live_engine import paper_engine
 
-    if paper_engine is not None and paper_engine is not live_engine:
+    if paper_engine is not None and paper_engine is not engine:
         if paper_engine.status().get("running"):
             paper_engine.stop()
-    started = live_engine.start(interval)
+    started = engine.start(interval)
     if not started:
         raise HTTPException(status_code=409,
                             detail=f"live engine refused to start: "
-                                   f"{live_engine.status().get('errors')}")
+                                   f"{engine.status().get('errors')}")
     # The launch gate's reconciliation evidence must come from the venue
     # that actually trades: the account worker's terminal. Keep a backend
     # pass polling the worker so the freshness check measures real passes.
     from operations.worker_reconciliation import worker_reconciliation_loop
 
     worker_reconciliation_loop.start()
-    st = live_engine.status()
+    st = engine.status()
     return {"started": True, "interval": interval, "live": True,
             "account_id": account_id,
             "promotion_cleared": cleared,
@@ -8096,15 +8106,25 @@ def mt5_engine_start(payload: Dict) -> Dict:
 
 
 @app.post("/mt5/engine/stop")
-def mt5_engine_stop() -> Dict:
+def mt5_engine_stop(payload: Optional[Dict] = None) -> Dict:
+    """Stop the live MT5 decision loop.
+
+    `account_id` (optional, in the JSON body) names the engine to stop
+    (Option A registry). Without it the configured account's singleton
+    engine is stopped, exactly as before.
+    """
     _guard(Entitlement.CAN_TRADE)
-    from operations.live_engine import live_engine
+    from operations.live_engine import live_engine, resolve_live_engine
     from operations.worker_reconciliation import worker_reconciliation_loop
 
+    account_id = str((payload or {}).get("account_id") or "").strip()
+    engine = (resolve_live_engine(account_id) if account_id
+              else live_engine)
     worker_reconciliation_loop.stop()
-    live_engine.stop(reason="operator stop via API",
-                     caller="api:/mt5/engine/stop")
-    return {"stopped": True, "status": live_engine.status()}
+    engine.stop(reason="operator stop via API",
+                caller="api:/mt5/engine/stop")
+    return {"stopped": True, "account_id": engine.account_id,
+            "status": engine.status()}
 
 
 # ---------------------------------------------------------------------------

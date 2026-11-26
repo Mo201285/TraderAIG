@@ -135,6 +135,7 @@ class LiveEngine:
     def __init__(self, symbols: Optional[Sequence[str]] = None,
                  timeframe: str = "M15",
                  adapter: Optional[MT5Adapter] = None,
+                 account_id: Optional[str] = None,
                  use_school_board: bool = True,
                  learn_every: int = 5,
                  htf_timeframe: Optional[str] = None,
@@ -199,10 +200,16 @@ class LiveEngine:
         self._stop_paper_engine_on_live = bool(stop_paper_engine_on_live)
         self._paper_seeded = False
         self._paper_desks: Dict[str, PaperExecutor] = {}
-        try:
-            self._account_id = self._adapter.account_id()
-        except Exception:  # noqa: BLE001 - identity is optional metadata
-            self._account_id = ""
+        # The engine's account: explicit when constructed for a named
+        # account (Option A), else the adapter's own identity. An explicit
+        # id is a construction fact -- a re-attach never changes it.
+        if account_id:
+            self._account_id = str(account_id).strip()
+        else:
+            try:
+                self._account_id = self._adapter.account_id()
+            except Exception:  # noqa: BLE001 - identity is optional metadata
+                self._account_id = ""
         self._executor = LiveMT5Executor(
             self._adapter, account_id=self._account_id or None,
             state_ref=self._state, require_worker=self._require_worker)
@@ -250,6 +257,16 @@ class LiveEngine:
         self._reconciled_once = False
 
     # -- Bootstrap ------------------------------------------------------
+    @property
+    def account_id(self) -> str:
+        """This engine's registry account id ("" when unknown)."""
+        return self._account_id
+
+    @property
+    def adapter(self) -> MT5Adapter:
+        """This engine's MT5 adapter (its own terminal/account)."""
+        return self._adapter
+
     @staticmethod
     def _default_symbols() -> List[str]:
         raw = getattr(settings.mt5, "symbols", "XAUUSD") or "XAUUSD"
@@ -527,10 +544,26 @@ class LiveEngine:
         from core.config import settings as _settings
         from operations.worker_reconciliation import probe_worker_session
 
-        login = str(getattr(_settings.mt5, "login", 0) or "").strip()
-        server = str(getattr(_settings.mt5, "server", "") or "").strip()
+        login, server = self._adapter_login_server(_settings)
         return probe_worker_session(
             self._account_id, login=login, server=server)
+
+    def _adapter_login_server(self, _settings) -> tuple:
+        """This engine's (login, server), from its own adapter.
+
+        The adapter carries its account's identity (Option A: a
+        per-account adapter reports its own login/server). A test double
+        -- or an adapter without the properties -- falls back to the
+        configured account, which is the pre-existing single-account
+        behaviour.
+        """
+        login = getattr(self._adapter, "login", None)
+        if login is None:
+            login = getattr(_settings.mt5, "login", 0)
+        server = getattr(self._adapter, "server", None)
+        if server is None:
+            server = getattr(_settings.mt5, "server", "")
+        return str(login or "").strip(), str(server or "").strip()
 
     def _require_live_authorization(self) -> None:
         from accounts.live_authorization import (
@@ -604,10 +637,11 @@ class LiveEngine:
             from core.config import settings as _settings
             from operations.worker_reconciliation import reconcile_once
 
+            login, server = self._adapter_login_server(_settings)
             result = reconcile_once(
                 self._account_id,
-                login=str(getattr(_settings.mt5, "login", 0) or "").strip(),
-                server=str(getattr(_settings.mt5, "server", "") or "").strip(),
+                login=login,
+                server=server,
                 engine=self._reconciliation, state=self._state)
             if not result.get("recorded"):
                 raise RuntimeError(
@@ -883,6 +917,57 @@ def _resolve_account_risk_policy(account_id: str) -> RiskPolicy:
 
 
 live_engine = LiveEngine(risk_policy_resolver=_resolve_account_risk_policy)
+
+# -- Per-account engine registry (Option A, Phase 2) ----------------------
+# One live engine per trading account, keyed by registry account_id. The
+# configured account's engine is the module-level singleton `live_engine`,
+# registered here; a second engine is registered by whoever builds it
+# (Phase 3). The registry never starts an engine -- it only resolves one
+# for the API and the Host. `paper_engine` is deliberately NOT registered:
+# it is a paper desk, not a live trading engine.
+_engine_registry: Dict[str, "LiveEngine"] = {}
+
+
+def register_engine(engine: "LiveEngine") -> "LiveEngine":
+    """Register an engine under its account_id; returns the engine.
+
+    An engine with no account id (identity unresolvable) is not
+    registered -- the API falls back to the singleton for it.
+    """
+    if engine is not None and getattr(engine, "account_id", ""):
+        _engine_registry[str(engine.account_id)] = engine
+    return engine
+
+
+def get_engine(account_id: str) -> Optional["LiveEngine"]:
+    """The registered live engine for an account_id, or None."""
+    return _engine_registry.get(str(account_id or "").strip())
+
+
+def registered_engines() -> Dict[str, "LiveEngine"]:
+    """A copy of the account_id -> live engine registry."""
+    return dict(_engine_registry)
+
+
+def clear_engine_registry() -> None:
+    """Drop every registration (tests only; production never calls this)."""
+    _engine_registry.clear()
+
+
+def resolve_live_engine(account_id: str) -> "LiveEngine":
+    """Resolve the live engine for an account_id (Option A registry).
+
+    A registered engine for the id wins. Otherwise the singleton
+    ``live_engine`` serves -- the pre-existing behaviour, which never
+    checked the id against the engine. That fallback is what keeps the
+    single-account path (and its tests, which start with a synthetic
+    account id) working unchanged.
+    """
+    engine = get_engine(account_id) if account_id else None
+    return engine if engine is not None else live_engine
+
+
+register_engine(live_engine)
 
 # The paper watch is a SECOND ENGINE IN THIS PROCESS, never a second process.
 #

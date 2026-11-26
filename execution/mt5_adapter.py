@@ -93,9 +93,30 @@ class MT5Adapter:
       2. Session attach: a running terminal (portable install on this
          machine) is adopted through its data directory, reusing the
          already-authorized demo account *(no password needed)*.
+
+    One adapter serves one account. By default (no arguments) it serves
+    the configured account from ``settings.mt5`` -- the global singleton
+    ``mt5_adapter``. Pass ``login`` / ``server`` / ``password`` /
+    ``terminal_path`` / ``account_id`` to build an adapter for a different
+    account (Option A, multi-engine): its own terminal, its own login and
+    server, its own registry identity. The overrides are construction
+    facts; a re-attach never changes them.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, login: Optional[int] = None,
+                 server: Optional[str] = None,
+                 password: Optional[str] = None,
+                 terminal_path: Optional[str] = None,
+                 account_id: Optional[str] = None) -> None:
+        # Per-account overrides (Option A). None means "the configured
+        # account": every property below falls back to settings.mt5, so
+        # the no-argument adapter behaves exactly as before.
+        self._login_override = login
+        self._server_override = server
+        self._password_override = password
+        self._terminal_path_override = terminal_path
+        self._account_id_override = (
+            str(account_id).strip() if account_id else None)
         self._initialized = False
         self._last_error: str = ""
         # The last refusal, with its class. The pipeline needs to know
@@ -146,11 +167,42 @@ class MT5Adapter:
                                   live_execution=True)
 
     # ------------------------------------------------------------------
+    # Identity (per-account overrides fall back to the configured account)
+    # ------------------------------------------------------------------
+    @property
+    def login(self) -> int:
+        """This adapter's MT5 login (override, else settings.mt5)."""
+        if self._login_override is not None:
+            return int(self._login_override)
+        return int(getattr(settings.mt5, "login", 0) or 0)
+
+    @property
+    def server(self) -> str:
+        """This adapter's MT5 server (override, else settings.mt5)."""
+        if self._server_override is not None:
+            return str(self._server_override)
+        return str(getattr(settings.mt5, "server", "") or "")
+
+    @property
+    def password(self) -> str:
+        """This adapter's MT5 password (override, else settings.mt5)."""
+        if self._password_override is not None:
+            return str(self._password_override)
+        return str(getattr(settings.mt5, "password", "") or "")
+
+    @property
+    def terminal_path(self) -> str:
+        """This adapter's terminal path (override, else settings.mt5)."""
+        if self._terminal_path_override is not None:
+            return str(self._terminal_path_override)
+        return str(getattr(settings.mt5, "terminal_path", "") or "")
+
+    # ------------------------------------------------------------------
     # Connection
     # ------------------------------------------------------------------
     @property
     def available(self) -> bool:
-        return bool(settings.mt5.login > 0 and settings.mt5.password)
+        return bool(self.login > 0 and self.password)
 
     @property
     def connected(self) -> bool:
@@ -170,12 +222,17 @@ class MT5Adapter:
         cannot be read is "unknown", not a guessed id -- an empty tag is treated
         as "belongs to this adapter" by the scoped close logic, which is the
         pre-existing single-account behaviour.
+
+        An adapter built with an explicit ``account_id`` returns it
+        directly (its identity is a construction fact, not a lookup).
         """
+        if self._account_id_override:
+            return self._account_id_override
         cached = getattr(self, "_account_id_cache", None)
         if cached is not None:
             return cached
-        login = int(getattr(settings.mt5, "login", 0) or 0)
-        server = str(getattr(settings.mt5, "server", "") or "")
+        login = int(self.login or 0)
+        server = str(self.server or "")
         resolved = ""
         if login > 0:
             try:
@@ -237,7 +294,7 @@ class MT5Adapter:
         if self._initialized and self.connected:
             return True
 
-        verdict = terminal_ownership.acquire(settings.mt5.terminal_path)
+        verdict = terminal_ownership.acquire(self.terminal_path)
         if not verdict["ok"]:
             self._last_error = f"MT5_OWNERSHIP: {verdict['reason']}"
             log.error(f"{self._last_error}; refusing mt5.initialize()")
@@ -245,28 +302,28 @@ class MT5Adapter:
 
         if self.available:
             args = {
-                "login": settings.mt5.login,
-                "password": settings.mt5.password,
-                "server": settings.mt5.server,
+                "login": self.login,
+                "password": self.password,
+                "server": self.server,
             }
-            if settings.mt5.terminal_path:
-                args["path"] = settings.mt5.terminal_path
+            if self.terminal_path:
+                args["path"] = self.terminal_path
             ok = mt5.initialize(**args)
             mode = "credentials"
-        elif self._terminal_running() and settings.mt5.terminal_path:
+        elif self._terminal_running() and self.terminal_path:
             # Attach to the already-running portable terminal (authorized
             # demo session) without touching credentials.
-            ok = mt5.initialize(path=settings.mt5.terminal_path, timeout=15000)
+            ok = mt5.initialize(path=self.terminal_path, timeout=15000)
             mode = "session-attach"
         else:
-            terminal_ownership.release(settings.mt5.terminal_path)
+            terminal_ownership.release(self.terminal_path)
             self._last_error = ("MT5_LOCKED: no credentials (MT5_LOGIN/MT5_PASSWORD/"
                                 "MT5_SERVER) and no running terminal to attach to")
             log.warning(self._last_error)
             return False
 
         if not ok:
-            terminal_ownership.release(settings.mt5.terminal_path)
+            terminal_ownership.release(self.terminal_path)
             self._last_error = str(mt5.last_error())
             log.error(f"MT5 initialize failed ({mode}): {self._last_error}")
             return False
@@ -288,7 +345,7 @@ class MT5Adapter:
                 self._initialized = False
                 # Release only after shutdown: until then this process is still
                 # bound to the terminal and no other process may take the lock.
-                terminal_ownership.release(settings.mt5.terminal_path)
+                terminal_ownership.release(self.terminal_path)
             log.info("MT5 disconnected")
 
     # ------------------------------------------------------------------
@@ -1237,9 +1294,9 @@ class MT5Adapter:
             "available": self.available,
             "connected": self.connected,
             "attach_mode": self._attach_mode,
-            "login": settings.mt5.login,
+            "login": self.login,
             "session_login": self._session_login() or None,
-            "server": settings.mt5.server,
+            "server": self.server,
             "account_id": self.account_id(),
             "trade_allowed": self._trade_allowed(),
             "last_error": self._last_error,
@@ -1288,7 +1345,7 @@ class MT5Adapter:
     def _session_login(self) -> Optional[str]:
         """Read the authorized login persisted in the portable config."""
         try:
-            cfg = settings.mt5.terminal_path
+            cfg = self.terminal_path
             if not cfg:
                 return None
             ini = os.path.join(os.path.dirname(cfg), "config", "common.ini")

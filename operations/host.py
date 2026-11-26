@@ -60,6 +60,7 @@ never restarts it: starting an engine stays a human API action.
 """
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import sys
@@ -150,6 +151,26 @@ def _log_dir() -> Path:
         return Path("logs")
 
 
+def _callable_takes_argument(fn: Any) -> bool:
+    """True when a callable accepts at least one positional argument.
+
+    The engine probe seam predates per-account supervision: existing
+    probes (and tests) take no argument. A probe that accepts one is
+    called with the account id; a legacy no-arg probe is called without
+    one. Uninspectable callables are treated as no-arg.
+    """
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    for param in params:
+        if param.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                          inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                          inspect.Parameter.VAR_POSITIONAL):
+            return True
+    return False
+
+
 class _RecoveryBudget:
     """Bounded restart attempts per service, with backoff and a window."""
 
@@ -235,8 +256,14 @@ class HostSupervisor:
         self._engine_stop_fn = engine_stop
         self._engine_start_fn = engine_start
         self._port_owner_fn = port_owner
-        self._engine_budget = _RecoveryBudget(max_attempts=3, window=3600.0)
-        self._engine_last_auto_restart: Optional[float] = None
+        # One recovery budget per engine account (Option A). The dict is
+        # keyed by account id and created lazily; the configured account's
+        # budget is the only one that exists in a single-account
+        # deployment, so the bounded-restart behaviour is unchanged.
+        self._engine_budgets: Dict[str, _RecoveryBudget] = {}
+        self._engine_last_auto_restart: Dict[str, float] = {}
+        self._engine_probe_takes_account = _callable_takes_argument(
+            engine_probe) if engine_probe is not None else False
         self._backend_kill_fn = backend_kill
         self._last_kill_detail = ""
         self._sleep = sleep or time.sleep
@@ -275,6 +302,68 @@ class HostSupervisor:
         return {"account_id": str(account.get("account_id") or ""),
                 "login": login, "server": server,
                 "status": str(account.get("status") or "")}
+
+    def _engine_budget_for(self, account_id: str) -> _RecoveryBudget:
+        """This account's engine recovery budget (created lazily).
+
+        One budget per engine account: a restart storm on one account
+        never spends another account's budget, and the configured
+        account's 3-per-hour bound is unchanged.
+        """
+        budget = self._engine_budgets.get(account_id)
+        if budget is None:
+            budget = _RecoveryBudget(max_attempts=3, window=3600.0)
+            self._engine_budgets[account_id] = budget
+        return budget
+
+    def _trading_accounts(self) -> List[Dict[str, Any]]:
+        """Accounts whose live engines this Host supervises (Option A).
+
+        Phase 2: the configured account only. A managed account joins
+        this list only when it is explicitly enabled for trading
+        (``settings.mt5.managed_accounts``, ``enabled=True``) -- Phase 3.
+        Until then the Host supervises exactly one engine, as before,
+        and no second engine is ever started.
+        """
+        accounts: List[Dict[str, Any]] = []
+        configured = self._configured_account()
+        if configured and configured.get("account_id"):
+            accounts.append(configured)
+        settings = self._settings
+        if settings is None:
+            from core.config import settings as settings  # noqa: PLW2901
+        managed = getattr(settings.mt5, "managed_accounts", ()) or ()
+        seen = {str(a.get("account_id") or "") for a in accounts}
+        for entry in managed:
+            account_id = str(getattr(entry, "account_id", "") or "").strip()
+            if not account_id or not getattr(entry, "enabled", False):
+                continue
+            if account_id in seen:
+                continue
+            seen.add(account_id)
+            accounts.append({
+                "account_id": account_id,
+                "login": str(getattr(entry, "login", "") or "").strip(),
+                "server": str(getattr(entry, "server", "") or "").strip(),
+                "status": "active",
+            })
+        return accounts
+
+    def _is_configured_account(self, account: Dict[str, Any]) -> bool:
+        """True when this account is the configured (primary) account.
+
+        The configured account keeps the legacy ``engine`` service name
+        in the published state; additional engines are named
+        ``engine:<account_id>``. Identity is the (login, server) pair,
+        so no registry read is needed here.
+        """
+        settings = self._settings
+        if settings is None:
+            from core.config import settings as settings  # noqa: PLW2901
+        login = str(getattr(settings.mt5, "login", 0) or "").strip()
+        server = str(getattr(settings.mt5, "server", "") or "").strip()
+        return (str(account.get("login") or "").strip() == login
+                and str(account.get("server") or "").strip() == server)
 
     def _probe_worker(self, account: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if self._probe is not None:
@@ -409,22 +498,30 @@ class HostSupervisor:
 
     # -- engine / backend process seams (command execution only) ---------
 
-    def _engine_state(self) -> Optional[Dict[str, Any]]:
-        """The live engine's state as the backend reports it, or None.
+    def _engine_state(
+            self, account_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """One live engine's state as the backend reports it, or None.
 
         GET /mt5/engine nests the engine's own fields under "status"
         (``status.running``); the top level carries the gate view
         (``would_start``, ``armed``). Normalize to {"running",
-        "would_start", "last_stop"}.
+        "would_start", "last_stop"}. ``account_id`` names the engine
+        (Option A); without it the configured account's engine is
+        probed, exactly as before.
         """
         if self._engine_probe_fn is not None:
+            if self._engine_probe_takes_account:
+                return self._engine_probe_fn(account_id)
             return self._engine_probe_fn()
         ensure = self._ensure_module()
         http_get = getattr(ensure, "http_get", None)
         if not callable(http_get):
             return None
+        url = "http://127.0.0.1:8000/mt5/engine"
+        if account_id:
+            url += f"?account_id={account_id}"
         try:
-            body = http_get("http://127.0.0.1:8000/mt5/engine")
+            body = http_get(url)
         except Exception:  # noqa: BLE001 - unreadable is not "stopped"
             return None
         if not isinstance(body, dict):
@@ -792,32 +889,44 @@ class HostSupervisor:
 
     def _ensure_engine(self, account: Optional[Dict[str, Any]], now: float,
                        events: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-        """Keep the live engine running when it stops unexpectedly.
+        """Keep one live engine running when it stops unexpectedly.
 
         Only the launch gate may arm a start: the engine restarts only
-        while ``would_start`` is true, and only three times per hour —
+        while ``would_start`` is true, and only three times per hour --
         then it escalates and waits for an operator. A stop the operator
         asked for (the API stop route) is respected, never overridden.
         Returns None when the engine cannot be read (no supervision).
+
+        Per account (Option A): each engine has its own recovery budget
+        and its own escalation key, so a restart storm on one account
+        never spends another's budget. The configured account keeps the
+        legacy ``engine`` service name; additional engines are named
+        ``engine:<account_id>``.
         """
         if account is None or not account.get("account_id"):
             return None
         if not self._desired_on("backend"):
             return None
-        engine = self._engine_state()
+        account_id = str(account["account_id"])
+        budget_key = f"engine:{account_id}"
+        service = ("engine" if self._is_configured_account(account)
+                   else f"engine:{account_id}")
+        budget = self._engine_budget_for(account_id)
+        engine = self._engine_state(account_id)
         if engine is None:
             return None
         state: Dict[str, Any] = {
-            "service": "engine", "kind": "live_engine",
+            "service": service, "kind": "live_engine",
+            "account_id": account_id,
             "healthy": bool(engine.get("running")),
             "running": bool(engine.get("running")),
             "would_start": engine.get("would_start"),
             "last_stop": engine.get("last_stop"),
-            "auto_restarts": self._engine_budget.attempts("engine", now),
-            "escalated": "engine" in self._escalated_announced,
+            "auto_restarts": budget.attempts(budget_key, now),
+            "escalated": budget_key in self._escalated_announced,
         }
         if state["running"]:
-            self._escalated_announced.discard("engine")
+            self._escalated_announced.discard(budget_key)
             state["detail"] = "live engine running"
             return state
         last_stop = engine.get("last_stop") or {}
@@ -828,25 +937,25 @@ class HostSupervisor:
         if engine.get("would_start") is not True:
             state["detail"] = "engine stopped; launch gate is not green"
             return state
-        if not self._engine_budget.allowed("engine", now):
+        if not budget.allowed(budget_key, now):
             state["escalated"] = True
-            if "engine" not in self._escalated_announced:
-                self._announce_escalation("engine", "engine", events)
+            if budget_key not in self._escalated_announced:
+                self._announce_escalation(budget_key, service, events)
             state["detail"] = ("engine stopped; auto-restart budget "
                                "exhausted (3/hour)")
             return state
-        self._engine_budget.record("engine", now)
-        self._engine_last_auto_restart = now
-        started = self._start_engine(str(account["account_id"]))
-        state["auto_restarts"] = self._engine_budget.attempts("engine", now)
+        budget.record(budget_key, now)
+        self._engine_last_auto_restart[account_id] = now
+        started = self._start_engine(account_id)
+        state["auto_restarts"] = budget.attempts(budget_key, now)
         if started:
             events.append(self._event(
-                "engine_restart", "engine",
+                "engine_restart", service,
                 "live engine auto-restarted (gate green)"))
             state["detail"] = "live engine auto-restarted"
         else:
             events.append(self._event(
-                "engine_restart_failed", "engine",
+                "engine_restart_failed", service,
                 "live engine auto-restart refused by the backend"))
             state["detail"] = "live engine auto-restart refused"
         return state
@@ -1126,10 +1235,12 @@ class HostSupervisor:
             services.append(worker_state)
         backend_state = self._ensure_backend(now, events)
         services.append(backend_state)
-        if account and account["account_id"] and backend_state.get("healthy"):
-            engine_state = self._ensure_engine(account, now, events)
-            if engine_state is not None:
-                services.append(engine_state)
+        if backend_state.get("healthy"):
+            for engine_account in self._trading_accounts():
+                engine_state = self._ensure_engine(engine_account, now,
+                                                   events)
+                if engine_state is not None:
+                    services.append(engine_state)
         self._cycles += 1
         snapshot = {
             "generated_at": now, "cycle": self._cycles,

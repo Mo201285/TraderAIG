@@ -435,6 +435,22 @@ class LiveEngine:
         unresolvable governing policy yields no active symbols, and the
         engine idles (and logs it) rather than polling the full universe.
         """
+        if self._paper:
+            # The paper desk's per-symbol PaperExecutor loops are structural:
+            # they are what guarantees an approved candidate is filled on
+            # paper and no venue order path is ever constructed (pinned by
+            # test_paper_engine_never_builds_a_venue_order_path). The
+            # promotion registry governs LIVE trading decisions, not the
+            # paper desk's wiring -- and the governor still vetoes
+            # candidates without cleared strategies, so a paper engine with
+            # configured loops produces no paper trades for uncleared
+            # symbols; it just keeps its wiring. Derivation (configured,
+            # cleared, and policy-allowed) applies only to the live
+            # engine, where fail-closed idling is the correct behaviour.
+            # In CI the registry file is absent (gitignored runtime
+            # data), so deriving here would wipe the paper desk's loops
+            # on every refresh.
+            return
         try:
             active = derive_active_symbols(self._configured_symbols,
                                            self._state)

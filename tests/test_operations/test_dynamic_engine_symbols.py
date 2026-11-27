@@ -103,8 +103,11 @@ class _StubAdapter:
 
 
 def _engine(symbols, ledger_name, account_id="acct-dyn"):
+    # Derivation (configured, cleared, and policy-allowed) applies only
+    # to the LIVE engine: a paper engine keeps its configured symbols
+    # and loops, so these re-derivation tests drive a live engine.
     return LiveEngine(symbols=list(symbols), adapter=_StubAdapter(),
-                      account_id=account_id, paper=True,
+                      account_id=account_id, paper=False,
                       ledger_name=ledger_name)
 
 
@@ -349,10 +352,45 @@ def test_singleton_default_path_still_trades_btcusd(registry, monkeypatch):
     ])
     monkeypatch.setattr(LiveEngine, "_default_symbols",
                         staticmethod(lambda: ["BTCUSD", "XAUUSD"]))
-    engine = LiveEngine(adapter=_StubAdapter(), paper=True,
+    engine = LiveEngine(adapter=_StubAdapter(), paper=False,
                         ledger_name="position_manager_dyn_single.json")
     assert engine.status()["configured_symbols"] == ["BTCUSD", "XAUUSD"]
     engine._refresh_symbols()
     assert engine.status()["symbols"] == ["BTCUSD"]
     assert "BTCUSD" in engine._loops
     assert "XAUUSD" not in engine._loops
+
+
+# -- paper engine keeps its wiring when the registry is missing ------------
+
+def test_paper_engine_keeps_configured_loops_when_registry_missing(
+        monkeypatch):
+    """A paper engine keeps its configured loops when the registry is gone.
+
+    The promotion registry is gitignored runtime data: it exists on the
+    device but is absent in CI, so `promotion_cleared_symbols()` returns []
+    there. `_refresh_symbols()` must not wipe the paper desk's per-symbol
+    PaperExecutor loops in that case -- the loops are structural (they are
+    what guarantees an approved candidate is filled on paper and no venue
+    order path is ever constructed). Derivation applies only to the live
+    engine; the governor still vetoes paper candidates without cleared
+    strategies, so keeping the wiring cannot produce a paper trade for an
+    uncleared symbol.
+    """
+    engine = LiveEngine(symbols=["BTCUSD", "XAUUSD"],
+                        adapter=_StubAdapter(), account_id="acct-paper",
+                        paper=True,
+                        ledger_name="position_manager_dyn_paper.json")
+    assert engine.status()["symbols"] == ["BTCUSD", "XAUUSD"]
+    assert set(engine._loops) == {"BTCUSD", "XAUUSD"}
+    assert set(engine._paper_desks) == {"BTCUSD", "XAUUSD"}
+    # Simulate CI: the registry file is absent, so nothing is cleared.
+    monkeypatch.setattr(le, "promotion_cleared_symbols", lambda: [])
+    engine._refresh_symbols()
+    assert engine.status()["symbols"] == ["BTCUSD", "XAUUSD"]
+    assert set(engine._loops) == {"BTCUSD", "XAUUSD"}
+    assert set(engine._paper_desks) == {"BTCUSD", "XAUUSD"}
+    # The desks are real PaperExecutors, not a live executor.
+    from operations.backtest import PaperExecutor
+    assert all(isinstance(d, PaperExecutor)
+               for d in engine._paper_desks.values())

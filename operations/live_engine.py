@@ -59,14 +59,11 @@ def mt5_live_armed() -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
-def promotion_cleared_strategies() -> List[str]:
-    """Strategy ids the governor would let reach an order right now.
+def _load_registry_entries() -> List[Dict[str, Any]]:
+    """Parse the strategy-lab registry file; [] on any error (fail-closed).
 
-    Reads the same persisted registry file, and the same stage vocabulary, that
-    `live_stage_resolver` gives the risk governor -- so a quarantine landed
-    through governance shows up here immediately rather than at the next
-    restart. Returns an empty list on any error: an unreadable registry must
-    never read as "cleared".
+    A single reader for every "what is cleared" question, so the engine, the
+    launch gate and the symbol derivation cannot disagree about the file.
     """
     try:
         from research.strategy_lab.priors import registry_path_for
@@ -76,19 +73,119 @@ def promotion_cleared_strategies() -> List[str]:
             return []
         with open(path, encoding="utf-8") as fh:
             entries = json.load(fh)
-        out: List[str] = []
-        for entry in entries if isinstance(entries, list) else []:
-            sid = str(entry.get("strategy_id") or "").strip()
-            stage = str(entry.get("stage") or "").strip().lower()
-            instrument_type = str(
-                entry.get("instrument_type") or "unknown").strip().lower()
-            if (sid and stage in ORDER_ELIGIBLE_STAGES
-                    and instrument_type not in ("", "unknown",
-                                                "tokenized_equity")):
-                out.append(sid)
-        return out
+        return entries if isinstance(entries, list) else []
     except Exception:  # noqa: BLE001
         return []
+
+
+def _is_order_eligible(entry: Dict[str, Any]) -> bool:
+    """Whether one registry entry is a promotion-cleared strategy.
+
+    The same predicate the governor's strategy floor applies: stage `paper`
+    or `production`, and an instrument type that is actually classified (an
+    `unknown` or tokenized-equity type is not a strategy the desk can grade,
+    so it never counts as cleared).
+    """
+    stage = str(entry.get("stage") or "").strip().lower()
+    instrument_type = str(
+        entry.get("instrument_type") or "unknown").strip().lower()
+    return (stage in ORDER_ELIGIBLE_STAGES
+            and instrument_type not in ("", "unknown", "tokenized_equity"))
+
+
+def promotion_cleared_strategies() -> List[str]:
+    """Strategy ids the governor would let reach an order right now.
+
+    Reads the same persisted registry file, and the same stage vocabulary, that
+    `live_stage_resolver` gives the risk governor -- so a quarantine landed
+    through governance shows up here immediately rather than at the next
+    restart. Returns an empty list on any error: an unreadable registry must
+    never read as "cleared".
+    """
+    out: List[str] = []
+    for entry in _load_registry_entries():
+        sid = str(entry.get("strategy_id") or "").strip()
+        if sid and _is_order_eligible(entry):
+            out.append(sid)
+    return out
+
+
+def promotion_cleared_symbols() -> List[str]:
+    """Symbols with at least one promotion-cleared strategy.
+
+    The symbol comes from the registry entry's explicit `asset` field (e.g.
+    "BTCUSD") -- the strategy-id prefix (`btcusd:`) is a naming convention,
+    not a contract, and is never parsed. An entry with no asset contributes
+    nothing. Returns an empty list on any error: an unreadable registry must
+    never read as "cleared".
+    """
+    out: List[str] = []
+    for entry in _load_registry_entries():
+        if not _is_order_eligible(entry):
+            continue
+        asset = str(entry.get("asset") or "").strip().upper()
+        if asset and asset not in out:
+            out.append(asset)
+    return out
+
+
+def derive_active_symbols(configured: Sequence[str],
+                          state_ref: Optional[Any] = None) -> List[str]:
+    """The engine's active symbols: configured ∩ cleared ∩ policy-allowed.
+
+    - `configured` is the operator's universe/ceiling (``MT5_SYMBOLS`` for the
+      singleton, the per-account ``symbols`` for a managed engine). A symbol
+      outside it is never considered, however cleared it is.
+    - `cleared` is the set of symbols with at least one promotion-cleared
+      strategy, from the registry's explicit `asset` field.
+    - `policy` is the governing challenge policy's instruments, read through
+      the same `InstrumentPolicy.verdict` the risk governor uses, so the
+      engine and the gate agree. No governing policy (an ordinary account)
+      means no policy filter. A governing policy that cannot be resolved
+      means no symbols at all (fail-closed).
+
+    Never raises and never guesses: an unreadable registry, an empty cleared
+    set, or an unresolvable governing policy all yield [] (the engine idles).
+    """
+    universe: List[str] = []
+    for value in configured or []:
+        sym = str(value or "").strip().upper()
+        if sym and sym not in universe:
+            universe.append(sym)
+    if not universe:
+        return []
+    cleared = set(promotion_cleared_symbols())
+    if not cleared:
+        return []
+    candidates = [sym for sym in universe if sym in cleared]
+    if not candidates:
+        return []
+    try:
+        from challenge.live import tournament_status
+        from challenge.policy import Restriction
+    except Exception:  # noqa: BLE001 - challenge layer unavailable
+        # The governor treats its policy check as inactive in the same
+        # situation, so the engine does the same (no policy filter) rather
+        # than inventing a restriction.
+        return candidates
+    try:
+        status = tournament_status(state_ref)
+    except Exception:  # noqa: BLE001 - unresolvable policy fails closed
+        log.warning("derive_active_symbols: challenge policy resolution "
+                    "failed; no symbols")
+        return []
+    if not status.applies:
+        return candidates
+    policy = status.policy
+    if policy is None:
+        log.warning("derive_active_symbols: a tournament governs this "
+                    "account but its terms are unknown; no symbols")
+        return []
+    instruments = getattr(policy, "instruments", None)
+    if instruments is None:
+        return []
+    return [sym for sym in candidates
+            if instruments.verdict(sym) == Restriction.ALLOWED]
 
 
 def quarantined_strategies() -> List[Dict[str, str]]:
@@ -166,7 +263,14 @@ class LiveEngine:
                  history_initial_days: int = 7,
                  stop_paper_engine_on_live: bool = True) -> None:
         self._adapter = adapter or mt5_adapter
-        self._symbols = list(symbols) if symbols else self._default_symbols()
+        # The configured universe/ceiling: the operator's explicit list, or
+        # MT5_SYMBOLS. The ACTIVE set is derived from it (see
+        # `_refresh_symbols`) and is what `self._symbols` holds once the
+        # engine runs; at construction the two are the same, so a
+        # directly-driven engine keeps its configured symbols.
+        self._configured_symbols = (list(symbols) if symbols
+                                    else self._default_symbols())
+        self._symbols = list(self._configured_symbols)
         self._timeframe = timeframe
         self._use_school_board = use_school_board
         self._learn_every = learn_every
@@ -225,26 +329,7 @@ class LiveEngine:
             adapter=self._adapter, paper=paper,
             ledger_path=str(settings.logging.directory / ledger_name),
             state_ref=self._state)
-        for sym in self._symbols:
-            desk = PaperExecutor() if paper else None
-            if desk is not None:
-                self._paper_desks[sym] = desk
-            self._loops[sym] = TradingLoop(
-                sym, timeframe, enable_execution=True,
-                executor=desk if paper else self._executor,
-                use_school_board=use_school_board,
-                htf_timeframe=htf_timeframe or "H1",
-                account_id=self._account_id,
-                state_ref=self._state,
-                candidate_board_ref=self._candidate_board,
-                opportunity_board_ref=self._opportunity_board,
-                opportunity_engine_ref=self._opportunity_engine,
-                school_board_ref=self._school_board,
-                governor_ref=self._governor,
-                ledger_ref=self._ledger,
-                risk_policy_resolver=(None if paper
-                                      else self._risk_policy_resolver),
-                strategy_prior_resolver=self._strategy_prior_resolver)
+        self._build_loops(self._symbols)
         self._last_bar_time: Dict[str, float] = {}
         self._htf_last_fetch: Dict[str, float] = {}
         self._macro_last_refresh: float = 0.0
@@ -272,12 +357,46 @@ class LiveEngine:
         raw = getattr(settings.mt5, "symbols", "XAUUSD") or "XAUUSD"
         return [s.strip().upper() for s in raw.split(",") if s.strip()]
 
+    def _make_loop(self, sym: str) -> TradingLoop:
+        """One per-symbol decision loop (and its paper desk, if any)."""
+        desk = PaperExecutor() if self._paper else None
+        if desk is not None:
+            self._paper_desks[sym] = desk
+        return TradingLoop(
+            sym, self._timeframe, enable_execution=True,
+            executor=desk if self._paper else self._executor,
+            use_school_board=self._use_school_board,
+            htf_timeframe=self._htf_timeframe or "H1",
+            account_id=self._account_id,
+            state_ref=self._state,
+            candidate_board_ref=self._candidate_board,
+            opportunity_board_ref=self._opportunity_board,
+            opportunity_engine_ref=self._opportunity_engine,
+            school_board_ref=self._school_board,
+            governor_ref=self._governor,
+            ledger_ref=self._ledger,
+            risk_policy_resolver=(None if self._paper
+                                  else self._risk_policy_resolver),
+            strategy_prior_resolver=self._strategy_prior_resolver)
+
+    def _build_loops(self, symbols: Sequence[str]) -> None:
+        """(Re)build the per-symbol loops from scratch for `symbols`."""
+        self._loops = {}
+        for sym in symbols:
+            self._loops[sym] = self._make_loop(sym)
+
     def configure_symbols(self, symbols: Sequence[str]) -> List[str]:
-        """Replace the live loop symbol set while stopped.
+        """Replace the configured symbol universe while stopped.
 
         The route uses this only after the engine is stopped, and it validates
-        every symbol before rebuilding a loop. It never substitutes a symbol
-        from the strategy catalog or a provider policy.
+        every symbol before rebuilding a loop. `symbols` is the operator's
+        universe/ceiling -- the most the engine may ever consider -- and is
+        what is returned here. It is NOT the active set: the active set is
+        derived from this universe (cleared strategies, intersected with the
+        governing policy's allow-list) when the engine starts and on every
+        cycle after that (`_refresh_symbols`), so a stopped engine still
+        reports the configured set. An empty derived set is valid (the engine
+        idles); only an empty *configured* universe is refused.
         """
         if self._thread and self._thread.is_alive():
             raise RuntimeError("stop the live engine before changing symbols")
@@ -294,34 +413,53 @@ class LiveEngine:
             raise ValueError("at least one symbol is required")
         if len(normalized) > 50:
             raise ValueError("at most 50 symbols may be configured")
+        self._configured_symbols = normalized
         self._symbols = normalized
-        self._loops = {}
-        for sym in normalized:
-            desk = PaperExecutor() if self._paper else None
-            if desk is not None:
-                self._paper_desks[sym] = desk
-            self._loops[sym] = TradingLoop(
-                sym,
-                self._timeframe,
-                enable_execution=True,
-                executor=desk if self._paper else self._executor,
-                use_school_board=self._use_school_board,
-                htf_timeframe=self._htf_timeframe or "H1",
-                account_id=self._account_id,
-                state_ref=self._state,
-                candidate_board_ref=self._candidate_board,
-                opportunity_board_ref=self._opportunity_board,
-                opportunity_engine_ref=self._opportunity_engine,
-                school_board_ref=self._school_board,
-                governor_ref=self._governor,
-                ledger_ref=self._ledger,
-                risk_policy_resolver=(None if self._paper
-                                      else self._risk_policy_resolver),
-                strategy_prior_resolver=self._strategy_prior_resolver,
-            )
+        self._build_loops(self._symbols)
         self._last_bar_time = {}
         self._htf_last_fetch = {}
         return list(normalized)
+
+    def _refresh_symbols(self) -> None:
+        """Re-derive the active symbol set; rebuild loops only on change.
+
+        Called by the background loop before every cycle, so a strategy
+        promoted (or quarantined) through governance is picked up (or
+        dropped) without an engine restart. A bare `cycle()` call does not
+        refresh -- a directly-driven engine keeps its configured symbols --
+        which is what keeps the loop honest for the caller that owns it.
+
+        Loops for symbols that stay active are kept as-is (their in-memory
+        state survives); only added symbols get a new loop and removed
+        symbols lose theirs. Fail-closed: an unreadable registry or an
+        unresolvable governing policy yields no active symbols, and the
+        engine idles (and logs it) rather than polling the full universe.
+        """
+        try:
+            active = derive_active_symbols(self._configured_symbols,
+                                           self._state)
+        except Exception as exc:  # noqa: BLE001 - derive is total; never kill the loop
+            log.error("LiveEngine symbol refresh failed: %s", exc)
+            return
+        if active == list(self._symbols):
+            return
+        old = list(self._symbols)
+        added = [sym for sym in active if sym not in old]
+        removed = [sym for sym in old if sym not in active]
+        for sym in removed:
+            self._loops.pop(sym, None)
+            self._paper_desks.pop(sym, None)
+            self._last_bar_time.pop(sym, None)
+            self._htf_last_fetch.pop(sym, None)
+        for sym in added:
+            self._loops[sym] = self._make_loop(sym)
+        self._symbols = list(active)
+        if active:
+            log.info("LiveEngine symbols refreshed: %s -> %s", old, active)
+        else:
+            log.warning("LiveEngine symbols refreshed: %s -> none; no "
+                        "promotion-cleared strategy (or no governing policy "
+                        "allows one), so the engine idles", old)
 
     def connect(self) -> bool:
         if not self._adapter.connect():
@@ -809,6 +947,7 @@ class LiveEngine:
             while not self._stop.is_set():
                 started = time.time()
                 try:
+                    self._refresh_symbols()
                     self.cycle()
                 except Exception as exc:  # noqa: BLE001
                     # Observability only: a chained cause used to be discarded
@@ -821,6 +960,9 @@ class LiveEngine:
                 elapsed = time.time() - started
                 self._stop.wait(max(1.0, interval - elapsed))
 
+        # Start on the derived set, not the configured universe: the first
+        # status read after start() already shows what the engine will poll.
+        self._refresh_symbols()
         self._thread = threading.Thread(target=_run, name="live-engine",
                                         daemon=True)
         self._thread.start()
@@ -892,6 +1034,8 @@ class LiveEngine:
         base.update({
             "cycles": self._cycles,
             "symbols": self._symbols,
+            "configured_symbols": list(
+                getattr(self, "_configured_symbols", None) or self._symbols),
             "timeframe": self._timeframe,
             "htf_timeframe": self._htf_timeframe,
             "paper": self._paper,

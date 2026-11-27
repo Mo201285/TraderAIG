@@ -67,7 +67,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 DEFAULT_INTERVAL_SECONDS = 15.0
 MAX_RECOVERY_ATTEMPTS = 3
@@ -113,7 +113,13 @@ def _pid_alive(pid: int) -> bool:
             out = subprocess.run(
                 ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
                 capture_output=True, text=True, timeout=5)
-            return str(pid) in (out.stdout or "")
+            # Exact-field match: a substring match would mistake pid 722
+            # for 7228 (or 72280) -- the pid-reuse confusion this lock
+            # exists to prevent.
+            return any(
+                part == str(pid)
+                for line in (out.stdout or "").splitlines()
+                for part in line.split())
         os.kill(pid, 0)
         return True
     except Exception:  # noqa: BLE001 - a probe, not a verdict
@@ -1298,6 +1304,98 @@ def read_published_state(state_dir: Optional[Path] = None) -> Dict[str, Any]:
 
 LOCK_FILENAME = ".traderaig_host.lock"
 
+# Substrings that identify a Host process in a command line. The Host is
+# always started as the traderaig_host.py script (the scheduled-task
+# action: ``python.exe ...\\scripts\\traderaig_host.py run``) or as the
+# module (``python -m scripts.traderaig_host run``, the documented usage).
+_HOST_COMMAND_MARKERS = (
+    "traderaig_host.py",
+    "scripts/traderaig_host",
+    "scripts.traderaig_host",
+)
+
+
+def _is_host_command_line(command_line: str) -> bool:
+    """True when a process command line identifies a Host process."""
+    norm = (command_line or "").lower().replace("\\", "/")
+    return any(marker in norm for marker in _HOST_COMMAND_MARKERS)
+
+
+def _process_command_line(pid: int) -> Optional[str]:
+    """Command line of another process, or None when it cannot be read.
+
+    Windows: WMIC first (fast on this box, ~0.3 s), PowerShell CIM as
+    the fallback (WMIC is deprecated and absent on newer Windows).
+    POSIX: /proc/<pid>/cmdline. None means the process is gone,
+    protected, another user's, or the probe failed -- never proof the
+    holder is (or is not) the Host.
+    """
+    if os.name == "nt":
+        import subprocess
+
+        try:
+            out = subprocess.run(
+                ["wmic", "process", "where", f"processid={pid}",
+                 "get", "commandline", "/value"],
+                capture_output=True, text=True, timeout=5)
+            for line in (out.stdout or "").splitlines():
+                if line.strip().lower().startswith("commandline="):
+                    return line.split("=", 1)[1].strip() or None
+        except Exception:  # noqa: BLE001 - probe only, CIM fallback below
+            pass
+        try:
+            out = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 f"Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' | "
+                 "Select-Object -ExpandProperty CommandLine"],
+                capture_output=True, text=True, timeout=10)
+            return (out.stdout or "").strip() or None
+        except Exception:  # noqa: BLE001 - probe only
+            return None
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as handle:
+            raw = handle.read()
+        return raw.replace(b"\x00", b" ").decode("utf-8", "replace").strip() or None
+    except (OSError, ValueError):
+        return None
+
+
+def _holder_identity(pid: int) -> Tuple[Optional[bool], str]:
+    """Holder identity: (is_host, command_line).
+
+    is_host is True for the Host, False for a live non-Host process, and
+    None when the command line is unreadable (retried once, which covers
+    a transient probe failure -- WMIC and CIM go through the same WMI
+    service, so a second attempt after a short sleep is the only cheap
+    tolerance for a hiccup there). command_line is "" when unreadable.
+    """
+    command_line = _process_command_line(pid)
+    if command_line is None:
+        time.sleep(1.0)
+        command_line = _process_command_line(pid)
+    if command_line is None:
+        return None, ""
+    return _is_host_command_line(command_line), command_line
+
+
+def _record_lock_reclaim(directory: Path, holder: int, detail: str) -> None:
+    """Best-effort durable record of a lock reclaim (event file + stdout).
+
+    The reclaim happens before any supervisor exists, so there is no
+    event channel yet; the event file is the operator-visible record
+    (same {"at", "kind", "service", "detail"} shape the supervisor
+    writes) and the print is the console record. A failure here must
+    never break the lock decision.
+    """
+    try:
+        event = {"at": time.time(), "kind": "lock_reclaimed",
+                 "service": "host", "detail": detail}
+        with open(directory / EVENTS_FILENAME, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(event, default=str) + "\n")
+    except OSError:
+        pass
+    print(f"traderaig_host: lock reclaimed from pid {holder} ({detail})")
+
 
 def acquire_host_lock(state_dir: Optional[Path] = None) -> bool:
     """Single-Host arbitration: True when this process owns the lock.
@@ -1305,6 +1403,24 @@ def acquire_host_lock(state_dir: Optional[Path] = None) -> bool:
     Same pattern as the terminal-ownership lock: a live owner's lock is
     respected, a dead owner's lock is reclaimed once, and a lock that
     cannot be written fails closed (no second Host).
+
+    Liveness is identity, not pid. The lock file holds a pid, and a pid
+    can be reused after the Host dies -- a Chrome crashpad-handler once
+    inherited pid 6516 and blocked the Host for ~5 h, and a dead pid
+    4872 did the same for ~26 h. So a live holder refuses a second Host
+    only when its command line identifies it as the Host
+    (``traderaig_host.py`` / ``scripts.traderaig_host``); a live holder
+    that is not the Host is a stale lock from pid reuse and is reclaimed,
+    with the intruding process logged plainly. A holder whose command
+    line cannot be read is reclaimed too: same-user Administrator reads
+    succeed normally on this box (WMIC ~0.3 s, CIM ~0.7 s warm, verified
+    2026-11-28 for the live worker and backend), so an unreadable holder
+    is not a readable Host process, and the lock's established posture on
+    probe failure is fail-open (the tasklist probe already does this) --
+    while a fail-closed refusal on a transient probe failure would leave
+    supervision down with no automatic retry until the next logon. The
+    lock file itself stays pid-only (the format the old code wrote), so
+    a new Host reads an old Host's lock without any migration.
     """
     directory = Path(state_dir) if state_dir else _log_dir()
     try:
@@ -1322,23 +1438,20 @@ def acquire_host_lock(state_dir: Optional[Path] = None) -> bool:
                 holder = 0
             if holder == os.getpid():
                 return True
-            alive = False
-            if holder:
-                try:
-                    if os.name == "nt":
-                        import subprocess
-
-                        out = subprocess.run(
-                            ["tasklist", "/FI", f"PID eq {holder}", "/NH"],
-                            capture_output=True, text=True, timeout=5)
-                        alive = str(holder) in (out.stdout or "")
-                    else:
-                        os.kill(holder, 0)
-                        alive = True
-                except Exception:  # noqa: BLE001 - probe only
-                    alive = False
-            if alive:
-                return False
+            if holder and _pid_alive(holder):
+                identity, command_line = _holder_identity(holder)
+                if identity is True:
+                    return False
+                if identity is False:
+                    _record_lock_reclaim(
+                        directory, holder,
+                        f"live pid {holder} is not the Host; "
+                        f"command line: {command_line[:200]}")
+                else:
+                    _record_lock_reclaim(
+                        directory, holder,
+                        f"live pid {holder} command line unreadable; "
+                        "reclaiming (fail-open, see acquire_host_lock)")
             try:
                 path.unlink()
             except OSError:

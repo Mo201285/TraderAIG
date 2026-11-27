@@ -243,7 +243,7 @@ def test_state_is_published_for_operator_surfaces(tmp_path):
     assert (tmp_path / "host_events.jsonl").exists()
 
 
-def test_host_lock_admits_one_owner_and_reclaims_the_dead(tmp_path):
+def test_host_lock_admits_one_owner_and_reclaims_stale(tmp_path):
     import os
 
     from operations.host import acquire_host_lock
@@ -251,7 +251,10 @@ def test_host_lock_admits_one_owner_and_reclaims_the_dead(tmp_path):
     assert acquire_host_lock(tmp_path) is True
     assert acquire_host_lock(tmp_path) is True, "the owner re-acquiring is fine"
 
-    # A different live pid holding the lock refuses a second Host.
+    # A different live pid holding the lock is NOT the Host: its command
+    # line has no traderaig_host marker, so this is pid reuse and the
+    # lock is reclaimed (the old behaviour -- refuse on any live pid --
+    # is what let a Chrome crashpad-handler block the Host for ~5 h).
     import subprocess
     import sys as _sys
 
@@ -259,7 +262,8 @@ def test_host_lock_admits_one_owner_and_reclaims_the_dead(tmp_path):
                                 "import time; time.sleep(30)"])
     try:
         (tmp_path / ".traderaig_host.lock").write_text(str(sleeper.pid))
-        assert acquire_host_lock(tmp_path) is False
+        assert acquire_host_lock(tmp_path) is True
+        assert (tmp_path / ".traderaig_host.lock").read_text() == str(os.getpid())
     finally:
         sleeper.terminate()
 
@@ -267,6 +271,65 @@ def test_host_lock_admits_one_owner_and_reclaims_the_dead(tmp_path):
     (tmp_path / ".traderaig_host.lock").write_text("99999999")
     assert acquire_host_lock(tmp_path) is True
     assert (tmp_path / ".traderaig_host.lock").read_text() == str(os.getpid())
+
+
+def test_host_lock_refuses_a_live_host_holder(tmp_path):
+    import subprocess
+    import sys as _sys
+
+    from operations.host import acquire_host_lock
+
+    # A live process whose command line carries the Host marker IS the
+    # Host: a second Host must refuse. The marker is passed as an argv
+    # entry, which is exactly how it appears in a real Host command line.
+    holder = subprocess.Popen([_sys.executable, "-c",
+                               "import time; time.sleep(30)",
+                               "traderaig_host.py"])
+    try:
+        (tmp_path / ".traderaig_host.lock").write_text(str(holder.pid))
+        assert acquire_host_lock(tmp_path) is False
+        assert (tmp_path / ".traderaig_host.lock").read_text() == str(holder.pid)
+    finally:
+        holder.terminate()
+
+
+def test_host_lock_reclaims_when_command_line_unreadable(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys as _sys
+
+    import operations.host as _host_mod
+    from operations.host import acquire_host_lock
+
+    monkeypatch.setattr(_host_mod, "_process_command_line",
+                        lambda pid: None)
+
+    sleeper = subprocess.Popen([_sys.executable, "-c",
+                                "import time; time.sleep(30)"])
+    try:
+        (tmp_path / ".traderaig_host.lock").write_text(str(sleeper.pid))
+        assert acquire_host_lock(tmp_path) is True
+        assert (tmp_path / ".traderaig_host.lock").read_text() == str(os.getpid())
+    finally:
+        sleeper.terminate()
+
+
+def test_host_command_line_markers():
+    from operations.host import _is_host_command_line
+
+    assert _is_host_command_line(
+        r'"C:\Program Files\Python311\python.exe" '
+        r"C:\projac\TraderAIG\scripts\traderaig_host.py run")
+    assert _is_host_command_line(
+        r'"C:\Program Files\Python311\python.exe" -m scripts.traderaig_host run')
+    assert not _is_host_command_line(
+        r'"C:\Program Files\Python311\python.exe" -m scripts.account_worker --port 8100')
+    assert not _is_host_command_line(
+        r'"C:\Program Files\Python311\python.exe" main.py')
+    assert not _is_host_command_line(
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe "
+        r"--type=crashpad-handler --no-upload")
+    assert not _is_host_command_line("")
 
 
 def test_no_handover_when_the_worker_has_its_own_terminal(

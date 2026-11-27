@@ -327,10 +327,12 @@ def build_round_trip(entry_deal: Dict[str, Any],
 
     `gross_pnl` is the venue's own figure when it gave one, and only computed
     from prices when it did not -- direction matters, since
-    `(exit - entry) * qty` is a loss on a short. `net_pnl` is gross minus the
-    two fills' fees, because a round trip measured gross of costs is a round trip
-    that reports every strategy as profitable and a fee-only strategy as the best
-    one on the book.
+    `(exit - entry) * qty` is a loss on a short. `net_pnl` is gross plus the
+    two fills' signed fees and swap, because a round trip measured gross of
+    costs is a round trip that reports every strategy as profitable and a
+    fee-only strategy as the best one on the book. Fees and swap are SIGNED
+    venue figures (a charge is negative), so they are added, not subtracted:
+    subtracting a -5.10 swap turned a charge into +5.10 of phantom profit.
 
     Returns a shape with `net_pnl: None` when the exit price or quantity is
     missing. A round trip whose result cannot be computed is stored with an
@@ -365,10 +367,18 @@ def build_round_trip(entry_deal: Dict[str, Any],
 
     entry_swap = _opt(entry_deal.get("swap"))
     exit_swap = _opt(exit_deal.get("swap"))
-    swap = entry_swap if entry_swap is not None else exit_swap
+    # Total financing cost of the trip: the sum of both legs' signed swaps.
+    # Taking only the entry leg's swap (usually 0.0) silently dropped the
+    # exit leg's charge -- trip #12 carried swap 0.0 while its exit deal
+    # carried -5.10. Absent on both legs stays absent, never 0.0.
+    swap = None
+    if entry_swap is not None or exit_swap is not None:
+        swap = (entry_swap or 0.0) + (exit_swap or 0.0)
     net: Optional[float] = None
     if gross is not None:
-        net = gross - (fees or 0.0) - (swap or 0.0)
+        # Signed arithmetic, the same as `_deal_to_record` (profit +
+        # commission + swap): a negative fee/swap is a cost, so it is added.
+        net = gross + (fees or 0.0) + (swap or 0.0)
 
     opened_at = _opt(entry_deal.get("executed_at"))
     closed_at = _opt(exit_deal.get("executed_at"))

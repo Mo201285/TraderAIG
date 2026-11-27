@@ -74,6 +74,15 @@ def persist_order(order: Any, *, decision: Any = None, account_id: str = "",
         if status_s in {"filled", "partial"}:
             filled_at = _safe_float(getattr(order, "updated_at", None)) or _now()
 
+        # The stop the venue was given, read off the order itself (`sl` on
+        # OrderState; `stop_price` first, mirroring `normalize_order`'s
+        # `_first(raw, "stop_price", "sl")`). It was hard-coded to None, so
+        # the DB could never prove an SL even though the venue got one.
+        # Absent on the order stays absent: None is "no stop", not "zero".
+        stop_price = _safe_float(getattr(order, "stop_price", None))
+        if stop_price is None:
+            stop_price = _safe_float(getattr(order, "sl", None))
+
         payload: Dict[str, Any] = {
             "order_id": order_id,
             "account_id": acct,
@@ -86,7 +95,7 @@ def persist_order(order: Any, *, decision: Any = None, account_id: str = "",
             "status": status_s,
             "requested_qty": _safe_float(getattr(order, "volume", None)),
             "limit_price": _safe_float(getattr(order, "price", None)),
-            "stop_price": None,
+            "stop_price": stop_price,
             "filled_qty": (_safe_float(getattr(order, "volume", None))
                            if status_s == "filled" else _safe_float(
                                getattr(order, "filled_qty", None))),

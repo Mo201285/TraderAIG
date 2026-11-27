@@ -963,13 +963,16 @@ class MT5Adapter:
             pass
 
     def _venue_realized_pnl(self, position_id: str) -> Optional[float]:
-        """The venue's realized profit for one position, from its deals.
+        """The venue's realized result for one position, from its deals.
 
-        Sums the profit of the position's exit deals (OUT/INOUT/OUT_BY)
-        exactly as the terminal reports them, using the position-keyed
-        history query (calendar-free). Returns None when the terminal
-        cannot answer, so callers fall back to their price estimate
-        instead of inventing a figure.
+        Sums profit + commission + swap of the position's exit deals
+        (OUT/INOUT/OUT_BY) exactly as the terminal reports them, using the
+        position-keyed history query (calendar-free). Commission and swap are
+        SIGNED venue figures, so they are added -- the same arithmetic
+        `_deal_to_record` uses. Profit alone understated a close that paid
+        swap (trip #12: +20.11 profit, -5.10 swap, true +15.01). Returns
+        None when the terminal cannot answer, so callers fall back to their
+        price estimate instead of inventing a figure.
         """
         try:
             deals = _mt5().history_deals_get(position=int(position_id))
@@ -982,7 +985,9 @@ class MT5Adapter:
         for d in deals:
             if int(getattr(d, "entry", 0) or 0) not in (1, 2, 3):
                 continue
-            total += float(getattr(d, "profit", 0.0) or 0.0)
+            total += (float(getattr(d, "profit", 0.0) or 0.0)
+                      + float(getattr(d, "commission", 0.0) or 0.0)
+                      + float(getattr(d, "swap", 0.0) or 0.0))
             found = True
         return total if found else None
 

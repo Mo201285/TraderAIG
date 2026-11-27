@@ -9053,7 +9053,11 @@ def lab_reinstate(payload: Dict) -> Dict:
 
 @app.post("/research/run")
 def lab_run(payload: Dict) -> Dict:
-    """Trigger a pipeline run (blocking up to 3 minutes)."""
+    """Trigger a pipeline run (blocking up to 3 minutes).
+
+    Optional ``assets`` list scopes the run to those lab symbols
+    (default: all of ASSETS).
+    """
     actor = _acting_actor()
     if actor is None:
         return JSONResponse(status_code=409, content={
@@ -9068,9 +9072,28 @@ def lab_run(payload: Dict) -> Dict:
         count = int(payload.get("count", 3000))
         start_pos = int(payload.get("start_pos", 0))
         cost_r = float(payload.get("cost_r", 0.0))
+        assets = payload.get("assets", None)
+        if assets is not None:
+            if not isinstance(assets, list):
+                return JSONResponse(status_code=400, content={
+                    "ok": False, "reason": "invalid_assets",
+                    "detail": "assets must be a non-empty list of lab symbols"})
+            selected = [str(a).strip().lower() for a in assets]
+            selected = [a for a in selected if a]
+            if not selected:
+                return JSONResponse(status_code=400, content={
+                    "ok": False, "reason": "invalid_assets",
+                    "detail": "assets must be a non-empty list of lab symbols"})
+            unknown = [a for a in selected if a not in runner.ASSETS]
+            if unknown:
+                return JSONResponse(status_code=400, content={
+                    "ok": False, "reason": "unknown_assets",
+                    "detail": f"unknown lab assets: {', '.join(unknown)}"})
+            assets = selected
         summary = runner.run_all(source=source, count=count,
                                  cost_r=cost_r,
                                  start_pos=start_pos,
+                                 assets=assets,
                                  output_dir=LAB_DATA_DIR)
         return {"ok": True, "run_id": summary["run_id"],
                 "start_pos": summary["start_pos"],

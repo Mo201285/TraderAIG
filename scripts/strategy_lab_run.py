@@ -20,7 +20,7 @@ import random
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -45,7 +45,12 @@ from research.strategy_lab.registry import StrategyRegistry  # noqa: E402
 from research.strategy_lab.runner import StrategyRunner  # noqa: E402
 from research.strategy_lab.validation import ValidationLab  # noqa: E402
 
-ASSETS = ("xauusd", "btcusd")
+# Research universe. BTCUSD/XAUUSD are the original pair; the seven forex
+# majors are the standard majors, likeliest to be in the The5ers allow-list
+# (the allow-list itself is unknown -- behind Hub "More Details" -- and is
+# never invented here; the lab researches the majors regardless of it).
+ASSETS = ("xauusd", "btcusd", "eurusd", "gbpusd", "usdjpy", "audusd",
+          "usdcad", "usdchf", "nzdusd")
 DATA_DIR = ROOT / "research" / "strategy_lab" / "data"
 
 
@@ -261,8 +266,9 @@ def run_asset(asset: str, candles: List[Candle], windows, minute_of_day,
 
 def run_all(source: str, count: int, csv_path: Optional[Path] = None,
             cost_r: float = 0.0, output_dir: Optional[Path] = None,
-            progress_cb=None, start_pos: int = 0) -> Dict:
-    """Full pipeline across both assets."""
+            progress_cb=None, start_pos: int = 0,
+            assets: Optional[Sequence[str]] = None) -> Dict:
+    """Full pipeline across the selected assets (default: ASSETS)."""
     if start_pos < 0:
         raise ValueError("start_pos must be non-negative")
     t0 = time.time()
@@ -275,10 +281,16 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
     registry = StrategyRegistry(str(out_dir / "registry.json"))
     registry.load()
 
+    selected = [str(a).strip().lower()
+                for a in (assets if assets is not None else ASSETS)]
+    selected = [a for a in selected if a]
+    if not selected:
+        raise ValueError("no assets selected for the lab run")
+
     asset_outputs: Dict[str, Dict] = {}
     all_reports: List[ValidationReport] = []
 
-    for asset in ASSETS:
+    for asset in selected:
         sym = asset.upper()
         if progress_cb:
             progress_cb(f"Loading {sym} ({source}, {count} bars)...")
@@ -440,6 +452,9 @@ def main(argv=None) -> int:
     ap.add_argument("--cost-r", type=float, default=0.0,
                     help="spread/slippage cost in R per trade")
     ap.add_argument("--output-dir", type=Path, default=DATA_DIR)
+    ap.add_argument("--assets", type=str, default=None,
+                    help="comma-separated asset subset (default: all of ASSETS); "
+                    "lets one pair run bounded, e.g. --assets eurusd")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args(argv)
 
@@ -451,6 +466,7 @@ def main(argv=None) -> int:
         source=args.source, count=args.count, csv_path=args.csv_path,
         cost_r=args.cost_r, output_dir=args.output_dir,
         progress_cb=log, start_pos=args.start_pos,
+        assets=(args.assets.split(",") if args.assets else None),
     )
     print_summary(summary)
     return 0

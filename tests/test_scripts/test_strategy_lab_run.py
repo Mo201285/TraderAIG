@@ -210,3 +210,44 @@ def test_sync_does_not_auto_advance_validated_or_live_stage_entries(tmp_path):
         entry = reg.get(sid)
         assert entry.stage is stage
         assert entry.validation.passed is True
+
+
+# -- forex expansion --------------------------------------------------------
+
+
+def test_assets_include_the_seven_forex_majors():
+    for sym in ("eurusd", "gbpusd", "usdjpy", "audusd", "usdcad", "usdchf",
+                "nzdusd"):
+        assert sym in slr.ASSETS
+    assert slr.ASSETS[:2] == ("xauusd", "btcusd")  # original universe kept
+
+
+def test_run_all_accepts_an_asset_subset(tmp_path):
+    summary = slr.run_all(source="synthetic", count=150, output_dir=tmp_path,
+                          assets=["eurusd"])
+    assert list(summary["assets"]) == ["eurusd"]
+    assert all(e["asset"] == "EURUSD" for e in summary["registry"])
+
+
+def test_run_all_rejects_an_empty_asset_subset(tmp_path):
+    import pytest
+    with pytest.raises(ValueError, match="no assets selected"):
+        slr.run_all(source="synthetic", count=150, output_dir=tmp_path,
+                    assets=["  ", ""])
+
+
+def test_sync_classifies_forex_and_metal_entries(tmp_path):
+    reg = StrategyRegistry(str(tmp_path / "registry.json"))
+    report = _report("eurusd:ict_liquidity_sweep_reversal:v0", win=True)
+    slr._sync_registry_entry(
+        reg, "eurusd:ict_liquidity_sweep_reversal:v0", "h",
+        StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL, "EURUSD", report)
+    entry = reg.get("eurusd:ict_liquidity_sweep_reversal:v0")
+    assert entry.instrument_type == "forex"
+
+    report_xau = _report("xauusd:ict_liquidity_sweep_reversal:v0", win=True)
+    slr._sync_registry_entry(
+        reg, "xauusd:ict_liquidity_sweep_reversal:v0", "h",
+        StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL, "XAUUSD", report_xau)
+    entry_xau = reg.get("xauusd:ict_liquidity_sweep_reversal:v0")
+    assert entry_xau.instrument_type == "metal"

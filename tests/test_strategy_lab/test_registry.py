@@ -125,16 +125,21 @@ def test_existing_tokenized_entry_cannot_bypass_initial_stage_guard():
 def test_unknown_instrument_cannot_register_at_a_live_eligible_stage():
     reg = StrategyRegistry()
 
+    # "FOO" is not classifiable: register() derives the type from the
+    # asset, so the unknown guard is exercised on an asset the classifier
+    # cannot read (a classifiable asset such as XAUUSD now types itself).
     with pytest.raises(ValueError, match="unknown instrument_type"):
         reg.register(
-            "legacy:unknown", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
+            "legacy:unknown", "h", StrategyFamily.OB_MITIGATION, "FOO",
             initial=PromotionStage.PAPER)
 
 
 def test_unknown_instrument_can_be_validated_but_not_promoted_to_paper():
     reg = StrategyRegistry()
     report = _passing_report("legacy:unknown")
-    reg.register("legacy:unknown", "h", StrategyFamily.OB_MITIGATION, "XAUUSD")
+    # "FOO" is not classifiable (see the test above): the entry stays
+    # "unknown" so the research-only guard can be exercised.
+    reg.register("legacy:unknown", "h", StrategyFamily.OB_MITIGATION, "FOO")
     assert reg.promote("legacy:unknown")
     assert reg.promote("legacy:unknown", validation=report)
     assert reg.get("legacy:unknown").stage is PromotionStage.VALIDATED

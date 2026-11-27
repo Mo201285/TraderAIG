@@ -33,6 +33,62 @@ class PromotionStage(str, enum.Enum):
 TOKENIZED_EQUITY_INSTRUMENT_TYPE = "tokenized_equity"
 UNKNOWN_INSTRUMENT_TYPE = "unknown"
 
+CRYPTO_INSTRUMENT_TYPE = "crypto"
+FOREX_INSTRUMENT_TYPE = "forex"
+METAL_INSTRUMENT_TYPE = "metal"
+
+
+# ISO 4217 alphabetic currency codes. The classifier below is structural: a
+# six-letter symbol made of two of these codes is a forex pair. This is the
+# standard vocabulary, not a per-pair list -- any forex pair classifies, not
+# just the seven majors the lab researches today.
+_ISO_4217_CURRENCIES = frozenset((
+    "AED", "AFN", "ALL", "AMD", "ANG", "AOA", "ARS", "AUD", "AWG", "AZN",
+    "BAM", "BBD", "BDT", "BGN", "BHD", "BIF", "BMD", "BND", "BOB", "BRL",
+    "BSD", "BTN", "BWP", "BYN", "BZD", "CAD", "CDF", "CHF", "CLP", "CNY",
+    "COP", "CRC", "CUC", "CUP", "CVE", "CZK", "DJF", "DKK", "DOP", "DZD",
+    "EGP", "ERN", "ETB", "EUR", "FJD", "FKP", "GBP", "GEL", "GHS", "GIP",
+    "GMD", "GNF", "GTQ", "GYD", "HKD", "HNL", "HRK", "HTG", "HUF", "IDR",
+    "ILS", "INR", "IQD", "IRR", "ISK", "JMD", "JOD", "JPY", "KES", "KGS",
+    "KHR", "KMF", "KPW", "KRW", "KWD", "KZT", "LAK", "LBP", "LKR", "LRD",
+    "LSL", "LYD", "MAD", "MDL", "MGA", "MKD", "MMK", "MNT", "MOP", "MRU",
+    "MUR", "MVR", "MWK", "MXN", "MYR", "MZN", "NAD", "NGN", "NIO", "NOK",
+    "NPR", "NZD", "OMR", "PAB", "PEN", "PGK", "PHP", "PKR", "PLN", "PYG",
+    "QAR", "RON", "RSD", "RUB", "RWF", "SAR", "SBD", "SCR", "SDG", "SEK",
+    "SGD", "SHP", "SLL", "SOS", "SRD", "SSP", "STN", "SYP", "SZL", "THB",
+    "TJS", "TMT", "TND", "TOP", "TRY", "TTD", "TWD", "TZS", "UAH", "UGX",
+    "USD", "UYU", "UZS", "VES", "VND", "VUV", "WST", "XAF", "XCD", "XOF",
+    "XPF", "YER", "ZAR", "ZMW", "ZWL",
+))
+
+
+def classify_instrument_type(asset: str) -> str:
+    """Classify a lab asset symbol into its instrument class.
+
+    Structural, not a per-pair list:
+
+    * a symbol starting with an ISO 4217 metal code (``XAU`` gold,
+      ``XAG`` silver) is a metal;
+    * a six-letter symbol made of two ISO 4217 currency codes is forex
+      (``EURUSD``, ``USDJPY``, ... -- any pair, not just the majors);
+    * a six-letter symbol whose base is not a currency code but whose
+      quote is one (``BTCUSD``, ``ETHUSD``) is crypto;
+    * anything else is ``unknown`` -- fail-closed. Seven-letter symbols
+      (``DOGEUSD``), indices (``US30``, ``SPX500``) and tokenized equity
+      (``AAPL``) stay unknown until a later expansion classifies them.
+    """
+    sym = str(asset or "").strip().upper()
+    if not sym:
+        return UNKNOWN_INSTRUMENT_TYPE
+    if sym.startswith(("XAU", "XAG")):
+        return METAL_INSTRUMENT_TYPE
+    if len(sym) == 6 and sym.isalpha():
+        base, quote = sym[:3], sym[3:]
+        if base in _ISO_4217_CURRENCIES and quote in _ISO_4217_CURRENCIES:
+            return FOREX_INSTRUMENT_TYPE
+        if base not in _ISO_4217_CURRENCIES and quote in _ISO_4217_CURRENCIES:
+            return CRYPTO_INSTRUMENT_TYPE
+    return UNKNOWN_INSTRUMENT_TYPE
 
 class OosSplit(str, enum.Enum):
     IN_SAMPLE = "is"

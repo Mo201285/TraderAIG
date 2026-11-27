@@ -18,6 +18,7 @@ from .contracts import (
     TOKENIZED_EQUITY_INSTRUMENT_TYPE,
     UNKNOWN_INSTRUMENT_TYPE,
     ValidationReport,
+    classify_instrument_type,
 )
 
 _NON_BINDABLE_TOKENIZED_STAGES = {
@@ -40,6 +41,11 @@ class StrategyRegistry:
                  instrument_type: str = "unknown",
                  ) -> StrategyRegistryEntry:
         requested_type = str(instrument_type or "unknown").strip().lower()
+        if requested_type == UNKNOWN_INSTRUMENT_TYPE:
+            # No type given: derive it from the asset symbol. An explicit
+            # type still wins; only a genuinely unclassifiable asset stays
+            # "unknown" (and stays barred from paper/production).
+            requested_type = classify_instrument_type(asset)
         if strategy_id in self._entries:
             entry = self._entries[strategy_id]
             current_type = str(

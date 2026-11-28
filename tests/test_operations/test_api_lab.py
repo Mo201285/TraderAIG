@@ -52,9 +52,13 @@ def lab_env(tmp_path, monkeypatch):
     """tmp lab data dir: registry.json (live) + stale results.json snapshot."""
     registry = StrategyRegistry(str(tmp_path / "registry.json"))
     report = _passing_report()
+    # "FOO" is not classifiable: register() derives the instrument type
+    # from the asset, so an XAUUSD entry would type itself "metal" and
+    # the unknown/tokenized-equity promotion guards below could not be
+    # exercised.
     registry.register(
         "xauusd:ict_liquidity_sweep_reversal:v0", "h",
-        StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL, "XAUUSD",
+        StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL, "FOO",
         initial=PromotionStage.CANDIDATE, validation=report)
     registry.promote  # ensure CANDIDATE persists without extra promotion
     stale = {
@@ -67,7 +71,7 @@ def lab_env(tmp_path, monkeypatch):
             {"strategy_id": "xauusd:ict_liquidity_sweep_reversal:v0",
              "variant_hash": "h",
              "family": "ict_liquidity_sweep_reversal",
-             "asset": "XAUUSD",
+             "asset": "FOO",
              "stage": "research",            # stale: differs from registry.json
              "history": [], "validation": None},
         ],

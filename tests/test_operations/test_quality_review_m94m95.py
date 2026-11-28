@@ -245,9 +245,13 @@ def test_review_loop_vetoes_unknown_instrument_before_paper():
     registry = StrategyRegistry()
     strategy_id = "legacy:unknown"
     report = _passing_report(strategy_id)
+    # "FOO" is not classifiable: register() derives the instrument type
+    # from the asset, so XAUUSD would type itself "metal" and the entry
+    # would stay eligible for paper instead of hitting the
+    # unknown-instrument research-only guard.
     registry.register(
         strategy_id, "h", StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL,
-        "XAUUSD")
+        "FOO")
     assert registry.promote(strategy_id)
     assert registry.promote(strategy_id, validation=report)
     loop = ReviewLoop(registry, engine_guard=lambda _asset: False)

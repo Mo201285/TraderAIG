@@ -376,3 +376,79 @@ def test_supervisor_wiring_passes_the_worker_terminal_path(
     assert host._supervisor() == "supervisor-double"
     assert captured["worker_terminal_path"] == \
         r"C:\terms\worker\terminal64.exe"
+
+
+# --- Console-control handler (scripts/traderaig_host.py) ---
+
+
+def test_console_ctrl_handler_swallows_close_logoff_shutdown():
+    import scripts.traderaig_host as host_entry
+
+    assert host_entry._console_ctrl_handler(host_entry.CTRL_CLOSE_EVENT) == 1
+    assert host_entry._console_ctrl_handler(host_entry.CTRL_LOGOFF_EVENT) == 1
+    assert host_entry._console_ctrl_handler(
+        host_entry.CTRL_SHUTDOWN_EVENT) == 1
+
+
+def test_console_ctrl_handler_refuses_ctrl_c_and_ctrl_break():
+    import scripts.traderaig_host as host_entry
+
+    assert host_entry._console_ctrl_handler(host_entry.CTRL_C_EVENT) == 0
+    assert host_entry._console_ctrl_handler(host_entry.CTRL_BREAK_EVENT) == 0
+
+
+def test_install_console_ctrl_handler_is_a_noop_off_windows(monkeypatch):
+    import scripts.traderaig_host as host_entry
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert host_entry.install_console_ctrl_handler() is False
+
+
+def test_install_console_ctrl_handler_registers_on_windows(monkeypatch):
+    import ctypes
+
+    import scripts.traderaig_host as host_entry
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    calls = {}
+
+    class _FakeKernel32:
+        def SetConsoleCtrlHandler(self, routine, add):
+            calls["routine"] = routine
+            calls["add"] = add
+            return 1
+
+    class _FakeWindll:
+        kernel32 = _FakeKernel32()
+
+    monkeypatch.setattr(ctypes, "windll", _FakeWindll(), raising=False)
+    monkeypatch.setattr(
+        ctypes, "WINFUNCTYPE", lambda restype, *argtypes: (lambda f: f),
+        raising=False)
+    assert host_entry.install_console_ctrl_handler() is True
+    assert calls["add"] is True
+    routine = calls["routine"]
+    assert routine(host_entry.CTRL_CLOSE_EVENT) == 1
+    assert routine(host_entry.CTRL_C_EVENT) == 0
+
+
+def test_install_console_ctrl_handler_returns_false_when_registration_fails(
+        monkeypatch):
+    import ctypes
+
+    import scripts.traderaig_host as host_entry
+
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    class _FailingKernel32:
+        def SetConsoleCtrlHandler(self, routine, add):
+            return 0
+
+    class _FakeWindll:
+        kernel32 = _FailingKernel32()
+
+    monkeypatch.setattr(ctypes, "windll", _FakeWindll(), raising=False)
+    monkeypatch.setattr(
+        ctypes, "WINFUNCTYPE", lambda restype, *argtypes: (lambda f: f),
+        raising=False)
+    assert host_entry.install_console_ctrl_handler() is False

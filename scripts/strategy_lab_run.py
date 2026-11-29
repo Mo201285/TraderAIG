@@ -86,6 +86,15 @@ def _sync_registry_entry(registry: StrategyRegistry, sid: str,
     """
     if registry.get(sid) is None:
         registry.register(sid, variant_hash, family, asset)
+    else:
+        # Pre-existing rows were registered before the classifier
+        # existed (or before it could read their asset), so their
+        # stored type can still be "unknown" even though the
+        # classifier reads the symbol fine today. Re-derive it on
+        # every run so a classifiable strategy never sits barred
+        # from paper/production on a stale label. Typed rows are
+        # untouched; the change is a label only, never a stage.
+        registry.refresh_instrument_type(sid)
     registry.attach_validation(sid, report)
     entry = registry.get(sid)
     if report.passed and entry and entry.stage in (

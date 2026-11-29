@@ -298,3 +298,73 @@ def test_tokenized_equity_cannot_be_reinstated_to_a_live_eligible_stage():
         "tokenized_equity_research_only")
     assert reg.reinstate("okx:aapl", validation=passing) is False
     assert reg.get("okx:aapl").stage is PromotionStage.QUARANTINED
+
+# -- refresh_instrument_type (one-time reclassification) ----------------------
+
+def _legacy_unknown_row(reg, strategy_id, asset,
+                        stage=PromotionStage.CANDIDATE):
+    """A row as the pre-classifier registry stored it: type "unknown".
+
+    register() derives the type for new rows today, so the legacy state
+    is simulated by writing the stored type back, exactly as the live
+    registry.json still holds it for the 24 XAUUSD / 25 BTCUSD rows.
+    """
+    reg.register(strategy_id, "h", StrategyFamily.OB_MITIGATION, asset,
+                 initial=stage)
+    entry = reg.get(strategy_id)
+    entry.instrument_type = "unknown"
+    return entry
+
+
+def test_refresh_reclassifies_an_unknown_metal_row():
+    reg = StrategyRegistry()
+    _legacy_unknown_row(reg, "xauusd:ob_mitigation:v2", "XAUUSD")
+    assert reg.refresh_instrument_type("xauusd:ob_mitigation:v2") == "metal"
+    entry = reg.get("xauusd:ob_mitigation:v2")
+    assert entry.instrument_type == "metal"
+    assert entry.stage is PromotionStage.CANDIDATE  # label only, no promotion
+    assert "reclassify#metal" in entry.history
+
+
+def test_refresh_reclassifies_an_unknown_crypto_row():
+    reg = StrategyRegistry()
+    _legacy_unknown_row(reg, "btcusd:ob_mitigation:v0", "BTCUSD")
+    assert reg.refresh_instrument_type("btcusd:ob_mitigation:v0") == "crypto"
+    assert reg.get("btcusd:ob_mitigation:v0").instrument_type == "crypto"
+
+
+def test_refresh_leaves_an_unclassifiable_row_unknown():
+    reg = StrategyRegistry()
+    _legacy_unknown_row(reg, "legacy:unknown", "FOO")
+    assert reg.refresh_instrument_type("legacy:unknown") is None
+    assert reg.get("legacy:unknown").instrument_type == "unknown"
+
+
+def test_refresh_never_overwrites_an_explicit_type():
+    reg = StrategyRegistry()
+    reg.register("btcusd:ob_mitigation:v0", "h", StrategyFamily.OB_MITIGATION,
+                 "BTCUSD", instrument_type="crypto")
+    assert reg.refresh_instrument_type("btcusd:ob_mitigation:v0") is None
+    assert reg.get("btcusd:ob_mitigation:v0").instrument_type == "crypto"
+
+    reg.register("okx:aapl", "h", StrategyFamily.OB_MITIGATION, "AAPL",
+                 instrument_type="tokenized_equity")
+    assert reg.refresh_instrument_type("okx:aapl") is None
+    assert reg.get("okx:aapl").instrument_type == "tokenized_equity"
+
+
+def test_refresh_of_a_missing_row_is_a_noop():
+    assert StrategyRegistry().refresh_instrument_type("nope") is None
+
+
+def test_refresh_persists_through_reload(tmp_path):
+    path = tmp_path / "registry.json"
+    reg = StrategyRegistry(str(path))
+    _legacy_unknown_row(reg, "xauusd:ob_mitigation:v2", "XAUUSD")
+    reg._save()
+    reg2 = StrategyRegistry(str(path))
+    assert reg2.load() == 1
+    assert reg2.refresh_instrument_type("xauusd:ob_mitigation:v2") == "metal"
+    reg3 = StrategyRegistry(str(path))
+    assert reg3.load() == 1
+    assert reg3.get("xauusd:ob_mitigation:v2").instrument_type == "metal"

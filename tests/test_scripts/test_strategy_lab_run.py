@@ -251,3 +251,22 @@ def test_sync_classifies_forex_and_metal_entries(tmp_path):
         StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL, "XAUUSD", report_xau)
     entry_xau = reg.get("xauusd:ict_liquidity_sweep_reversal:v0")
     assert entry_xau.instrument_type == "metal"
+
+
+def test_sync_reclassifies_an_existing_unknown_row(tmp_path):
+    """The 2026-11-29 regression: a run re-evaluated the 24 pre-classifier
+    XAUUSD rows but never re-derived their type, because _sync only called
+    register() for *new* entries. An existing unknown row must come back
+    typed after a sync, with its stage untouched."""
+    sid = "xauusd:ob_mitigation:v2"
+    reg = StrategyRegistry(str(tmp_path / "registry.json"))
+    reg.register(sid, "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
+                 initial=PromotionStage.CANDIDATE)
+    reg.get(sid).instrument_type = "unknown"  # as the live registry stores it
+    report = _report(sid, win=False)          # failing: no promotion either way
+    slr._sync_registry_entry(reg, sid, "h", StrategyFamily.OB_MITIGATION,
+                             "XAUUSD", report)
+    entry = reg.get(sid)
+    assert entry.instrument_type == "metal"
+    assert entry.stage is PromotionStage.CANDIDATE
+    assert entry.validation.passed is False

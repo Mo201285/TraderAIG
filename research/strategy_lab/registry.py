@@ -108,6 +108,37 @@ class StrategyRegistry:
         self._save()
         return entry
 
+    def refresh_instrument_type(self, strategy_id: str) -> Optional[str]:
+        """Re-derive one entry's instrument type from its asset symbol.
+
+        Only fills in rows the classifier can now read: a row whose
+        stored type is ``unknown`` and whose asset classifies to
+        something else gets the derived type (and a history line).
+        Every other row is left untouched -- an explicit type still
+        wins, and a genuinely unclassifiable asset stays ``unknown``.
+
+        This is the one-time repair for rows registered before the
+        classifier existed (the 2026-11-27 forex expansion): the lab
+        run only registers *new* strategies, so pre-existing rows
+        never get their type re-derived through the run path. The
+        change is a label only -- it never moves a stage, so no
+        strategy becomes promotion-eligible by itself; promotion
+        still needs a passing report and an explicit operator action.
+        """
+        entry = self._entries.get(strategy_id)
+        if entry is None:
+            return None
+        current = str(entry.instrument_type or "").strip().lower()
+        if current not in ("", UNKNOWN_INSTRUMENT_TYPE):
+            return None
+        derived = classify_instrument_type(entry.asset)
+        if derived in ("", UNKNOWN_INSTRUMENT_TYPE):
+            return None
+        entry.instrument_type = derived
+        entry.history.append(f"reclassify#{derived}")
+        self._save()
+        return derived
+
     def get(self, strategy_id: str) -> Optional[StrategyRegistryEntry]:
         return self._entries.get(strategy_id)
 

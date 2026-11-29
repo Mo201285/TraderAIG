@@ -20,6 +20,7 @@ _LIMIT_FIELDS = (
     "max_open_positions",
     "max_leverage",
     "require_stop_loss",
+    "one_position_only",
 )
 
 
@@ -146,6 +147,9 @@ def _validate_policy_shape(policy: Dict[str, Any]) -> None:
     if not isinstance(policy.get("require_stop_loss"), bool):
         raise AccountRiskProfileError(
             "invalid_owner_policy", "require_stop_loss must be a boolean")
+    if not isinstance(policy.get("one_position_only"), bool):
+        raise AccountRiskProfileError(
+            "invalid_owner_policy", "one_position_only must be a boolean")
 
 
 def _validate_override_shape(override: Dict[str, Any]) -> None:
@@ -183,6 +187,11 @@ def _validate_tightening(changes: Dict[str, Any],
         raise AccountRiskProfileError(
             "risk_limit_cannot_be_loosened",
             "require_stop_loss cannot be disabled for this account", 400)
+    if (owner_policy.one_position_only
+            and changes.get("one_position_only") is False):
+        raise AccountRiskProfileError(
+            "risk_limit_cannot_be_loosened",
+            "one_position_only cannot be disabled for this account", 400)
 
 
 def _effective_policy(owner_policy: RiskPolicy,
@@ -191,9 +200,9 @@ def _effective_policy(owner_policy: RiskPolicy,
     institutional = RiskPolicy()
     values = owner_policy.as_dict()
     for field in _LIMIT_FIELDS:
-        if field == "require_stop_loss":
+        if field in ("require_stop_loss", "one_position_only"):
             values[field] = bool(
-                owner_policy.require_stop_loss
+                getattr(owner_policy, field)
                 or override.get(field, False))
         else:
             values[field] = min(

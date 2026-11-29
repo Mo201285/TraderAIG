@@ -237,6 +237,7 @@ class RiskGovernor:
         checks.append(self._check_stop_loss(candidate, limit, reasons))
         checks.append(self._check_sl_distance(candidate, reasons))
         checks.append(self._check_open_positions(limit, reasons))
+        checks.append(self._check_one_position(policy, reasons))
         checks.append(self._check_daily_loss(limit, reasons))
         checks.append(self._check_drawdown(limit, reasons))
         checks.append(self._check_symbol_exposure(candidate, limit, reasons))
@@ -349,6 +350,52 @@ class RiskGovernor:
             reasons.append(f"too many open positions ({open_pos})")
         return {"name": "position_count", "passed": ok,
                 "detail": {"open": open_pos, "max": limit["max_open_positions"]}}
+
+    def _check_one_position(self, policy: Optional[RiskPolicy],
+                            reasons: List[str]) -> Dict:
+        """One-open-position rule (The5ers gate 3).
+
+        When the account's effective policy carries
+        `one_position_only`, at most one position may be open: a
+        candidate arriving while one is held is refused, and a
+        flat account passes. The check is inactive (passed) for
+        every account whose policy leaves the flag off, so
+        existing accounts keep their `max_open_positions`
+        behaviour untouched.
+
+        Fail-closed on unverified state: the position list is
+        only as good as the last venue mirror. An account that
+        was never synced from the venue (`login == 0`) has no
+        trustworthy list -- an empty list there proves nothing
+        -- so the candidate is refused rather than read as
+        flat. On the live path this cannot fire spuriously: the
+        engine syncs the account and reconciles positions at
+        the top of every cycle before any candidate is
+        evaluated, and the executor records every fill into
+        the state immediately.
+        """
+        effective = policy or self._DEFAULT
+        if not bool(getattr(effective, "one_position_only", False)):
+            return {"name": "one_position", "passed": True,
+                    "detail": {"active": False}}
+        if int(getattr(self._state.account, "login", 0) or 0) <= 0:
+            reasons.append(
+                "one-position state unverified: account has never been "
+                "synced from the venue")
+            return {"name": "one_position", "passed": False,
+                    "detail": {"active": True, "open": None,
+                               "reason": "state_unverified"}}
+        open_pos = self._state.open_positions()
+        if open_pos:
+            reasons.append(
+                f"one open position already held ({len(open_pos)} open; "
+                "one-position rule)")
+            return {"name": "one_position", "passed": False,
+                    "detail": {"active": True, "open": len(open_pos),
+                               "positions": [p.position_id for p in open_pos],
+                               "reason": "position_open"}}
+        return {"name": "one_position", "passed": True,
+                "detail": {"active": True, "open": 0}}
 
     def _check_daily_loss(self, limit: Dict, reasons: List[str]) -> Dict:
         rs = self._state.risk

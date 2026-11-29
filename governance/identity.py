@@ -124,6 +124,12 @@ class RiskPolicy:
     max_open_positions: int = 5
     max_leverage: float = 10.0
     require_stop_loss: bool = True
+    # One-position rule (The5ers gate 3): at most one open position at a
+    # time. Default off -- existing accounts keep their max_open_positions
+    # behaviour. Enabled per account through the account risk-policy
+    # override; on is stricter than off, so an override can only switch
+    # it on, never off (see accounts/risk_profiles.py).
+    one_position_only: bool = False
     drawdown_mode: str = "governed"           # DrawdownMode value
     drawdown_lab_cap_r: float = 3.0
     drawdown_gov_cap_r: float = 12.0

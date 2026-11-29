@@ -1,4 +1,4 @@
-﻿"""Tests for per-user risk policy enforcement."""
+"""Tests for per-user risk policy enforcement."""
 
 import sys
 from pathlib import Path
@@ -70,11 +70,25 @@ def test_daily_loss_limit_respected():
 
 
 def test_user_policy_can_be_looser_but_is_capped():
-    # A user asking for 5% per trade is still capped at the 2% institutional max.
+    # A user asking for 5% per trade is still capped at the 1% institutional max
+    # (owner policy 2026-11-24; the code default used to be 2%).
     g = RiskGovernor(make_state())
     loose = RiskPolicy(max_risk_per_trade=0.05)
     limit = g._enforceable_limits(loose)
-    assert limit["max_risk_per_trade"] == pytest.approx(0.02)
+    assert limit["max_risk_per_trade"] == pytest.approx(0.01)
+
+
+def test_institutional_defaults_match_the_owner_policy():
+    """The code default is the owner policy: 1% / 3% / 10%.
+
+    A fresh re-seed stores these defaults into the owner rows, so a
+    drift here silently re-seeds the wrong numbers -- which is how the
+    cloud dashboard read 2%/4% until the 2026-11-29 risk-read fix.
+    """
+    p = RiskPolicy()
+    assert p.max_risk_per_trade == pytest.approx(0.01)
+    assert p.max_daily_loss == pytest.approx(0.03)
+    assert p.max_drawdown == pytest.approx(0.10)
 
 
 def _uninitialized_state():
@@ -124,7 +138,8 @@ def test_an_initialized_account_still_vetoes_a_real_daily_loss():
     assert d.kind == RiskDecisionKind.VETOED
     assert "daily loss limit reached" in d.reason
     check = next(c for c in d.checks if c["name"] == "daily_loss")
-    assert check["detail"]["limit"] == pytest.approx(400.0)
+    # The daily limit is 3% of equity (300 on 10,000) under the owner policy.
+    assert check["detail"]["limit"] == pytest.approx(300.0)
 
 
 def test_drawdown_check_uses_full_10_percent_cap_without_0_8_margin():

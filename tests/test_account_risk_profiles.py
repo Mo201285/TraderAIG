@@ -97,3 +97,34 @@ def test_invalid_stored_policy_is_not_silently_ignored(risk_profiles):
         service.get(first)
 
     assert error.value.code == "invalid_stored_policy"
+
+
+def test_one_position_only_can_be_enabled_per_account(risk_profiles):
+    service, first, second, _ = risk_profiles
+
+    updated = service.update(first, {"one_position_only": True})
+
+    assert updated["override"] == {"one_position_only": True}
+    assert updated["policy"]["one_position_only"] is True
+    # The other account is untouched: per-account isolation.
+    assert service.get(second)["policy"]["one_position_only"] is False
+
+
+def test_one_position_only_cannot_be_disabled_when_owner_has_it_on(
+        risk_profiles):
+    service, first, _, owner_policy = risk_profiles
+    owner_policy.one_position_only = True
+
+    with pytest.raises(AccountRiskProfileError) as error:
+        service.update(first, {"one_position_only": False})
+
+    assert error.value.code == "risk_limit_cannot_be_loosened"
+
+
+def test_one_position_only_rejects_a_non_boolean_override(risk_profiles):
+    service, first, _, _ = risk_profiles
+
+    with pytest.raises(AccountRiskProfileError) as error:
+        service.update(first, {"one_position_only": "yes"})
+
+    assert error.value.code == "invalid_stored_policy"

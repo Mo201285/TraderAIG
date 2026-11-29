@@ -241,7 +241,7 @@ def test_risk_policy_limits_shape_and_failure_window(client, monkeypatch):
     assert names == ["stop_loss", "position_count", "daily_loss", "drawdown",
                      "symbol_exposure", "size", "price_quality"]
     assert d["limits"]["max_open_positions"] == 5
-    assert d["limits"]["max_daily_loss"] == 0.04
+    assert d["limits"]["max_daily_loss"] == 0.03
     # §72: the displayed drawdown cap must match the 10% the governor enforces,
     # not the former 0.8 × policy action margin.
     drawdown_gate = next(g for g in d["gates"] if g["name"] == "drawdown")

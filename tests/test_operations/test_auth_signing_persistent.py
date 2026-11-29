@@ -10,8 +10,12 @@ vault_will_persist() before the first token operation, so both paths lied
 on Linux while tokens survived restarts.
 
 Hermetic: TRADERAIG_REVOCATION_FILE points at a temp dir (AuthService
-probes revocation durability with a real write at construction), and the
-vault singleton is only read, never written. governance.auth is imported
+probes revocation durability with a real write at construction), and
+the _isolate_vault_to_linux_shape fixture pins the process-global
+vault singleton to the Linux shape (_backend None, _entries {}) -- on
+Windows an AuthService built without AUTH_TOKEN_SECRET would otherwise
+generate a secret and persist it into the singleton, breaking the
+"no source" premise of these tests. governance.auth is imported
 inside the tests (after the fixtures run) so the module-level AuthService
 is built with the temp revocation path.
 """
@@ -28,6 +32,25 @@ def _revocation_tmp(monkeypatch):
         "TRADERAIG_REVOCATION_FILE",
         os.path.join(tempfile.mkdtemp(prefix="revocations-"),
                      "session_revocations.json"))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_vault_to_linux_shape(monkeypatch):
+    """Pin the process-global vault to the Linux shape under test.
+
+    The vault singleton is process-global: on Windows (CI) it has a real
+    DPAPI backend, so is_persistable() is True -- and any earlier test that
+    built an AuthService without AUTH_TOKEN_SECRET set generated a secret
+    and persisted it into the singleton, after which resolve() no longer
+    returns "" for "no source". Both break the Linux premises these tests
+    assert. Pinning _backend to None and _entries to {} restores the shape
+    under test on every platform; production vault semantics are untouched
+    (monkeypatch restores both attributes after each test).
+    """
+    from core.secrets_vault import vault
+
+    monkeypatch.setattr(vault, "_backend", None)
+    monkeypatch.setattr(vault, "_entries", {})
 
 
 def test_env_backed_secret_reports_persistent_on_linux(monkeypatch):

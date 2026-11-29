@@ -37,6 +37,47 @@ PROVIDER = "For Traders"
 PROGRAM = "Weekend Crypto Clash"
 
 
+# -- the owner guard (Phase 4 tenant isolation) ---------------------------
+#
+# /challenge/window answers about THE connected account, so since the
+# tenant-isolation slice it refuses a caller who does not own that
+# account -- and an account with no registry row at all (404 "unknown
+# account"). These two tests predate the guard: they set live_state.account
+# to a login the test registry never held, and called with no caller at
+# all. The window logic under test is unchanged; the tests now stand up
+# the owner the guard requires, the same way
+# test_tenant_isolation_phase4 does for the guard itself (canned registry
+# rows on both seams + current_caller).
+
+
+class _FakeRegistry:
+    """Stand-in for AccountRegistryRepository with canned rows."""
+
+    def __init__(self, rows):
+        self._rows = list(rows)
+
+    def list_all(self):
+        return [dict(r) for r in self._rows]
+
+    def get(self, account_id):
+        for row in self._rows:
+            if str(row.get("account_id")) == str(account_id):
+                return dict(row)
+        return None
+
+
+def _own_connected_account(monkeypatch, login, owner="window-owner"):
+    """Register `login` under `owner` and act as that owner."""
+    rows = [{"account_id": "window-acct", "owner_user_id": owner,
+             "venue_login": str(login), "venue_server": SERVER}]
+    fake = lambda: _FakeRegistry(rows)  # noqa: E731
+    monkeypatch.setattr(
+        "persistence.repositories_accounts.AccountRegistryRepository", fake)
+    monkeypatch.setattr("accounts.isolation.AccountRegistryRepository", fake)
+    import operations.api as api
+    monkeypatch.setattr(api, "current_caller", lambda: owner)
+
+
 def _policy(**over) -> ChallengePolicy:
     """A fully specified policy; the window is what each test varies."""
     base = dict(
@@ -553,6 +594,7 @@ def test_the_window_endpoint_reports_the_closed_window_with_its_reason(monkeypat
     held = dict(live_state.account.__dict__)
     live_state.account = AccountState(login=4242, broker="", server=SERVER,
                                       balance=100_000.0, equity=100_000.0)
+    _own_connected_account(monkeypatch, 4242)
     try:
         body = TestClient(app).get("/challenge/window").json()
 
@@ -579,6 +621,7 @@ def test_the_window_endpoint_is_quiet_for_an_ordinary_account(monkeypatch):
     held = dict(live_state.account.__dict__)
     live_state.account = AccountState(login=999, broker="", server=SERVER,
                                       balance=10_000.0, equity=10_000.0)
+    _own_connected_account(monkeypatch, 999)
     try:
         body = TestClient(app).get("/challenge/window").json()
 

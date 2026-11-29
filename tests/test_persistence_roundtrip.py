@@ -210,8 +210,14 @@ def test_state_hydrate_risk_vetoes_populates_once(monkeypatch):
     ]
 
     class FakeRepo:
-        def list(self, limit=300):
-            return fake_rows
+        def list(self, limit=300, owner_user_id=None):
+            # Phase 4: hydrate passes the state's owner; the fake
+            # honors the filter like the real repository (operator
+            # rows belong to "").
+            if owner_user_id is None:
+                return fake_rows
+            return [r for r in fake_rows
+                    if str(r.get("owner_user_id", "")) == owner_user_id]
 
     class FakeSession:
         closed = 0

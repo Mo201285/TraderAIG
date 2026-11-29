@@ -1,4 +1,4 @@
-﻿"""Governance Core: identity, subscriptions, entitlements, audit.
+"""Governance Core: identity, subscriptions, entitlements, audit.
 
 Handles who can do what, state transitions for subscriptions,
 and an append-only audit trail of all accountable actions.
@@ -118,8 +118,13 @@ PLAN_ENTITLEMENTS: Dict[SubscriptionPlan, set[Entitlement]] = {
 
 @dataclass
 class RiskPolicy:
-    max_risk_per_trade: float = 0.02
-    max_daily_loss: float = 0.04
+    # Owner policy (2026-11-24): 1% per trade, 3% daily loss, 10% trailing
+    # drawdown. A fresh re-seed stores these defaults into the owner
+    # rows, so they must stay in sync with the owner policy -- the
+    # cloud rows were seeded at the old 2%/4% and read wrong until
+    # the 2026-11-29 risk-read fix.
+    max_risk_per_trade: float = 0.01
+    max_daily_loss: float = 0.03
     max_drawdown: float = 0.10
     max_open_positions: int = 5
     max_leverage: float = 10.0

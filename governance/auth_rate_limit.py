@@ -1,6 +1,6 @@
 """Abuse limiter for the public authentication endpoints.
 
-`POST /auth/login`, `POST /auth/firebase` and `POST /auth/password/recover` are
+`POST /auth/login`, `POST /auth/cognito` and `POST /auth/password/recover` are
 the only doors into this control plane that need no session. Brute force and
 credential stuffing are therefore a first-class risk there, and "no limiter at
 all" is not a neutral default -- it lets an attacker grind indefinitely against
@@ -16,8 +16,8 @@ Design properties:
 * **Two keys per attempt.** Every check is keyed by the source IP and, where it
   is known before verification, the target identifier (email). The caller is
   refused if *either* budget is spent: per-IP stops spraying, per-identifier
-  stops a distributed attack grinding one account. Firebase tokens are verified
-  before a uid is trusted, so that seam is keyed by source IP.
+  stops a distributed attack grinding one account. Cognito tokens are verified
+  before a sub is trusted, so that seam is keyed by source IP.
 * **Fail closed on configuration errors.** Non-positive or non-finite limits are
   rejected at construction; a malformed environment override falls back to the
   protective default rather than disabling the limiter.
@@ -98,7 +98,7 @@ class AuthAttemptLimiter:
     The limiter knows nothing about HTTP, identity or entitlements; callers pass
     it the keys to check and it returns either ``None`` (proceed) or a retry
     hint in seconds (refuse). Keeping it dumb is what makes the same backstop
-    usable at the login, Firebase and recovery seams without trusting any one
+    usable at the login, Cognito and recovery seams without trusting any one
     of them to implement its own arithmetic.
 
     When ``shared_store`` is supplied, failures are mirrored to it and its count

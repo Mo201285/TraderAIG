@@ -695,13 +695,17 @@ def build_handler(state: WorkerState, *, token: str = "",
                 if shutdown is None:
                     return self._send(503, {
                         "ok": False, "error": "shutdown_unavailable"})
+                # Stop the worker state BEFORE answering: the handler
+                # socket is unbuffered (wbufsize = 0), so the client
+                # can read the 202 and observe state before the next
+                # line runs.
+                state.stop()
                 self._send(202, {
                     "ok": True,
                     "account_id": state.account_id,
                     "stopping": True,
                     "is_authorisation": False,
                 })
-                state.stop()
                 threading.Thread(
                     target=shutdown,
                     name="account-worker-shutdown",

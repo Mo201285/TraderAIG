@@ -56,14 +56,14 @@ def store(monkeypatch):
         ReferralEmailConsentRecord,
         ReferralEmailOutboxRecord,
     )
-    from persistence.models_auth import FirebaseIdentityRecord
+    from persistence.models_auth import CognitoIdentityRecord
     from persistence.models_offers import CommercialOfferRecord
 
     session = bind_test_session()
     for model in (
         ReferralEmailOutboxRecord,
         ReferralEmailConsentRecord,
-        FirebaseIdentityRecord,
+        CognitoIdentityRecord,
         OfferEntitlementGrantRecord,
         OfferConversionRecord,
         OfferAttributionRecord,
@@ -138,10 +138,10 @@ def _post_signed(client, payload, secret="testsecret", signature=None):
 
 
 def _link_verified_email(user_id):
-    from persistence.repositories_auth import FirebaseIdentityRepository
+    from persistence.repositories_auth import CognitoIdentityRepository
 
-    return FirebaseIdentityRepository().link(
-        firebase_uid=f"firebase-{user_id}",
+    return CognitoIdentityRepository().link(
+        cognito_sub=f"cognito-{user_id}",
         user_id=user_id,
         email=f"{user_id}@verified.test",
         email_verified=True,

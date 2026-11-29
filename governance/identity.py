@@ -326,10 +326,19 @@ class IdentityService:
         )
 
     def rehydrate(self) -> int:
-        """Reload users/subscription mirrors from persistence into memory."""
+        """Reload users/subscriptions from persistence into memory.
+
+        The `subscriptions` table is the source of truth for the subscription
+        record (Phase 4 rewire): a user WITH a table row loads all seven
+        fields from it, so the durable subscription_id survives a restart. A
+        user WITHOUT a row keeps the old users-row behaviour (fabricated
+        `rehydrated:{user_id}` id) with a warning, so a legacy row can never
+        break the boot -- and the next save mints it a real uuid (see
+        `UserRepository._upsert_subscription_row`).
+        """
         try:
             from persistence.db import make_live_session, persistence_enabled
-            from persistence.models import UserRecord
+            from persistence.models import SubscriptionRecord, UserRecord
             from persistence.repositories import UserRepository
 
             if not persistence_enabled():
@@ -341,6 +350,18 @@ class IdentityService:
                 stored_rows = {
                     row.user_id: row for row in session.query(UserRecord).all()
                 }
+                try:
+                    stored_subs = {
+                        row.user_id: row
+                        for row in session.query(SubscriptionRecord).all()
+                    }
+                except Exception as exc:  # noqa: BLE001
+                    # A database predating the table must degrade to the
+                    # legacy fallback, not skip the whole rehydrate.
+                    log.warning(
+                        "Subscriptions table unreadable during rehydrate "
+                        f"({exc}); using the legacy users-row fallback")
+                    stored_subs = {}
             finally:
                 session.close()
         except Exception as exc:  # noqa: BLE001
@@ -349,18 +370,51 @@ class IdentityService:
 
         self._users = {}
         self._subscriptions = {}
+        table_hits = 0
+        fallbacks = 0
         for user in stored_users:
             self._users[user.user_id] = user
-            row = stored_rows.get(user.user_id)
-            self._subscriptions[user.user_id] = Subscription(
-                subscription_id=f"rehydrated:{user.user_id}",
-                user_id=user.user_id,
-                plan=user.plan,
-                status=user.subscription_status,
-                started_at=user.created_at,
-                expires_at=float(row.expires_at) if row is not None else 0.0,
-                auto_renew=False,
-            )
+            srow = stored_subs.get(user.user_id)
+            if srow is not None:
+                try:
+                    plan = SubscriptionPlan(srow.plan)
+                    status = SubscriptionStatus(srow.status)
+                except ValueError:
+                    log.warning(
+                        f"Subscription row for {user.user_id} has unknown "
+                        f"plan/status ({srow.plan!r}/{srow.status!r}); "
+                        f"falling back to the users-row mirror")
+                    plan = user.plan
+                    status = user.subscription_status
+                self._subscriptions[user.user_id] = Subscription(
+                    subscription_id=srow.subscription_id,
+                    user_id=user.user_id,
+                    plan=plan,
+                    status=status,
+                    started_at=float(srow.started_at or 0.0),
+                    expires_at=float(srow.expires_at or 0.0),
+                    auto_renew=bool(srow.auto_renew),
+                )
+                table_hits += 1
+            else:
+                fallbacks += 1
+                log.warning(
+                    f"No subscriptions-table row for {user.user_id}; using "
+                    f"the legacy users-row fallback (fabricated "
+                    f"subscription id)")
+                row = stored_rows.get(user.user_id)
+                self._subscriptions[user.user_id] = Subscription(
+                    subscription_id=f"rehydrated:{user.user_id}",
+                    user_id=user.user_id,
+                    plan=user.plan,
+                    status=user.subscription_status,
+                    started_at=user.created_at,
+                    expires_at=float(row.expires_at) if row is not None else 0.0,
+                    auto_renew=False,
+                )
+        log.info(
+            f"Identity rehydrate: {len(stored_users)} users, {table_hits} "
+            f"subscriptions from table, {fallbacks} legacy fallbacks")
         return len(stored_users)
 
     def set_risk_policy(self, user_id: str, policy: RiskPolicy) -> None:

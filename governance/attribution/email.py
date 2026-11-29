@@ -5,16 +5,16 @@ from typing import Any, Dict, Optional, Tuple
 
 from core.logging import get_logger
 from persistence.repositories_attribution import ReferralEmailRepository
-from persistence.repositories_auth import FirebaseIdentityRepository
+from persistence.repositories_auth import CognitoIdentityRepository
 
 log = get_logger("governance.attribution.email")
 
 
 def verified_email_for(user_id: str) -> Tuple[Optional[str], Optional[str]]:
     try:
-        identity = FirebaseIdentityRepository().get_by_user_id(user_id)
+        identity = CognitoIdentityRepository().get_by_user_id(user_id)
     except Exception:
-        log.exception("Firebase identity lookup failed for referral email")
+        log.exception("Cognito identity lookup failed for referral email")
         return None, "identity_store_unavailable"
     if not identity or not identity.get("email_verified"):
         return None, "verified_email_required"

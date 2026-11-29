@@ -114,13 +114,16 @@ def test_enforcement_turns_on_when_a_second_tenant_exists(two_identities):
     session-carrying client is authenticated; the plain one is not.
     """
     client, principal, _other, plain = two_identities
-    tenancy = plain.get("/system/health").json()["tenancy"]
+    # The report is health detail now: read it with the session-carrying
+    # client. The plain client gets only the liveness set, never the report.
+    tenancy = client.get("/system/health").json()["tenancy"]
     assert tenancy["model"] == "multi-tenant"
     assert tenancy["multi_tenant"] is True
     assert tenancy["reads_gated"] is True
     assert tenancy["acting_principal"] == principal
-    # No session presented to /system/health -> authenticated is false there.
-    assert tenancy["authenticated"] is False
+    assert tenancy["authenticated"] is True
+    assert set(plain.get("/system/health").json()) == {
+        "ok", "overall", "generated_at"}
 
     # The enforcement is real: a tenant route with no session is refused...
     assert plain.get("/account").status_code in (401, 403)

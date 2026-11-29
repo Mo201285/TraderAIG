@@ -392,6 +392,10 @@ class CanonicalState:
         self.risk.exposure_by_symbol = exposure
 
     def record_veto(self, veto: Dict[str, Any]) -> None:
+        # Phase 4 tenant isolation: stamp the veto with this state's owner
+        # ("" for the default/operator state, whose owner_id is None) so the
+        # shared table can be partitioned by owner on read.
+        veto["owner_user_id"] = self.owner_id or ""
         with self._lock:
             if "recorded_at" not in veto:
                 veto["recorded_at"] = time.time()
@@ -421,12 +425,10 @@ class CanonicalState:
 
         Returns how many records were loaded (0 when nothing/disabled/duplicate).
         """
-        if self.owner_id is not None:
-            # Slice I2: persistence is still ONE shared `risk_vetoes` table --
-            # partitioning it is slice I3 -- so hydrating a tenant's state from
-            # it would hand that tenant the operator's veto history. Refuse
-            # until the table carries an owner column to filter on.
-            return 0
+        # Phase 4 tenant isolation (slice I3 for this table): the table
+        # now carries owner_user_id, so each state hydrates only its own
+        # rows -- the default state ("") its pre-partition and operator
+        # history, a tenant state only the vetoes its own engine recorded.
         if self.risk.vetoes:
             return 0
         try:
@@ -437,7 +439,8 @@ class CanonicalState:
                 return 0
             session = make_live_session()
             try:
-                rows = RiskVetoRepository(session).list(limit)
+                rows = RiskVetoRepository(session).list(
+                    limit, owner_user_id=self.owner_id or "")
             finally:
                 session.close()
             with self._lock:

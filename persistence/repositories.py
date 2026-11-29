@@ -8,10 +8,11 @@ from __future__ import annotations
 from contextlib import contextmanager
 import hashlib
 import json
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -34,6 +35,7 @@ from persistence.models import (
     ExperienceRecordDB,
     OpsRunRecordDB,
     ProductEntitlementDB,
+    SubscriptionRecord,
     UserRecord,
     VetoRecordDB,
     dumps,
@@ -76,8 +78,41 @@ class UserRepository:
             row.password_set_at = user.password_set_at
         if subscription is not None:
             row.expires_at = subscription.expires_at
+            # The subscriptions table is the source of truth (Phase 4
+            # rewire); the users-row columns stay a consistent mirror.
+            self._upsert_subscription_row(subscription)
         row.updated_at = datetime.now(timezone.utc).isoformat()
         self._session.commit()
+
+    def _upsert_subscription_row(self, subscription: Subscription) -> None:
+        """Write `subscription` to the `subscriptions` table (source of truth).
+
+        Upsert by user_id. A fabricated `rehydrated:{user_id}` id -- the
+        legacy rehydrate fallback for a user with no table row -- is never
+        stored: it is replaced by a fresh uuid, assigned back onto the passed
+        object so memory and the table agree. Does NOT commit; the caller owns
+        the transaction.
+        """
+        sub_id = str(subscription.subscription_id or "")
+        if sub_id.startswith("rehydrated:"):
+            sub_id = str(uuid.uuid4())
+            subscription.subscription_id = sub_id
+        row = self._session.execute(
+            select(SubscriptionRecord).where(
+                SubscriptionRecord.user_id == subscription.user_id)
+        ).scalar_one_or_none()
+        if row is None:
+            row = SubscriptionRecord(
+                subscription_id=sub_id,
+                user_id=subscription.user_id,
+            )
+            self._session.add(row)
+        row.subscription_id = sub_id
+        row.plan = subscription.plan.value
+        row.status = subscription.status.value
+        row.started_at = float(subscription.started_at)
+        row.expires_at = float(subscription.expires_at)
+        row.auto_renew = bool(subscription.auto_renew)
 
     def get(self, user_id: str) -> Optional[User]:
         row = self._session.get(UserRecord, user_id)
@@ -96,6 +131,11 @@ class UserRepository:
         row = self._session.get(UserRecord, user_id)
         if row is None:
             return False
+        # The subscription row goes with the user; an orphaned row could never
+        # rehydrate (rehydrate iterates users rows) but must not linger.
+        self._session.execute(
+            delete(SubscriptionRecord).where(
+                SubscriptionRecord.user_id == user_id))
         self._session.delete(row)
         self._session.commit()
         return True
@@ -155,6 +195,9 @@ class UserRepository:
         return [self._row_to_user(r) for r in rows]
 
     def save_subscription(self, subscription: Subscription) -> None:
+        """Persist a subscription: table row (source of truth) + users-row
+        mirror. No-op when there is no users row for the subscription's owner
+        (a subscription without a user would be an orphan)."""
         row = self._session.get(UserRecord, subscription.user_id)
         if row is None:
             return
@@ -162,6 +205,7 @@ class UserRepository:
         row.subscription_status = subscription.status.value
         row.expires_at = subscription.expires_at
         row.updated_at = datetime.now(timezone.utc).isoformat()
+        self._upsert_subscription_row(subscription)
         self._session.commit()
 
     @staticmethod
@@ -280,14 +324,26 @@ class RiskVetoRepository:
             reason=str(veto.get("reason") or ""),
             checks_json=dumps(veto.get("checks") or []),
             recorded_at=float(veto.get("recorded_at") or 0.0) or None,
+            owner_user_id=str(veto.get("owner_user_id") or ""),
         )
         self._session.merge(row)
         self._session.commit()
 
-    def list(self, limit: int = 300) -> List[Dict]:
+    def list(self, limit: int = 300,
+             owner_user_id: Optional[str] = None) -> List[Dict]:
+        """Vetoes, newest last; filtered by owner when one is given.
+
+        owner_user_id=None keeps the old unfiltered behaviour (callers that
+        legitimately read the whole table, and existing tests). The
+        tenant-scoped hydrate path always passes an owner, so a tenant's
+        state can never load another tenant's vetoes.
+        """
+        query = select(VetoRecordDB)
+        if owner_user_id is not None:
+            query = query.where(
+                VetoRecordDB.owner_user_id == owner_user_id)
         rows = self._session.execute(
-            select(VetoRecordDB).order_by(
-                VetoRecordDB.recorded_at.desc()).limit(limit)
+            query.order_by(VetoRecordDB.recorded_at.desc()).limit(limit)
         ).scalars().all()
         return [self._row_to_veto(r) for r in reversed(rows)]
 
@@ -300,6 +356,7 @@ class RiskVetoRepository:
             "reason": row.reason,
             "checks": loads(row.checks_json),
             "recorded_at": row.recorded_at,
+            "owner_user_id": row.owner_user_id or "",
         }
 
 

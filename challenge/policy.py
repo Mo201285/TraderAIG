@@ -27,6 +27,7 @@ anyone has supplied provider terms.
 
 from __future__ import annotations
 
+import ast
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional
@@ -296,6 +297,29 @@ class NewsPolicy:
         }
 
 
+def _unwrap_server_value(value: Any) -> Any:
+    """Unwrap a server scope that arrived as a `{value, source}` object or
+    as the repr string of one, into the bare server name.
+
+    Defense-in-depth for a stored row whose `server` was written by the old
+    registration path (`str(dict)`): the row must not break matching forever.
+    A value that cannot be unwrapped is returned unchanged, so it simply
+    fails to match any server (fail-closed).
+    """
+    if isinstance(value, dict):
+        candidate = value.get("value")
+        return candidate if isinstance(candidate, str) and candidate.strip() else value
+    if isinstance(value, str) and value.strip().startswith("{"):
+        try:
+            parsed = ast.literal_eval(value.strip())
+        except (ValueError, SyntaxError):
+            return value
+        if isinstance(parsed, dict):
+            candidate = parsed.get("value")
+            return candidate if isinstance(candidate, str) and candidate.strip() else value
+    return value
+
+
 @dataclass
 class ChallengePolicy:
     """A versioned rule set for one provider/program/account-size combination.
@@ -451,6 +475,16 @@ class ChallengePolicy:
 
     custom_rules: Dict[str, Any] = field(default_factory=dict)
     notes: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        # A server scope that arrived as a {value, source} object or as
+        # its repr string is normalized to the bare server name, so an
+        # old stored row never breaks matching (key / matches_server /
+        # persistence all read self.server).
+        if self.server is not None:
+            unwrapped = _unwrap_server_value(self.server)
+            if isinstance(unwrapped, str):
+                self.server = unwrapped.strip() or None
 
     @property
     def is_fully_specified(self) -> bool:

@@ -217,20 +217,26 @@ def test_isolation_is_readable_before_the_list(client, acting_as_operator):
 
 
 def test_the_tenancy_report_lists_the_account_routes(client,
-                                                     acting_as_operator):
+                                                     acting_as_operator,
+                                                     monkeypatch):
     """`/system/health` must not understate what is now checked.
 
     An endpoint whose whole job is dashboard honesty that quietly omits the two
     routes that consult ownership is worse than one that never had them.
     """
-    body = client.get("/system/health").json()["tenancy"]
+    # The tenancy report is health detail now: read it with the machine token.
+    monkeypatch.setenv("AUTH_SERVICE_TOKEN", "machine-token-value")
+    body = client.get("/system/health",
+                      headers={"X-Service-Token": "machine-token-value"}
+                      ).json()["tenancy"]
     assert "GET /accounts (filtered to the acting principal's own rows)" in \
         body["ownership_enforced_on"]
     assert any("runtime" in line for line in body["ownership_enforced_on"])
     assert any("/challenge/accounts/{account_id}/baseline" in line
-               for line in body["account_scoped_surfaces_not_owner_checked"])
+               for line in body["ownership_enforced_on"])
     assert any("GET /challenge/status" in line
-               for line in body["account_scoped_surfaces_not_owner_checked"])
+               for line in body["ownership_enforced_on"])
+    assert body["account_scoped_surfaces_not_owner_checked"] == []
     assert body["guard_account_called_by_any_route"] is False
 
 

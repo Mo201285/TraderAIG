@@ -33,14 +33,14 @@ def affiliate_store(monkeypatch):
         ReferralEmailConsentRecord,
         ReferralEmailOutboxRecord,
     )
-    from persistence.models_auth import FirebaseIdentityRecord
+    from persistence.models_auth import CognitoIdentityRecord
     from persistence.repositories_accounts import ExternalProviderRepository
 
     session = bind_test_session()
     session.execute(delete(ForTradersAffiliateEntitlementRecord))
     session.execute(delete(ReferralEmailOutboxRecord))
     session.execute(delete(ReferralEmailConsentRecord))
-    session.execute(delete(FirebaseIdentityRecord))
+    session.execute(delete(CognitoIdentityRecord))
     session.execute(delete(ExternalProviderRecord))
     session.commit()
     monkeypatch.setattr(accounts_repo, "make_live_session", lambda: session)
@@ -61,7 +61,7 @@ def affiliate_store(monkeypatch):
     session.execute(delete(ForTradersAffiliateEntitlementRecord))
     session.execute(delete(ReferralEmailOutboxRecord))
     session.execute(delete(ReferralEmailConsentRecord))
-    session.execute(delete(FirebaseIdentityRecord))
+    session.execute(delete(CognitoIdentityRecord))
     session.execute(delete(ExternalProviderRecord))
     session.commit()
     session.close()
@@ -162,10 +162,10 @@ def test_verified_first_commission_grants_catalog_duration_at_zero_price(
         ForTradersAffiliateEntitlementRepository,
         ReferralEmailRepository,
     )
-    from persistence.repositories_auth import FirebaseIdentityRepository
+    from persistence.repositories_auth import CognitoIdentityRepository
 
-    FirebaseIdentityRepository().link(
-        firebase_uid="firebase-affiliate-customer",
+    CognitoIdentityRepository().link(
+        cognito_sub="cognito-affiliate-customer",
         user_id=affiliate_user,
         email="affiliate-customer@verified.test",
         email_verified=True,
@@ -201,10 +201,10 @@ def test_parser_generated_commission_id_is_accepted_by_entitlement_webhook(
     client, affiliate_store, affiliate_user, signing_secret
 ):
     from ft_affiliate.parser import parse_visible_page
-    from persistence.repositories_auth import FirebaseIdentityRepository
+    from persistence.repositories_auth import CognitoIdentityRepository
 
-    FirebaseIdentityRepository().link(
-        firebase_uid="firebase-affiliate-customer",
+    CognitoIdentityRepository().link(
+        cognito_sub="cognito-affiliate-customer",
         user_id=affiliate_user,
         email="affiliate-customer@verified.test",
         email_verified=True,
@@ -242,10 +242,10 @@ def test_parser_generated_commission_id_is_accepted_by_entitlement_webhook(
 def test_replay_is_idempotent_and_never_grants_first_purchase_twice(
     client, affiliate_store, affiliate_user, signing_secret
 ):
-    from persistence.repositories_auth import FirebaseIdentityRepository
+    from persistence.repositories_auth import CognitoIdentityRepository
 
-    FirebaseIdentityRepository().link(
-        firebase_uid="firebase-affiliate-customer",
+    CognitoIdentityRepository().link(
+        cognito_sub="cognito-affiliate-customer",
         user_id=affiliate_user,
         email="affiliate-customer@verified.test",
         email_verified=True,

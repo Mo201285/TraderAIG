@@ -1,8 +1,7 @@
 """Cognito ID-token verification and account linking.
 
-The bar is the same one the Firebase login milestone set: the deployment's claim
-that a caller is authenticated must be TRUE. These tests pin the properties that
-make Cognito login honest, mirroring `tests/test_firebase_auth.py`:
+The deployment's claim that a caller is authenticated must be TRUE. These
+tests pin the properties that make Cognito login honest:
 
 - a real RS256 ID token minted for the configured pool and client verifies;
 - a token for another audience/issuer, an expired one, a non-RS256 one, an

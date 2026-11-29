@@ -264,8 +264,11 @@ def test_unreachable_store_is_503(client, research_db, monkeypatch):
         assert r.json()["reason"] == "store_unavailable"
 
 
-def test_tenancy_report_describes_research_factory(client):
-    r = client.get("/system/health")
+def test_tenancy_report_describes_research_factory(client, monkeypatch):
+    # The tenancy report is health detail now: read it with the machine token.
+    monkeypatch.setenv("AUTH_SERVICE_TOKEN", "machine-token-value")
+    r = client.get("/system/health",
+                   headers={"X-Service-Token": "machine-token-value"})
     t = r.json().get("tenancy", {})
     assert "research_knowledge_factory" in t
     assert "POST /research/packages" in t["research_knowledge_factory"]

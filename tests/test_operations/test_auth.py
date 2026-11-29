@@ -197,22 +197,21 @@ def test_the_open_path_list_is_pinned_and_no_longer_than_it_needs_to_be(client):
 
     assert set(OPEN_PATHS) == {
         "/auth/login",          # cannot authenticate with a session you lack
-        "/auth/firebase",       # same: an ID token is exchanged for a session
-        "/auth/firebase/policy",  # states whether Firebase is configured; no secret
         "/auth/cognito",        # same: a Cognito ID token is exchanged for a session
         "/auth/cognito/policy",  # states whether Cognito is configured; no secret
-        "/auth/rate-limit",     # read-only failure budget; no secret; explains 429
-        "/auth/session",        # must answer "who am I", including when: nobody
         "/auth/password",       # the credential bootstrap; the route decides
-        "/auth/password/recover",  # fresh verified Firebase proof gates recovery
-        "/system/health",       # a watchdog or human must see WHY it is denied
+        "/auth/password/recover",  # fresh verified Cognito proof gates recovery
+        "/system/health",       # liveness point only: an anonymous caller sees
+                                # {ok, overall, generated_at} and nothing else
         "/payments/webhook",    # provider-signed callback, no session ever
         "/site",                # public product surface: carries no tenant data
-        "/docs", "/openapi.json", "/redoc",
     }
     # and the property that matters: nothing state-changing beyond those.
-    # (Reads stay open by design — covered separately, since gating a GET here
-    # would contradict the "reads are ungated" claim the health block makes.)
+    # The paths that used to sit here and no longer do -- /auth/session,
+    # /auth/rate-limit, /docs, /openapi.json, /redoc -- now require a session
+    # (see test_health_gating.py); /system/health stays open only as the
+    # minimal liveness point above, so a denied caller still gets a 200 with
+    # no reason to read the auth/tenancy model from.
     from governance.auth import auth as auth_svc
     for path in ("/auth/logout", "/payments/charge", "/users",
                  "/paper/engine/start", "/mt5/connect"):
@@ -364,7 +363,10 @@ def test_a_deleted_users_session_stops_working(client, monkeypatch):
     victim = client.get("/auth/session", headers=headers).json()["user_id"]
     identity.delete_user(victim)
 
-    assert client.get("/auth/session", headers=headers).json()["authenticated"] is False
+    # A session whose owner no longer exists is refused outright (401), not
+    # reported as "not authenticated": /auth/session is gated now, so a dead
+    # credential gets the gate's answer.
+    assert client.get("/auth/session", headers=headers).status_code == 401
     res = client.post("/users", json={"email": f"zombie{time.time_ns()}@x.co"},
                       headers=headers)
     assert res.status_code == 401
@@ -582,8 +584,12 @@ def test_a_revocations_file_with_junk_entries_ignores_them(client, monkeypatch):
 def test_health_reports_whether_revocation_is_durable(client, monkeypatch):
     """A platform that reports only "sessions expire in 12h" would hide the fact
     that a reboot resurrects cancelled credentials until someone discovers it
-    during an incident."""
-    status = client.get("/system/health").json()["auth"]
+    during an incident. The report is read with a session now: an anonymous
+    caller sees only the liveness set."""
+    uid, _email, _password = _operator(client, monkeypatch)
+    from governance.auth import auth as auth_svc
+    headers = {"Authorization": f"Bearer {auth_svc.issue(uid)[0]}"}
+    status = client.get("/system/health", headers=headers).json()["auth"]
     assert "revocation_durable" in status
     assert isinstance(status["revocation_durable"], bool)
     assert "revocations_tracked" in status
@@ -761,17 +767,17 @@ def test_changing_a_password_requires_the_current_one(client, monkeypatch):
         "email": _email, "password": password}).status_code == 401
 
 
-def test_configured_owner_can_recover_password_with_fresh_firebase_identity(
+def test_configured_owner_can_recover_password_with_fresh_cognito_identity(
         client, monkeypatch):
-    from governance.firebase_auth import FirebaseIdentity
-    from governance.firebase_login import FirebaseLoginResult
+    from governance.cognito_auth import CognitoIdentity
+    from governance.cognito_login import CognitoLoginResult
     from governance.identity import identity
 
     uid, email, old_password = _operator(client, monkeypatch)
     monkeypatch.setenv("TRADERAIG_AUTH", "1")
     now = time.time()
-    claims = FirebaseIdentity(
-        uid="firebase-owner",
+    claims = CognitoIdentity(
+        sub="cognito-owner",
         email=email,
         email_verified=True,
         display_name="Owner",
@@ -781,22 +787,23 @@ def test_configured_owner_can_recover_password_with_fresh_firebase_identity(
         auth_time=now,
     )
     monkeypatch.setattr(
-        "governance.firebase_auth.verify_id_token",
+        "governance.cognito_auth.verify_id_token",
         lambda token: claims if token == "verified-id-token" else None,
     )
     monkeypatch.setattr(
-        "governance.firebase_login.login",
-        lambda verified: FirebaseLoginResult(
+        "governance.cognito_login.login",
+        lambda verified: CognitoLoginResult(
             user=identity.get_user(uid),
             created=False,
             linked_by_email=True,
-            mapping={"firebase_uid": verified.uid},
+            mapping={"cognito_sub": verified.sub},
         ),
     )
 
     recovered = client.post("/auth/password/recover", json={
         "id_token": "verified-id-token",
         "password": "a-new-deployment-secret",
+        "provider": "cognito",
     })
     assert recovered.status_code == 200
     assert recovered.json()["recovered"] is True
@@ -814,14 +821,14 @@ def test_configured_owner_can_recover_password_with_fresh_firebase_identity(
     (False, 0),
     (True, 601),
 ])
-def test_deployment_password_recovery_rejects_unverified_or_stale_firebase(
+def test_deployment_password_recovery_rejects_unverified_or_stale_cognito(
         client, monkeypatch, verified, auth_age):
-    from governance.firebase_auth import FirebaseIdentity
+    from governance.cognito_auth import CognitoIdentity
 
     _uid, email, old_password = _operator(client, monkeypatch)
     now = time.time()
-    claims = FirebaseIdentity(
-        uid="firebase-owner",
+    claims = CognitoIdentity(
+        sub="cognito-owner",
         email=email,
         email_verified=verified,
         display_name="Owner",
@@ -831,15 +838,16 @@ def test_deployment_password_recovery_rejects_unverified_or_stale_firebase(
         auth_time=now - auth_age,
     )
     monkeypatch.setattr(
-        "governance.firebase_auth.verify_id_token", lambda _token: claims)
+        "governance.cognito_auth.verify_id_token", lambda _token: claims)
     monkeypatch.setattr(
-        "governance.firebase_login.login",
-        lambda _claims: pytest.fail("untrusted Firebase identity was linked"),
+        "governance.cognito_login.login",
+        lambda _claims: pytest.fail("untrusted Cognito identity was linked"),
     )
 
     recovered = client.post("/auth/password/recover", json={
         "id_token": "id-token",
         "password": "a-new-deployment-secret",
+        "provider": "cognito",
     })
     assert recovered.status_code == 403
     assert client.post("/auth/login", json={
@@ -847,14 +855,14 @@ def test_deployment_password_recovery_rejects_unverified_or_stale_firebase(
     }).status_code == 200
 
 
-def test_deployment_password_recovery_refuses_a_non_owner_firebase_email(
+def test_deployment_password_recovery_refuses_a_non_owner_cognito_email(
         client, monkeypatch):
-    from governance.firebase_auth import FirebaseIdentity
+    from governance.cognito_auth import CognitoIdentity
 
     _uid, owner_email, old_password = _operator(client, monkeypatch)
     now = time.time()
-    claims = FirebaseIdentity(
-        uid="firebase-other",
+    claims = CognitoIdentity(
+        sub="cognito-other",
         email="other@example.com",
         email_verified=True,
         display_name="Other",
@@ -864,15 +872,16 @@ def test_deployment_password_recovery_refuses_a_non_owner_firebase_email(
         auth_time=now,
     )
     monkeypatch.setattr(
-        "governance.firebase_auth.verify_id_token", lambda _token: claims)
+        "governance.cognito_auth.verify_id_token", lambda _token: claims)
     monkeypatch.setattr(
-        "governance.firebase_login.login",
-        lambda _claims: pytest.fail("non-owner Firebase identity was linked"),
+        "governance.cognito_login.login",
+        lambda _claims: pytest.fail("non-owner Cognito identity was linked"),
     )
 
     recovered = client.post("/auth/password/recover", json={
         "id_token": "id-token",
         "password": "a-new-deployment-secret",
+        "provider": "cognito",
     })
     assert recovered.status_code == 403
     assert client.post("/auth/login", json={
@@ -925,10 +934,17 @@ def test_enforcement_off_when_explicitly_disabled_and_says_so(client, monkeypatc
     `TRADERAIG_AUTH=0` posture -- and the deployment must say so out loud rather
     than wear a login form it does not honour."""
     monkeypatch.setenv("TRADERAIG_AUTH", "0")
-    health = client.get("/system/health").json()
+    uid, _email, _password = _operator(client, monkeypatch)
+    from governance.auth import auth as auth_svc
+    headers = {"Authorization": f"Bearer {auth_svc.issue(uid)[0]}"}
+
+    # An anonymous caller sees only the liveness set now; the "off" posture
+    # is reported to an authenticated reader, not to the world.
+    assert set(client.get("/system/health").json()) == {
+        "ok", "overall", "generated_at"}
+    health = client.get("/system/health", headers=headers).json()
 
     assert health["auth"]["enforcement_enabled"] is False
-    assert health["tenancy"]["authenticated"] is False
     assert "NOT enforced" in health["tenancy"]["auth_enforcement"]
     assert health["auth"]["reads_gated"] is False
 
@@ -963,14 +979,11 @@ def test_with_enforcement_on_a_post_without_a_token_is_refused(client, monkeypat
     assert res.status_code == 401
     assert "TRADERAIG_AUTH=1" in res.json()["enforcement"]
 
-    health = client.get("/system/health").json()
-    assert health["auth"]["enforcement_enabled"] is True
-    # The gate being on is NOT the same as this caller being authenticated, and
-    # `/system/health` is an open path — the very response an anonymous caller
-    # gets. It used to answer `authenticated: true` here purely because
-    # enforcement was switched on, telling a caller with no credential at all
-    # that it had proved who it is.
-    assert health["tenancy"]["authenticated"] is False
+    # An anonymous caller sees only the liveness set now: the gate's
+    # posture is no longer world-readable, and `authenticated` is never
+    # asserted about a caller that presented nothing.
+    assert set(client.get("/system/health").json()) == {
+        "ok", "overall", "generated_at"}
 
     # ...and the same endpoint reports True to a caller that DID sign in
     token = client.post("/auth/login", json={
@@ -978,6 +991,7 @@ def test_with_enforcement_on_a_post_without_a_token_is_refused(client, monkeypat
     mine = client.get("/system/health",
                       headers={"Authorization": f"Bearer {token}"}).json()
     assert mine["tenancy"]["authenticated"] is True
+    assert mine["auth"]["enforcement_enabled"] is True
 
 
 def test_with_enforcement_on_a_session_token_is_accepted(client, monkeypatch):
@@ -1000,7 +1014,9 @@ def test_the_supervisor_can_still_reach_the_rails(client, monkeypatch):
     'platform takes itself offline' shape this project keeps undoing."""
     monkeypatch.setenv("TRADERAIG_AUTH", "1")
     monkeypatch.setenv("AUTH_SERVICE_TOKEN", "machine-token-value")
-    assert client.get("/system/health").json()["auth"]["service_token_configured"] is True
+    service = {"X-Service-Token": "machine-token-value"}
+    assert client.get("/system/health", headers=service
+                      ).json()["auth"]["service_token_configured"] is True
 
     res = client.post("/paper/engine/start", json={},
                       headers={"X-Service-Token": "machine-token-value"})
@@ -1026,19 +1042,25 @@ def test_reads_require_a_credential_when_enforcement_is_on(client, monkeypatch):
     `data_isolated_per_user` is False right next to `reads_gated: true`. Half a
     guarantee described as a whole one is how this roadmap got into trouble.
     """
+    uid, _email, _password = _operator(client, monkeypatch)
     monkeypatch.setenv("TRADERAIG_AUTH", "1")
 
     assert client.get("/users").status_code == 401
     assert client.get("/account").status_code == 401
 
-    health = client.get("/system/health").json()
+    from governance.auth import auth as auth_svc
+    headers = {"Authorization": f"Bearer {auth_svc.issue(uid)[0]}"}
+    health = client.get("/system/health", headers=headers).json()
     assert health["auth"]["reads_gated"] is True
     assert health["tenancy"]["reads_gated"] is True
     assert health["tenancy"]["model"] == "single-tenant"
     assert health["tenancy"]["data_isolated_per_user"] is False
 
-    # the open paths are still open, so a denied caller can see WHY it is denied
-    assert client.get("/system/health").status_code == 200
+    # /system/health stays reachable (200) for an anonymous caller, but as a
+    # liveness point only -- the gate's posture is no longer world-readable.
+    anon = client.get("/system/health")
+    assert anon.status_code == 200
+    assert set(anon.json()) == {"ok", "overall", "generated_at"}
 
 
 def test_the_machine_token_may_read(client, monkeypatch):
@@ -1096,9 +1118,9 @@ def test_every_route_is_covered_by_the_policy(client):
     def is_open(method: str, path: str) -> bool:
         """Mirror the policy's exemptions exactly.
 
-        `/docs/oauth2-redirect` is a FastAPI docs subpath that the policy
-        exempts by prefix rather than by listing, so counting only literal
-        OPEN_PATHS entries would report a deliberate exemption as a hole.
+        The docs surface (/docs, /redoc, /openapi.json) used to be exempt
+        by prefix; it is gated behind a session now, so no prefix exemption
+        remains and the mirror below counts only literal OPEN_PATHS entries.
 
         Slice I4 adds a second exemption -- global reference reads
         (`is_reference`) -- but only in the multi-tenant mode, so it is mirrored
@@ -1115,8 +1137,7 @@ def test_every_route_is_covered_by_the_policy(client):
         clean = path.rstrip("/")
         if method.upper() == "GET" and clean in public_redirect_paths:
             return True
-        if (clean in open_paths or clean.startswith("/docs")
-                or clean.startswith("/redoc")):
+        if clean in open_paths:
             return True
         if clean == WEBHOOK_PREFIX or (
                 clean.startswith(WEBHOOK_PREFIX + "/")
@@ -1170,13 +1191,25 @@ def test_claiming_enforcement_while_no_credential_exists_is_refused(client, monk
 
 
 def test_the_session_endpoint_never_invents_an_identity(client, monkeypatch):
-    """The dashboard's front door reads this. It must report no session as no
-    session, not as a default user."""
+    """The dashboard's front door reads this. A caller with no session gets
+    the gate's refusal, not a default user -- and a caller with a session
+    gets exactly its own identity."""
+    uid, _email, _password = _operator(client, monkeypatch)
     monkeypatch.setenv("TRADERAIG_AUTH", "1")
-    body = client.get("/auth/session").json()
-    assert body["authenticated"] is False
-    assert "user_id" not in body
-    assert "acts with the server-selected principal" in body["note"]
+    from governance.auth import auth as auth_svc
+
+    # no session at all: refused, nothing invented
+    assert client.get("/auth/session").status_code == 401
+    # a token that never existed: refused the same way
+    assert client.get("/auth/session",
+                      headers={"Authorization": "Bearer nope.nope.nope"}
+                      ).status_code == 401
+    # a real session: exactly its own identity, nothing else
+    body = client.get("/auth/session",
+                      headers={"Authorization":
+                               f"Bearer {auth_svc.issue(uid)[0]}"}).json()
+    assert body["authenticated"] is True
+    assert body["user_id"] == uid
 
 
 # ---------------------------------------------------------------------------
@@ -1359,8 +1392,11 @@ def test_with_enforcement_off_the_scope_changes_nothing(client, monkeypatch):
 
 
 def test_health_reports_the_service_token_scope(client, monkeypatch):
+    uid, _email, _password = _operator(client, monkeypatch)
     monkeypatch.setenv("TRADERAIG_AUTH", "1")
-    auth_block = client.get("/system/health").json()["auth"]
+    from governance.auth import auth as auth_svc
+    headers = {"Authorization": f"Bearer {auth_svc.issue(uid)[0]}"}
+    auth_block = client.get("/system/health", headers=headers).json()["auth"]
 
     assert auth_block["service_token_scoped"] is True
     assert "/paper/engine/start" in auth_block["service_token_paths"]

@@ -45,6 +45,30 @@ class UserRecord(Base):
     updated_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
 
 
+class SubscriptionRecord(Base):
+    """Durable subscription record (Phase 4, data-first).
+
+    1:1 mirror of governance.identity.Subscription: one row per user,
+    the CURRENT subscription only. History lives in the audit log
+    (including drsauce85's superseded 30-day subscription df67970f...).
+
+    Rewire (2026-11-28): the table IS the source of truth --
+    rehydrate() loads from it and every save upserts it. The users row keeps
+    mirror columns (plan / subscription_status / expires_at) as a cache.
+    Backfilled 2026-11-28 from the users rows + audit activation timestamps.
+    """
+
+    __tablename__ = "subscriptions"
+
+    subscription_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    plan: Mapped[str] = mapped_column(String(32), default="free")
+    status: Mapped[str] = mapped_column(String(32), default="active")
+    started_at: Mapped[float] = mapped_column(Float, default=0.0)
+    expires_at: Mapped[float] = mapped_column(Float, default=0.0)
+    auto_renew: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
 class ExperienceRecordDB(Base):
     """Persisted experience records from the learning ledger."""
 
@@ -78,6 +102,11 @@ class VetoRecordDB(Base):
     checks_json: Mapped[str] = mapped_column(Text, default="[]")
     recorded_at: Mapped[float] = mapped_column(
         Float, default=lambda: datetime.now(timezone.utc).timestamp())
+    # Phase 4 tenant isolation: which state's veto this is. "" is the
+    # default (operator) state, whose owner_id is None; a tenant state
+    # stamps its owner id. Rows written before the partition carry "".
+    owner_user_id: Mapped[str] = mapped_column(String(64), default="",
+                                               index=True)
 
 
 class OpsRunRecordDB(Base):

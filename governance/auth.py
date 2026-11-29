@@ -65,7 +65,11 @@ TOKEN_VERSION = "v1"
 # Routes that must stay reachable WITHOUT a session while enforcement is on.
 # Each one is a deliberate exception, not an oversight:
 #   /auth/*        - you cannot authenticate with a session you do not have yet
-#   /system/health - a watchdog or a human must be able to see WHY it is denied
+#   /system/health - liveness only: the handler answers an anonymous caller
+#                       with {ok, overall, generated_at} and nothing else, so
+#                       a watchdog or a human can see the box is up without
+#                       being handed the auth/tenancy model. The full report
+#                       needs a session (or a service token, or loopback).
 #   /payments/webhook - a payment provider calls this signed callback, has no
 #                       session and never will; it is verified by HMAC instead
 #   GET /r/fortraders - a fixed public affiliate redirect; only an aggregate
@@ -73,22 +77,19 @@ TOKEN_VERSION = "v1"
 #   /site          - the public product surface (28.2.A): curated to carry no
 #                       tenant data, so it must answer an anonymous visitor on
 #                       any deployment, single-tenant included
+# Deliberately NOT open (health-gating, Phase 4): /auth/session (a caller
+# holding a token asks it; a caller holding nothing learns nothing),
+# /auth/rate-limit (the 429 response itself carries retry_after_seconds),
+# /docs, /openapi.json, /redoc (the API schema is not a public document).
 OPEN_PATHS = frozenset({
     "/auth/login",
-    "/auth/firebase",
-    "/auth/firebase/policy",
     "/auth/cognito",
     "/auth/cognito/policy",
-    "/auth/rate-limit",
-    "/auth/session",
     "/auth/password",
     "/auth/password/recover",
     "/system/health",
     "/payments/webhook",
     "/site",
-    "/docs",
-    "/openapi.json",
-    "/redoc",
 })
 
 # This exact redirect is public for GET only. Unsupported methods remain
@@ -190,9 +191,11 @@ SERVICE_TOKEN_SEGMENT_PATTERNS = (
 # tenant's data -- there is no tenant in them -- and would only blind a watchdog
 # or a new user trying to look up a venue. Matched by prefix so `/providers/{id}`
 # and `/market/quote` are covered by their roots. Deliberately NOT `/auth`: its
-# `/auth/logout` is state-changing and must stay gated. `/system/health` and the
-# docs routes are already in OPEN_PATHS, and the public product surface `/site`
-# is in OPEN_PATHS too so it answers anonymous visitors on any deployment.
+# `/auth/logout` is state-changing and must stay gated. `/system/health` stays
+# in OPEN_PATHS as a liveness point (the handler strips its payload for
+# anonymous callers), the docs routes are gated like any other read, and the
+# public product surface `/site` is in OPEN_PATHS too so it answers anonymous
+# visitors on any deployment.
 REFERENCE_PATHS = (
     "/providers",
     "/market",
@@ -340,7 +343,18 @@ class AuthService:
             existing = vault.resolve("auth.token_secret") or None
             if existing:
                 self._secret = existing.encode("utf-8")
-                self._secret_persistent = vault.is_persistable()
+                # Durable: the value came from a vault entry (DPAPI) or
+                # from the AUTH_TOKEN_SECRET env fallback, which is read
+                # from .env at every boot (systemd EnvironmentFile), so it
+                # survives restarts exactly like a vault entry. Do NOT use
+                # vault.is_persistable() here: it only reports whether the
+                # vault backend can store a value (False on Linux, where
+                # there is no DPAPI backend), and says nothing about the
+                # durability of the secret in hand — which is why
+                # /system/health reported signing_secret_persistent=false
+                # while tokens issued after the resolve() fix survived
+                # restarts.
+                self._secret_persistent = True
                 return self._secret
             generated = secrets.token_urlsafe(48)
             try:
@@ -670,8 +684,9 @@ class AuthService:
                 clean.startswith(WEBHOOK_PREFIX + "/")
                 and clean not in WEBHOOK_OPEN_EXCLUDES):
             return False
-        if clean.startswith("/docs") or clean.startswith("/redoc"):
-            return False
+        # No docs carve-out (health-gating, Phase 4): /docs, /redoc and
+        # /openapi.json are gated like any other read. An operator reads them
+        # with a session; nothing public consumes them.
         if AuthService.is_reference(clean) and _multi_tenant():
             return False
         return True
@@ -732,7 +747,7 @@ class AuthService:
             "mt5_boot_token_paths": sorted(MT5_BOOT_TOKEN_PATHS),
             "token_ttl_seconds": TOKEN_TTL_SECONDS,
             "signing_secret_persistent": self._secret_persistent
-            if self._secret is not None else vault_will_persist(),
+            if self._secret is not None else _durable_secret_available(),
         }
 
     def status(self) -> Dict:
@@ -750,6 +765,24 @@ def vault_will_persist() -> bool:
     try:
         from core.secrets_vault import vault
         return vault.is_persistable()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _durable_secret_available() -> bool:
+    """True when the signing secret would survive a restart.
+
+    A vault entry (DPAPI) or the AUTH_TOKEN_SECRET env fallback both
+    survive: the env var is read from .env at every boot (systemd
+    EnvironmentFile). This is the pre-load counterpart of the
+    `_secret_persistent` assignment in `_signing_secret()`; reporting
+    `vault.is_persistable()` here would say False on Linux even with the
+    env var set — the same mis-measure that made /system/health report
+    the secret non-persistent while tokens survived restarts.
+    """
+    try:
+        from core.secrets_vault import vault
+        return bool(vault.resolve("auth.token_secret"))
     except Exception:  # noqa: BLE001
         return False
 

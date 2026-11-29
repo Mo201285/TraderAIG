@@ -6,9 +6,11 @@ import asyncio
 import json
 import math
 import os
+import subprocess
 import threading
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 if TYPE_CHECKING:
@@ -32,7 +34,7 @@ from execution.mt5_adapter import mt5_adapter
 from governance.auth import (AuthError, Session, auth, current_caller,
                               reset_current_caller, set_current_caller)
 from governance.api_tokens import api_tokens, looks_like_api_token
-from governance import cognito_auth, cognito_login, firebase_auth, firebase_login
+from governance import cognito_auth, cognito_login
 from governance.identity import (
     Entitlement,
     RiskPolicy,
@@ -49,7 +51,6 @@ from operations.alerts import alerts
 log = get_logger("operations.api")
 
 _SUBSCRIPTION_EXPIRY_CHECK_INTERVAL_SECONDS = 60.0
-_FIREBASE_PASSWORD_RECOVERY_MAX_AUTH_AGE_SECONDS = 600.0
 _COGNITO_PASSWORD_RECOVERY_MAX_AUTH_AGE_SECONDS = 600.0
 
 # Evidence webhooks are external ingestion seams: the URL pins the source kind,
@@ -359,8 +360,6 @@ app.add_middleware(
         "http://localhost:8443",
         "http://127.0.0.1:5173",
         "http://localhost:5173",
-        "https://light-mountain-364518.firebaseapp.com",
-        "https://light-mountain-364518.web.app",
         "https://d3hjgigs1uzgvq.cloudfront.net",
         # CloudFront origin (distribution E7C3JUZ6AI9XD, created 2026-11-26).
         # The regex below also allows any *.cloudfront.net origin; this
@@ -368,8 +367,7 @@ app.add_middleware(
         # distribution now exists and this is its real domain.)
     ],
     allow_origin_regex=(
-        r"https://([A-Za-z0-9-]+\.)*(web\.app|firebaseapp\.com)"
-        r"|https://([A-Za-z0-9-]+\.)*cloudfront\.net"
+        r"https://([A-Za-z0-9-]+\.)*cloudfront\.net"
         r"|http://(127\.0\.0\.1|localhost):\d+"
     ),
     allow_credentials=True,
@@ -708,8 +706,29 @@ def health() -> Dict:
     }
 
 
+def _health_full_for(request: Request) -> bool:
+    """Whether this caller may see the full /system/health report.
+
+    Full report iff the caller presented a credential the middleware
+    recognised (a session, the service token, a developer token, the MT5 boot
+    token) or the request arrived on loopback (local ops scripts and the
+    deploy-time curl). The peer address is the TCP peer (`request.client`),
+    never X-Forwarded-For: a caller-controlled header must not be able to
+    claim loopback. An anonymous caller from anywhere else gets liveness
+    only (see system_health).
+    """
+    if getattr(request.state, "session", None) is not None:
+        return True
+    if getattr(request.state, "auth_kind", None) in (
+            "service", "api_token", "mt5_boot"):
+        return True
+    client = getattr(request, "client", None)
+    host = (getattr(client, "host", "") if client else "") or ""
+    return host in ("127.0.0.1", "::1")
+
+
 @app.get("/system/health")
-def system_health() -> Dict:
+def system_health(request: Request) -> Dict:
     """Aggregate system health across the UPDATE.md IIOS layers.
 
     Read-only; never imports dspy in-process and never raises. Each component
@@ -843,7 +862,7 @@ def system_health() -> Dict:
                else "Degraded" if any(s in ("Degraded",) for s in statuses)
                else "Degraded" if any(s in ("Disconnected", "Error")
                                       for s in statuses) else "Healthy")
-    return {
+    full = {
         "ok": overall == "Healthy",
         "overall": overall,
         "generated_at": _dt.datetime.now(
@@ -855,6 +874,17 @@ def system_health() -> Dict:
         "auth": auth.status(),
         "mt5_history_sync": _mt5_history_sync_status(),
     }
+    if _health_full_for(request):
+        return full
+    # Anonymous caller (no valid credential, not loopback): liveness only.
+    # The full report names the auth/tenancy model, the service-token rails
+    # and live venue state, and the login page's pre-sign-in probe plus the
+    # unauthenticated watch scripts only need to know the box is up — so they
+    # get {ok, overall, generated_at} and nothing else. Authenticated callers
+    # (session, service token, developer token) and loopback keep the full
+    # report; the gate is the credential, not the path.
+    return {"ok": full["ok"], "overall": full["overall"],
+            "generated_at": full["generated_at"]}
 
 
 def _mt5_history_sync_status() -> Dict[str, Any]:
@@ -1026,9 +1056,9 @@ def _tenancy_report() -> Dict:
             "writes to, any other tenant gets its own instance, and every route "
             "that answers from canonical state answers from the caller it "
             "resolved. Slice I3 also partitioned the experience ledger and the "
-            "account registry by owner_user_id, so those reads return only the "
-            "caller's rows; the shared `risk_vetoes` table and the engine "
-            "surfaces are still process-wide, which is why "
+            "account registry and the `risk_vetoes` table by owner_user_id, so "
+            "those reads return only the caller's rows; the engine surfaces "
+            "are still process-wide, which is why "
             "data_isolated_per_user stays False"),
         "ownership_enforced_on": [
             "GET /users/{user_id}",
@@ -1107,23 +1137,32 @@ def _tenancy_report() -> Dict:
             "GET + POST /localization/users/{user_id}/locale (403 unless it is "
             "the acting principal's own interface-locale preference; a locale "
             "is a preference, never a permission)",
-        ],
-        "account_scoped_surfaces_not_owner_checked": [
+            "GET /audit (the deployment principal sees the full trail; any "
+            "other tenant sees only rows it acted on or rows about its own "
+            "accounts)",
             "GET /challenge/status, GET /challenge/headroom, "
-            "GET /challenge/programs, GET /challenge/window (connected-account "
-            "challenge state is process-wide; session middleware may require a "
-            "credential, but these routes do not resolve an account owner)",
+            "GET /challenge/programs, GET /challenge/window (403 unless the "
+            "caller owns the connected account; an unconnected read carries "
+            "no tenant data)",
             "GET /challenge/accounts/{account_id}/baseline and POST "
             "/challenge/accounts/{account_id}/baseline, "
             "POST /challenge/accounts/{account_id}/baseline/withdraw, "
             "POST /challenge/accounts/{account_id}/state, "
-            "POST /challenge/accounts/{account_id}/recover (challenge storage "
-            "is keyed by broker login; mutation routes check risk and challenge "
-            "entitlements but do not resolve a registry owner)",
-            "POST /challenge/programs/bind (the payload names a broker login "
-            "and server; risk and challenge entitlements are checked, but no "
-            "registry-owner check is performed)",
+            "POST /challenge/accounts/{account_id}/recover, "
+            "POST /accounts/{account_id}/challenge-baseline (403 unless the "
+            "acting principal owns the account)",
+            "POST /challenge/programs/bind (403 unless the acting principal "
+            "owns the account being bound)",
+            "GET /risk/vetoes (reads the caller's own state; the table is "
+            "partitioned by owner_user_id)",
         ],
+        # Tripwire, kept even though it is empty: any future
+        # account-scoped surface that cannot resolve an owner must be named
+        # here, not left undocumented. (Phase 4: the challenge
+        # status/headroom/programs/window routes, the baseline/state/recover
+        # routes and program bind all resolve an owner now; see
+        # ownership_enforced_on.)
+        "account_scoped_surfaces_not_owner_checked": [],
         "guard_account_called_by_any_route": False,
         "still_open_by_design": [
             "POST /payments/webhook — provider-signed; a public endpoint by "
@@ -1320,8 +1359,10 @@ def _tenancy_report() -> Dict:
                  "reads a caller-supplied owner without the seam, or a report "
                  "that overclaims isolation, fails the suite. What is still "
                  "open is named rather than hidden: `data_isolated_per_user` "
-                 "stays False because the shared `risk_vetoes` table and the "
-                 "engine surfaces are process-wide, and `still_open_by_design` "
+                 "stays False because the engine surfaces are process-wide -- the "
+                 "`risk_vetoes` table is owner-partitioned now, but the live engine "
+                 "and its terminal surfaces answer for the whole process -- and "
+                 "`still_open_by_design` "
                  "names the one endpoint that must stay reachable without a "
                  "session. With a single user this remains a single-operator "
                  "box — do not expose :8000 beyond localhost."),
@@ -2873,6 +2914,64 @@ def fortraders_account_catalog() -> Dict:
     from providers.fortraders_catalog import public_catalog
 
     return public_catalog()
+
+
+@app.get("/challenge/providers/the5ers/public-reference")
+def the5ers_public_contest_reference() -> Dict:
+    """Fetch generic public contest guidance for operator review only."""
+    from providers.the5ers_reference import (
+        fetch_public_contest_reference,
+    )
+
+    try:
+        return fetch_public_contest_reference()
+    except (OSError, TimeoutError, ValueError) as exc:
+        log.warning("The5ers public contest reference unavailable: %s",
+                    exc)
+        return JSONResponse(status_code=503, content={
+            "ok": False,
+            "reason": "public_reference_unavailable",
+            "detail": "the public contest reference could not be read",
+            "source_url": (
+                "https://the5ers.com/trading-competition/"
+            ),
+            "is_authorisation": False,
+            "policy_imported": False,
+        })
+
+
+@app.get("/challenge/providers/the5ers/account-catalog")
+def the5ers_account_catalog() -> Dict:
+    """Curated public contest options; not a current pricing feed."""
+    from providers.the5ers_catalog import public_catalog
+
+    return public_catalog()
+
+
+@app.get("/challenge/providers/the5ers/rounds")
+def the5ers_contest_rounds() -> Dict:
+    """Current + next Top 100 weekly round from the public contests page.
+
+    Serves the last-known payload flagged stale when the live fetch fails;
+    never invents a round.
+    """
+    from providers.the5ers_rounds import fetch_rounds
+
+    try:
+        return fetch_rounds()
+    except (OSError, TimeoutError, ValueError) as exc:
+        log.warning("The5ers contest rounds unavailable: %s", exc)
+        return JSONResponse(status_code=503, content={
+            "ok": False,
+            "reason": "rounds_unavailable",
+            "detail": "the public contests page could not be read and no "
+                      "last-known rounds payload is cached",
+            "source_url": (
+                "https://the5ers.com/trading-competition/"
+            ),
+            "is_authorisation": False,
+            "policy_imported": False,
+        })
 
 
 @app.get("/providers/{provider_id}")
@@ -6332,14 +6431,15 @@ def auth_session(request: Request) -> Dict:
                 "user_id": session.user_id, "email": user.email,
                 "plan": user.plan.value,
                 "session": session.as_dict()}
-    principal = identity.principal_user_id()
+    # Health-gating (Phase 4): the fallback no longer names the principal.
+    # An anonymous caller learns only {"authenticated": False}; the owner UUID
+    # and the server-selected-principal behaviour are not theirs to read.
+    # (Reachable only by a credentialed non-session caller now — /auth/session
+    # is gated — but the fallback stays minimal regardless.)
     return {"authenticated": False,
             "via": "service-token" if getattr(request.state, "auth_kind", None)
             == "service" else None,
-            "enforcement_enabled": auth.enforcement_enabled(),
-            "server_selected_principal": principal,
-            "note": ("no session presented; when enforcement is off, this caller "
-                     "acts with the server-selected principal's authority")}
+            "enforcement_enabled": auth.enforcement_enabled()}
 
 
 @app.post("/auth/password")
@@ -6399,11 +6499,10 @@ def recover_primary_owner_password(payload: Dict, request: Request) -> Dict:
     This is deliberately separate from `/auth/password`: ordinary changes still
     require the current password. Recovery requires a fresh, server-verified,
     email-verified identity for the configured primary owner, and the normal
-    linking rules must resolve it to that same local user. The proof may be a
-    Firebase ID token (the original path, unchanged) or a Cognito ID token
-    (``"provider": "cognito"``). The Firebase path below is kept intact for the
-    transition; only the verifier, the login function and the audit subject
-    key change between providers.
+    linking rules must resolve it to that same local user. The proof is a
+    Cognito ID token (``"provider": "cognito"``, the only accepted provider):
+    Cognito authenticates the person and the login function resolves the
+    verified identity to the local user.
 
     This endpoint can reset the deployment owner's credential, so it carries a
     deployment-wide failure budget in addition to the source-IP one. Every
@@ -6427,28 +6526,19 @@ def recover_primary_owner_password(payload: Dict, request: Request) -> Dict:
             status_code=400,
             detail="password required, minimum 12 characters")
 
-    provider = str(payload.get("provider") or "firebase").strip().lower()
-    if provider not in ("firebase", "cognito"):
+    provider = str(payload.get("provider") or "cognito").strip().lower()
+    if provider != "cognito":
         limiter.record_failure(*keys)
         raise HTTPException(status_code=400,
-                            detail="provider must be firebase or cognito")
+                            detail="provider must be cognito")
 
-    if provider == "cognito":
-        verifier = cognito_auth.verify_id_token
-        verifier_error = cognito_auth.CognitoAuthError
-        login_fn = cognito_login.login
-        login_error = cognito_login.CognitoLoginError
-        fresh_detail = "fresh_verified_cognito_auth_required"
-        max_auth_age = _COGNITO_PASSWORD_RECOVERY_MAX_AUTH_AGE_SECONDS
-        method = "cognito_verified_owner"
-    else:
-        verifier = firebase_auth.verify_id_token
-        verifier_error = firebase_auth.FirebaseAuthError
-        login_fn = firebase_login.login
-        login_error = firebase_login.FirebaseLoginError
-        fresh_detail = "fresh_verified_firebase_auth_required"
-        max_auth_age = _FIREBASE_PASSWORD_RECOVERY_MAX_AUTH_AGE_SECONDS
-        method = "firebase_verified_owner"
+    verifier = cognito_auth.verify_id_token
+    verifier_error = cognito_auth.CognitoAuthError
+    login_fn = cognito_login.login
+    login_error = cognito_login.CognitoLoginError
+    fresh_detail = "fresh_verified_cognito_auth_required"
+    max_auth_age = _COGNITO_PASSWORD_RECOVERY_MAX_AUTH_AGE_SECONDS
+    method = "cognito_verified_owner"
 
     try:
         claims = verifier(payload.get("id_token"))
@@ -6460,8 +6550,8 @@ def recover_primary_owner_password(payload: Dict, request: Request) -> Dict:
         raise HTTPException(status_code=exc.status_code,
                             detail=exc.detail) from None
 
-    subject_id = claims.sub if provider == "cognito" else claims.uid
-    subject_key = "cognito_sub" if provider == "cognito" else "firebase_uid"
+    subject_id = claims.sub
+    subject_key = "cognito_sub"
 
     now = time.time()
     auth_time = claims.auth_time
@@ -6574,104 +6664,14 @@ def login(payload: Dict, request: Request) -> Dict:
 def auth_rate_limit_policy() -> Dict:
     """The auth abuse budget, stated honestly and without secrets.
 
-    Read-only and open by necessity (an unauthenticated caller is exactly who
-    needs to understand a 429). The limits are not a secret and knowing them
-    does not bypass them; reporting the enforcement mode and last-observed
-    shared-store health is what lets an operator avoid assuming protection that
-    is not actually in force (e.g. a degraded, in-process-only fallback).
+    Read-only and gated (health-gating, Phase 4): an unauthenticated caller
+    learns the exact lockout budget from this route, which is the H4 leak —
+    the 429 response itself already carries `retry_after_seconds`, so a
+    caller who hit the limit does not need this route to understand it. An
+    authenticated operator can still read the policy here.
     """
     return {"ok": True, **_auth_attempt_limiter().policy(),
             "trade_authority": "risk/governor.py"}
-
-
-@app.get("/auth/firebase/policy")
-def firebase_policy() -> Dict:
-    """What Firebase login this deployment will accept, stated honestly.
-
-    Open by necessity -- a caller cannot hold a session before signing in -- and
-    safe to be: it names configuration, never a key or a token. `configured:
-    false` is the truthful answer on a deployment that has not set
-    `FIREBASE_PROJECT_ID`, and the dashboard shows that instead of a sign-in form
-    that cannot work.
-    """
-    return {"ok": True, **firebase_auth.policy()}
-
-
-@app.post("/auth/firebase")
-async def firebase_session(request: Request) -> Dict:
-    """Exchange a Firebase ID token for the deployment's own session token.
-
-    Firebase authenticates the person; this API still authorises them. The ID
-    token is verified HERE, server-side, before anything is created or linked --
-    a client-supplied email or uid is never read as identity. On success the
-    response is deliberately the same shape as `POST /auth/login`, because every
-    route behind this one understands that session and nothing else.
-
-    A new Firebase account becomes a `free` / `pending` local user: registered,
-    not entitled, not armed. Contributions of accounts and credentials stay in
-    onboarding, behind their own gates.
-
-    Verification costs a cert lookup, so the failure budget is checked before it
-    and keyed by source IP only -- a uid cannot be trusted until after the token
-    is verified, and unverified claims make a spoofable limiter key. Bad tokens
-    and rejected logins both spend the budget.
-    """
-    limiter = _auth_attempt_limiter()
-    keys = _auth_rate_keys("firebase", request)
-    retry = limiter.is_limited(*keys)
-    if retry is not None:
-        identity.record_audit("api", "auth.firebase.throttled", "User",
-                              "unknown", {})
-        return _auth_rate_refuse(retry)
-    # Accept a JSON body under any Content-Type (incl. text/plain)
-    # so a browser can send this as a CORS simple request (no preflight).
-    try:
-        _raw = await request.body()
-        _payload = json.loads(_raw.decode("utf-8")) if _raw else {}
-    except Exception:
-        _payload = {}
-    if not isinstance(_payload, dict):
-        raise HTTPException(status_code=422, detail="Input should be a valid dictionary")
-    token = _payload.get("id_token")
-    try:
-        claims = firebase_auth.verify_id_token(token)
-    except firebase_auth.FirebaseAuthError as exc:
-        limiter.record_failure(*keys)
-        # The token itself is never recorded -- not even truncated. The reason is
-        # enough to diagnose a misconfigured deployment without turning the audit
-        # trail into a credential store.
-        identity.record_audit(
-            "api", "auth.firebase.failed", "User", "unknown",
-            {"reason": exc.detail})
-        raise HTTPException(status_code=exc.status_code,
-                            detail=exc.detail) from None
-
-    try:
-        result = firebase_login.login(claims)
-    except firebase_login.FirebaseLoginError as exc:
-        limiter.record_failure(*keys)
-        identity.record_audit(
-            "api", "auth.firebase.failed", "User",
-            claims.uid, {"reason": exc.detail,
-                         "provider": claims.sign_in_provider})
-        raise HTTPException(status_code=exc.status_code,
-                            detail=exc.detail) from None
-
-    token_out, session = auth.issue(result.user.user_id)
-    identity.record_audit(
-        "api", "auth.firebase.ok", "User", result.user.user_id,
-        {"provider": claims.sign_in_provider,
-         "created": result.created,
-         "linked_by_email": result.linked_by_email})
-    return {
-        "token": token_out,
-        "token_type": "Bearer",
-        "user_id": result.user.user_id,
-        "email": result.user.email,
-        "plan": result.user.plan.value,
-        "session": session.as_dict(),
-        "firebase": result.as_dict(),
-    }
 
 
 @app.get("/auth/cognito/policy")
@@ -6694,8 +6694,8 @@ def cognito_session(payload: Dict, request: Request) -> Dict:
     Cognito authenticates the person; this API still authorises them. The ID
     token is verified HERE, server-side, before anything is created or linked --
     a client-supplied email or sub is never read as identity. On success the
-    response is deliberately the same shape as `POST /auth/login` and
-    `POST /auth/firebase`, because every route behind this one understands that
+    response is deliberately the same shape as `POST /auth/login`, because every
+    route behind this one understands that
     session and nothing else. Only an ID token is accepted: an access token
     carries no email and is refused by the verifier.
 
@@ -6928,7 +6928,15 @@ def get_user(user_id: str) -> Dict:
     user = identity.get_user(user_id)
     if user is None:
         raise HTTPException(status_code=404, detail="user not found")
-    return user.as_dict()
+    data = user.as_dict()
+    # The in-memory subscription is loaded from the `subscriptions` table by
+    # rehydrate() (Phase 4 rewire), so these two fields reflect the table,
+    # not the users-row mirror.
+    sub = identity.get_subscription(user_id)
+    if sub is not None:
+        data["subscription_id"] = sub.subscription_id
+        data["subscription_expires_at"] = sub.expires_at
+    return data
 
 
 @app.post("/users/{user_id}/subscription/activate")
@@ -7817,9 +7825,38 @@ def run_expiry_check() -> Dict:
     return {"expired_users": expired}
 
 
+def _visible_audit_entries(limit: int = 100) -> List:
+    """Audit rows the acting principal may see (Phase 4 tenant isolation).
+
+    The deployment principal (identity.principal_user_id()) sees the full
+    trail: the audit log is the operator's governance record, and the
+    dashboard's Governance view reads it as the operator. Any other tenant
+    sees only rows that concern it -- rows it acted on, or rows about an
+    account it owns. Bootstrap (no principal at all) sees everything: with
+    no principal configured there is nothing to protect, matching _own().
+    """
+    entries = identity.audit_log(limit)
+    principal = owner_scope() or identity.principal_user_id()
+    if principal is None or principal == identity.principal_user_id():
+        return entries
+    try:
+        from persistence.repositories_accounts import AccountRegistryRepository
+
+        owned = {str(r.get("account_id") or "")
+                 for r in AccountRegistryRepository().list_all()
+                 if str(r.get("owner_user_id") or "") == principal}
+    except Exception:  # noqa: BLE001 - an unreadable registry denies, not leaks
+        owned = set()
+    return [e for e in entries
+            if str(getattr(e, "actor", "") or "") == principal
+            or str(getattr(e, "account_id", "") or "") in owned
+            or (str(getattr(e, "object_type", "") or "") == "Account"
+                and str(getattr(e, "object_id", "") or "") in owned)]
+
+
 @app.get("/audit")
 def get_audit(limit: int = 100) -> List[Dict]:
-    return [e.as_dict() for e in identity.audit_log(limit)]
+    return [e.as_dict() for e in _visible_audit_entries(limit)]
 
 
 # ---------------------------------------------------------------------------
@@ -11287,6 +11324,7 @@ def challenge_status() -> Dict:
     am I paying for the thing that watches them. The second one is answered here
     rather than inferred from whether the panel works.
     """
+    _guard_connected_account_owner()
     from challenge.entitlement import status as commercial_status
 
     return {"ok": True, "observed": True,
@@ -11302,6 +11340,7 @@ def challenge_headroom(proposed_risk: float = 0.0,
     `proposed_risk` is a question, not an instruction: it asks whether a trade
     of that size would fit in the remaining headroom. Nothing here executes.
     """
+    _guard_connected_account_owner()
     if proposed_risk and proposed_risk < 0:
         raise HTTPException(status_code=400,
                             detail="proposed_risk must not be negative")
@@ -11309,6 +11348,33 @@ def challenge_headroom(proposed_risk: float = 0.0,
         observe=False,
         proposed_risk=float(proposed_risk or 0.0),
         symbol=(symbol or None))}
+
+
+def _visible_program_bindings(bindings) -> List[Dict]:
+    """Bindings for accounts the acting principal owns (Phase 4 isolation).
+
+    Bindings are keyed by (account_login, server), not by account id, so the
+    registry maps each binding to its account row first. A binding with no
+    registry account is dropped (fail-closed): it names a login nobody owns
+    on this deployment. The deployment principal sees all bindings, as with
+    the audit trail -- it is the operator's view.
+    """
+    principal = owner_scope() or identity.principal_user_id()
+    if principal is None or principal == identity.principal_user_id():
+        return [dict(b) for b in (bindings or [])]
+    try:
+        from persistence.repositories_accounts import AccountRegistryRepository
+
+        owned_logins = {
+            (str(r.get("venue_login") or "").strip(),
+             str(r.get("venue_server") or "").strip().casefold())
+            for r in AccountRegistryRepository().list_all()
+            if str(r.get("owner_user_id") or "") == principal}
+    except Exception:  # noqa: BLE001 - an unreadable registry denies, not leaks
+        owned_logins = set()
+    return [dict(b) for b in (bindings or [])
+            if (str(b.get("account_login") or "").strip(),
+                str(b.get("server") or "").strip().casefold()) in owned_logins]
 
 
 @app.get("/challenge/programs")
@@ -11321,6 +11387,7 @@ def challenge_programs(provider: str = "") -> Dict:
     that produced it, because an account reading as unmanaged is the same silence
     whether the cause is an unbound login or a misconfigured provider.
     """
+    _guard_connected_account_owner()
     from challenge.service import challenge_service as svc
 
     provider_name = str(provider or "").strip()
@@ -11335,10 +11402,43 @@ def challenge_programs(provider: str = "") -> Dict:
         "ok": True,
         "provider": provider_name,
         "catalog": svc.provider_catalog(provider_name) if provider_name else [],
-        "bindings": svc.program_bindings(),
+        "bindings": _visible_program_bindings(svc.program_bindings()),
         "connected": decision.as_dict() if decision is not None else None,
         "window": challenge_window(),
     }
+
+
+def _guard_connected_account_owner() -> None:
+    """Refuse the singleton challenge reads to a tenant that does not own
+    the connected account (Phase 4 tenant isolation).
+
+    /challenge/status, /headroom, /programs and /window answer about THE
+    connected account -- the process singleton, not the caller's account --
+    and /status with observe=True ADVANCES that account's baseline marks, so
+    an unguarded read is also a cross-tenant write to the operator's
+    reference points. When no terminal is attached ("unconnected", e.g. the
+    cloud backend) the payload carries no tenant data, so the read is
+    allowed. A connected login with no registry row, or with several rows
+    that disagree about the owner, is refused rather than guessed.
+    """
+    from challenge.live import connected_account_id
+
+    login = str(connected_account_id() or "").strip()
+    if not login or login == "unconnected":
+        return
+    from persistence.repositories_accounts import AccountRegistryRepository
+
+    matches = [r for r in AccountRegistryRepository().list_all()
+               if str(r.get("venue_login") or "").strip() == login]
+    if not matches:
+        raise HTTPException(status_code=404, detail="unknown account")
+    if len(matches) == 1:
+        _account_risk_policy_access(str(matches[0].get("account_id") or ""))
+        return
+    raise HTTPException(
+        status_code=403,
+        detail="connected account ownership could not be established: "
+               "its login is registered on more than one account")
 
 
 def _owned_mt5_challenge_account(account_id: str) -> tuple[str, Dict, Dict]:
@@ -11358,13 +11458,71 @@ def _owned_mt5_challenge_account(account_id: str) -> tuple[str, Dict, Dict]:
 
 @app.get("/accounts/{account_id}/challenge")
 def account_challenge_state(account_id: str) -> Dict:
-    """Read challenge terms and provenance for an account owned by the caller."""
+    """Read challenge terms and provenance for an account owned by the caller.
+
+    Fail-closed: any failure in a helper section becomes a
+    `challenge_readiness_unavailable` blocker instead of a 500. Ownership
+    (404/403) still propagates -- it is decided before this wrapper.
+    """
     from challenge.service import challenge_service as svc
-    from persistence.repositories_accounts import AccountRegistryRepository
 
     _, access, account = _owned_mt5_challenge_account(account_id)
     login = str(account.get("venue_login") or "").strip()
     server = str(account.get("venue_server") or "").strip()
+    started = time.monotonic()
+    try:
+        return _account_challenge_state_body(account_id, login, server,
+                                             access, svc)
+    except Exception as exc:  # noqa: BLE001 - readiness is fail closed
+        log.error("account challenge state failed for %s: %s",
+                  account_id, exc)
+        return {
+            "ok": True,
+            "account_id": account_id,
+            "account_login": login,
+            "server": server,
+            "binding": None,
+            "binding_conflict": False,
+            "baseline": {"gradeable": False,
+                         "reason": "challenge readiness could not be verified"},
+            "baseline_ambiguous": False,
+            "execution_readiness": {
+                "ready": False,
+                "status": "BLOCKED",
+                "blockers": [{
+                    "code": "challenge_readiness_unavailable",
+                    "status": "blocked",
+                    "detail": "challenge readiness could not be verified",
+                }],
+                "eligible_strategies": [],
+                "is_authorisation": False,
+            },
+            "durability": svc.durability,
+            "is_authorisation": False,
+            "isolation": {
+                "caller_authenticated": access["caller_authenticated"],
+                "ownership_verified": access["ownership_verified"],
+            },
+        }
+    finally:
+        elapsed = time.monotonic() - started
+        if elapsed > 2.0:
+            log.warning("slow account challenge read for %s: %.3fs",
+                        account_id, elapsed)
+
+
+def _account_challenge_state_body(account_id: str, login: str, server: str,
+                                  access: Dict[str, Any], svc) -> Dict:
+    """The challenge-state view itself (fail-closed wrapper above).
+
+    Read-only: binding + baseline + policy + eligible strategies. The heavy
+    `AccountDecisionDeskManager.status()` call is deliberately NOT used here:
+    it builds the supervisor runtime and probes the worker, which a read path
+    must not do. The binding counts come from
+    `AccountStrategyBindings.summary()` directly (one DB read).
+    """
+    from persistence.repositories_accounts import AccountRegistryRepository
+
     matching = [
         row for row in svc.program_bindings()
         if str(row.get("account_login") or "").strip() == login
@@ -11411,11 +11569,11 @@ def account_challenge_state(account_id: str) -> Dict:
         })
 
     from accounts.desk import AccountDecisionDeskManager
+    from accounts.strategy_bindings import AccountStrategyBindings
     desk_manager = AccountDecisionDeskManager()
     eligible = desk_manager.eligible_strategies(account_id)
     if not eligible:
-        bindings = (desk_manager.status(account_id).get("bindings")
-                    or {})
+        bindings = AccountStrategyBindings.summary(account_id)
         bound_rows = bindings.get("bindings") or []
         enabled_count = sum(
             1 for row in bound_rows
@@ -11672,6 +11830,7 @@ def challenge_window() -> Dict:
     `clock_known: false` and entries are refused -- not treated as open because
     the host's wall clock happened to agree.
     """
+    _guard_connected_account_owner()
     from challenge.live import tournament_status
 
     return {"ok": True, **tournament_status().as_dict()}
@@ -12056,8 +12215,19 @@ def challenge_policy_register(payload: Dict) -> Dict:
         raise HTTPException(
             status_code=400,
             detail="'account_size_source' is required")
-    server_name = str(payload.get("server") or "").strip()
-    server_source = str(payload.get("server_source") or "").strip()
+    raw_server = payload.get("server")
+    if isinstance(raw_server, dict):
+        server_name = str(raw_server.get("value") or "").strip()
+        server_source = str(raw_server.get("source")
+                            or payload.get("server_source") or "").strip()
+    else:
+        server_name = str(raw_server or "").strip()
+        server_source = str(payload.get("server_source") or "").strip()
+    if server_name.startswith("{"):
+        raise HTTPException(
+            status_code=400,
+            detail="'server' must be a server name or a {value, source} "
+                   "object, not a repr string")
     if server_name and not server_source:
         raise HTTPException(
             status_code=400,
@@ -12406,6 +12576,317 @@ def challenge_recover(account_id: str, payload: Dict) -> Dict:
     except Exception:  # noqa: BLE001
         pass
     return {"ok": True, **result, "account_id": resolved_id}
+
+
+# ---------------------------------------------------------------------------
+# §3.3 Device read proxy (Phase 3): live per-account reads from the Windows
+# device over a restricted SSH key. The device backend binds 127.0.0.1:8000
+# only, so the cloud backend cannot HTTP it; instead it runs the device's
+# read-only probe script (C:\projac\TraderAIG\scripts\device_read_proxy.py)
+# as the forced command of a dedicated key. The probe prints exactly one
+# JSON object on stdout; this block passes it through unchanged (never
+# invents a value) inside the {ok, source: "device", ...} envelope.
+#
+# Auth: the single session middleware gates these routes automatically --
+# no OPEN_PATHS entry, no per-route auth code. Ownership is decided first
+# by _account_risk_policy_access (404 unknown account / 403 not owner).
+# The device holds MT5 data only: a non-MT5 account gets empty device data
+# with a note, never a 409. Device unreachable -> 503 with the last known
+# good payload (in-memory cache, per account + query); a failed read is
+# never rendered as zero trips.
+# ---------------------------------------------------------------------------
+
+_DEVICE_SSH_HOST = os.getenv("TRADERAIG_DEVICE_SSH_HOST", "100.87.184.31")
+_DEVICE_SSH_USER = os.getenv("TRADERAIG_DEVICE_SSH_USER", "Administrator")
+_DEVICE_SSH_KEY = os.getenv(
+    "TRADERAIG_DEVICE_SSH_KEY", "/opt/traderaig/.ssh/device_read_proxy_key")
+try:
+    _DEVICE_SSH_TIMEOUT = max(
+        5, int(os.getenv("TRADERAIG_DEVICE_SSH_TIMEOUT", "30") or "30"))
+except ValueError:
+    _DEVICE_SSH_TIMEOUT = 30
+
+_DEVICE_LAST_KNOWN: Dict[str, Dict] = {}
+_DEVICE_LAST_KNOWN_LOCK = threading.Lock()
+
+
+class _DeviceUnreachable(Exception):
+    """The device probe could not be run or did not return usable JSON."""
+
+
+class _DeviceAccountNotFound(Exception):
+    """The probe reports no device account for this login (404)."""
+
+
+class _DeviceBadRequest(Exception):
+    """The probe rejected our request as malformed (500: our bug)."""
+
+
+def _device_utcnow_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _device_account_row(account_id: str) -> Dict:
+    from persistence.repositories_accounts import AccountRegistryRepository
+
+    return AccountRegistryRepository().get(account_id) or {}
+
+
+def _device_probe(query: str, login: str, limit: Optional[int] = None,
+                  before: Optional[str] = None) -> Dict:
+    """Run the device probe over SSH; return its parsed JSON object.
+
+    Raises _DeviceUnreachable for any transport/device failure (SSH error,
+    timeout, non-zero exit, unparseable stdout, probe ok:false other than
+    the two mapped cases), _DeviceAccountNotFound for the probe's
+    device_account_not_found, and _DeviceBadRequest for its bad_request.
+    The key is restricted to the probe's forced command server-side, so
+    the command string is ignored there; the JSON request goes on stdin.
+    """
+    request: Dict[str, Any] = {"query": query, "login": login, "venue": "mt5"}
+    if limit is not None:
+        request["limit"] = limit
+    if before is not None:
+        request["before"] = before
+    cmd = ["ssh", "-i", _DEVICE_SSH_KEY,
+           "-o", "IdentitiesOnly=yes",
+           "-o", "BatchMode=yes",
+           "-o", "ConnectTimeout=15",
+           "-o", "StrictHostKeyChecking=accept-new",
+           "-o", "UserKnownHostsFile=/opt/traderaig/.ssh/known_hosts",
+           "%s@%s" % (_DEVICE_SSH_USER, _DEVICE_SSH_HOST)]
+    try:
+        proc = subprocess.run(cmd, input=json.dumps(request),
+                              capture_output=True, text=True,
+                              timeout=_DEVICE_SSH_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        log.warning("device read proxy: ssh to device timed out after %ss "
+                    "(query=%s login=%s)", _DEVICE_SSH_TIMEOUT, query, login)
+        raise _DeviceUnreachable("ssh timeout")
+    except OSError:
+        log.warning("device read proxy: ssh spawn failed (query=%s login=%s)",
+                    query, login)
+        raise _DeviceUnreachable("ssh spawn failed")
+    if proc.returncode != 0:
+        log.warning("device read proxy: ssh exited %s (query=%s login=%s); "
+                    "stderr tail: %s", proc.returncode, query, login,
+                    (proc.stderr or "")[-300:])
+        raise _DeviceUnreachable("ssh exit %s" % proc.returncode)
+    try:
+        payload = json.loads(proc.stdout)
+    except (ValueError, TypeError):
+        log.warning("device read proxy: unparseable probe stdout (query=%s "
+                    "login=%s)", query, login)
+        raise _DeviceUnreachable("unparseable probe output")
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        error = payload.get("error") if isinstance(payload, dict) else None
+        if error == "device_account_not_found":
+            raise _DeviceAccountNotFound(login)
+        if error == "bad_request":
+            log.error("device read proxy: probe rejected our request "
+                      "(query=%s login=%s): %s", query, login,
+                      payload.get("detail")
+                      if isinstance(payload, dict) else None)
+            raise _DeviceBadRequest(query)
+        log.warning("device read proxy: probe error (query=%s login=%s): %s",
+                    query, login, error)
+        raise _DeviceUnreachable("probe error: %s" % (error or "unknown"))
+    return payload
+
+
+def _device_cache_store(account_id: str, query: str, payload: Dict) -> None:
+    with _DEVICE_LAST_KNOWN_LOCK:
+        _DEVICE_LAST_KNOWN["%s:%s" % (account_id, query)] = payload
+
+
+def _device_unreachable_response(account_id: str, login: str,
+                                 query: str) -> JSONResponse:
+    with _DEVICE_LAST_KNOWN_LOCK:
+        last_known = _DEVICE_LAST_KNOWN.get("%s:%s" % (account_id, query))
+    return JSONResponse(status_code=503, content={
+        "ok": False, "error": "device_unreachable",
+        "account_id": account_id, "account_login": login,
+        "last_known": last_known})
+
+
+def _device_query(account: Dict, query: str, limit: Optional[int] = None,
+                  before: Optional[str] = None):
+    """Run one probe query for an owned account.
+
+    Returns (probe_dict, None) on success, or (None, JSONResponse) with
+    the failure already shaped (404 device_account_not_found, 500 our
+    bad request, 503 device_unreachable with last_known).
+    """
+    account_id = str(account.get("account_id") or "")
+    login = str(account.get("venue_login") or "")
+    try:
+        probe = _device_probe(query, login, limit=limit, before=before)
+    except _DeviceAccountNotFound:
+        return None, JSONResponse(status_code=404, content={
+            "ok": False, "error": "device_account_not_found",
+            "account_id": account_id, "account_login": login})
+    except _DeviceBadRequest:
+        return None, JSONResponse(status_code=500, content={
+            "ok": False, "error": "device_bad_request",
+            "account_id": account_id, "account_login": login,
+            "message": "device probe rejected the read request"})
+    except _DeviceUnreachable:
+        return None, _device_unreachable_response(account_id, login, query)
+    return probe, None
+
+
+def _device_envelope(account: Dict, probe: Optional[Dict], **extra) -> Dict:
+    as_of = probe.get("as_of") if isinstance(probe, dict) else None
+    return {"ok": True, "source": "device",
+            "account_id": str(account.get("account_id") or ""),
+            "account_login": str(account.get("venue_login") or ""),
+            "venue": str(account.get("venue") or ""),
+            "as_of": as_of or _device_utcnow_iso(), **extra}
+
+
+def _device_non_mt5_envelope(account: Dict, **extra) -> Dict:
+    venue = str(account.get("venue") or "")
+    return {"ok": True, "source": "device",
+            "account_id": str(account.get("account_id") or ""),
+            "account_login": str(account.get("venue_login") or ""),
+            "venue": venue,
+            "as_of": _device_utcnow_iso(),
+            "note": ("no device data for venue %s -- device holds MT5 "
+                     "accounts only" % venue),
+            **extra}
+
+
+def _device_empty_totals() -> Dict:
+    return {"round_trips": 0, "total_realized_db": 0.0,
+            "total_realized_true": 0.0, "swap_total": 0.0, "fees_total": 0.0}
+
+
+@app.get("/device/accounts/{account_id}/round-trips")
+def device_account_round_trips(
+        account_id: str, limit: int = Query(50),
+        before: Optional[str] = Query(None),
+        venue: str = Query("mt5")) -> Dict:
+    """Round trips for one owned account, read live from the device.
+
+    Trips carry both the stored net (net_db) and the deal-derived net
+    (net_true) plus net_mismatch, passed through unchanged. The `venue`
+    parameter is accepted for contract compatibility; the device holds
+    MT5 data only, so the probe always runs with venue mt5.
+    """
+    _account_risk_policy_access(account_id)
+    account = _device_account_row(account_id)
+    if str(account.get("venue") or "").lower() != "mt5":
+        return _device_non_mt5_envelope(
+            account, round_trips=[], totals=_device_empty_totals(),
+            abstentions=0)
+    limit = max(1, min(200, int(limit)))
+    probe, error_response = _device_query(
+        account, "round-trips", limit=limit, before=before)
+    if error_response is not None:
+        return error_response
+    payload = _device_envelope(
+        account, probe,
+        round_trips=probe.get("round_trips") or [],
+        totals=probe.get("totals") or {},
+        abstentions=probe.get("abstentions"))
+    if probe.get("abstentions_note"):
+        payload["abstentions_note"] = probe["abstentions_note"]
+    _device_cache_store(account_id, "round-trips", payload)
+    return payload
+
+
+@app.get("/device/accounts/{account_id}/orders")
+def device_account_orders(account_id: str,
+                          limit: int = Query(50)) -> Dict:
+    """Orders for one owned account, read live from the device.
+
+    stop_price is returned as the device stores it (null today) -- never
+    invented. `count` is the account's total order count; `orders` is the
+    newest-first page of `limit` rows.
+    """
+    _account_risk_policy_access(account_id)
+    account = _device_account_row(account_id)
+    if str(account.get("venue") or "").lower() != "mt5":
+        return _device_non_mt5_envelope(account, orders=[], count=0)
+    limit = max(1, min(200, int(limit)))
+    probe, error_response = _device_query(account, "orders", limit=limit)
+    if error_response is not None:
+        return error_response
+    payload = _device_envelope(
+        account, probe,
+        orders=probe.get("orders") or [],
+        count=probe.get("count") or 0)
+    _device_cache_store(account_id, "orders", payload)
+    return payload
+
+
+@app.get("/device/accounts/{account_id}/positions")
+def device_account_positions(account_id: str) -> Dict:
+    """Open positions for one owned account, read live from the device."""
+    _account_risk_policy_access(account_id)
+    account = _device_account_row(account_id)
+    if str(account.get("venue") or "").lower() != "mt5":
+        return _device_non_mt5_envelope(account, positions=[], open_count=0)
+    probe, error_response = _device_query(account, "positions")
+    if error_response is not None:
+        return error_response
+    payload = _device_envelope(
+        account, probe,
+        positions=probe.get("positions") or [],
+        open_count=probe.get("open_count") or 0)
+    _device_cache_store(account_id, "positions", payload)
+    return payload
+
+
+@app.get("/device/accounts/{account_id}/truth")
+def device_account_truth(account_id: str) -> Dict:
+    """Six-link Execution Truth Chain for one owned account, from the device.
+
+    Each link carries its count and per-link provenance
+    ({source: "device-db", as_of}) as returned by the probe; real_pnl's
+    count is the deal-derived total realized PnL in USD.
+    """
+    _account_risk_policy_access(account_id)
+    account = _device_account_row(account_id)
+    if str(account.get("venue") or "").lower() != "mt5":
+        return _device_non_mt5_envelope(
+            account, links=None, totals=_device_empty_totals())
+    probe, error_response = _device_query(account, "truth")
+    if error_response is not None:
+        return error_response
+    payload = _device_envelope(
+        account, probe,
+        links=probe.get("links") or {},
+        totals=probe.get("totals") or {})
+    _device_cache_store(account_id, "truth", payload)
+    return payload
+
+
+@app.get("/device/accounts/{account_id}/health")
+def device_account_health(account_id: str) -> Dict:
+    """Engine / reconciliation / worker health for one owned account.
+
+    Each section is passed through from the device probe with per-section
+    provenance ({source: "device", as_of}); a null/unknown source stays
+    null with its error note -- never invented.
+    """
+    _account_risk_policy_access(account_id)
+    account = _device_account_row(account_id)
+    if str(account.get("venue") or "").lower() != "mt5":
+        return _device_non_mt5_envelope(account, health=None)
+    probe, error_response = _device_query(account, "health")
+    if error_response is not None:
+        return error_response
+    as_of = probe.get("as_of") or _device_utcnow_iso()
+    health = probe.get("health") or {}
+    for section in ("engine", "reconciliation", "worker"):
+        part = health.get(section)
+        if isinstance(part, dict):
+            part.setdefault("source", "device")
+            part.setdefault("as_of", as_of)
+    payload = _device_envelope(account, probe, health=health)
+    _device_cache_store(account_id, "health", payload)
+    return payload
 
 
 # ---------------------------------------------------------------------------

@@ -1,20 +1,8 @@
-"""The durable link between a Firebase identity and a local user.
+"""Durable identity links and the shared auth rate-limit ledger.
 
-A Firebase UID is the subject of every ID token, but it is not a local
-`users.user_id`: local identities existed before Firebase, own accounts and
-audit rows, and must not be re-keyed. This table is the one place that says
-"this Firebase subject is this local user".
-
-It stores no credential -- no password, no refresh token, no ID token. The UID,
-email and provider are identifiers, and the row is only ever read after
-`governance.firebase_auth` has verified a token signed by Google. Nothing in the
-trade path consults this table: being able to sign in is not being allowed to
-trade, and the Risk Governor still decides the latter.
-
-One row per local user (`user_id` unique) and one per Firebase subject
-(`firebase_uid` primary key). The uniqueness is the guard against two Firebase
-accounts resolving to the same local identity, or a UID being re-pointed at a
-different user after an email change.
+`CognitoIdentityRecord` is the one place that says "this Cognito subject is
+this local user"; `AuthRateAttemptRecord` is the shared failure ledger the
+public-auth limiter counts against. Neither stores a credential.
 """
 
 from __future__ import annotations
@@ -31,26 +19,10 @@ def _now_ts() -> float:
     return datetime.now(timezone.utc).timestamp()
 
 
-class FirebaseIdentityRecord(Base):
-    """One verified Firebase subject bound to one local user."""
-
-    __tablename__ = "firebase_identities"
-
-    firebase_uid: Mapped[str] = mapped_column(String(128), primary_key=True)
-    user_id: Mapped[str] = mapped_column(
-        String(64), unique=True, index=True)
-    email: Mapped[str] = mapped_column(String(255), default="")
-    sign_in_provider: Mapped[str] = mapped_column(String(64), default="")
-    email_verified: Mapped[bool] = mapped_column(Boolean, default=False)
-    created_at: Mapped[float] = mapped_column(Float, default=_now_ts)
-    last_login_at: Mapped[float] = mapped_column(Float, default=_now_ts)
-
-
 class CognitoIdentityRecord(Base):
     """One verified Cognito subject bound to one local user.
 
-    The Cognito twin of `FirebaseIdentityRecord`, same shape and same
-    uniqueness: one row per local user (`user_id` unique) and one per Cognito
+    One row per local user (`user_id` unique) and one per Cognito
     subject (`cognito_sub` primary key). The subject is the Cognito ``sub``
     claim of the ID token -- never an access token, which carries no email.
     The old `firebase_identities` rows are left untouched by this table;

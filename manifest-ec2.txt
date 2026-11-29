@@ -1,0 +1,18 @@
+TraderAIG live-stack transfer bundle
+Built: 2026-11-26 06:27:26 (assembled on Muse VM from files copied off DESKTOP-NR4G7P4)
+Source repo: C:\projac\TraderAIG
+
+Files in this bundle:
+  .data/traderaig.db  123.3 MB (129298432 bytes)
+  .data/traderaig.db-wal  5.0 MB (5240672 bytes)
+  .data/traderaig.db-shm  32.0 KB (32768 bytes)
+  .env  6.1 KB (6266 bytes)
+
+IMPORTANT — MT5 credentials must be RE-ENTERED on the new machine:
+The Windows DPAPI credential vault does NOT decrypt on a new machine,
+so the MT5 account password(s) must be entered again on the new EC2
+instance. The live-consent grant travels with traderaig.db and does
+NOT need to be re-granted. Do NOT share this bundle or the .env file.
+
+Terminal folders (mt5-portable / mt5-dev) are transferred separately;
+see traderaig-terminal-pieces.zip (Experts + config + Profiles).

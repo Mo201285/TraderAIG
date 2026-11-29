@@ -399,9 +399,9 @@ def test_a_trade_that_fits_is_not_resized(monkeypatch):
 
     volume = governor.compute_volume(_candidate())
 
-    # 2% of 100k equity is the institutional per-trade cap; the challenge room is
+    # 1% of 100k equity is the institutional per-trade cap; the challenge room is
     # far larger, so the cap must not bind.
-    assert volume == pytest.approx(2.0)
+    assert volume == pytest.approx(1.0)
 
 
 def test_a_trade_far_over_the_room_is_refused_rather_than_shrunk_to_nothing(monkeypatch):
@@ -478,7 +478,7 @@ def test_an_unknown_headroom_produces_no_cap_at_all(monkeypatch):
     governor, _ = _governor()
 
     assert governor._challenge_risk_cap(_candidate()) is None
-    assert governor.compute_volume(_candidate()) == pytest.approx(2.0)
+    assert governor.compute_volume(_candidate()) == pytest.approx(1.0)
 
 
 def test_the_cap_never_serves_another_candidates_headroom(monkeypatch):

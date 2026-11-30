@@ -65,7 +65,15 @@ def referral_db(monkeypatch):
     session.commit()
     monkeypatch.setattr("persistence.repositories_accounts.make_live_session",
                         lambda: session)
-    return session
+    yield session
+    # the rows this file creates (a referral and accounts owned by
+    # route-event principals with no DB user row) would trip the
+    # consistency checker for any later test in the run: clean them up.
+    for model in (ReferralRecord, ExternalReferralEvent, AccountRecord,
+                  AccountConnectionRecord, AccountIdentityRecord,
+                  AccountStrategyBindingRecord, ExternalProviderRecord):
+        session.execute(delete(model))
+    session.commit()
 
 
 @pytest.fixture(autouse=True)

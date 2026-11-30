@@ -7,10 +7,13 @@ Sources:
   mt5       – live terminal (25k M1 candles per asset)
   csv       – cached CSV files (same format as scripts/backtest.py)
   synthetic – deterministic random-walk for dry-run testing
+  twelvedata – Twelve Data API (OHLCV for the provider's pairs; needs
+               TWELVEDATA_API_KEY in the environment)
 
 Usage:
     python scripts/strategy_lab_run.py --source synthetic --count 3000
     python scripts/strategy_lab_run.py --source mt5 --count 25000
+    python scripts/strategy_lab_run.py --source twelvedata --count 3000
 """
 
 from __future__ import annotations
@@ -158,6 +161,80 @@ def load_mt5(symbol: str, timeframe: str, count: int,
     return candles
 
 
+#: Twelve Data interval -> lab timeframe label.
+_TWELVEDATA_TIMEFRAMES = {
+    "1min": "M1", "5min": "M5", "15min": "M15", "30min": "M30",
+    "45min": "M45", "1h": "H1", "2h": "H2", "4h": "H4", "8h": "H8",
+    "1day": "D1", "1week": "W1", "1month": "MN1",
+}
+
+
+def _twelvedata_bar_time(value: str) -> float:
+    """Parse a Twelve Data bar datetime to epoch seconds (UTC).
+
+    Intraday bars carry "YYYY-MM-DD HH:MM:SS"; daily+ bars carry
+    "YYYY-MM-DD".
+    """
+    from datetime import datetime, timezone
+
+    text = str(value or "").strip()
+    parsed = None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            parsed = datetime.strptime(text, fmt)
+            break
+        except ValueError:
+            continue
+    if parsed is None:
+        raise ValueError("unparseable Twelve Data bar time %r" % (value,))
+    return parsed.replace(tzinfo=timezone.utc).timestamp()
+
+
+def load_twelvedata(symbol: str, count: int,
+                    interval: str = "1min") -> List[Candle]:
+    """OHLCV bars for one pair from the Twelve Data API.
+
+    The client reads its key from ``TWELVEDATA_API_KEY``; a missing key,
+    an API error, or an empty series raises ``RuntimeError`` -- the caller
+    records the asset as skipped and the run continues with the other
+    pairs. Nothing is ever invented here: no data means no candles.
+    Twelve Data returns newest-first; the lab pipeline wants
+    chronological order, so the bars are reversed.
+    """
+    from operations.twelvedata_client import TwelveDataClient, TwelveDataError
+
+    if interval not in _TWELVEDATA_TIMEFRAMES:
+        raise ValueError(
+            "unsupported Twelve Data interval %r; supported: %s"
+            % (interval, ", ".join(_TWELVEDATA_TIMEFRAMES)))
+    client = TwelveDataClient()
+    try:
+        bars = client.time_series(symbol, interval=interval, outputsize=count)
+    except TwelveDataError as exc:
+        raise RuntimeError(
+            "Twelve Data returned no candles for %s: %s" % (symbol, exc)
+        ) from exc
+    if not bars:
+        raise RuntimeError("Twelve Data returned no candles for %s" % symbol)
+    timeframe = _TWELVEDATA_TIMEFRAMES[interval]
+    candles: List[Candle] = []
+    try:
+        for bar in reversed(bars):
+            candles.append(Candle(
+                symbol=symbol, timeframe=timeframe,
+                time=_twelvedata_bar_time(bar.get("datetime")),
+                open=float(bar["open"]), high=float(bar["high"]),
+                low=float(bar["low"]), close=float(bar["close"]),
+                volume=float(bar.get("volume") or 1.0),
+                tick_volume=float(bar.get("volume") or 1.0),
+            ))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError(
+            "Twelve Data returned a malformed bar for %s: %s" % (symbol, exc)
+        ) from exc
+    return candles
+
+
 def generate_synthetic(symbol: str, count: int, seed: int = 42) -> List[Candle]:
     """Deterministic mean-reverting random walk."""
     rng = random.Random(seed)
@@ -190,7 +267,8 @@ def generate_synthetic(symbol: str, count: int, seed: int = 42) -> List[Candle]:
 
 def load_candles(source: str, symbol: str, count: int,
                  csv_path: Optional[Path] = None,
-                 start_pos: int = 0) -> List[Candle]:
+                 start_pos: int = 0,
+                 interval: str = "1min") -> List[Candle]:
     if source == "mt5":
         return load_mt5(symbol, "M1", count, start_pos=start_pos)
     if source == "csv":
@@ -201,9 +279,13 @@ def load_candles(source: str, symbol: str, count: int,
         return load_csv(csv_path, symbol, "M1")
     if source == "synthetic":
         return generate_synthetic(symbol, count)
+    if source == "twelvedata":
+        if start_pos:
+            raise ValueError("start_pos is supported only for source 'mt5'")
+        return load_twelvedata(symbol, count, interval=interval)
     raise ValueError(
         f"unsupported candle source {source!r}; "
-        "choose 'mt5', 'csv', or 'synthetic'")
+        "choose 'mt5', 'csv', 'synthetic', or 'twelvedata'")
 
 
 # ---------------------------------------------------------------------------
@@ -298,7 +380,8 @@ def run_asset(asset: str, candles: List[Candle], windows, minute_of_day,
 def run_all(source: str, count: int, csv_path: Optional[Path] = None,
             cost_r: float = 0.0, output_dir: Optional[Path] = None,
             progress_cb=None, start_pos: int = 0,
-            assets: Optional[Sequence[str]] = None) -> Dict:
+            assets: Optional[Sequence[str]] = None,
+            interval: str = "1min") -> Dict:
     """Full pipeline across the selected assets (default: ASSETS)."""
     if start_pos < 0:
         raise ValueError("start_pos must be non-negative")
@@ -325,7 +408,16 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
         sym = asset.upper()
         if progress_cb:
             progress_cb(f"Loading {sym} ({source}, {count} bars)...")
-        candles = load_candles(source, sym, count, csv_path, start_pos)
+        try:
+            candles = load_candles(source, sym, count, csv_path, start_pos,
+                                   interval=interval)
+        except (RuntimeError, ValueError) as exc:
+            # A failed load skips this asset and is reported in the run
+            # output; it never invents data and never aborts the others.
+            asset_outputs[asset] = {"error": str(exc), "trades": 0}
+            if progress_cb:
+                progress_cb(f"  {sym}: skipped ({exc})")
+            continue
         if progress_cb:
             progress_cb(f"Running {sym} ({len(candles)} bars)...")
         out = run_asset(asset, candles, windows, minute_of_day, cost_r,
@@ -472,8 +564,12 @@ def main(argv=None) -> int:
     import argparse
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--source", choices=["mt5", "csv", "synthetic"],
+    ap.add_argument("--source",
+                    choices=["mt5", "csv", "synthetic", "twelvedata"],
                     default="synthetic")
+    ap.add_argument("--interval", type=str, default="1min",
+                    help="Twelve Data interval (only for --source twelvedata; "
+                    "default 1min = M1)")
     ap.add_argument("--count", type=int, default=3000,
                     help="number of M1 candles per asset (mt5: fetch count)")
     ap.add_argument("--start-pos", type=int, default=0,
@@ -498,6 +594,7 @@ def main(argv=None) -> int:
         cost_r=args.cost_r, output_dir=args.output_dir,
         progress_cb=log, start_pos=args.start_pos,
         assets=(args.assets.split(",") if args.assets else None),
+        interval=args.interval,
     )
     print_summary(summary)
     return 0

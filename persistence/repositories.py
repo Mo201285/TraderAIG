@@ -32,6 +32,7 @@ from persistence.models import (
     ChallengeProgramBindingDB,
     ChallengeStateDB,
     ExperienceRecordDB,
+    EvaluationEvidenceRecord,
     EvaluationHaltRecord,
     OpsRunRecordDB,
     ProductEntitlementDB,
@@ -379,6 +380,56 @@ class EvaluationHaltRepository:
             "resume_conditions": loads(row.resume_conditions_json),
             "decided_by": row.decided_by,
             "decided_at": row.decided_at,
+        }
+
+
+class EvaluationEvidenceRepository:
+    """Persists/loads durable reconciliation/health evidence rows."""
+
+    def __init__(self, session: Optional[Session] = None) -> None:
+        self._session = session or bind_test_session()
+
+    def save(self, evidence: Dict) -> Dict:
+        row = self._session.get(
+            EvaluationEvidenceRecord, str(evidence.get("evidence_id") or ""))
+        if row is None:
+            row = EvaluationEvidenceRecord(
+                evidence_id=str(evidence.get("evidence_id") or ""))
+            self._session.add(row)
+        row.halt_id = str(evidence.get("halt_id") or "")
+        row.account_id = str(evidence.get("account_id") or "")
+        row.kind = str(evidence.get("kind") or "")
+        row.recorded_at = float(evidence.get("recorded_at") or 0.0)
+        row.payload_json = dumps(evidence.get("payload") or {})
+        self._session.commit()
+        return self._row_to_dict(row)
+
+    def list_for_halt(self, halt_id: str) -> List[Dict]:
+        rows = self._session.execute(
+            select(EvaluationEvidenceRecord).where(
+                EvaluationEvidenceRecord.halt_id == str(halt_id or ""),
+            ).order_by(EvaluationEvidenceRecord.recorded_at.asc())
+        ).scalars().all()
+        return [self._row_to_dict(r) for r in rows]
+
+    def list_for_account(self, account_id: str, *,
+                         limit: int = 100) -> List[Dict]:
+        rows = self._session.execute(
+            select(EvaluationEvidenceRecord).where(
+                EvaluationEvidenceRecord.account_id == str(account_id or ""),
+            ).order_by(EvaluationEvidenceRecord.recorded_at.desc()).limit(limit)
+        ).scalars().all()
+        return [self._row_to_dict(r) for r in rows]
+
+    @staticmethod
+    def _row_to_dict(row: EvaluationEvidenceRecord) -> Dict:
+        return {
+            "evidence_id": row.evidence_id,
+            "halt_id": row.halt_id,
+            "account_id": row.account_id,
+            "kind": row.kind,
+            "recorded_at": row.recorded_at,
+            "payload": loads(row.payload_json),
         }
 
 

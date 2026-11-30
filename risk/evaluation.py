@@ -47,6 +47,89 @@ RESUME_CONDITION_FIELDS = (
 )
 
 
+# Durable reconciliation/health evidence (bundle §4 item 5, decided
+# 2026-11-30): one row per snapshot in `evaluation_evidence`. The facts
+# brief reads these rows instead of parsing logs.
+EVIDENCE_KINDS = ("reconciliation", "health")
+
+
+def _new_evidence_id() -> str:
+    return f"ev_{uuid.uuid4().hex}"
+
+
+def snapshot_halt_evidence(state: Any) -> List[Dict[str, Any]]:
+    """Snapshot reconciliation + state health evidence at halt time.
+
+    The snapshot is what the halt path can already reach in-process: the
+    reconciliation engine's last verdict (`core.pipeline.recon_engine`,
+    lazy import -- it imports `risk.governor`, so a module-level import
+    would be circular) and the canonical state's risk / positions /
+    market freshness. It never probes the worker and never reads a log
+    file: worker/backend health is still the operator's, attached as
+    judgements. A snapshot that cannot be built is an empty list, never
+    an exception -- evidence is evidence, not the gate.
+    """
+    if state is None:
+        return []
+    rows: List[Dict[str, Any]] = []
+    now = _now_ts()
+    try:
+        from core.pipeline import recon_engine
+
+        summary = recon_engine.summary()
+        if isinstance(summary, dict):
+            rows.append({
+                "kind": "reconciliation",
+                "payload": {
+                    "attempted": summary.get("attempted"),
+                    "last_ok": summary.get("last_ok"),
+                    "last_at": summary.get("last_at"),
+                    "mismatch_count": summary.get("mismatch_count"),
+                    "mismatches": summary.get("mismatches") or [],
+                },
+            })
+    except Exception as exc:  # noqa: BLE001 - no recon engine, no recon row
+        log.debug("halt evidence: reconciliation summary unavailable: %s", exc)
+    try:
+        rows.append({"kind": "health",
+                     "payload": _state_health_payload(state, now)})
+    except Exception as exc:  # noqa: BLE001 - no state, no health row
+        log.debug("halt evidence: health snapshot unavailable: %s", exc)
+    return rows
+
+
+def _state_health_payload(state: Any, now: float) -> Dict[str, Any]:
+    """State-derived health: risk, positions, and market freshness."""
+    risk = getattr(state, "risk", None)
+    account = getattr(state, "account", None)
+    try:
+        positions = state.open_positions()
+    except Exception:  # noqa: BLE001 - positions are evidence, not the gate
+        positions = []
+    symbols = sorted({
+        str(p.get("symbol") if isinstance(p, dict)
+            else getattr(p, "symbol", "") or "")
+        for p in (positions or [])} - {""})
+    markets: Dict[str, Any] = {}
+    market_map = getattr(state, "market", None) or {}
+    for symbol, market in (market_map.items()
+                           if isinstance(market_map, dict) else []):
+        last_tick = float(getattr(market, "last_tick_time", 0.0) or 0.0)
+        markets[str(symbol)] = {
+            "last_price": getattr(market, "last_price", None),
+            "spread": getattr(market, "spread", None),
+            "tick_age_seconds": (now - last_tick) if last_tick > 0 else None,
+        }
+    return {
+        "peak_equity": getattr(risk, "peak_equity", None),
+        "daily_pnl": getattr(risk, "daily_pnl", None),
+        "account_equity": getattr(account, "equity", None),
+        "open_positions": len(positions or []),
+        "open_symbols": symbols,
+        "markets": markets,
+    }
+
+
 def trailing_drawdown_pct(peak_equity: Any, current_equity: Any) -> Optional[float]:
     """True trailing drawdown from the equity peak, as a fraction.
 
@@ -163,7 +246,9 @@ class EvaluationHaltStore:
                   current_equity: Optional[float] = None,
                   drawdown_pct: Optional[float] = None,
                   open_positions: int = 0,
-                  open_symbols: Optional[List[str]] = None) -> Dict[str, Any]:
+                  open_symbols: Optional[List[str]] = None,
+                  evidence: Optional[List[Dict[str, Any]]] = None
+                  ) -> Dict[str, Any]:
         """Record a halt, idempotently: one open halt per account.
 
         A second trigger while a halt is already open returns the existing
@@ -205,7 +290,58 @@ class EvaluationHaltStore:
                 "decided_by": None,
                 "decided_at": None,
             }
-            return repo.save(halt)
+            saved = repo.save(halt)
+            # Halt-time evidence, written with the halt row: the brief
+            # reads these rows, so a halt that opens without them is a
+            # halt whose evidence never existed, not one lost later.
+            self._write_evidence_rows(session, saved, evidence)
+            return saved
+
+    def _write_evidence_rows(self, session: Any, halt: Dict[str, Any],
+                             rows: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+        """Write validated evidence rows for a halt, in the given session."""
+        from persistence.repositories import EvaluationEvidenceRepository
+
+        saved: List[Dict[str, Any]] = []
+        evidence_repo = EvaluationEvidenceRepository(session)
+        for row in (rows or []):
+            kind = str((row or {}).get("kind") or "").strip()
+            if kind not in EVIDENCE_KINDS:
+                continue
+            payload = (row or {}).get("payload")
+            if not isinstance(payload, dict):
+                continue
+            saved.append(evidence_repo.save({
+                "evidence_id": _new_evidence_id(),
+                "halt_id": str(halt.get("halt_id") or ""),
+                "account_id": str(halt.get("account_id") or ""),
+                "kind": kind,
+                "recorded_at": _now_ts(),
+                "payload": payload,
+            }))
+        return saved
+
+    def record_evidence(self, halt_id: str,
+                        rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Record evidence rows for a halt (halt-time snapshot, or later)."""
+        from persistence.repositories import EvaluationHaltRepository
+
+        halt_id = str(halt_id or "").strip()
+        if not halt_id or not isinstance(rows, list):
+            return []
+        with self._db() as session:
+            repo = EvaluationHaltRepository(session)
+            halt = repo.get_halt(halt_id)
+            if halt is None:
+                return []
+            return self._write_evidence_rows(session, halt, rows)
+
+    def list_evidence(self, halt_id: str) -> List[Dict[str, Any]]:
+        from persistence.repositories import EvaluationEvidenceRepository
+
+        with self._db() as session:
+            return EvaluationEvidenceRepository(session).list_for_halt(
+                str(halt_id or ""))
 
     def record_facts_brief(self, halt_id: str, brief: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         from persistence.repositories import EvaluationHaltRepository
@@ -314,6 +450,25 @@ def _complete_sum(values: List[Any]) -> Optional[float]:
         return None
 
 
+def _evidence_section(rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The latest evidence row's payload, with its provenance, or None.
+
+    Rows arrive ordered by recorded_at ascending (`list_for_halt`), so the
+    last row is the latest snapshot. A missing section is None, never an
+    empty object dressed up as evidence.
+    """
+    if not rows:
+        return None
+    latest = rows[-1]
+    payload = latest.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    section = dict(payload)
+    section["evidence_rows"] = len(rows)
+    section["recorded_at"] = latest.get("recorded_at")
+    return section
+
+
 def generate_facts_brief(halt: Dict[str, Any], evidence: Dict[str, Any]) -> Dict[str, Any]:
     """Build the 5-axis facts brief + cause diagnosis from evidence.
 
@@ -373,6 +528,29 @@ def generate_facts_brief(halt: Dict[str, Any], evidence: Dict[str, Any]) -> Dict
         reason = str(veto.get("reason") or "").strip() or "unspecified"
         veto_by_reason[reason] = veto_by_reason.get(reason, 0) + 1
 
+    evidence_rows = [e for e in (evidence.get("evidence") or [])
+                     if isinstance(e, dict)]
+    recon_rows = [e for e in evidence_rows
+                  if e.get("kind") == "reconciliation"]
+    health_rows = [e for e in evidence_rows if e.get("kind") == "health"]
+    evidence_notes = [
+        "risk_vetoes carries no account column: veto counts are "
+        "process-wide for the window, not account-scoped.",
+        "Round trips are the account's closed trips in the lookback "
+        "window; trips still open at the halt are not performance.",
+    ]
+    if evidence_rows:
+        evidence_notes.append(
+            "Reconciliation and state health at the halt come from the "
+            "durable evaluation_evidence table (the reconciliation verdict "
+            "is the process-wide engine summary, not per-account); "
+            "worker/backend health is still read from the logs by the "
+            "operator and attached as judgements.")
+    else:
+        evidence_notes.append(
+            "Engine health (Host, worker, reconciliation) is read from the "
+            "logs by the operator and attached as judgements, not parsed here.")
+
     peak = halt.get("peak_equity_at_halt")
     equity = halt.get("current_equity_at_halt")
     deviation = None
@@ -424,23 +602,18 @@ def generate_facts_brief(halt: Dict[str, Any], evidence: Dict[str, Any]) -> Dict
                 "fees_total": fees,
                 "swap_total": swap,
                 "vetoes_by_reason": veto_by_reason,
+                "reconciliation": _evidence_section(recon_rows),
             },
             "operations": {
                 "open_positions_at_halt": halt.get("open_positions_at_halt"),
                 "open_symbols_at_halt": halt.get("open_symbols_at_halt"),
                 "open_positions_now": open_positions,
+                "health": _evidence_section(health_rows),
             },
         },
         "diagnosis": _diagnose(halt, closed, per_strategy, symbols,
                                veto_by_reason, fees, swap, realized),
-        "evidence_notes": [
-            "risk_vetoes carries no account column: veto counts are "
-            "process-wide for the window, not account-scoped.",
-            "Round trips are the account's closed trips in the lookback "
-            "window; trips still open at the halt are not performance.",
-            "Engine health (Host, worker, reconciliation) is read from the "
-            "logs by the operator and attached as judgements, not parsed here.",
-        ],
+        "evidence_notes": evidence_notes,
     }
     return brief
 
@@ -651,13 +824,23 @@ def gather_facts_evidence(account_id: str, halt: Dict[str, Any],
     except Exception as exc:  # noqa: BLE001 - defaults are the honest fallback
         log.debug("evaluation evidence: policy unresolvable: %s", exc)
 
+    evidence_rows: List[Dict[str, Any]] = []
+    try:
+        evidence_rows = EvaluationHaltStore(session=session).list_evidence(
+            str(halt.get("halt_id") or ""))
+    except Exception as exc:  # noqa: BLE001 - missing evidence is evidence
+        log.debug("evaluation evidence: halt evidence unavailable: %s", exc)
+        evidence_rows = []
+
     return {
         "round_trips": round_trips,
         "vetoes": vetoes,
         "limits": limits,
         "open_positions": [],
+        "evidence": evidence_rows,
         "notes": [
             "round trips: closed only, lookback window ending at the halt",
             "vetoes: process-wide for the window (no account column)",
+            "evidence: durable evaluation_evidence rows for this halt",
         ],
     }

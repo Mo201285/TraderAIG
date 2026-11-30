@@ -115,6 +115,28 @@ class EvaluationHaltRecord(Base):
     created_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
 
 
+class EvaluationEvidenceRecord(Base):
+    """One durable reconciliation/health evidence row for an evaluation halt.
+
+    One row per snapshot (bundle §4 item 5, decided 2026-11-30): the halt
+    it belongs to, the evidence kind, when it was recorded, and a
+    structured payload. The facts brief reads these rows instead of
+    parsing logs -- a row that does not exist is evidence that does not
+    exist, and the brief says so rather than inventing it.
+    """
+
+    __tablename__ = "evaluation_evidence"
+
+    evidence_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    halt_id: Mapped[str] = mapped_column(String(64), index=True)
+    account_id: Mapped[str] = mapped_column(String(64), index=True)
+    kind: Mapped[str] = mapped_column(String(32), default="")
+    recorded_at: Mapped[float] = mapped_column(
+        Float, default=lambda: datetime.now(timezone.utc).timestamp())
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
+
+
 class OpsRunRecordDB(Base):
     """Persisted summary of the last in-process exercise run (singleton row)."""
 

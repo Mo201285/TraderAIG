@@ -496,7 +496,8 @@ class RiskGovernor:
                     daily_pnl=pending.get("daily_pnl_at_halt"),
                     peak_equity=pending.get("peak_equity_at_halt"),
                     current_equity=pending.get("current_equity_at_halt"),
-                    drawdown_pct=pending.get("drawdown_pct_at_halt"))
+                    drawdown_pct=pending.get("drawdown_pct_at_halt"),
+                    evidence=self._halt_evidence_snapshot())
                 self._pending_evaluation_halt = None
                 return self._halt_veto(recorded, reasons)
             except Exception as exc:  # noqa: BLE001 - keep vetoing, retry later
@@ -528,6 +529,20 @@ class RiskGovernor:
                 "detail": {"active": True, "halt_id": halt.get("halt_id"),
                            "trigger": halt.get("trigger"),
                            "pending": pending}}
+
+    def _halt_evidence_snapshot(self) -> List[Dict[str, Any]]:
+        """Reconciliation + state-health evidence for a halt being opened.
+
+        Never raises: a snapshot that cannot be built is an empty list,
+        and the brief falls back to naming the limit honestly.
+        """
+        try:
+            from risk.evaluation import snapshot_halt_evidence
+
+            return snapshot_halt_evidence(self._state)
+        except Exception as exc:  # noqa: BLE001 - evidence is not the gate
+            log.warning("halt evidence snapshot unavailable: %s", exc)
+            return []
 
     def _maybe_open_trailing_drawdown_halt(self, account_id: str,
                                            limit: Dict) -> Optional[Dict]:
@@ -568,7 +583,8 @@ class RiskGovernor:
                 daily_pnl=float(getattr(rs, "daily_pnl", 0.0) or 0.0),
                 peak_equity=peak, current_equity=equity,
                 drawdown_pct=drawdown,
-                open_positions=len(open_positions), open_symbols=symbols)
+                open_positions=len(open_positions), open_symbols=symbols,
+                evidence=self._halt_evidence_snapshot())
         except Exception as exc:  # noqa: BLE001 - persist later, veto now
             log.warning("evaluation halt could not be recorded: %s", exc)
             self._pending_evaluation_halt = {

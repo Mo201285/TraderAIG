@@ -1035,9 +1035,9 @@ def _tenancy_report() -> Dict:
             "writes to, any other tenant gets its own instance, and every route "
             "that answers from canonical state answers from the caller it "
             "resolved. Slice I3 also partitioned the experience ledger and the "
-            "account registry by owner_user_id, so those reads return only the "
-            "caller's rows; the shared `risk_vetoes` table and the engine "
-            "surfaces are still process-wide, which is why "
+            "account registry and the `risk_vetoes` table by owner_user_id, so "
+            "those reads return only the caller's rows; the engine surfaces "
+            "are still process-wide, which is why "
             "data_isolated_per_user stays False"),
         "ownership_enforced_on": [
             "GET /users/{user_id}",
@@ -1116,23 +1116,32 @@ def _tenancy_report() -> Dict:
             "GET + POST /localization/users/{user_id}/locale (403 unless it is "
             "the acting principal's own interface-locale preference; a locale "
             "is a preference, never a permission)",
-        ],
-        "account_scoped_surfaces_not_owner_checked": [
+            "GET /audit (the deployment principal sees the full trail; any "
+            "other tenant sees only rows it acted on or rows about its own "
+            "accounts)",
             "GET /challenge/status, GET /challenge/headroom, "
-            "GET /challenge/programs, GET /challenge/window (connected-account "
-            "challenge state is process-wide; session middleware may require a "
-            "credential, but these routes do not resolve an account owner)",
+            "GET /challenge/programs, GET /challenge/window (403 unless the "
+            "caller owns the connected account; an unconnected read carries "
+            "no tenant data)",
             "GET /challenge/accounts/{account_id}/baseline and POST "
             "/challenge/accounts/{account_id}/baseline, "
             "POST /challenge/accounts/{account_id}/baseline/withdraw, "
             "POST /challenge/accounts/{account_id}/state, "
-            "POST /challenge/accounts/{account_id}/recover (challenge storage "
-            "is keyed by broker login; mutation routes check risk and challenge "
-            "entitlements but do not resolve a registry owner)",
-            "POST /challenge/programs/bind (the payload names a broker login "
-            "and server; risk and challenge entitlements are checked, but no "
-            "registry-owner check is performed)",
+            "POST /challenge/accounts/{account_id}/recover, "
+            "POST /accounts/{account_id}/challenge-baseline (403 unless the "
+            "acting principal owns the account)",
+            "POST /challenge/programs/bind (403 unless the acting principal "
+            "owns the account being bound)",
+            "GET /risk/vetoes (reads the caller's own state; the table is "
+            "partitioned by owner_user_id)",
         ],
+        # Tripwire, kept even though it is empty: any future
+        # account-scoped surface that cannot resolve an owner must be named
+        # here, not left undocumented. (Phase 4: the challenge
+        # status/headroom/programs/window routes, the baseline/state/recover
+        # routes and program bind all resolve an owner now; see
+        # ownership_enforced_on.)
+        "account_scoped_surfaces_not_owner_checked": [],
         "guard_account_called_by_any_route": False,
         "still_open_by_design": [
             "POST /payments/webhook — provider-signed; a public endpoint by "
@@ -1329,8 +1338,10 @@ def _tenancy_report() -> Dict:
                  "reads a caller-supplied owner without the seam, or a report "
                  "that overclaims isolation, fails the suite. What is still "
                  "open is named rather than hidden: `data_isolated_per_user` "
-                 "stays False because the shared `risk_vetoes` table and the "
-                 "engine surfaces are process-wide, and `still_open_by_design` "
+                 "stays False because the engine surfaces are process-wide -- the "
+                 "`risk_vetoes` table is owner-partitioned now, but the live engine "
+                 "and its terminal surfaces answer for the whole process -- and "
+                 "`still_open_by_design` "
                  "names the one endpoint that must stay reachable without a "
                  "session. With a single user this remains a single-operator "
                  "box — do not expose :8000 beyond localhost."),
@@ -7519,9 +7530,38 @@ def run_expiry_check() -> Dict:
     return {"expired_users": expired}
 
 
+def _visible_audit_entries(limit: int = 100) -> List:
+    """Audit rows the acting principal may see (Phase 4 tenant isolation).
+
+    The deployment principal (identity.principal_user_id()) sees the full
+    trail: the audit log is the operator's governance record, and the
+    dashboard's Governance view reads it as the operator. Any other tenant
+    sees only rows that concern it -- rows it acted on, or rows about an
+    account it owns. Bootstrap (no principal at all) sees everything: with
+    no principal configured there is nothing to protect, matching _own().
+    """
+    entries = identity.audit_log(limit)
+    principal = owner_scope() or identity.principal_user_id()
+    if principal is None or principal == identity.principal_user_id():
+        return entries
+    try:
+        from persistence.repositories_accounts import AccountRegistryRepository
+
+        owned = {str(r.get("account_id") or "")
+                 for r in AccountRegistryRepository().list_all()
+                 if str(r.get("owner_user_id") or "") == principal}
+    except Exception:  # noqa: BLE001 - an unreadable registry denies, not leaks
+        owned = set()
+    return [e for e in entries
+            if str(getattr(e, "actor", "") or "") == principal
+            or str(getattr(e, "account_id", "") or "") in owned
+            or (str(getattr(e, "object_type", "") or "") == "Account"
+                and str(getattr(e, "object_id", "") or "") in owned)]
+
+
 @app.get("/audit")
 def get_audit(limit: int = 100) -> List[Dict]:
-    return [e.as_dict() for e in identity.audit_log(limit)]
+    return [e.as_dict() for e in _visible_audit_entries(limit)]
 
 
 # ---------------------------------------------------------------------------
@@ -11032,6 +11072,7 @@ def challenge_status() -> Dict:
     am I paying for the thing that watches them. The second one is answered here
     rather than inferred from whether the panel works.
     """
+    _guard_connected_account_owner()
     from challenge.entitlement import status as commercial_status
 
     return {"ok": True, "observed": True,
@@ -11047,6 +11088,7 @@ def challenge_headroom(proposed_risk: float = 0.0,
     `proposed_risk` is a question, not an instruction: it asks whether a trade
     of that size would fit in the remaining headroom. Nothing here executes.
     """
+    _guard_connected_account_owner()
     if proposed_risk and proposed_risk < 0:
         raise HTTPException(status_code=400,
                             detail="proposed_risk must not be negative")
@@ -11054,6 +11096,33 @@ def challenge_headroom(proposed_risk: float = 0.0,
         observe=False,
         proposed_risk=float(proposed_risk or 0.0),
         symbol=(symbol or None))}
+
+
+def _visible_program_bindings(bindings) -> List[Dict]:
+    """Bindings for accounts the acting principal owns (Phase 4 isolation).
+
+    Bindings are keyed by (account_login, server), not by account id, so the
+    registry maps each binding to its account row first. A binding with no
+    registry account is dropped (fail-closed): it names a login nobody owns
+    on this deployment. The deployment principal sees all bindings, as with
+    the audit trail -- it is the operator's view.
+    """
+    principal = owner_scope() or identity.principal_user_id()
+    if principal is None or principal == identity.principal_user_id():
+        return [dict(b) for b in (bindings or [])]
+    try:
+        from persistence.repositories_accounts import AccountRegistryRepository
+
+        owned_logins = {
+            (str(r.get("venue_login") or "").strip(),
+             str(r.get("venue_server") or "").strip().casefold())
+            for r in AccountRegistryRepository().list_all()
+            if str(r.get("owner_user_id") or "") == principal}
+    except Exception:  # noqa: BLE001 - an unreadable registry denies, not leaks
+        owned_logins = set()
+    return [dict(b) for b in (bindings or [])
+            if (str(b.get("account_login") or "").strip(),
+                str(b.get("server") or "").strip().casefold()) in owned_logins]
 
 
 @app.get("/challenge/programs")
@@ -11066,6 +11135,7 @@ def challenge_programs(provider: str = "") -> Dict:
     that produced it, because an account reading as unmanaged is the same silence
     whether the cause is an unbound login or a misconfigured provider.
     """
+    _guard_connected_account_owner()
     from challenge.service import challenge_service as svc
 
     provider_name = str(provider or "").strip()
@@ -11080,10 +11150,43 @@ def challenge_programs(provider: str = "") -> Dict:
         "ok": True,
         "provider": provider_name,
         "catalog": svc.provider_catalog(provider_name) if provider_name else [],
-        "bindings": svc.program_bindings(),
+        "bindings": _visible_program_bindings(svc.program_bindings()),
         "connected": decision.as_dict() if decision is not None else None,
         "window": challenge_window(),
     }
+
+
+def _guard_connected_account_owner() -> None:
+    """Refuse the singleton challenge reads to a tenant that does not own
+    the connected account (Phase 4 tenant isolation).
+
+    /challenge/status, /headroom, /programs and /window answer about THE
+    connected account -- the process singleton, not the caller's account --
+    and /status with observe=True ADVANCES that account's baseline marks, so
+    an unguarded read is also a cross-tenant write to the operator's
+    reference points. When no terminal is attached ("unconnected", e.g. the
+    cloud backend) the payload carries no tenant data, so the read is
+    allowed. A connected login with no registry row, or with several rows
+    that disagree about the owner, is refused rather than guessed.
+    """
+    from challenge.live import connected_account_id
+
+    login = str(connected_account_id() or "").strip()
+    if not login or login == "unconnected":
+        return
+    from persistence.repositories_accounts import AccountRegistryRepository
+
+    matches = [r for r in AccountRegistryRepository().list_all()
+               if str(r.get("venue_login") or "").strip() == login]
+    if not matches:
+        raise HTTPException(status_code=404, detail="unknown account")
+    if len(matches) == 1:
+        _account_risk_policy_access(str(matches[0].get("account_id") or ""))
+        return
+    raise HTTPException(
+        status_code=403,
+        detail="connected account ownership could not be established: "
+               "its login is registered on more than one account")
 
 
 def _owned_mt5_challenge_account(account_id: str) -> tuple[str, Dict, Dict]:
@@ -11417,6 +11520,7 @@ def challenge_window() -> Dict:
     `clock_known: false` and entries are refused -- not treated as open because
     the host's wall clock happened to agree.
     """
+    _guard_connected_account_owner()
     from challenge.live import tournament_status
 
     return {"ok": True, **tournament_status().as_dict()}

@@ -137,6 +137,11 @@ def _required_schema() -> dict[str, dict[str, str]]:
         # no peak, and inventing one here would be a fabricated limit wearing a
         # column name.
         "challenge_baselines": {"equity_peak": "FLOAT"},
+        # Phase 4 tenant isolation: risk_vetoes is partitioned by the state
+        # that recorded the veto ("" = default/operator state). Nullable +
+        # DEFAULT '' so the ALTER is additive and no existing row is
+        # rewritten; rows written before the partition read back as "".
+        "risk_vetoes": {"owner_user_id": "VARCHAR(64) DEFAULT ''"},
         # Account-scoped audit trail. Nullable and additive so existing rows are
         # untouched; a row written before accounts existed has no account to name,
         # and inventing one from `object_type` would attribute a historical

@@ -78,6 +78,11 @@ class VetoRecordDB(Base):
     checks_json: Mapped[str] = mapped_column(Text, default="[]")
     recorded_at: Mapped[float] = mapped_column(
         Float, default=lambda: datetime.now(timezone.utc).timestamp())
+    # Phase 4 tenant isolation: which state's veto this is. "" is the
+    # default (operator) state, whose owner_id is None; a tenant state
+    # stamps its owner id. Rows written before the partition carry "".
+    owner_user_id: Mapped[str] = mapped_column(String(64), default="",
+                                               index=True)
 
 
 class OpsRunRecordDB(Base):

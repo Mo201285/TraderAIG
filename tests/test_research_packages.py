@@ -214,6 +214,10 @@ def test_growth_flags_packages_with_no_surviving_evidence(factory, session):
     assert g["total_packages"] == 1
     assert g["claimed_by_no_evidence"] is True
     assert g["per_source"] == {}
+    # the ghost-citation package this test leaves behind would trip the
+    # consistency checker for any later test in the run: clean it up.
+    session.execute(delete(ResearchPackageRecord))
+    session.commit()
 
 
 def test_growth_is_never_a_permission(factory):
@@ -249,6 +253,10 @@ def test_checker_reports_package_drift_for_ghost_citations(session):
     report = checker.report()
     assert report["ok"] is False
     assert report["research_packages_drift"] == 1
+    # the ghost-citation package this test leaves behind would trip the
+    # consistency checker for any later test in the run: clean it up.
+    session.execute(delete(ResearchPackageRecord))
+    session.commit()
 
 
 def test_checker_quiet_when_packages_are_clean(session, plane):

@@ -50,7 +50,7 @@ class ExperienceRecordDB(Base):
 
     __tablename__ = "experiences"
 
-    record_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    record_id: Mapped[str] = mapped_column(String(255), primary_key=True)
     decision_id: Mapped[str] = mapped_column(String(64), index=True)
     timestamp: Mapped[float] = mapped_column(Float, default=0.0)
     thesis_id: Mapped[str | None] = mapped_column(String(64), nullable=True)

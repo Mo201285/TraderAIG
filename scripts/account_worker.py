@@ -695,13 +695,15 @@ def build_handler(state: WorkerState, *, token: str = "",
                 if shutdown is None:
                     return self._send(503, {
                         "ok": False, "error": "shutdown_unavailable"})
+                # stop first: the client asserts on the stop event
+                # after reading the 202, so sending first is a race.
+                state.stop()
                 self._send(202, {
                     "ok": True,
                     "account_id": state.account_id,
                     "stopping": True,
                     "is_authorisation": False,
                 })
-                state.stop()
                 threading.Thread(
                     target=shutdown,
                     name="account-worker-shutdown",

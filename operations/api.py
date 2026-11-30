@@ -3389,6 +3389,154 @@ def issue_referral(payload: Dict) -> Dict:
             "trade_authority": "risk/governor.py"}
 
 
+# ---------------------------------------------------------------------------
+# Referral tracking (referral-tracking bundle, §6 Phase 2): read-only funnel,
+# per-code journey, and the operator alert check. No writes, no grants, no
+# verification -- the funnel is a read over the attribution/event/checker
+# stores. This block is registered BEFORE `GET /referrals/{referral_id}` so
+# the literal "tracking" is not swallowed by the `{referral_id}` path
+# parameter.
+# ---------------------------------------------------------------------------
+
+
+@app.get("/referrals/tracking")
+def get_referral_tracking(provider_id: str = "", since: str = "",
+                          until: str = "") -> Dict:
+    """The operator funnel: issued/attributed/verified/rewarded/declined,
+    orphaned events, and the click-only aggregate kept separate.
+
+    Operator/primary-owner only: the funnel aggregates every sponsor's codes,
+    so it is not a per-owner read. `since`/`until` are inclusive YYYY-MM-DD
+    days on the creation date; `provider_id` narrows to one provider.
+    """
+    from accounts.referral_tracking import ReferralTracking
+
+    actor = _acting_actor()
+    if actor is None:
+        return JSONResponse(status_code=409, content={
+            "ok": False, "reason": "no_principal",
+            "detail": "an acting principal is required to read referral "
+                      "tracking"})
+    if not identity.is_primary_owner(actor):
+        raise HTTPException(status_code=403, detail="primary owner required")
+    _guard(Entitlement.API_ACCESS, actor)
+    try:
+        funnel = ReferralTracking().funnel(provider_id=provider_id,
+                                           since=since, until=until)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_tracking",
+            "detail": str(exc)})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "store_unavailable",
+            "detail": "the referral tracking could not be read",
+            "error": str(exc)})
+    return {"ok": True, "tracking": funnel, "read_only": True,
+            "is_authorisation": False, "trade_authority": "risk/governor.py"}
+
+
+@app.get("/users/{user_id}/referrals/tracking")
+def get_user_referral_tracking(user_id: str, provider_id: str = "",
+                               since: str = "", until: str = "") -> Dict:
+    """The acting principal's own funnel, or a 403.
+
+    `_own(user_id)` is the accounts-family ownership rule; the funnel is
+    scoped to that principal's codes (owner_user_id), so a sponsor sees only
+    their own programme.
+    """
+    from accounts.referral_tracking import ReferralTracking
+
+    _own(user_id, action="read the referral tracking of")
+    try:
+        funnel = ReferralTracking().funnel(owner_user_id=user_id,
+                                           provider_id=provider_id,
+                                           since=since, until=until)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_tracking",
+            "detail": str(exc)})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "store_unavailable",
+            "detail": "the referral tracking could not be read",
+            "error": str(exc)})
+    return {"ok": True, "user_id": user_id, "tracking": funnel,
+            "read_only": True, "is_authorisation": False,
+            "trade_authority": "risk/governor.py"}
+
+
+@app.get("/referrals/{referral_code}/journey")
+def get_referral_journey(referral_code: str, provider_id: str) -> Dict:
+    """One code's journey: clicks -> event -> referral -> reward, with gaps.
+
+    `provider_id` is a required query parameter: a code is only unique
+    within its provider's programme, so a bare code cannot identify a
+    referral. The sponsor of the code, or the primary owner, may read it.
+    """
+    from accounts.referral_tracking import ReferralTracking
+
+    actor = _acting_actor()
+    if actor is None:
+        return JSONResponse(status_code=409, content={
+            "ok": False, "reason": "no_principal",
+            "detail": "an acting principal is required to read a referral "
+                      "journey"})
+    try:
+        journey = ReferralTracking().journey(provider_id=provider_id,
+                                             referral_code=referral_code)
+    except ValueError as exc:
+        return JSONResponse(status_code=404, content={
+            "ok": False, "referral_code": referral_code,
+            "reason": "unknown_referral",
+            "detail": str(exc)})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "store_unavailable",
+            "detail": "the referral journey could not be read",
+            "error": str(exc)})
+    referral = journey.get("referral") or {}
+    if (actor != referral.get("owner_user_id")
+            and not identity.is_primary_owner(actor)):
+        return JSONResponse(status_code=403, content={
+            "ok": False, "reason": "not_owner",
+            "detail": "this referral code belongs to another user's "
+                      "programme"})
+    return {"ok": True, "journey": journey, "read_only": True,
+            "is_authorisation": False, "trade_authority": "risk/governor.py"}
+
+
+@app.post("/referrals/tracking/check-alerts")
+def check_referral_tracking_alerts(payload: Optional[Dict] = None) -> Dict:
+    """Evaluate the referral-tracking alert state and alert once per day.
+
+    Operator/primary-owner only. A breach (5+ orphaned events in a day, or
+    3+ webhook failures in 24h) sends one alert via the existing
+    monitoring/alerts pattern and records the day in a watermark, so a
+    persisting breach does not repeat the alert until the next day.
+    """
+    from accounts.referral_tracking import ReferralTracking
+
+    actor = _acting_actor()
+    if actor is None:
+        return JSONResponse(status_code=409, content={
+            "ok": False, "reason": "no_principal",
+            "detail": "an acting principal is required to check referral "
+                      "tracking alerts"})
+    if not identity.is_primary_owner(actor):
+        raise HTTPException(status_code=403, detail="primary owner required")
+    _guard(Entitlement.API_ACCESS, actor)
+    try:
+        state = ReferralTracking().check_and_alert()
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "store_unavailable",
+            "detail": "the referral tracking alerts could not be checked",
+            "error": str(exc)})
+    return {"ok": True, "alerts": state, "is_authorisation": False,
+            "trade_authority": "risk/governor.py"}
+
+
 @app.get("/referrals/{referral_id}")
 def get_referral(referral_id: str) -> Dict:
     """One referral, scoped to its sponsor or its attributed account's owner.

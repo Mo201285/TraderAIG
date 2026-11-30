@@ -174,8 +174,8 @@ export default function OffersPage({ lang }: { lang: Language }) {
     setRowNote(
       enabled
         ? en
-          ? "One reminder is queued for 24 hours after consent; email delivery is not configured."
-          : "جُدول تذكير واحد بعد 24 ساعة من الموافقة؛ إرسال البريد غير مهيأ حالياً."
+          ? "Reminder preference saved. Reminders are queued only; email delivery is not configured."
+          : "تم حفظ تفضيل التذكير. تُسجّل التذكيرات في الطابور فقط؛ إرسال البريد غير مهيأ."
         : en
           ? "Reminder consent revoked; the queued reminder was cancelled."
           : "أُلغيت الموافقة وأُلغي التذكير المجدول.",
@@ -568,8 +568,8 @@ export default function OffersPage({ lang }: { lang: Language }) {
         <SectionLabel lang={lang}>{en ? "YOUR REFERRAL ATTRIBUTIONS" : "إحالاتك"}</SectionLabel>
         <div style={{ fontSize: "0.7rem", color: "var(--muted-foreground)", fontFamily: ff(lang), marginBottom: 8 }}>
           {en
-            ? "Reminders are off by default. You may opt in to one reminder 24 hours after consent while the referral is pending. Messages are queued only; email delivery is not configured."
-            : "التذكيرات متوقفة افتراضياً. يمكنك الموافقة على تذكير واحد بعد 24 ساعة من الموافقة ما دامت الإحالة معلّقة. تُسجّل الرسائل في الطابور فقط؛ إرسال البريد غير مهيأ."}
+            ? "Reminders are off by default. You may opt in to a reminder while the referral is pending. Reminders are queued only; email delivery is not configured."
+            : "التذكيرات متوقفة افتراضياً. يمكنك الموافقة على تذكير ما دامت الإحالة معلّقة. تُسجّل التذكيرات في الطابور فقط؛ إرسال البريد غير مهيأ."}
         </div>
         {myAttrs.length === 0 && (
           <div style={{ fontSize: "0.74rem", color: "var(--muted-foreground)", fontFamily: ff(lang) }}>
@@ -622,7 +622,7 @@ export default function OffersPage({ lang }: { lang: Language }) {
                   >
                     {reminderOptIn
                       ? en ? "Turn reminder off" : "إيقاف التذكير"
-                      : en ? "Remind me in 24h" : "ذكّرني بعد 24 ساعة"}
+                      : en ? "Remind me" : "ذكّرني"}
                   </Btn>
                 )}
                 {trackingUrl && (

@@ -25,6 +25,7 @@ const EconomyPage = lazy(() => import("./pages/EconomyPage"));
 const AccountsPage = lazy(() => import("./pages/AccountsPage"));
 const ServicesCenterPage = lazy(() => import("./pages/ServicesCenterPage"));
 const OffersPage = lazy(() => import("./pages/OffersPage"));
+const ReferralsPage = lazy(() => import("./pages/ReferralsPage"));
 const ReaPage = lazy(() => import("./pages/ReaPage"));
 
 interface Props {
@@ -34,7 +35,7 @@ interface Props {
   onLogout: () => void;
 }
 
-type Page = "dashboard" | "chart" | "research" | "intelligence" | "strategy-lab" | "builder" | "paper" | "risk" | "execution" | "learning" | "subscriber" | "governance" | "ops" | "system" | "developer" | "economy" | "accounts" | "services" | "offers" | "rea";
+type Page = "dashboard" | "chart" | "research" | "intelligence" | "strategy-lab" | "builder" | "paper" | "risk" | "execution" | "learning" | "subscriber" | "governance" | "ops" | "system" | "developer" | "economy" | "accounts" | "services" | "offers" | "referrals" | "rea";
 
 const NAV_EN = [
   { id: "dashboard", label: "Command Center", icon: GridIcon },
@@ -51,6 +52,7 @@ const NAV_EN = [
   { id: "accounts", label: "Accounts", icon: PlugIcon },
   { id: "services", label: "Services Center", icon: GridIcon },
   { id: "offers", label: "Offers", icon: TagIcon },
+  { id: "referrals", label: "Referrals", icon: SendIcon },
   { id: "rea", label: "Reverse Engineering", icon: BugIcon },
   { id: "economy", label: "XTAIG Economy", icon: CoinIcon },
   { id: "governance", label: "Governance Center", icon: LockIcon },
@@ -74,6 +76,7 @@ const NAV_AR = [
   { id: "accounts", label: "الحسابات" },
   { id: "services", label: "مركز الخدمات" },
   { id: "offers", label: "العروض" },
+  { id: "referrals", label: "الإحالات" },
   { id: "rea", label: "الهندسة العكسية" },
   { id: "economy", label: "اقتصاد XTAIG" },
   { id: "governance", label: "مركز الحوكمة" },
@@ -99,7 +102,7 @@ const NAV_GROUPS = [
   { id: "research-learning", labelEn: "Research & Learning", labelAr: "البحث والتعلم", muted: false,
     items: ["research", "intelligence", "learning"] },
   { id: "services-growth", labelEn: "Services & Growth", labelAr: "الخدمات والنمو", muted: false,
-    items: ["subscriber", "services", "offers"] },
+    items: ["subscriber", "services", "offers", "referrals"] },
   { id: "in-development", labelEn: "In Development", labelAr: "قيد التطوير", muted: true,
     items: ["rea", "economy", "developer"] },
 ] as const;
@@ -536,6 +539,7 @@ export default function AppShell({ user, lang, onLangToggle, onLogout }: Props) 
             {page === "accounts" && <AccountsPage lang={lang} />}
             {page === "services" && <ServicesCenterPage lang={lang} />}
             {page === "offers" && <OffersPage lang={lang} />}
+            {page === "referrals" && <ReferralsPage lang={lang} />}
             {page === "rea" && <ReaPage lang={lang} />}
             {page === "economy" && <EconomyPage lang={lang} user={user} />}
             {page === "governance" && <GovernancePage lang={lang} />}

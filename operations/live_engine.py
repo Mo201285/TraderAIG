@@ -413,8 +413,13 @@ class LiveEngine:
             school_board_ref=self._school_board,
             governor_ref=self._governor,
             ledger_ref=self._ledger,
-            risk_policy_resolver=(None if self._paper
-                                  else self._risk_policy_resolver),
+            # Paper loops resolve the same per-account policy as live
+            # loops: a desk-built paper engine (The5ers rehearsal)
+            # carries the account's resolver, so per-account flags
+            # such as `one_position_only` apply on paper too. An
+            # engine with no resolver (the module paper watch) still
+            # passes None here.
+            risk_policy_resolver=self._risk_policy_resolver,
             strategy_prior_resolver=self._strategy_prior_resolver)
 
     def _build_loops(self, symbols: Sequence[str]) -> None:

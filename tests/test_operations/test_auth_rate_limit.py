@@ -343,12 +343,22 @@ def test_auth_rate_limit_policy_is_open_and_truthful(client):
     assert body["trade_authority"] == "risk/governor.py"
 
 
-def test_rate_limit_policy_answers_without_a_session_when_enforced(client,
-                                                                   monkeypatch):
-    """A caller that just got a 429 must be able to read WHY, even when the
-    gate is on and they hold no session -- the same reason `/auth/session` and
-    `/system/health` are open."""
+def test_rate_limit_policy_needs_a_session_when_enforced(client,
+                                                        monkeypatch):
+    """The lockout budget is no longer world-readable: a caller that just got
+    a 429 reads WHY with a session -- the 429 response itself already carries
+    `retry_after_seconds`, so an unauthenticated caller is not left blind.
+    The endpoint answers 401 without a credential, 200 with one."""
+    from governance.auth import auth as auth_svc
+
+    monkeypatch.setenv("TRADERAIG_AUTH", "0")
+    uid = client.post("/users", json={"email": "ratelimit@x.co"}
+                      ).json()["user_id"]
     monkeypatch.setenv("TRADERAIG_AUTH", "1")
-    response = client.get("/auth/rate-limit")
+
+    assert client.get("/auth/rate-limit").status_code == 401
+    response = client.get("/auth/rate-limit",
+                          headers={"Authorization":
+                                   f"Bearer {auth_svc.issue(uid)[0]}"})
     assert response.status_code == 200
     assert response.json()["ok"] is True

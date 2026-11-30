@@ -516,8 +516,12 @@ def test_unreachable_store_is_503(client, rmi_db, monkeypatch):
         assert r.json()["reason"] == "store_unavailable"
 
 
-def test_tenancy_report_describes_the_mission_loop(client):
-    t = client.get("/system/health").json().get("tenancy", {})
+def test_tenancy_report_describes_the_mission_loop(client, monkeypatch):
+    # The tenancy report is health detail now: read it with the machine token.
+    monkeypatch.setenv("AUTH_SERVICE_TOKEN", "machine-token-value")
+    t = client.get("/system/health",
+                   headers={"X-Service-Token": "machine-token-value"}
+                   ).json().get("tenancy", {})
     assert "research_missions" in t
     assert "POST /research/missions" in t["research_missions"]
     assert "GET /research/intelligence" in t["research_missions"]

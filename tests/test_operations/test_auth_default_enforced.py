@@ -178,12 +178,16 @@ def test_firebase_hosting_origins_are_no_longer_allowed(client):
 # ---------------------------------------------------------------------------
 
 def test_health_reports_enforcement_on_by_default(client):
+    from governance.auth import auth as auth_svc
     from governance.identity import identity
 
     identity._users.clear()
     # bootstrap request: create the principal so health reflects a real install
-    assert client.post("/users", json={"email": "first@x.co"}).status_code == 201
-    health = client.get("/system/health").json()
+    res = client.post("/users", json={"email": "first@x.co"})
+    assert res.status_code == 201
+    headers = {"Authorization":
+               f"Bearer {auth_svc.issue(res.json()['user_id'])[0]}"}
+    health = client.get("/system/health", headers=headers).json()
     assert health["auth"]["enforcement_enabled"] is True
     assert health["auth"]["reads_gated"] is True
     # the tenancy report must not contradict the gate
@@ -191,12 +195,20 @@ def test_health_reports_enforcement_on_by_default(client):
 
 
 def test_health_reports_off_when_explicitly_disabled(client, monkeypatch):
+    from governance.auth import auth as auth_svc
     from governance.identity import identity
 
     identity._users.clear()
     monkeypatch.setenv("TRADERAIG_AUTH", "0")
-    assert client.post("/users", json={"email": "first@x.co"}).status_code == 201
-    health = client.get("/system/health").json()
+    res = client.post("/users", json={"email": "first@x.co"})
+    assert res.status_code == 201
+    headers = {"Authorization":
+               f"Bearer {auth_svc.issue(res.json()['user_id'])[0]}"}
+    # An anonymous caller sees only the liveness set; the "off" posture is
+    # reported to an authenticated reader.
+    assert set(client.get("/system/health").json()) == {
+        "ok", "overall", "generated_at"}
+    health = client.get("/system/health", headers=headers).json()
     assert health["auth"]["enforcement_enabled"] is False
     assert "NOT enforced" in health["tenancy"]["auth_enforcement"]
 

@@ -124,9 +124,14 @@ def test_an_unreachable_store_is_503_not_empty_list(client, provider_db,
     assert response.json()["reason"] == "store_unavailable"
 
 
-def test_the_tenancy_report_names_the_catalog_as_a_public_read(client):
+def test_the_tenancy_report_names_the_catalog_as_a_public_read(client,
+                                                            monkeypatch):
     """A provider is not a user record -- ownership scoping does not apply."""
-    body = client.get("/system/health").json()["tenancy"]
+    # The tenancy report is health detail now: read it with the machine token.
+    monkeypatch.setenv("AUTH_SERVICE_TOKEN", "machine-token-value")
+    body = client.get("/system/health",
+                      headers={"X-Service-Token": "machine-token-value"}
+                      ).json()["tenancy"]
     assert "GET /providers + GET /providers/{provider_id}" in \
         body["external_provider_registry"]
     assert "NOT ownership-scoped" in body["external_provider_registry"]

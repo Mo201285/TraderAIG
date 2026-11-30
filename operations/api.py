@@ -684,8 +684,29 @@ def health() -> Dict:
     }
 
 
+def _health_full_for(request: Request) -> bool:
+    """Whether this caller may see the full /system/health report.
+
+    Full report iff the caller presented a credential the middleware
+    recognised (a session, the service token, a developer token, the MT5 boot
+    token) or the request arrived on loopback (local ops scripts and the
+    deploy-time curl). The peer address is the TCP peer (`request.client`),
+    never X-Forwarded-For: a caller-controlled header must not be able to
+    claim loopback. An anonymous caller from anywhere else gets liveness
+    only (see system_health).
+    """
+    if getattr(request.state, "session", None) is not None:
+        return True
+    if getattr(request.state, "auth_kind", None) in (
+            "service", "api_token", "mt5_boot"):
+        return True
+    client = getattr(request, "client", None)
+    host = (getattr(client, "host", "") if client else "") or ""
+    return host in ("127.0.0.1", "::1")
+
+
 @app.get("/system/health")
-def system_health() -> Dict:
+def system_health(request: Request) -> Dict:
     """Aggregate system health across the UPDATE.md IIOS layers.
 
     Read-only; never imports dspy in-process and never raises. Each component
@@ -819,7 +840,7 @@ def system_health() -> Dict:
                else "Degraded" if any(s in ("Degraded",) for s in statuses)
                else "Degraded" if any(s in ("Disconnected", "Error")
                                       for s in statuses) else "Healthy")
-    return {
+    full = {
         "ok": overall == "Healthy",
         "overall": overall,
         "generated_at": _dt.datetime.now(
@@ -831,6 +852,18 @@ def system_health() -> Dict:
         "auth": auth.status(),
         "mt5_history_sync": _mt5_history_sync_status(),
     }
+    if _health_full_for(request):
+        return full
+    # Anonymous caller (no valid credential, not loopback): liveness only.
+    # The full report names the auth/tenancy model, the service-token rails
+    # and LIVE venue state (MT5 availability, reconciliation passes, history
+    # sync, experience counts), and the unauthenticated callers of this box
+    # only need to know it is up — so they get {ok, overall, generated_at}
+    # and nothing else. Authenticated callers (session, service token,
+    # developer token) and loopback keep the full report; the gate is the
+    # credential, not the path.
+    return {"ok": full["ok"], "overall": full["overall"],
+            "generated_at": full["generated_at"]}
 
 
 def _mt5_history_sync_status() -> Dict[str, Any]:
@@ -6308,14 +6341,15 @@ def auth_session(request: Request) -> Dict:
                 "user_id": session.user_id, "email": user.email,
                 "plan": user.plan.value,
                 "session": session.as_dict()}
-    principal = identity.principal_user_id()
+    # Health-gating (Phase 4): the fallback no longer names the principal.
+    # An anonymous caller learns only {"authenticated": False}; the owner UUID
+    # and the server-selected-principal behaviour are not theirs to read.
+    # (Reachable only by a credentialed non-session caller now — /auth/session
+    # is gated — but the fallback stays minimal regardless.)
     return {"authenticated": False,
             "via": "service-token" if getattr(request.state, "auth_kind", None)
             == "service" else None,
-            "enforcement_enabled": auth.enforcement_enabled(),
-            "server_selected_principal": principal,
-            "note": ("no session presented; when enforcement is off, this caller "
-                     "acts with the server-selected principal's authority")}
+            "enforcement_enabled": auth.enforcement_enabled()}
 
 
 @app.post("/auth/password")
@@ -6415,11 +6449,11 @@ def login(payload: Dict, request: Request) -> Dict:
 def auth_rate_limit_policy() -> Dict:
     """The auth abuse budget, stated honestly and without secrets.
 
-    Read-only and open by necessity (an unauthenticated caller is exactly who
-    needs to understand a 429). The limits are not a secret and knowing them
-    does not bypass them; reporting the enforcement mode and last-observed
-    shared-store health is what lets an operator avoid assuming protection that
-    is not actually in force (e.g. a degraded, in-process-only fallback).
+    Read-only and gated (health-gating, Phase 4): an unauthenticated caller
+    learns the exact lockout budget from this route, which is the H4 leak —
+    the 429 response itself already carries `retry_after_seconds`, so a
+    caller who hit the limit does not need this route to understand it. An
+    authenticated operator can still read the policy here.
     """
     return {"ok": True, **_auth_attempt_limiter().policy(),
             "trade_authority": "risk/governor.py"}

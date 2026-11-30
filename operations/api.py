@@ -1746,6 +1746,165 @@ def reset_account_risk_policy(account_id: str) -> Dict:
             }}
 
 
+@app.get("/accounts/{account_id}/evaluation-halts")
+def list_account_evaluation_halts(account_id: str) -> Dict:
+    """Halt/evaluation log for an owned account; newest first."""
+    from accounts.evaluation import AccountEvaluationService
+
+    principal, access = _account_risk_policy_access(account_id)
+    del principal
+    halts = AccountEvaluationService().list_halts(account_id)
+    return {"account_id": account_id, "halts": halts,
+            "isolation": {
+                "caller_authenticated": access["caller_authenticated"],
+                "ownership_verified": access["ownership_verified"],
+            }}
+
+
+@app.get("/accounts/{account_id}/evaluation-halts/{halt_id}")
+def get_account_evaluation_halt(account_id: str, halt_id: str) -> Dict:
+    """One halt with its facts brief, judgements, proposals, and decision."""
+    from accounts.evaluation import AccountEvaluationService, EvaluationError
+
+    principal, access = _account_risk_policy_access(account_id)
+    del principal
+    try:
+        halt = AccountEvaluationService().get_halt(account_id, halt_id)
+    except EvaluationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    return {**halt,
+            "isolation": {
+                "caller_authenticated": access["caller_authenticated"],
+                "ownership_verified": access["ownership_verified"],
+            }}
+
+
+@app.post("/accounts/{account_id}/evaluation-halts/{halt_id}/facts-brief")
+def generate_account_evaluation_facts_brief(account_id: str, halt_id: str) -> Dict:
+    """Generate the system facts brief for an open halt, from evidence."""
+    from accounts.evaluation import AccountEvaluationService, EvaluationError
+
+    principal, access = _account_risk_policy_access(account_id)
+    _guard(Entitlement.CAN_MANAGE_RISK, owner_user_id=principal)
+    try:
+        brief = AccountEvaluationService().generate_facts_brief(
+            account_id, halt_id, decided_by=principal)
+    except EvaluationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    identity.record_audit(
+        principal, "account.evaluation.facts_brief.generate", "Account",
+        account_id, {"halt_id": halt_id}, account_id=account_id)
+    return {"account_id": account_id, "halt_id": halt_id, "facts_brief": brief,
+            "isolation": {
+                "caller_authenticated": access["caller_authenticated"],
+                "ownership_verified": access["ownership_verified"],
+            }}
+
+
+@app.post("/accounts/{account_id}/evaluation-halts/{halt_id}/judgements")
+def record_account_evaluation_judgements(account_id: str, halt_id: str,
+                                         payload: Dict) -> Dict:
+    """Record the operator's judgements for an open halt (never auto-generated)."""
+    from accounts.evaluation import AccountEvaluationService, EvaluationError
+
+    principal, access = _account_risk_policy_access(account_id)
+    _guard(Entitlement.CAN_MANAGE_RISK, owner_user_id=principal)
+    try:
+        halt = AccountEvaluationService().record_judgements(
+            account_id, halt_id, payload.get("judgements"),
+            decided_by=principal)
+    except EvaluationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    identity.record_audit(
+        principal, "account.evaluation.judgements.record", "Account",
+        account_id, {"halt_id": halt_id}, account_id=account_id)
+    return {**halt,
+            "isolation": {
+                "caller_authenticated": access["caller_authenticated"],
+                "ownership_verified": access["ownership_verified"],
+            }}
+
+
+@app.post("/accounts/{account_id}/evaluation-halts/{halt_id}/learning-proposals")
+def generate_account_evaluation_learning_proposals(account_id: str,
+                                                   halt_id: str) -> Dict:
+    """Propose learning actions from the halt's facts brief (proposals only)."""
+    from accounts.evaluation import AccountEvaluationService, EvaluationError
+
+    principal, access = _account_risk_policy_access(account_id)
+    _guard(Entitlement.CAN_MANAGE_RISK, owner_user_id=principal)
+    try:
+        proposals = AccountEvaluationService().generate_learning_proposals(
+            account_id, halt_id, decided_by=principal)
+    except EvaluationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    identity.record_audit(
+        principal, "account.evaluation.learning_proposals.generate", "Account",
+        account_id, {"halt_id": halt_id}, account_id=account_id)
+    return {"account_id": account_id, "halt_id": halt_id,
+            "proposals": proposals,
+            "isolation": {
+                "caller_authenticated": access["caller_authenticated"],
+                "ownership_verified": access["ownership_verified"],
+            }}
+
+
+@app.post("/accounts/{account_id}/evaluation-halts/{halt_id}/resume")
+def resume_account_evaluation_halt(account_id: str, halt_id: str,
+                                   payload: Dict) -> Dict:
+    """Explicit operator resume of an open halt, with recorded conditions."""
+    from accounts.evaluation import AccountEvaluationService, EvaluationError
+
+    principal, access = _account_risk_policy_access(account_id)
+    _guard(Entitlement.CAN_MANAGE_RISK, owner_user_id=principal)
+    try:
+        halt = AccountEvaluationService().resume(
+            account_id, halt_id, payload.get("conditions"),
+            decided_by=principal)
+    except EvaluationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    identity.record_audit(
+        principal, "account.evaluation.resume", "Account",
+        account_id, {"halt_id": halt_id,
+                     "conditions": halt.get("resume_conditions")},
+        account_id=account_id)
+    return {**halt,
+            "isolation": {
+                "caller_authenticated": access["caller_authenticated"],
+                "ownership_verified": access["ownership_verified"],
+            }}
+
+
+@app.post("/accounts/{account_id}/evaluation-halts/{halt_id}/refuse")
+def refuse_account_evaluation_halt(account_id: str, halt_id: str,
+                                   payload: Dict) -> Dict:
+    """Record a governance refusal; the account stays halted."""
+    from accounts.evaluation import AccountEvaluationService, EvaluationError
+
+    principal, access = _account_risk_policy_access(account_id)
+    _guard(Entitlement.CAN_MANAGE_RISK, owner_user_id=principal)
+    try:
+        halt = AccountEvaluationService().refuse(
+            account_id, halt_id, payload.get("reason"),
+            decided_by=principal)
+    except EvaluationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    identity.record_audit(
+        principal, "account.evaluation.refuse", "Account",
+        account_id, {"halt_id": halt_id}, account_id=account_id)
+    return {**halt,
+            "isolation": {
+                "caller_authenticated": access["caller_authenticated"],
+                "ownership_verified": access["ownership_verified"],
+            }}
+
+
 def _require_account_registration_access(principal: Optional[str],
                                         *, action: str) -> None:
     if not principal:

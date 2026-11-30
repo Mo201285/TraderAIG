@@ -32,6 +32,7 @@ from persistence.models import (
     ChallengeProgramBindingDB,
     ChallengeStateDB,
     ExperienceRecordDB,
+    EvaluationHaltRecord,
     OpsRunRecordDB,
     ProductEntitlementDB,
     UserRecord,
@@ -300,6 +301,84 @@ class RiskVetoRepository:
             "reason": row.reason,
             "checks": loads(row.checks_json),
             "recorded_at": row.recorded_at,
+        }
+
+
+class EvaluationHaltRepository:
+    """Persists/loads evaluation-halt rows (one row per halt)."""
+
+    def __init__(self, session: Optional[Session] = None) -> None:
+        self._session = session or bind_test_session()
+
+    def get_open_halt(self, account_id: str) -> Optional[Dict]:
+        rows = self._session.execute(
+            select(EvaluationHaltRecord).where(
+                EvaluationHaltRecord.account_id == str(account_id or ""),
+                EvaluationHaltRecord.status == "open",
+            ).order_by(EvaluationHaltRecord.halted_at.desc()).limit(1)
+        ).scalars().all()
+        return self._row_to_dict(rows[0]) if rows else None
+
+    def get_halt(self, halt_id: str) -> Optional[Dict]:
+        row = self._session.get(EvaluationHaltRecord, str(halt_id or ""))
+        return self._row_to_dict(row) if row is not None else None
+
+    def list_halts(self, account_id: str, *, limit: int = 100) -> List[Dict]:
+        rows = self._session.execute(
+            select(EvaluationHaltRecord).where(
+                EvaluationHaltRecord.account_id == str(account_id or ""),
+            ).order_by(EvaluationHaltRecord.halted_at.desc()).limit(limit)
+        ).scalars().all()
+        return [self._row_to_dict(r) for r in rows]
+
+    def save(self, halt: Dict) -> Dict:
+        row = self._session.get(
+            EvaluationHaltRecord, str(halt.get("halt_id") or ""))
+        if row is None:
+            row = EvaluationHaltRecord(halt_id=str(halt.get("halt_id") or ""))
+            self._session.add(row)
+        row.account_id = str(halt.get("account_id") or "")
+        row.trigger = str(halt.get("trigger") or "")
+        row.status = str(halt.get("status") or "open")
+        row.halted_at = float(halt.get("halted_at") or 0.0)
+        for column in ("daily_pnl_at_halt", "peak_equity_at_halt",
+                       "current_equity_at_halt", "drawdown_pct_at_halt",
+                       "decided_at"):
+            value = halt.get(column)
+            setattr(row, column, None if value is None else float(value))
+        row.open_positions_at_halt = int(halt.get("open_positions_at_halt") or 0)
+        row.open_symbols_at_halt_json = dumps(halt.get("open_symbols_at_halt") or [])
+        row.facts_brief_json = dumps(halt.get("facts_brief") or {})
+        row.operator_judgements_json = dumps(halt.get("operator_judgements") or [])
+        row.learning_proposals_json = dumps(halt.get("learning_proposals") or [])
+        row.resume_decision = halt.get("resume_decision")
+        row.resume_conditions_json = dumps(halt.get("resume_conditions") or {})
+        decided_by = halt.get("decided_by")
+        row.decided_by = None if decided_by is None else str(decided_by)
+        self._session.commit()
+        return self._row_to_dict(row)
+
+    @staticmethod
+    def _row_to_dict(row: EvaluationHaltRecord) -> Dict:
+        return {
+            "halt_id": row.halt_id,
+            "account_id": row.account_id,
+            "trigger": row.trigger,
+            "status": row.status,
+            "halted_at": row.halted_at,
+            "daily_pnl_at_halt": row.daily_pnl_at_halt,
+            "peak_equity_at_halt": row.peak_equity_at_halt,
+            "current_equity_at_halt": row.current_equity_at_halt,
+            "drawdown_pct_at_halt": row.drawdown_pct_at_halt,
+            "open_positions_at_halt": row.open_positions_at_halt,
+            "open_symbols_at_halt": loads(row.open_symbols_at_halt_json),
+            "facts_brief": loads(row.facts_brief_json),
+            "operator_judgements": loads(row.operator_judgements_json),
+            "learning_proposals": loads(row.learning_proposals_json),
+            "resume_decision": row.resume_decision,
+            "resume_conditions": loads(row.resume_conditions_json),
+            "decided_by": row.decided_by,
+            "decided_at": row.decided_at,
         }
 
 

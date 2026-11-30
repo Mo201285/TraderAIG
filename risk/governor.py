@@ -22,6 +22,7 @@ from core.logging import get_logger
 from core.state import CanonicalState, state
 from decision.candidate import TradeCandidate
 from governance.identity import RiskPolicy
+from risk.evaluation import trailing_drawdown_pct
 
 # Module-level defaults only. Both are overridden by the registered challenge
 # policy when one is active, so the policy stays the authority and these are
@@ -176,7 +177,9 @@ class RiskGovernor:
     def __init__(self, state_ref: Optional[CanonicalState] = None,
                  stage_resolver=None,
                  require_strategy_linkage: bool = False,
-                 live_execution: bool = False) -> None:
+                 live_execution: bool = False,
+                 evaluation_scope_resolver=None,
+                 evaluation_halt_store=None) -> None:
         self._state = state_ref or state
         # stage_resolver(candidate) -> Optional[str] of the *current* registry
         # stage. When None, falls back to the stage recorded on the candidate.
@@ -188,6 +191,16 @@ class RiskGovernor:
         # path where an approval can reach a broker. It changes how an
         # uninitialized equity baseline is treated (see `_check_daily_loss`).
         self._live_execution = bool(live_execution)
+        # Real-account evaluation cycle (bundle §3): a callable
+        # returning {"account_id": str, "is_real": bool} or None
+        # when this governor has no account scope, and the halt
+        # store it checks. Both default to None, which leaves the
+        # feature inert: no scope, no halt check.
+        self._evaluation_scope_resolver = evaluation_scope_resolver
+        self._evaluation_halt_store = evaluation_halt_store
+        # A halt whose persistence failed: still veto, retry on
+        # the next call.
+        self._pending_evaluation_halt: Optional[Dict[str, Any]] = None
         # The challenge verdict for the candidate most recently gated, with the
         # candidate_id it belongs to. Carries no verdict across candidates, so a
         # `compute_volume()` reached without a preceding `veto_reason()` reads
@@ -212,6 +225,14 @@ class RiskGovernor:
         # Never judge on stale PnL: roll the daily ledger at the day boundary.
         self._state.roll_risk_day()
 
+        # Real-account evaluation cycle: an open halt refuses every
+        # candidate before any other gate, and the halt survives the
+        # daily reset above -- `roll_risk_day()` zeroes `daily_pnl`,
+        # never a halt.
+        checks.append(self._check_evaluation_halt(limit, reasons))
+        if reasons:
+            return self._finish_decision(candidate, checks, reasons)
+
         checks.append(self._check_stop_loss(candidate, limit, reasons))
         checks.append(self._check_sl_distance(candidate, reasons))
         checks.append(self._check_open_positions(limit, reasons))
@@ -231,6 +252,15 @@ class RiskGovernor:
         checks.append(self._check_challenge_policy(candidate, reasons))
         checks.append(self._check_total_risk_cap(candidate, reasons))
 
+        return self._finish_decision(candidate, checks, reasons)
+
+    def _finish_decision(self, candidate: TradeCandidate,
+                         checks: List[Dict], reasons: List[str]) -> RiskDecision:
+        """Build, record, and emit the decision `veto_reason` reached.
+
+        Split out so the evaluation-halt short-circuit returns the same
+        recorded decision shape as the full gate run.
+        """
         approved = not reasons
         kind = RiskDecisionKind.APPROVED if approved else RiskDecisionKind.VETOED
 
@@ -413,6 +443,144 @@ class RiskGovernor:
         if not ok:
             reasons.append(f"drawdown too high ({dd:.2%})")
         return {"name": "drawdown", "passed": ok, "detail": {"dd": dd}}
+
+    def _evaluation_scope(self) -> Optional[Dict[str, Any]]:
+        """The account scope this governor gates, if it has one.
+
+        The resolver is a callable the wiring supplies (the desk binds it to
+        its account; the adapter binds it lazily to the live terminal). A
+        resolver that raises is treated as no scope: the desk resolves
+        `is_real` once at start from the stored live-authorization record,
+        so the live path never depends on a per-candidate resolver.
+        """
+        resolver = self._evaluation_scope_resolver
+        if resolver is None:
+            return None
+        try:
+            scope = resolver()
+        except Exception as exc:  # noqa: BLE001 - a broken resolver is no scope
+            log.warning("evaluation scope resolver failed: %s", exc)
+            return None
+        if not isinstance(scope, dict):
+            return None
+        return scope
+
+    def _check_evaluation_halt(self, limit: Dict, reasons: List[str]) -> Dict:
+        """Real-account evaluation halt: refuse every candidate while open.
+
+        Runs before every other gate. A halt survives the midnight-UTC daily
+        reset because it lives in the halt table, not in `daily_pnl` -- the
+        reset zeroes the day's PnL and never touches a halt. When the scope
+        is not a real account (or there is no scope), this check is inert
+        and competition accounts are untouched.
+        """
+        scope = self._evaluation_scope()
+        if scope is None or not scope.get("is_real"):
+            return {"name": "evaluation_halt", "passed": True,
+                    "detail": {"active": False}}
+        account_id = str(scope.get("account_id") or "")
+        if not account_id:
+            return {"name": "evaluation_halt", "passed": True,
+                    "detail": {"active": False}}
+        store = self._evaluation_halt_store
+        if store is None:
+            return {"name": "evaluation_halt", "passed": True,
+                    "detail": {"active": False}}
+        if self._pending_evaluation_halt is not None:
+            # A halt whose persistence failed earlier: retry recording it;
+            # veto either way -- an unrecorded halt is still a halt.
+            pending = self._pending_evaluation_halt
+            try:
+                recorded = store.open_halt(
+                    account_id, trigger=str(pending.get("trigger") or ""),
+                    daily_pnl=pending.get("daily_pnl_at_halt"),
+                    peak_equity=pending.get("peak_equity_at_halt"),
+                    current_equity=pending.get("current_equity_at_halt"),
+                    drawdown_pct=pending.get("drawdown_pct_at_halt"))
+                self._pending_evaluation_halt = None
+                return self._halt_veto(recorded, reasons)
+            except Exception as exc:  # noqa: BLE001 - keep vetoing, retry later
+                log.warning("evaluation halt still unrecorded: %s", exc)
+                return self._halt_veto(pending, reasons, pending=True)
+        try:
+            open_halt = store.get_open_halt(account_id)
+        except Exception as exc:  # noqa: BLE001 - a halt we cannot read is a halt
+            log.warning("evaluation halt status unavailable: %s", exc)
+            reasons.append("evaluation halt status unavailable: account "
+                           "halted pending evaluation (fail closed)")
+            return {"name": "evaluation_halt", "passed": False,
+                    "detail": {"active": True, "error": str(exc)}}
+        if open_halt is not None:
+            return self._halt_veto(open_halt, reasons)
+        halt = self._maybe_open_trailing_drawdown_halt(account_id, limit)
+        if halt is not None:
+            return self._halt_veto(halt, reasons)
+        return {"name": "evaluation_halt", "passed": True,
+                "detail": {"active": False}}
+
+    @staticmethod
+    def _halt_veto(halt: Dict[str, Any], reasons: List[str],
+                   pending: bool = False) -> Dict:
+        reasons.append(
+            f"account halted pending evaluation "
+            f"(halt {halt.get('halt_id')}, trigger {halt.get('trigger')})")
+        return {"name": "evaluation_halt", "passed": False,
+                "detail": {"active": True, "halt_id": halt.get("halt_id"),
+                           "trigger": halt.get("trigger"),
+                           "pending": pending}}
+
+    def _maybe_open_trailing_drawdown_halt(self, account_id: str,
+                                           limit: Dict) -> Optional[Dict]:
+        """Open a halt when the true trailing drawdown breaches the cap.
+
+        Trailing drawdown is `1 - equity / peak` -- the equity peak the
+        state has tracked, not the day's PnL. That is the governor's
+        `_check_drawdown` mistake NOT repeated: `|daily_pnl| / peak` is a
+        same-day cap, and a real account losing 1% a day for ten days would
+        never trip it. This fires at 10% from the peak even when the day's
+        loss is small, and does not fire on a daily loss below the trailing
+        threshold. Real accounts only: the caller already checked the scope.
+        """
+        rs = self._state.risk
+        peak = float(getattr(rs, "peak_equity", 0.0) or 0.0)
+        account = getattr(self._state, "account", None)
+        equity = float(getattr(account, "equity", 0.0) or 0.0) if account else 0.0
+        drawdown = trailing_drawdown_pct(peak, equity)
+        if drawdown is None:
+            return None
+        # Float noise: 1 - 90000/100000 is 0.09999999999999998, a
+        # hair below the 10% cap. A retreat that is at the cap to
+        # within 1e-9 is at it.
+        if drawdown + 1e-9 < float(limit["max_drawdown"]):
+            return None
+        try:
+            open_positions = self._state.open_positions()
+        except Exception:  # noqa: BLE001 - positions are evidence, not the gate
+            open_positions = []
+        symbols = sorted({
+            str(p.get("symbol") if isinstance(p, dict)
+                else getattr(p, "symbol", "") or "")
+            for p in open_positions} - {""})
+        store = self._evaluation_halt_store
+        try:
+            return store.open_halt(
+                account_id, trigger="trailing_drawdown",
+                daily_pnl=float(getattr(rs, "daily_pnl", 0.0) or 0.0),
+                peak_equity=peak, current_equity=equity,
+                drawdown_pct=drawdown,
+                open_positions=len(open_positions), open_symbols=symbols)
+        except Exception as exc:  # noqa: BLE001 - persist later, veto now
+            log.warning("evaluation halt could not be recorded: %s", exc)
+            self._pending_evaluation_halt = {
+                "halt_id": "pending",
+                "trigger": "trailing_drawdown",
+                "account_id": account_id,
+                "daily_pnl_at_halt": float(getattr(rs, "daily_pnl", 0.0) or 0.0),
+                "peak_equity_at_halt": peak,
+                "current_equity_at_halt": equity,
+                "drawdown_pct_at_halt": drawdown,
+            }
+            return self._pending_evaluation_halt
 
     def _check_symbol_exposure(self, candidate: TradeCandidate,
                                limit: Dict, reasons: List[str]) -> Dict:

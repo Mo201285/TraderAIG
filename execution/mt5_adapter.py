@@ -39,6 +39,7 @@ from core.state import (
 from decision.candidate import TradeCandidate
 from execution import terminal_ownership
 from governance.identity import RiskPolicy
+from risk.evaluation import EvaluationHaltStore
 from risk.governor import (
     RiskDecision, RiskDecisionKind, RiskGovernor, live_stage_resolver)
 
@@ -162,9 +163,15 @@ class MT5Adapter:
         # candidate sails through the gate on the way to the broker. Every
         # other check here can be satisfied by a good-looking signal; this one
         # can only be satisfied by a strategy that actually earned its stage.
+        # Real-account evaluation cycle, defense in depth behind
+        # the desk's wiring: the terminal's own trade_mode says
+        # whether this account is real. The resolver is lazy --
+        # it reads the live terminal per candidate.
         self._gate = RiskGovernor(stage_resolver=live_stage_resolver,
                                   require_strategy_linkage=True,
-                                  live_execution=True)
+                                  live_execution=True,
+                                  evaluation_scope_resolver=self._evaluation_scope,
+                                  evaluation_halt_store=EvaluationHaltStore())
 
     # ------------------------------------------------------------------
     # Identity (per-account overrides fall back to the configured account)
@@ -1320,6 +1327,32 @@ class MT5Adapter:
             return bool(ti and ti.trade_allowed)
         except Exception:  # noqa: BLE001
             return None
+
+    def _evaluation_scope(self) -> Optional[Dict[str, Any]]:
+        """The account scope for the evaluation-halt gate, read live.
+
+        Defense in depth behind the desk's wiring: the terminal's own
+        `trade_mode` says whether this account is real (2). When the
+        terminal is not connected `live_identity()` returns None and the
+        scope is None -- the halt check stays inert rather than guessing.
+        The constant is imported lazily: `accounts.onboarding` sits above
+        `execution` in the import graph.
+        """
+        identity = self.live_identity()
+        if identity is None:
+            return None
+        try:
+            from accounts.onboarding import MT5_TRADE_MODE_REAL
+        except Exception:  # noqa: BLE001 - unknown constant, no scope
+            return None
+        try:
+            account_id = self.account_id()
+        except Exception:  # noqa: BLE001 - unknown account, no scope
+            return None
+        if not account_id:
+            return None
+        return {"account_id": account_id,
+                "is_real": identity.get("trade_mode") == MT5_TRADE_MODE_REAL}
 
     def live_identity(self) -> Optional[Dict[str, Any]]:
         """Return the connected MT5 identity used to authorize each order."""

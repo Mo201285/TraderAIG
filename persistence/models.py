@@ -80,6 +80,41 @@ class VetoRecordDB(Base):
         Float, default=lambda: datetime.now(timezone.utc).timestamp())
 
 
+class EvaluationHaltRecord(Base):
+    """One halted real account awaiting its comprehensive evaluation.
+
+    One row per halt (bundle §3.3, §5.2): the time, the trigger, the
+    figures at the halt, the generated facts brief, the operator's
+    judgements, the learning proposals, and the resume decision with its
+    conditions. The live halted state derives from this table: an open halt
+    is a row with status "open" (no resume decision). It is not a
+    subscription status and never touches `SubscriptionStatus`.
+    """
+
+    __tablename__ = "evaluation_halts"
+
+    halt_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(String(64), index=True)
+    trigger: Mapped[str] = mapped_column(String(32), default="")
+    status: Mapped[str] = mapped_column(String(16), default="open", index=True)
+    halted_at: Mapped[float] = mapped_column(
+        Float, default=lambda: datetime.now(timezone.utc).timestamp())
+    daily_pnl_at_halt: Mapped[float | None] = mapped_column(Float, nullable=True)
+    peak_equity_at_halt: Mapped[float | None] = mapped_column(Float, nullable=True)
+    current_equity_at_halt: Mapped[float | None] = mapped_column(Float, nullable=True)
+    drawdown_pct_at_halt: Mapped[float | None] = mapped_column(Float, nullable=True)
+    open_positions_at_halt: Mapped[int] = mapped_column(Integer, default=0)
+    open_symbols_at_halt_json: Mapped[str] = mapped_column(Text, default="[]")
+    facts_brief_json: Mapped[str] = mapped_column(Text, default="{}")
+    operator_judgements_json: Mapped[str] = mapped_column(Text, default="[]")
+    learning_proposals_json: Mapped[str] = mapped_column(Text, default="[]")
+    resume_decision: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    resume_conditions_json: Mapped[str] = mapped_column(Text, default="{}")
+    decided_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    decided_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
+
+
 class OpsRunRecordDB(Base):
     """Persisted summary of the last in-process exercise run (singleton row)."""
 

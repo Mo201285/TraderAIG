@@ -27,6 +27,7 @@ from governance.identity import RiskPolicy
 from learning.experience import ledger
 from operations.backtest import PaperExecutor
 from operations.macro_feed import macro_updater
+from operations.pairs_provider import provider_symbols
 from operations.position_manager import PositionManager
 from schools.board import school_board
 
@@ -131,11 +132,15 @@ def promotion_cleared_symbols() -> List[str]:
 
 def derive_active_symbols(configured: Sequence[str],
                           state_ref: Optional[Any] = None) -> List[str]:
-    """The engine's active symbols: configured ∩ cleared ∩ policy-allowed.
+    """The engine's active symbols: provider ∩ configured ∩ cleared ∩ policy-allowed.
 
-    - `configured` is the operator's universe/ceiling (``MT5_SYMBOLS`` for the
-      singleton, the per-account ``symbols`` for a managed engine). A symbol
-      outside it is never considered, however cleared it is.
+    - `provider` is the fixed pairs provider's universe (``operations/
+      pairs.yaml``: forex + crypto + metals), the same for every account.
+      A symbol outside it is never considered, however cleared it is. An
+      unreadable provider yields no symbols at all (fail-closed).
+    - `configured` is the per-account ceiling (``MT5_SYMBOLS`` for the
+      singleton, the per-account ``symbols`` for a managed engine). It can
+      only narrow the provider, never widen it.
     - `cleared` is the set of symbols with at least one promotion-cleared
       strategy, from the registry's explicit `asset` field.
     - `policy` is the governing challenge policy's instruments, read through
@@ -144,14 +149,22 @@ def derive_active_symbols(configured: Sequence[str],
       means no policy filter. A governing policy that cannot be resolved
       means no symbols at all (fail-closed).
 
-    Never raises and never guesses: an unreadable registry, an empty cleared
-    set, or an unresolvable governing policy all yield [] (the engine idles).
+    Never raises and never guesses: an unreadable provider or registry, an
+    empty cleared set, or an unresolvable governing policy all yield []
+    (the engine idles).
     """
-    universe: List[str] = []
+    provider = provider_symbols()
+    if not provider:
+        log.warning("derive_active_symbols: pairs provider unreadable; "
+                    "no symbols")
+        return []
+    configured_set = set()
     for value in configured or []:
         sym = str(value or "").strip().upper()
-        if sym and sym not in universe:
-            universe.append(sym)
+        if sym:
+            configured_set.add(sym)
+    # Provider order is the canonical desk order; configured only narrows.
+    universe = [sym for sym in provider if sym in configured_set]
     if not universe:
         return []
     cleared = set(promotion_cleared_symbols())
@@ -263,8 +276,9 @@ class LiveEngine:
                  history_initial_days: int = 7,
                  stop_paper_engine_on_live: bool = True) -> None:
         self._adapter = adapter or mt5_adapter
-        # The configured universe/ceiling: the operator's explicit list, or
-        # MT5_SYMBOLS. The ACTIVE set is derived from it (see
+        # The configured universe: the operator's explicit list, or
+        # MT5_SYMBOLS. It narrows the fixed pairs provider's ceiling, never
+        # widens it. The ACTIVE set is derived from both (see
         # `_refresh_symbols`) and is what `self._symbols` holds once the
         # engine runs; at construction the two are the same, so a
         # directly-driven engine keeps its configured symbols.
@@ -394,14 +408,15 @@ class LiveEngine:
         """Replace the configured symbol universe while stopped.
 
         The route uses this only after the engine is stopped, and it validates
-        every symbol before rebuilding a loop. `symbols` is the operator's
-        universe/ceiling -- the most the engine may ever consider -- and is
-        what is returned here. It is NOT the active set: the active set is
-        derived from this universe (cleared strategies, intersected with the
-        governing policy's allow-list) when the engine starts and on every
-        cycle after that (`_refresh_symbols`), so a stopped engine still
-        reports the configured set. An empty derived set is valid (the engine
-        idles); only an empty *configured* universe is refused.
+        every symbol before rebuilding a loop. `symbols` is the per-account
+        ceiling -- the most the engine may ever consider *within* the fixed
+        pairs provider's universe -- and is what is returned here. It is NOT
+        the active set: the active set is derived from the provider, narrowed
+        by this ceiling (cleared strategies, intersected with the governing
+        policy's allow-list) when the engine starts and on every cycle after
+        that (`_refresh_symbols`), so a stopped engine still reports the
+        configured set. An empty derived set is valid (the engine idles);
+        only an empty *configured* universe is refused.
         """
         if self._thread and self._thread.is_alive():
             raise RuntimeError("stop the live engine before changing symbols")
@@ -436,9 +451,10 @@ class LiveEngine:
 
         Loops for symbols that stay active are kept as-is (their in-memory
         state survives); only added symbols get a new loop and removed
-        symbols lose theirs. Fail-closed: an unreadable registry or an
-        unresolvable governing policy yields no active symbols, and the
-        engine idles (and logs it) rather than polling the full universe.
+        symbols lose theirs. Fail-closed: an unreadable pairs provider or
+        registry, or an unresolvable governing policy, yields no active
+        symbols, and the engine idles (and logs it) rather than polling the
+        full universe.
         """
         if self._paper:
             # The paper desk's per-symbol PaperExecutor loops are structural:

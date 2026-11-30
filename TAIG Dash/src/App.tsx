@@ -185,11 +185,6 @@ export default function App() {
           }
           setSession(null);
           setUser(null);
-          // Firebase keeps its own persistent auth. Sign out of it as well so the
-          // next sign-in cannot silently reuse the account that just left.
-          void import("./lib/firebase").then(({ signOutFirebase }) =>
-            signOutFirebase(),
-          );
           setScreen("landing");
         }}
         />

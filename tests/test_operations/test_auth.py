@@ -197,12 +197,9 @@ def test_the_open_path_list_is_pinned_and_no_longer_than_it_needs_to_be(client):
 
     assert set(OPEN_PATHS) == {
         "/auth/login",          # cannot authenticate with a session you lack
-        "/auth/firebase",       # same: an ID token is exchanged for a session
-        "/auth/firebase/policy",  # states whether Firebase is configured; no secret
         "/auth/rate-limit",     # read-only failure budget; no secret; explains 429
         "/auth/session",        # must answer "who am I", including when: nobody
         "/auth/password",       # the credential bootstrap; the route decides
-        "/auth/password/recover",  # fresh verified Firebase proof gates recovery
         "/system/health",       # a watchdog or human must see WHY it is denied
         "/payments/webhook",    # provider-signed callback, no session ever
         "/site",                # public product surface: carries no tenant data
@@ -215,6 +212,25 @@ def test_the_open_path_list_is_pinned_and_no_longer_than_it_needs_to_be(client):
     for path in ("/auth/logout", "/payments/charge", "/users",
                  "/paper/engine/start", "/mt5/connect"):
         assert auth_svc.requires_session("POST", path) is True, path
+
+
+def test_removed_firebase_and_recovery_routes_are_gone(client):
+    """Firebase sign-in and Firebase-gated recovery were removed with the
+    light-mountain-364518 project: the routes must not exist at all, not
+    merely refuse. Local password login is unaffected (covered by the login
+    tests in this file)."""
+    from operations.api import app
+
+    paths = {getattr(route, "path", None) for route in app.routes}
+    assert "/auth/firebase" not in paths
+    assert "/auth/firebase/policy" not in paths
+    assert "/auth/password/recover" not in paths
+    assert client.post("/auth/firebase", json={
+        "id_token": "whatever"}).status_code == 404
+    assert client.get("/auth/firebase/policy").status_code == 404
+    assert client.post("/auth/password/recover", json={
+        "id_token": "whatever",
+        "password": "a-new-deployment-secret"}).status_code == 404
 
 
 def test_an_empty_service_token_is_still_refused(client, monkeypatch):
@@ -757,125 +773,6 @@ def test_changing_a_password_requires_the_current_one(client, monkeypatch):
         "email": _email, "password": "a-brand-new-secret"}).status_code == 200
     assert client.post("/auth/login", json={
         "email": _email, "password": password}).status_code == 401
-
-
-def test_configured_owner_can_recover_password_with_fresh_firebase_identity(
-        client, monkeypatch):
-    from governance.firebase_auth import FirebaseIdentity
-    from governance.firebase_login import FirebaseLoginResult
-    from governance.identity import identity
-
-    uid, email, old_password = _operator(client, monkeypatch)
-    monkeypatch.setenv("TRADERAIG_AUTH", "1")
-    now = time.time()
-    claims = FirebaseIdentity(
-        uid="firebase-owner",
-        email=email,
-        email_verified=True,
-        display_name="Owner",
-        sign_in_provider="password",
-        issued_at=now,
-        expires_at=now + 3600,
-        auth_time=now,
-    )
-    monkeypatch.setattr(
-        "governance.firebase_auth.verify_id_token",
-        lambda token: claims if token == "verified-id-token" else None,
-    )
-    monkeypatch.setattr(
-        "governance.firebase_login.login",
-        lambda verified: FirebaseLoginResult(
-            user=identity.get_user(uid),
-            created=False,
-            linked_by_email=True,
-            mapping={"firebase_uid": verified.uid},
-        ),
-    )
-
-    recovered = client.post("/auth/password/recover", json={
-        "id_token": "verified-id-token",
-        "password": "a-new-deployment-secret",
-    })
-    assert recovered.status_code == 200
-    assert recovered.json()["recovered"] is True
-    assert client.post("/auth/login", json={
-        "email": email,
-        "password": "a-new-deployment-secret",
-    }).status_code == 200
-    assert client.post("/auth/login", json={
-        "email": email,
-        "password": old_password,
-    }).status_code == 401
-
-
-@pytest.mark.parametrize("verified,auth_age", [
-    (False, 0),
-    (True, 601),
-])
-def test_deployment_password_recovery_rejects_unverified_or_stale_firebase(
-        client, monkeypatch, verified, auth_age):
-    from governance.firebase_auth import FirebaseIdentity
-
-    _uid, email, old_password = _operator(client, monkeypatch)
-    now = time.time()
-    claims = FirebaseIdentity(
-        uid="firebase-owner",
-        email=email,
-        email_verified=verified,
-        display_name="Owner",
-        sign_in_provider="password",
-        issued_at=now,
-        expires_at=now + 3600,
-        auth_time=now - auth_age,
-    )
-    monkeypatch.setattr(
-        "governance.firebase_auth.verify_id_token", lambda _token: claims)
-    monkeypatch.setattr(
-        "governance.firebase_login.login",
-        lambda _claims: pytest.fail("untrusted Firebase identity was linked"),
-    )
-
-    recovered = client.post("/auth/password/recover", json={
-        "id_token": "id-token",
-        "password": "a-new-deployment-secret",
-    })
-    assert recovered.status_code == 403
-    assert client.post("/auth/login", json={
-        "email": email, "password": old_password,
-    }).status_code == 200
-
-
-def test_deployment_password_recovery_refuses_a_non_owner_firebase_email(
-        client, monkeypatch):
-    from governance.firebase_auth import FirebaseIdentity
-
-    _uid, owner_email, old_password = _operator(client, monkeypatch)
-    now = time.time()
-    claims = FirebaseIdentity(
-        uid="firebase-other",
-        email="other@example.com",
-        email_verified=True,
-        display_name="Other",
-        sign_in_provider="password",
-        issued_at=now,
-        expires_at=now + 3600,
-        auth_time=now,
-    )
-    monkeypatch.setattr(
-        "governance.firebase_auth.verify_id_token", lambda _token: claims)
-    monkeypatch.setattr(
-        "governance.firebase_login.login",
-        lambda _claims: pytest.fail("non-owner Firebase identity was linked"),
-    )
-
-    recovered = client.post("/auth/password/recover", json={
-        "id_token": "id-token",
-        "password": "a-new-deployment-secret",
-    })
-    assert recovered.status_code == 403
-    assert client.post("/auth/login", json={
-        "email": owner_email, "password": old_password,
-    }).status_code == 200
 
 
 def test_logout_revokes_the_token(client, monkeypatch):

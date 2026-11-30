@@ -155,27 +155,22 @@ def test_cors_preflight_is_never_refused_by_enforcement(client):
     assert res.headers.get("access-control-allow-origin") == "http://localhost:8443"
 
 
-def test_firebase_hosting_origins_are_allowed_but_untrusted_origins_are_not(client):
-    allowed_origins = (
+def test_firebase_hosting_origins_are_no_longer_allowed(client):
+    """The Firebase hosting origins were removed from CORS with the
+    light-mountain-364518 project: a preflight from either Firebase origin
+    is refused exactly like any other untrusted origin."""
+    for origin in (
         "https://light-mountain-364518.firebaseapp.com",
         "https://light-mountain-364518.web.app",
-    )
-    for origin in allowed_origins:
-        res = client.options("/auth/firebase", headers={
+        "https://attacker.example",
+    ):
+        res = client.options("/auth/login", headers={
             "Origin": origin,
             "Access-Control-Request-Method": "POST",
             "Access-Control-Request-Headers": "content-type",
         })
-        assert res.status_code in (200, 204), res.text
-        assert res.headers.get("access-control-allow-origin") == origin
-
-    rejected = client.options("/auth/firebase", headers={
-        "Origin": "https://attacker.example",
-        "Access-Control-Request-Method": "POST",
-        "Access-Control-Request-Headers": "content-type",
-    })
-    assert rejected.status_code == 400
-    assert rejected.headers.get("access-control-allow-origin") is None
+        assert res.status_code == 400
+        assert res.headers.get("access-control-allow-origin") is None
 
 
 # ---------------------------------------------------------------------------

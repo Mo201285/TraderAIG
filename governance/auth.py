@@ -75,12 +75,9 @@ TOKEN_VERSION = "v1"
 #                       any deployment, single-tenant included
 OPEN_PATHS = frozenset({
     "/auth/login",
-    "/auth/firebase",
-    "/auth/firebase/policy",
     "/auth/rate-limit",
     "/auth/session",
     "/auth/password",
-    "/auth/password/recover",
     "/system/health",
     "/payments/webhook",
     "/site",

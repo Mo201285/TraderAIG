@@ -200,9 +200,10 @@ def test_large_dashboard_and_auth_surfaces_are_loaded_on_demand():
 
     assert 'lazy(() => import("./components/LoginPage"))' in app
     assert 'lazy(() => import("./components/pages/OnboardingPage"))' in app
-    assert 'import("./lib/firebase")' in app
-    assert not re.search(r'from ["\']\./lib/firebase["\']', app), (
-        "the app entry eagerly imports the Firebase SDK")
+    assert 'import("./lib/firebase")' not in app
+    assert "./lib/firebase" not in app, (
+        "the Firebase sign-in library is removed; the app entry must not "
+        "reference it")
     assert "Suspense" in app and "LoadingState" in app
     assert 'lazy(() => import("./pages/ChartPage"))' in shell
     assert "Suspense" in shell and "LoadingState" in shell

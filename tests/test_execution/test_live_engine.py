@@ -7,11 +7,19 @@ import pytest
 
 sys.path.insert(0, ".")
 import core.contracts as contracts
-from core.state import AccountState, CanonicalState, MarketState, OrderStatus, state
+from core.state import (
+    AccountState,
+    CanonicalState,
+    MarketState,
+    OrderStatus,
+    PositionState,
+    state,
+)
 from core.pipeline import TradingLoop
 from decision.candidate import TradeCandidate
 from execution.engine import ExecutionStatus
 from execution.mt5_adapter import LiveMT5Executor
+from governance.identity import RiskPolicy
 from risk.governor import RiskDecision, RiskDecisionKind
 
 
@@ -614,3 +622,142 @@ def test_live_engine_cycle_does_not_pull_when_there_is_no_terminal():
     assert "no terminal" in win.errors[-1]
     snap = plane.snapshot()
     assert snap["summary"]["live"] is False
+
+# -- One-position guard on paper (The5ers gate 3, rehearsal) --------------
+# The paper desk resolves the account's policy through the same resolver
+# the live engine uses, so a one_position_only account is governed on
+# paper exactly as it is live. The shared canonical state already carries
+# paper fills (PaperExecutor records them via state.add_position) and the
+# paper cycle syncs the account (login != 0), so the guard's fail-closed
+# "never synced" branch does not fire spuriously here.
+
+_ONE_POSITION_ONLY = RiskPolicy(one_position_only=True)
+
+
+def _paper_engine_with_policy(*, policy, account_id="the5ers-rehearsal",
+                              seed_open=0):
+    """A paper LiveEngine resolving `policy` for `account_id`.
+
+    `seed_open` pre-opens that many positions in the shared state (the
+    same fixture shape the governor-level guard tests use): they are real
+    open positions as far as the guard is concerned, and the paper desk
+    never touches them (they hold no paper ticket), so they stay open
+    for the whole run.
+    """
+    from core.market_plane import MarketPlane
+    from learning.experience import ExperienceLedger
+    from operations.live_engine import LiveEngine
+    from schools.board import SchoolBoard
+
+    for i in range(seed_open):
+        state.add_position(PositionState(
+            position_id=f"seeded-{i}", symbol="XAUUSD",
+            direction=contracts.TradeDirection.LONG, volume=0.01,
+            entry_price=2300.0, current_price=2300.0))
+    adapter = PaperFeedAdapter(_paper_trend_series())
+    plane = MarketPlane(min_pull_interval=0.0)
+    # Fresh learning state: the global school board / ledger carry what
+    # earlier tests learned (a full paper run teaches the board), and a
+    # second paper run in the same process then produces no candidates
+    # at all. Fresh instances keep each test a fresh process.
+    #
+    # The learned *statistical* state lives outside the board, in the
+    # global quant governor: learn_from_ledger feeds every paper fill
+    # into its per-pattern PnL stats, and its gate then rejects the
+    # same patterns (negative expectancy / suspension) on the next run.
+    # Reset those stats -- and each school's learned policy, which the
+    # governor's refresh writes -- to fresh-construction state, so each
+    # test starts where a fresh process starts. Pre-existing isolation
+    # gap: no test ever ran two full paper cycles in one process before.
+    from schools.base import SchoolPolicy
+    from schools.quant import quant_governor
+    from schools.registry import schools as _registry_schools
+
+    quant_governor._patterns.clear()
+    for _school in _registry_schools:
+        _school.policy = SchoolPolicy(_school.school_id, _school.tier)
+    return LiveEngine(symbols=["XAUUSD"], timeframe="M15", adapter=adapter,
+                      account_id=account_id, learn_every=2, paper=True,
+                      htf_timeframe=None, poll_seconds=0.0, plane=plane,
+                      school_board_ref=SchoolBoard(timeframe="M15"),
+                      ledger_ref=ExperienceLedger(),
+                      risk_policy_resolver=lambda aid: policy)
+
+
+def _one_position_vetoes():
+    return [v for v in state.risk.vetoes
+            if "one open position already held" in str(v.get("reason", ""))]
+
+
+def test_paper_engine_refuses_second_position_while_one_is_open():
+    """(a) Paper refuses a new position while one is open (flag on).
+
+    The deterministic trend series produces an approved candidate late in
+    the run; with a position already open the guard must veto it, so the
+    paper desk never fills a second position.
+    """
+    engine = _paper_engine_with_policy(policy=_ONE_POSITION_ONLY, seed_open=1)
+    for _ in range(180):
+        engine.cycle()
+
+    status = engine.status()
+    assert status["paper"] is True
+    assert len(status["errors"]) == 0
+    assert status["paper_stats"]["XAUUSD"]["trades"] == 0
+    assert not engine._paper_desks["XAUUSD"].trades
+    assert _one_position_vetoes(), (
+        "expected a one-position veto while a position was open")
+    assert len(state.open_positions()) == 1  # the seeded one, still open
+
+
+def test_paper_engine_allows_first_position_when_flat_under_one_position_guard():
+    """(b) Paper allows the first position when flat (flag on).
+
+    The guard must not block a flat account: the same series that fills
+    the unguarded paper desk still fills under a one_position_only
+    policy, and the broker is never touched.
+    """
+    from learning.experience import ledger
+
+    engine = _paper_engine_with_policy(policy=_ONE_POSITION_ONLY)
+    for _ in range(180):
+        engine.cycle()
+
+    status = engine.status()
+    assert status["paper"] is True
+    assert len(status["errors"]) == 0
+    stats = status["paper_stats"]["XAUUSD"]
+    assert stats["trades"] >= 1
+    assert engine._adapter.placed == 0  # broker was never touched
+
+    # PaperExecutor records closed fills into the module-global ledger,
+    # not the engine's ledger_ref, so read them there (as the existing
+    # fill test does). Record ids are unique per fill, so earlier runs'
+    # records only add to the count.
+    paper_recs = [r for r in ledger.all() if r.record_id.startswith("paper:")]
+    assert len(paper_recs) >= stats["trades"]
+    assert all(r.metadata.get("filled") is True for r in paper_recs)
+
+
+def test_paper_engine_fills_with_an_open_position_when_guard_is_off():
+    """Control for (a): with the flag off, the same seeded open position
+    does not stop the paper desk from filling -- the refusal above is
+    the guard, not the seeded position breaking the pipeline.
+    """
+    engine = _paper_engine_with_policy(policy=RiskPolicy(), seed_open=1)
+    max_open = 1
+    for _ in range(180):
+        engine.cycle()
+        max_open = max(max_open, len(state.open_positions()))
+
+    status = engine.status()
+    assert status["paper"] is True
+    assert len(status["errors"]) == 0
+    # A fill that is still open at cycle 180 is not a closed trade, so
+    # count fills as closed + currently-open desk trades -- and the
+    # high-water mark proves a second position opened alongside the
+    # seeded one.
+    desk = engine._paper_desks["XAUUSD"]
+    assert status["paper_stats"]["XAUUSD"]["trades"] + len(desk.trades) >= 1
+    assert max_open == 2
+    assert not _one_position_vetoes()

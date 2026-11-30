@@ -375,8 +375,13 @@ class LiveEngine:
             school_board_ref=self._school_board,
             governor_ref=self._governor,
             ledger_ref=self._ledger,
-            risk_policy_resolver=(None if self._paper
-                                  else self._risk_policy_resolver),
+            # Paper loops resolve the same per-account policy as live
+            # loops: a desk-built paper engine (The5ers rehearsal)
+            # carries the account's resolver, so per-account flags
+            # such as `one_position_only` apply on paper too. An
+            # engine with no resolver (the module paper watch) still
+            # passes None here.
+            risk_policy_resolver=self._risk_policy_resolver,
             strategy_prior_resolver=self._strategy_prior_resolver)
 
     def _build_loops(self, symbols: Sequence[str]) -> None:
@@ -902,7 +907,14 @@ class LiveEngine:
         self._stop.clear()
         if not self.connect():
             return False
-        if self._risk_policy_resolver is not None and not self._paper:
+        if self._risk_policy_resolver is not None:
+            # The identity refresh and policy proof run for paper
+            # engines too: a paper loop resolves its policy on every
+            # candidate (TradingLoop._policy_for), and without a
+            # proven account id it would raise on every candidate
+            # instead of refusing the start cleanly. A paper engine
+            # with no resolver (the module paper watch) still skips
+            # this block entirely.
             try:
                 self._account_id = self._adapter.account_id()
                 if not self._account_id:
@@ -913,11 +925,13 @@ class LiveEngine:
                 if not isinstance(policy, RiskPolicy):
                     raise RuntimeError("account risk policy is invalid")
             except Exception as exc:  # noqa: BLE001 - unverifiable policy refuses launch
-                log.error("LiveEngine live start refused: account risk policy "
-                          f"could not be verified ({type(exc).__name__}: {exc})")
+                kind = "live" if not self._paper else "paper"
+                log.error(f"LiveEngine {kind} start refused: account risk "
+                          "policy could not be verified "
+                          f"({type(exc).__name__}: {exc})")
                 self._errors.append(
-                    "live start refused: account risk policy could not be verified "
-                    f"({type(exc).__name__}: {exc})")
+                    f"{kind} start refused: account risk policy could "
+                    f"be verified ({type(exc).__name__}: {exc})")
                 self._adapter.disconnect()
                 return False
         if not self._paper:

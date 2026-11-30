@@ -76,7 +76,17 @@ def session():
                   ForTradersAffiliateClickDailyRecord):
         s.execute(delete(model))
     s.commit()
-    return s
+    yield s
+    # the rows this file creates (accounts and referrals owned by
+    # tracking principals with no DB user row) would trip the
+    # consistency checker for any later test in the run: clean them up.
+    for model in (ReferralRecord, ExternalReferralEvent, AccountRecord,
+                  AccountConnectionRecord, AccountIdentityRecord,
+                  AccountStrategyBindingRecord, ExternalProviderRecord,
+                  UserRecord, ProviderWebhookDelivery,
+                  ForTradersAffiliateClickDailyRecord):
+        s.execute(delete(model))
+    s.commit()
 
 
 @pytest.fixture

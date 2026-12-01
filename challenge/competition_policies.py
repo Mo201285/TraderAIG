@@ -27,7 +27,18 @@ Two competition types, and the distinction is load-bearing:
   there is no earlier Wednesday Clash policy to carry forward.
   Rules the provider does not publish stay UNKNOWN (never
   defaulted); rules the provider establishes do not exist are
-  NOT_APPLICABLE with the document cited.
+  NOT_APPLICABLE with the document cited. The starting balance
+  resolves from `WEDNESDAY_EVENT_SIZES` by event date -- the two
+  published events are recorded there as sourced facts -- and an
+  unlisted event still refuses rather than defaulting.
+* ``the5ers`` -- The5ers, the decided second live account: a funded
+  program, Forex-only, monitoring-only. Its terms are built
+  explicitly by `build_the5ers_policy`: every numeric rule UNKNOWN
+  (no The5ers terms are recorded in TraderAIG yet), an empty
+  allow-list with default DENIED, and a broker-neutral policy
+  (server None) because the MT5 server is unknown until the Hub
+  credentials appear on Dec 2. The account size is 0.0 with its
+  source stating it is unknown, never a guessed number.
 
 The opening balance is dynamic per competition, never a hardcoded
 default: it resolves from the competition's own policy -- the
@@ -70,10 +81,48 @@ HELP_ARTICLE_URL = (
 )
 
 DEFAULT_COMPETITION_TYPE = "monthly"
-COMPETITION_TYPES = ("monthly", "wednesday")
+COMPETITION_TYPES = ("monthly", "wednesday", "the5ers")
 
 MONTHLY_TEMPLATE_PROGRAM = "November Clash"
 MONTHLY_TEMPLATE_VERSION = "2026-11-v4"
+
+#: The5ers program identity. The5ers is the decided second live account
+#: (2026-11-27): a funded program, not a For Traders tournament. Its Hub
+#: credentials (round 261202) appear only on the start day, Wed Dec 2, so
+#: no account number or server is known here -- and none is invented.
+THE5ERS_PROVIDER = "The5ers"
+THE5ERS_PROGRAM = "The5ers"
+#: The The5ers start day, as published: Hub credentials appear Dec 2.
+THE5ERS_START = "2026-12-02T14:00"
+
+#: Wednesday Clash starting balances, per published event. The size is
+#: dynamic per competition and is never defaulted: the operator used to
+#: pass it on every invocation, but the two published events are now
+#: recorded here as sourced provider facts (same class as the 10%
+#: drawdown and the Forex-only rule in `build_wednesday_clash_policy`),
+#: so the website form -- which may never accept a size from the
+#: browser -- can resolve it server-side. An event date that is not
+#: listed here still refuses rather than defaulting: a Wednesday size
+#: nobody published is a guess about a real balance.
+#: Source: the live For Traders Wednesday Clash tournament page,
+#: verified 2026-11-30 (Nov 25 event $10,000; Dec 2 event $100,000).
+WEDNESDAY_EVENT_SIZES: Dict[str, float] = {
+    "2026-11-25": 10000.0,
+    "2026-12-02": 100000.0,
+}
+
+
+def wednesday_size_for_event(effective_from: Optional[str]) -> Optional[float]:
+    """The published starting balance for a Wednesday Clash event.
+
+    Resolved from the event's start date, never defaulted: an event
+    that is not in `WEDNESDAY_EVENT_SIZES` returns None so the caller
+    refuses instead of registering a policy with a guessed size.
+    """
+    raw = str(effective_from or "").strip()
+    if len(raw) < 10:
+        return None
+    return WEDNESDAY_EVENT_SIZES.get(raw[:10])
 
 #: Asset classes a monthly competition always activates, per the
 #: standing owner rule of 2026-12-01 ("activate Forex, indices and
@@ -133,6 +182,14 @@ COMPETITION_TYPE_INFO: Dict[str, Dict[str, Any]] = {
             "symbol is allow-listed and every symbol is refused until "
             "one is published"),
     },
+    "the5ers": {
+        "label": "The5ers",
+        "symbols": [],
+        "symbols_note": (
+            "Forex only; no pair list is published to TraderAIG yet, so "
+            "no symbol is allow-listed until the Hub allow-list is "
+            "recorded (Phase C gate 4)"),
+    },
 }
 
 
@@ -186,9 +243,10 @@ def build_wednesday_clash_policy(
     Start Nov 25, 12:00 -> End Nov 26, 12:00 (24h).
 
     The starting balance is per-competition, never a default: the
-    Nov 25 event was $10,000 and the Dec 2 event is $100,000, so the
-    caller passes the size from the competition's published
-    tournament card. A missing size refuses rather than defaulting.
+    Nov 25 event was $10,000 and the Dec 2 event is $100,000. An
+    explicit size always wins; otherwise it resolves from
+    `WEDNESDAY_EVENT_SIZES` by the event's start date. A size for an
+    event nobody published refuses rather than defaulting.
 
     Rules the provider does not publish stay UNKNOWN, never
     defaulted: ``max_leverage`` is unknown because the provider
@@ -206,11 +264,14 @@ def build_wednesday_clash_policy(
     no symbol is allow-listed and default DENIED refuses everything).
     """
     if account_size is None:
-        raise ValueError(
-            "a Wednesday Clash size is never defaulted: it changes "
-            "per competition ($10,000 for earlier Wednesdays, "
-            "$100,000 for the Dec 2 Clash) -- pass the size from the "
-            "competition's published tournament card")
+        resolved = wednesday_size_for_event(effective_from)
+        if resolved is None:
+            raise ValueError(
+                "a Wednesday Clash size is never defaulted: it changes "
+                "per competition, and no published size is recorded for "
+                "this event date -- pass the size from the "
+                "competition's published tournament card")
+        account_size = resolved
     return ChallengePolicy(
         provider=PROVIDER,
         program=WEDNESDAY_PROGRAM,
@@ -364,6 +425,86 @@ def build_monthly_policy(service: Any, *, program: str,
     )
 
 
+def build_the5ers_policy(
+        *, policy_version: str = "2026-12-v1",
+        effective_from: str = THE5ERS_START,
+        effective_until: Optional[str] = None) -> ChallengePolicy:
+    """The The5ers policy: Forex-only, monitoring-only, fail-closed.
+
+    The5ers is the decided second live account (2026-11-27), a funded
+    program -- not a For Traders tournament. No The5ers terms are
+    recorded in TraderAIG yet, so every numeric rule stays UNKNOWN
+    (never defaulted) and the policy reports itself restricting: the
+    account cannot be graded -- and cannot trade -- until the Hub
+    terms are recorded. The instrument policy is Forex-only with an
+    empty allow-list and default DENIED, so every symbol is refused
+    until the Hub allow-list is recorded (Phase C gate 4).
+
+    The policy is broker-neutral (server None): the MT5 server is
+    unknown until the Hub credentials appear on Dec 2, and a policy
+    tied to an invented server would silently start deciding another
+    broker's account. The account size is 0.0 with its source
+    stating it is unknown -- the Hub round 261202 size is not yet
+    published, and no size is assumed. The window is open-ended
+    (no effective_until): The5ers publishes no end date, and an
+    invented one would be a lie in the policy.
+
+    Nothing here grants live consent or promotes a strategy. The
+    account stays monitoring-only until the five Phase C gates clear,
+    and the EA question is pending in writing -- this builder neither
+    answers it nor implies it is answered.
+    """
+    return ChallengePolicy(
+        provider=THE5ERS_PROVIDER,
+        program=THE5ERS_PROGRAM,
+        account_type="funded",
+        account_size=0.0,
+        policy_version=policy_version,
+        server=None,
+        server_source=(
+            "broker-neutral: The5ers terms as recorded here are program "
+            "terms, not broker terms; the MT5 server is unknown until "
+            "the Hub credentials appear (Dec 2)"),
+        effective_from=effective_from,
+        effective_until=effective_until,
+        effective_window_source=(
+            "The5ers Hub round 261202 start day (Dec 2); no published "
+            "end -- open-ended until the Hub records one"),
+        account_size_source=(
+            "unknown -- The5ers Hub round 261202 size not yet published "
+            "(Hub credentials appear Dec 2); no size assumed"),
+        profit_target=RuleValue.unknown(
+            note="no The5ers terms recorded in TraderAIG yet"),
+        daily_loss_limit=RuleValue.unknown(
+            note="no The5ers terms recorded in TraderAIG yet"),
+        max_drawdown=RuleValue.unknown(
+            note="no The5ers terms recorded in TraderAIG yet"),
+        minimum_trading_days=RuleValue.unknown(
+            note="no The5ers terms recorded in TraderAIG yet"),
+        max_leverage=RuleValue.unknown(
+            note="no The5ers terms recorded in TraderAIG yet"),
+        drawdown_type=None,
+        instruments=InstrumentPolicy(
+            allowed_symbols=[],
+            denied_symbols=[],
+            default=Restriction.DENIED,
+            source=(
+                "OPERATOR DETERMINATION 2026-12-01: The5ers is Forex-only "
+                "under Phase C, and no pair list is published to TraderAIG "
+                "yet, so no symbol is allow-listed; default DENIED refuses "
+                "every symbol until the Hub allow-list is recorded "
+                "(Phase C gate 4)."),
+        ),
+        notes=(
+            "The5ers (funded program, Forex-only, monitoring-only). Built "
+            "explicitly by challenge.competition_policies.build_the5ers_"
+            "policy; every numeric rule is UNKNOWN until the Hub terms are "
+            "recorded, and the allow-list is empty until then. The account "
+            "stays in monitoring until the five Phase C gates clear; the "
+            "EA question is pending in writing."),
+    )
+
+
 def build_policy(service: Any, *, competition_type: str, program: str,
                  policy_version: str, account_size: Optional[float] = None,
                  effective_from: Optional[str] = None,
@@ -374,10 +515,16 @@ def build_policy(service: Any, *, competition_type: str, program: str,
     Dispatches on ``competition_type``: ``monthly`` carries the
     November Clash template forward (the size resolves from the
     template unless one is passed explicitly), ``wednesday`` builds
-    explicitly from the provider's published terms (the size is
-    required -- it changes per competition and is never defaulted).
+    explicitly from the provider's published terms (the size resolves
+    from the published event table and is never defaulted),
+    ``the5ers`` builds the Forex-only, monitoring-only The5ers policy.
     """
     key = str(competition_type or "").strip().lower()
+    if key == "the5ers":
+        return build_the5ers_policy(
+            policy_version=policy_version,
+            effective_from=effective_from or THE5ERS_START,
+            effective_until=effective_until)
     if key == "wednesday":
         return build_wednesday_clash_policy(
             account_size=account_size, policy_version=policy_version,

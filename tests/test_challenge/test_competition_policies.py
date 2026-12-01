@@ -500,26 +500,42 @@ def test_monthly_policy_explicit_size_overrides_the_template():
 
 def test_wednesday_policy_size_is_per_competition():
     """Wednesday has no default: $10,000 and $100,000 both come from
-    the competition's own published card, and a missing size refuses.
+    the competition's own published card. An explicit size still wins;
+    otherwise the size resolves from the published event table by the
+    event's start date, and an unlisted date refuses.
     """
     assert (build_wednesday_clash_policy(account_size=10000.0)
             .account_size == 10000.0)  # the Nov 25 event
     assert (build_wednesday_clash_policy(account_size=100000.0)
             .account_size == 100000.0)  # the Dec 2 event
+    assert (build_wednesday_clash_policy(
+                effective_from="2026-11-25T12:00").account_size == 10000.0)
+    assert (build_wednesday_clash_policy(
+                effective_from="2026-12-02T14:00").account_size == 100000.0)
     with pytest.raises(ValueError) as exc:
-        build_wednesday_clash_policy()
+        build_wednesday_clash_policy(effective_from="2026-12-09T14:00")
     assert "never defaulted" in str(exc.value)
+    # No arguments at all still means the Nov 25 event (the builder's
+    # default window), so it resolves $10,000 rather than refusing.
+    assert build_wednesday_clash_policy().account_size == 10000.0
 
 
-def test_build_policy_wednesday_requires_an_explicit_size():
+def test_build_policy_wednesday_resolves_size_from_the_event_table():
     service = _service_with_template()
+
+    dec2 = build_policy(service, competition_type="wednesday",
+                        program="Wednesday Clash", policy_version="2026-12-w1",
+                        account_size=None,
+                        effective_from="2026-12-02T14:00",
+                        effective_until="2026-12-03T14:00")
+    assert dec2.account_size == 100000.0
 
     with pytest.raises(ValueError) as exc:
         build_policy(service, competition_type="wednesday",
                      program="Wednesday Clash", policy_version="2026-12-w1",
                      account_size=None,
-                     effective_from="2026-12-02T12:00",
-                     effective_until="2026-12-03T12:00")
+                     effective_from="2026-12-09T14:00",
+                     effective_until="2026-12-10T14:00")
     assert "never defaulted" in str(exc.value)
 
     monthly = build_policy(
@@ -554,9 +570,12 @@ def test_registration_monthly_size_resolves_from_the_template(session,
     assert not competitions_file.exists()
 
 
-def test_registration_wednesday_requires_an_explicit_size(session, tmp_path):
-    """A Wednesday registration without --account-size refuses before
-    writing anything: the size changes per competition."""
+def test_registration_wednesday_resolves_size_from_the_event_table(
+        session, tmp_path):
+    """A Wednesday registration without --account-size resolves the size
+    from the published event table for a listed event date, and refuses
+    before writing anything for an unlisted date: the size changes per
+    competition, and an unlisted size is a guess."""
     from scripts.register_competition import register
 
     service = ChallengeService(registry=PolicyRegistry(), store=None)
@@ -569,9 +588,23 @@ def test_registration_wednesday_requires_an_explicit_size(session, tmp_path):
                  account_size=None, policy_version="2026-11-v1",
                  effective_from="2026-11-25T12:00",
                  effective_until="2026-11-26T12:00",
+                 apply=False,
                  competitions_file=str(competitions_file))
 
+    report = register(args, PASSWORD, challenge=service, repo=repo,
+                      creds=creds)
+    assert report["dry_run"] is True
+    assert report["account_size"] == 10000.0
+    assert not competitions_file.exists()
+
+    unlisted = _args(program="Wednesday Clash",
+                     competition_type="wednesday",
+                     account_size=None, policy_version="2026-12-w1",
+                     effective_from="2026-12-09T14:00",
+                     effective_until="2026-12-10T14:00",
+                     competitions_file=str(competitions_file))
     with pytest.raises(ValueError) as exc:
-        register(args, PASSWORD, challenge=service, repo=repo, creds=creds)
+        register(unlisted, PASSWORD, challenge=service, repo=repo,
+                 creds=creds)
     assert "never defaulted" in str(exc.value)
     assert not competitions_file.exists()

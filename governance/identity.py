@@ -118,8 +118,8 @@ PLAN_ENTITLEMENTS: Dict[SubscriptionPlan, set[Entitlement]] = {
 
 @dataclass
 class RiskPolicy:
-    max_risk_per_trade: float = 0.02
-    max_daily_loss: float = 0.04
+    max_risk_per_trade: float = 0.01
+    max_daily_loss: float = 0.03
     max_drawdown: float = 0.10
     max_open_positions: int = 5
     max_leverage: float = 10.0

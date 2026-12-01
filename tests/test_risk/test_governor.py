@@ -292,12 +292,9 @@ def test_drawdown_gate_passes_small_single_day_loss_within_peak():
 
 
 def test_daily_loss_gate_still_vetoes_breach_without_trailing_drawdown():
-    # -4,500 on the day (4.5% > 4% cap) with equity at the peak: the
+    # -3,500 on the day (3.5% > 3% cap) with equity at the peak: the
     # daily-loss gate bites, and the drawdown check itself passes (dd 0).
-    # NOTE: this branch's institutional daily cap is the older 4%
-    # (governance/identity.py), not main's 3% owner policy -- the breach
-    # figure is set against this branch's cap.
-    s = _state_with_peak(peak=100000.0, equity=100000.0, daily_pnl=-4500.0)
+    s = _state_with_peak(peak=100000.0, equity=100000.0, daily_pnl=-3500.0)
     d = RiskGovernor(state_ref=s).veto_reason(make_candidate())
     assert d.kind == RiskDecisionKind.VETOED
     assert "daily loss limit reached" in d.reason

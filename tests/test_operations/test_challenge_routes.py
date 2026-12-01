@@ -159,20 +159,16 @@ def _operator(client, monkeypatch) -> str:
 
     Returns the acting principal's user id so tests can seed owned records.
 
-    Two separate authorities, because §34.15 requires both and they are granted
-    by different subsystems: the institutional plan supplies `can_manage_risk`,
-    and the $9.99 product supplies `challenge_management`. The second one used to
-    be free with the first, which made the commercial half of the feature
-    untestable — every operator passed the gate and nothing exercised the
-    refusal. Buying it here keeps the tests honest about what the product is for.
+    Two authorities, both supplied by the institutional plan under the
+    unified model (2026-12-01): the plan supplies `can_manage_risk` and
+    `challenge_management` alike. The $9.99 product still supplies the
+    second one for non-institutional operators, but this helper's callers
+    exercise the plan path, so no purchase is made here.
     """
-    from governance.products import products
-
     email = f"chal{time.time_ns()}@x.co"
     uid = client.post("/users", json={"email": email}).json()["user_id"]
     monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", email)
     client.post(f"/users/{uid}/subscription/activate", json={"plan": "institutional"})
-    products.grant(uid, "challenge_basic", charge_id="ch_test", actor="test")
     return uid
 
 
@@ -233,24 +229,28 @@ def _session(user_id: str) -> dict:
     return {"Authorization": f"Bearer {auth_svc.issue(user_id)[0]}"}
 
 
-def _purchased_but_no_risk(client, monkeypatch) -> None:
-    """The operator §34.18 exists for: institutional, and paid nothing for the
-    challenge service.
+def _operator_without_challenge_access(client, monkeypatch) -> None:
+    """A principal who passes the risk guard but holds no challenge service.
 
-    The gate must still refuse. An institutional subscription buys authority over
-    the platform; it is not a receipt for the $9.99 product, and treating it as
-    one would make the paid tier unbuyable and the free tier unprotected.
+    Unified model (2026-12-01): the institutional plan includes challenge
+    management, so the only principal that can manage risk without holding
+    the service is the primary owner on a non-institutional plan -- the
+    identity-side owner override still supplies `can_manage_risk`, while
+    `products.has()` answers from the plan (free here) and finds nothing.
+    The callers below need exactly that split, so the refusal they assert
+    can only come from the challenge gate.
     """
     from governance.identity import Entitlement, identity
+    from governance.products import products
 
     email = f"unpaid{time.time_ns()}@x.co"
     uid = client.post("/users", json={"email": email}).json()["user_id"]
-    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", "unmatched-owner@example.com")
+    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", email)
     client.post(f"/users/{uid}/subscription/activate",
-                json={"plan": "institutional"})
+                json={"plan": "free"})
 
     assert identity.can(uid, Entitlement.CAN_MANAGE_RISK) is True
-    assert identity.can(uid, Entitlement.CHALLENGE_MANAGEMENT) is False
+    assert products.has(uid, Entitlement.CHALLENGE_MANAGEMENT) is False
 
 
 # ---------------------------------------------------------------------------
@@ -1105,17 +1105,17 @@ def test_a_negative_proposed_risk_is_rejected(client):
 # 34.2/34.15/34.18: the $9.99 service, and what refuses without it
 # ---------------------------------------------------------------------------
 
-def test_the_challenge_routes_refuse_an_institutional_operator_who_has_not_paid(
+def test_the_challenge_routes_refuse_an_operator_who_has_not_paid(
         client, monkeypatch):
     """§34.18, over the wire.
 
-    The most likely way this feature gets wired up wrong is to treat an
-    institutional subscription as if it included the service. It does not: the
-    plan answers what an operator may do to the platform, the product answers
-    what they have paid for, and only the second one may unblock challenge
-    protection.
+    The caller holds neither the institutional plan nor a product record, so
+    the challenge gate refuses. The plan answers what an operator may do to
+    the platform, the product answers what they have paid for, and only the
+    second one may unblock challenge protection for a non-institutional
+    operator.
     """
-    _purchased_but_no_risk(client, monkeypatch)
+    _operator_without_challenge_access(client, monkeypatch)
     payload = _full_policy_payload()
 
     response = client.post("/challenge/policies", json=payload)
@@ -1130,7 +1130,7 @@ def test_reads_still_answer_when_nobody_has_paid(client, monkeypatch):
     Gating the reads would leave the operator with a 403 and no information,
     which is the worst of both: no service and no diagnosis.
     """
-    _purchased_but_no_risk(client, monkeypatch)
+    _operator_without_challenge_access(client, monkeypatch)
 
     payload = client.get("/challenge/status").json()
 
@@ -1147,8 +1147,13 @@ def test_buying_the_product_activates_it_and_costs_nothing_but_the_price(
 
     email = f"buyer{time.time_ns()}@x.co"
     uid = client.post("/users", json={"email": email}).json()["user_id"]
-    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", "unmatched-owner@example.com")
-    client.post(f"/users/{uid}/subscription/activate", json={"plan": "institutional"})
+    # The buyer is the primary owner on the free plan: the identity-side
+    # owner override passes the risk guard, while the challenge gate still
+    # refuses until the product is bought -- under the unified model an
+    # institutional buyer would already hold the service by plan, so the
+    # purchase path can only be exercised on a non-institutional plan.
+    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", email)
+    client.post(f"/users/{uid}/subscription/activate", json={"plan": "free"})
     assert products.has(uid, Entitlement.CHALLENGE_MANAGEMENT) is False
 
     response = client.post("/payments/product",
@@ -1219,7 +1224,7 @@ def test_an_expired_entitlement_stops_the_service_and_reports_the_state(
     """
     from governance.products import products
 
-    _purchased_but_no_risk(client, monkeypatch)
+    _operator_without_challenge_access(client, monkeypatch)
     from governance.identity import identity
     uid = identity.principal_user_id()
 
@@ -1246,7 +1251,7 @@ def test_a_failed_activation_leaves_no_entitlement_behind(client, monkeypatch):
     from governance.payments import ChargeResult, PaymentStatus, payments_service
     from governance.products import products
 
-    _purchased_but_no_risk(client, monkeypatch)
+    _operator_without_challenge_access(client, monkeypatch)
     from governance.identity import identity
     uid = identity.principal_user_id()
 

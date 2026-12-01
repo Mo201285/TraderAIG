@@ -114,16 +114,21 @@ def test_primary_owner_override_is_reported_without_faking_a_subscription(
     assert status["subscription_status"] == "expired"
     assert status["entitlements"]["can_trade"] is True
     assert status["entitlements"]["challenge_management"] is True
-    assert status["product_entitlements"] == ["challenge_management"]
+    # Unified model (2026-12-01): the product service no longer reports the
+    # owner override -- the plan (free here) grants nothing and there is no
+    # product record. The `challenge_management` above still reads True
+    # because it comes from `identity.can()`, i.e. the identity-side owner
+    # override, which this change deliberately leaves in place.
+    assert status["product_entitlements"] == []
     assert client.post(
         "/portfolio/allocation",
         json={"strategy_id": "ent-owner:test", "cap": 0.10},
     ).status_code == 200
 
     product_status = client.get("/payments/products").json()["entitlements"]
-    assert product_status["owner_override"] is True
-    assert product_status["challenge_management"] is True
-    assert product_status["effective_entitlements"] == ["challenge_management"]
+    assert product_status["owner_override"] is False
+    assert product_status["challenge_management"] is False
+    assert product_status["effective_entitlements"] == []
     assert product_status["entitlements"] == []
     assert client.get(
         f"/users/{user_id}/can/challenge_management").json()["allowed"] is True

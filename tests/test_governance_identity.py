@@ -199,7 +199,9 @@ def test_configured_owner_keeps_institutional_access_after_expiry(monkeypatch):
         identity_mod.PLAN_ENTITLEMENTS[SubscriptionPlan.INSTITUTIONAL])
     assert svc.can(owner.user_id, Entitlement.CAN_TRADE) is True
     assert svc.can(owner.user_id, Entitlement.CAN_MANAGE_RISK) is True
-    assert svc.can(owner.user_id, Entitlement.CHALLENGE_MANAGEMENT) is False
+    # Unified model (2026-12-01): the institutional set now includes
+    # challenge management, so the owner keeps it with everything else.
+    assert svc.can(owner.user_id, Entitlement.CHALLENGE_MANAGEMENT) is True
     assert svc.entitlements_lost_by_plan(
         owner.user_id, SubscriptionPlan.FREE) == set()
     assert owner.plan is SubscriptionPlan.FREE

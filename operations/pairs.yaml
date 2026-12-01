@@ -8,7 +8,9 @@
 # Rules (approved 2026-11-30, bundle: pairs-provider-bundle/bundle.md §5):
 # - Static file in Git; the operator changes it only through a versioned
 #   change (commit + review). No per-account or per-competition override.
-# - Classes: forex, crypto, metal. Indices are NOT in scope for this file.
+# - Classes: forex, crypto, metal, indices. Indices joined 2026-12-01
+#   by standing owner rule: monthly competitions always activate Forex +
+#   indices + crypto.
 # - The provider is a ceiling only: a pair listed here does NOT trade until
 #   a strategy is promotion-cleared for it AND the governing policy allows
 #   it. Listing a pair enables research on it, never live trading.
@@ -18,11 +20,13 @@
 # Provenance: every pair below was verified available on the live broker
 # (FTTrading-Server) by a terminal symbols_get() query, documented in
 # UPDATE.md (catalog: BTCUSD, XAUUSD, EURUSD, GBPUSD, USDJPY, USDCAD,
-# AUDUSD, NZDUSD, USDCHF, USDCNH, USDSEK). The registry's own assets
-# (BTCUSD, EURUSD, XAUUSD -- 80 entries, 2026-11-29) are all inside it.
-# Crypto on the CEX rail (BTCUSDT, ETHUSDT) is a separate rail and out of
-# scope for this MT5 file.
-version: 1
+# AUDUSD, NZDUSD, USDCHF, USDCNH, USDSEK), and by a live worker /quotes
+# probe 2026-12-01 for the additions below (indices: US30, US100, US500,
+# GER30, UK100, AUS200, EU50, FRA40; crypto: ETHUSD, XRPUSD, SOLUSD,
+# BNBUSD). The registry's own assets (BTCUSD, EURUSD, XAUUSD -- 80
+# entries, 2026-11-29) are all inside it. Crypto on the CEX rail
+# (BTCUSDT, ETHUSDT) is a separate rail and out of scope for this MT5 file.
+version: 2
 forex:
   - EURUSD
   - GBPUSD
@@ -35,5 +39,18 @@ forex:
   - USDSEK
 crypto:
   - BTCUSD
+  - ETHUSD
+  - XRPUSD
+  - SOLUSD
+  - BNBUSD
 metal:
   - XAUUSD
+indices:
+  - US30
+  - US100
+  - US500
+  - GER30
+  - UK100
+  - AUS200
+  - EU50
+  - FRA40

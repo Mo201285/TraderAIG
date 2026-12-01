@@ -44,21 +44,33 @@ def test_committed_file_classifies_the_live_pairs():
     assert pairs["forex"] == ["EURUSD", "GBPUSD", "USDJPY", "USDCAD",
                               "AUDUSD", "NZDUSD", "USDCHF", "USDCNH",
                               "USDSEK"]
-    assert pairs["crypto"] == ["BTCUSD"]
+    assert pairs["crypto"] == ["BTCUSD", "ETHUSD", "XRPUSD", "SOLUSD",
+                              "BNBUSD"]
     assert pairs["metal"] == ["XAUUSD"]
+    # Indices joined 2026-12-01: every one terminal-verified by a live
+    # worker /quotes probe (US30, US100, US500, GER30, UK100, AUS200,
+    # EU50, FRA40).
+    assert pairs["indices"] == ["US30", "US100", "US500", "GER30",
+                                "UK100", "AUS200", "EU50", "FRA40"]
 
 
 def test_provider_symbols_is_the_flat_universe_in_file_order():
     assert pp.provider_symbols() == [
         "EURUSD", "GBPUSD", "USDJPY", "USDCAD", "AUDUSD", "NZDUSD",
-        "USDCHF", "USDCNH", "USDSEK", "BTCUSD", "XAUUSD"]
+        "USDCHF", "USDCNH", "USDSEK", "BTCUSD", "ETHUSD", "XRPUSD",
+        "SOLUSD", "BNBUSD", "XAUUSD", "US30", "US100", "US500",
+        "GER30", "UK100", "AUS200", "EU50", "FRA40"]
 
 
 def test_pairs_by_class():
     assert pp.pairs_by_class("forex")[0] == "EURUSD"
-    assert pp.pairs_by_class("crypto") == ["BTCUSD"]
+    assert pp.pairs_by_class("crypto") == ["BTCUSD", "ETHUSD", "XRPUSD",
+                                          "SOLUSD", "BNBUSD"]
     assert pp.pairs_by_class("metal") == ["XAUUSD"]
-    assert pp.pairs_by_class("indices") == []
+    assert pp.pairs_by_class("indices") == ["US30", "US100", "US500",
+                                           "GER30", "UK100", "AUS200",
+                                           "EU50", "FRA40"]
+    assert pp.pairs_by_class("equities") == []
     assert pp.pairs_by_class("") == []
 
 
@@ -67,7 +79,8 @@ def test_pairs_by_class():
 def test_missing_file_is_fail_closed(monkeypatch, tmp_path):
     monkeypatch.setattr(pp, "pairs_config_path",
                         lambda: tmp_path / "no-such-pairs.yaml")
-    assert pp.load_pairs() == {"forex": [], "crypto": [], "metal": []}
+    assert pp.load_pairs() == {"forex": [], "crypto": [], "metal": [],
+                               "indices": []}
     assert pp.provider_symbols() == []
     assert pp.pairs_by_class("forex") == []
 
@@ -93,14 +106,19 @@ def test_bad_symbols_and_unknown_classes_are_dropped(monkeypatch, tmp_path):
         "  - SP500m\n"
         "crypto: not-a-list\n"
         "metal:\n"
-        "  - XAUUSD\n",
+        "  - XAUUSD\n"
+        "equities:\n"
+        "  - AAPL\n",
         encoding="utf-8")
     monkeypatch.setattr(pp, "pairs_config_path", lambda: path)
     pairs = pp.load_pairs()
     assert pairs["forex"] == ["EURUSD"]
     assert pairs["crypto"] == []
     assert pairs["metal"] == ["XAUUSD"]
-    assert pp.provider_symbols() == ["EURUSD", "XAUUSD"]
+    # Indices is a known class now: a well-formed symbol is kept.
+    assert pairs["indices"] == ["SP500M"]
+    # The unknown "equities" class is dropped with its symbol.
+    assert pp.provider_symbols() == ["EURUSD", "XAUUSD", "SP500M"]
 
 
 # -- the new derive equation ------------------------------------------------

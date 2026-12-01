@@ -29,9 +29,10 @@ import yaml
 
 log = logging.getLogger(__name__)
 
-#: Asset classes the provider classifies. Indices are deliberately out of
-#: scope (approved §5.2: forex + crypto + metals).
-ASSET_CLASSES = ("forex", "crypto", "metal")
+#: Asset classes the provider classifies. Indices joined 2026-12-01 by
+#: standing owner rule (monthly competitions always activate Forex +
+#: indices + crypto); the class follows the same fail-closed pattern.
+ASSET_CLASSES = ("forex", "crypto", "metal", "indices")
 
 _CONFIG_FILENAME = "pairs.yaml"
 
@@ -107,7 +108,8 @@ def pairs_by_class(asset_class: str,
 
 
 def provider_symbols(path: Optional[Path] = None) -> List[str]:
-    """The whole provider universe, in file order (forex, crypto, metal).
+    """The whole provider universe, in file order (forex, crypto, metal,
+    indices).
 
     The canonical ceiling for the desk: research generates on these pairs,
     and the live engine never considers a symbol outside this list.

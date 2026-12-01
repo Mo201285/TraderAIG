@@ -226,6 +226,20 @@ def test_assets_include_the_seven_forex_majors():
     assert "usdsek" in slr.ASSETS
 
 
+def test_assets_include_the_terminal_verified_indices_and_cryptos():
+    """Indices joined the provider 2026-12-01 (standing owner rule):
+    the lab researches them, after the historical universe, plus the
+    terminal-verified cryptos beyond BTCUSD."""
+    for sym in ("us30", "us100", "us500", "ger30", "uk100", "aus200",
+                "eu50", "fra40"):
+        assert sym in slr.ASSETS
+    for sym in ("ethusd", "xrpusd", "solusd", "bnbusd"):
+        assert sym in slr.ASSETS
+    # Indices run last, after metal, crypto and forex.
+    assert slr.ASSETS[-8:] == ("us30", "us100", "us500", "ger30", "uk100",
+                               "aus200", "eu50", "fra40")
+
+
 def test_assets_equal_the_provider_universe():
     """The lab researches exactly the provider's pairs -- no hardcoded
     stragglers, no missing provider pair."""

@@ -9,13 +9,18 @@ Two competition types, and the distinction is load-bearing:
 
 * ``monthly`` -- the month-named tournament (October Clash, November
   Clash, December Clash, ...). Its terms are the November Clash
-  policy (2026-11-v4) carried forward: trailing drawdown, BTCUSD /
-  XAUUSD, 3% daily, 10% max, and the template's own account size.
-  Only the month name, the account login, and the password change.
-  The builder therefore resolves the November Clash template from
-  the registry and replaces the program, version, and window -- it
-  never re-types the numbers, so a correction to v4 flows forward.
-  An explicit size overrides the template's size.
+  policy (2026-11-v4) carried forward: trailing drawdown, 3% daily,
+  10% max, and the template's own account size. Only the month name,
+  the account login, and the password change. The builder therefore
+  resolves the November Clash template from the registry and replaces
+  the program, version, and window -- it never re-types the numbers,
+  so a correction to v4 flows forward. An explicit size overrides the
+  template's size. One exception, by standing owner rule (2026-12-01):
+  the SYMBOLS never come from the template. A monthly competition
+  always activates Forex + indices + crypto from the fixed pairs
+  provider (``operations/pairs.yaml``) -- the template's BTCUSD/XAUUSD
+  list is superseded for symbols only. Metal (XAUUSD) is not in the
+  monthly set under this rule.
 * ``wednesday`` -- Wednesday Clash, Forex-only, 10% max drawdown,
   every Wednesday year-round. Its terms are built explicitly from
   the provider's tournament card and help article 10066978, because
@@ -33,7 +38,8 @@ were $10,000; the Dec 2 Wednesday Clash is $100,000. An explicit
 ``--account-size`` always overrides the resolved size.
 
 The default competition type is ``monthly``: when no type is given,
-a registration is a monthly competition (BTCUSD/XAUUSD).
+a registration is a monthly competition (Forex + indices + crypto,
+always).
 
 Nothing here grants live consent or promotes a strategy. A policy
 is terms, not authorisation: a Forex-only account governed by a
@@ -54,6 +60,8 @@ from challenge.policy import (
     RuleValue,
 )
 
+from operations.pairs_provider import pairs_by_class
+
 PROVIDER = "For Traders"
 SERVER = "FTTrading-Server"
 HELP_ARTICLE_URL = (
@@ -66,7 +74,34 @@ COMPETITION_TYPES = ("monthly", "wednesday")
 
 MONTHLY_TEMPLATE_PROGRAM = "November Clash"
 MONTHLY_TEMPLATE_VERSION = "2026-11-v4"
-MONTHLY_SYMBOLS = ("BTCUSD", "XAUUSD")
+
+#: Asset classes a monthly competition always activates, per the
+#: standing owner rule of 2026-12-01 ("activate Forex, indices and
+#: crypto in the monthly competitions, always"). The set is read from
+#: the fixed pairs provider at build time, never typed here and never
+#: inherited from the November template: the template's BTCUSD/XAUUSD
+#: list is superseded for symbols only, and its other terms (drawdown,
+#: daily loss, leverage, ...) still carry forward unchanged. Metal
+#: (XAUUSD) is NOT in the monthly set under this rule -- it is not one
+#: of the three named classes. The rule is stable across months: every
+#: monthly competition, December or any later month, gets the same
+#: three classes from the provider as it stands at registration time.
+MONTHLY_CLASSES = ("forex", "indices", "crypto")
+
+
+def monthly_symbols() -> List[str]:
+    """The symbols a monthly competition always activates.
+
+    The provider's Forex + indices + crypto classes, in that order,
+    de-duplicated. A monthly policy never inherits the November
+    template's symbol list.
+    """
+    out: List[str] = []
+    for cls in MONTHLY_CLASSES:
+        for sym in pairs_by_class(cls):
+            if sym not in out:
+                out.append(sym)
+    return out
 
 WEDNESDAY_PROGRAM = "Wednesday Clash"
 
@@ -77,13 +112,18 @@ WEDNESDAY_PROGRAM = "Wednesday Clash"
 #: There is deliberately no default account size here: the opening
 #: balance is dynamic per competition (monthly: the November
 #: template's size; Wednesday: the published tournament card).
+#: The monthly entry carries no static symbol list: its symbols are
+#: the provider's Forex + indices + crypto, resolved from
+#: ``operations/pairs.yaml`` by ``competition_type_info`` at read
+#: time, so a versioned provider change reaches registrations
+#: without a second edit here.
 COMPETITION_TYPE_INFO: Dict[str, Dict[str, Any]] = {
     "monthly": {
         "label": "Monthly Clash",
-        "symbols": list(MONTHLY_SYMBOLS),
         "symbols_note": (
-            "BTCUSD/XAUUSD -- the symbols the account is provisioned "
-            "and strategy-validated for"),
+            "Forex + indices + crypto, always -- the provider's "
+            "three classes (standing owner rule 2026-12-01); never "
+            "the November template's BTCUSD/XAUUSD list"),
     },
     "wednesday": {
         "label": "Wednesday Clash",
@@ -99,23 +139,32 @@ COMPETITION_TYPE_INFO: Dict[str, Dict[str, Any]] = {
 def competition_type_info(competition_type: str) -> Dict[str, Any]:
     """The per-type facts for ``competition_type``.
 
-    Raises ValueError on an unknown type rather than defaulting:
-    a registration that names a type nobody defined is a guess
-    about which terms govern a real balance.
+    The monthly symbols are resolved from the fixed pairs provider
+    at read time (``monthly_symbols``), never a stale static copy;
+    Wednesday's list is the static empty list (Forex-only, no
+    published pair list). Raises ValueError on an unknown type
+    rather than defaulting: a registration that names a type nobody
+    defined is a guess about which terms govern a real balance.
     """
     key = str(competition_type or "").strip().lower()
     if key not in COMPETITION_TYPE_INFO:
         raise ValueError(
             f"unknown competition type {competition_type!r}; known types "
             f"are {sorted(COMPETITION_TYPE_INFO)}")
-    return dict(COMPETITION_TYPE_INFO[key])
+    info = dict(COMPETITION_TYPE_INFO[key])
+    if key == "monthly":
+        info["symbols"] = monthly_symbols()
+    else:
+        info["symbols"] = list(COMPETITION_TYPE_INFO[key]["symbols"])
+    return info
 
 
 def symbols_for_competition_type(competition_type: str) -> List[str]:
     """The symbols a competition type trades (the allow-list).
 
-    Empty for Wednesday Clash: Forex-only with no published pair
-    list, so nothing is allow-listed.
+    Monthly: the provider's Forex + indices + crypto (standing owner
+    rule 2026-12-01), resolved at read time. Wednesday: empty --
+    Forex-only with no published pair list, so nothing is allow-listed.
     """
     return list(competition_type_info(competition_type)["symbols"])
 
@@ -250,9 +299,18 @@ def build_monthly_policy(service: Any, *, program: str,
     from the template itself unless the caller passes one explicitly
     (an explicit size overrides the template's size).
 
-    Raises ValueError when the template does not resolve: a monthly
-    policy is never invented from defaults. Register the November
-    Clash policy first.
+    One exception: the SYMBOLS. By standing owner rule (2026-12-01)
+    a monthly competition always activates Forex + indices + crypto
+    from the fixed pairs provider, so the builder replaces the
+    template's instrument list with the provider's three classes
+    (``monthly_symbols``) and never inherits BTCUSD/XAUUSD. Metal
+    (XAUUSD) is not in the monthly set under this rule.
+
+    Raises ValueError when the template does not resolve, or when the
+    provider yields no monthly symbols: a monthly policy is never
+    invented from defaults, and an unreadable provider fails closed
+    rather than registering a policy that allows nothing. Register
+    the November Clash policy first.
     """
     resolution = service.resolve_ex(
         PROVIDER, MONTHLY_TEMPLATE_PROGRAM, server=server,
@@ -266,6 +324,13 @@ def build_monthly_policy(service: Any, *, program: str,
             "policy first")
     resolved_size = (float(account_size) if account_size is not None
                      else float(template.account_size))
+    symbols = monthly_symbols()
+    if not symbols:
+        raise ValueError(
+            "no monthly symbols resolve from the fixed pairs provider "
+            "(operations/pairs.yaml unreadable?); a monthly policy is "
+            "never registered with an empty allow-list -- fix the "
+            "provider file first")
     return dataclasses.replace(
         template,
         program=program,
@@ -276,12 +341,27 @@ def build_monthly_policy(service: Any, *, program: str,
         effective_window_source=(
             f"the {program} tournament window, as published by the "
             "provider"),
+        instruments=InstrumentPolicy(
+            allowed_symbols=symbols,
+            denied_symbols=[],
+            default=Restriction.DENIED,
+            source=(
+                "STANDING OWNER RULE 2026-12-01: a monthly competition "
+                "always activates Forex + indices + crypto from the "
+                "fixed pairs provider (operations/pairs.yaml); the "
+                "November Clash v4 template's BTCUSD/XAUUSD list is "
+                "superseded for symbols only -- its other terms carry "
+                "forward unchanged. Metal (XAUUSD) is not in the "
+                "monthly set under this rule."),
+        ),
         notes=(
             f"Derived from the {MONTHLY_TEMPLATE_PROGRAM} "
             f"{template.policy_version} template by "
             "challenge.competition_policies.build_monthly_policy; "
             "program, version, size, and window replaced, all rule "
-            "values carried over unchanged."),
+            "values carried over unchanged except the instrument "
+            "list, which is the provider's Forex + indices + crypto "
+            "(standing owner rule 2026-12-01)."),
     )
 
 

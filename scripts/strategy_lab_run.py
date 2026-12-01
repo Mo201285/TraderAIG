@@ -53,16 +53,16 @@ from operations.pairs_provider import pairs_by_class  # noqa: E402
 def _default_assets() -> tuple:
     """The lab's research universe, from the fixed pairs provider.
 
-    The set is the provider's universe (forex + crypto + metal), never
-    hardcoded here, so a versioned change to ``operations/pairs.yaml``
-    reaches the lab without a code change. The order is the lab's
-    historical convention (metal, crypto, forex) so the original
-    xauusd/btcusd pair still runs first. An unreadable provider yields
-    no assets (fail-closed); ``run_all`` then refuses with
-    "no assets selected".
+    The set is the provider's universe (forex + crypto + metal +
+    indices), never hardcoded here, so a versioned change to
+    ``operations/pairs.yaml`` reaches the lab without a code change.
+    The order is the lab's historical convention (metal, crypto,
+    forex, indices) so the original xauusd/btcusd pair still runs
+    first. An unreadable provider yields no assets (fail-closed);
+    ``run_all`` then refuses with "no assets selected".
     """
     assets: list = []
-    for cls in ("metal", "crypto", "forex"):
+    for cls in ("metal", "crypto", "forex", "indices"):
         for sym in pairs_by_class(cls):
             low = str(sym).strip().lower()
             if low and low not in assets:
@@ -71,7 +71,8 @@ def _default_assets() -> tuple:
 
 
 # Research universe, from the fixed pairs provider (see _default_assets).
-# The provider's pairs are the standard majors plus BTCUSD/XAUUSD; the
+# The provider's pairs are the standard majors plus BTCUSD/XAUUSD, the
+# terminal-verified indices and the terminal-verified cryptos; the
 # The5ers allow-list itself is unknown -- behind Hub "More Details" -- and
 # is never invented here; the lab researches the provider's pairs
 # regardless of it.

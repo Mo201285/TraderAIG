@@ -102,7 +102,8 @@ def test_wednesday_clash_policy_refuses_every_symbol():
 
     assert policy.instruments.default == Restriction.DENIED
     assert policy.instruments.allowed_symbols == []
-    for symbol in ("EURUSD", "GBPUSD", "BTCUSD", "XAUUSD", "USDJPY"):
+    for symbol in ("EURUSD", "GBPUSD", "BTCUSD", "XAUUSD", "USDJPY",
+                   "US30", "ETHUSD"):
         assert policy.instruments.verdict(symbol) == Restriction.DENIED
 
 
@@ -153,6 +154,19 @@ def _service_with_template() -> ChallengeService:
     return service
 
 
+def _expected_monthly_symbols():
+    """The monthly allow-list, pinned from the provider independently
+    of the builder: the provider's Forex + indices + crypto classes.
+    The test hardcodes the three classes (the standing rule) but not
+    the symbols, so a versioned provider change is picked up."""
+    from operations.pairs_provider import pairs_by_class
+
+    expected = []
+    for cls in ("forex", "indices", "crypto"):
+        expected.extend(pairs_by_class(cls))
+    return expected
+
+
 def test_monthly_policy_carries_the_template_forward():
     service = _service_with_template()
 
@@ -170,7 +184,7 @@ def test_monthly_policy_carries_the_template_forward():
     assert policy.drawdown_type == DrawdownType.TRAILING
     assert policy.max_drawdown.resolved() == 0.10
     assert policy.daily_loss_limit.resolved() == 0.03
-    assert policy.instruments.allowed_symbols == ["BTCUSD", "XAUUSD"]
+    assert policy.instruments.allowed_symbols == _expected_monthly_symbols()
     assert policy.instruments.default == Restriction.DENIED
     assert policy.is_fully_specified is True
     assert policy.missing_rules() == []
@@ -199,7 +213,7 @@ def test_build_policy_dispatches_on_competition_type():
         effective_from="2026-12-01T10:00",
         effective_until="2026-12-31T21:00")
     assert monthly.program == "December Clash"
-    assert monthly.instruments.allowed_symbols == ["BTCUSD", "XAUUSD"]
+    assert monthly.instruments.allowed_symbols == _expected_monthly_symbols()
 
     wednesday = build_policy(
         service, competition_type="wednesday",
@@ -216,7 +230,8 @@ def test_build_policy_dispatches_on_competition_type():
 
 
 def test_competition_type_facts():
-    assert symbols_for_competition_type("monthly") == ["BTCUSD", "XAUUSD"]
+    assert (symbols_for_competition_type("monthly")
+            == _expected_monthly_symbols())
     assert symbols_for_competition_type("wednesday") == []
     # There is deliberately no default account size: the opening
     # balance is dynamic per competition (monthly: the November
@@ -225,6 +240,65 @@ def test_competition_type_facts():
     assert "default_account_size" not in competition_type_info("wednesday")
     with pytest.raises(ValueError):
         competition_type_info("fortnightly")
+
+
+# -- monthly symbols: Forex + indices + crypto, always -------------------
+
+
+def test_monthly_symbols_come_from_the_provider_not_the_template():
+    """The template's BTCUSD/XAUUSD list never survives into a monthly
+    policy: the builder replaces it with the provider's three classes.
+    """
+    service = _service_with_template()  # template allows BTCUSD/XAUUSD
+
+    policy = build_monthly_policy(
+        service, program="December Clash", policy_version="2026-12-v1",
+        account_size=100000.0, effective_from="2026-12-01T10:00",
+        effective_until="2026-12-31T21:00")
+
+    assert policy.instruments.allowed_symbols == _expected_monthly_symbols()
+    assert policy.instruments.allowed_symbols != ["BTCUSD", "XAUUSD"]
+    assert "XAUUSD" not in policy.instruments.allowed_symbols  # metal out
+    assert "BTCUSD" in policy.instruments.allowed_symbols  # crypto stays
+    assert "EURUSD" in policy.instruments.allowed_symbols  # forex in
+    assert "US30" in policy.instruments.allowed_symbols  # indices in
+    assert "ETHUSD" in policy.instruments.allowed_symbols  # crypto beyond BTCUSD
+
+
+def test_monthly_symbol_set_is_stable_across_months():
+    """December and a generic later month get the same set: the rule
+    is 'always', not per-month."""
+    service = _service_with_template()
+
+    december = build_monthly_policy(
+        service, program="December Clash", policy_version="2026-12-v1",
+        account_size=100000.0, effective_from="2026-12-01T10:00",
+        effective_until="2026-12-31T21:00")
+    january = build_monthly_policy(
+        service, program="January Clash", policy_version="2027-01-v1",
+        account_size=100000.0, effective_from="2027-01-01T10:00",
+        effective_until="2027-01-31T21:00")
+
+    assert december.instruments.allowed_symbols
+    assert (december.instruments.allowed_symbols
+            == january.instruments.allowed_symbols
+            == _expected_monthly_symbols())
+
+
+def test_monthly_policy_refuses_an_empty_provider_set(monkeypatch):
+    """An unreadable provider fails closed: no monthly policy with an
+    empty allow-list."""
+    import challenge.competition_policies as cp
+
+    service = _service_with_template()
+    monkeypatch.setattr(cp, "monthly_symbols", lambda: [])
+
+    with pytest.raises(ValueError) as exc:
+        build_monthly_policy(
+            service, program="December Clash", policy_version="2026-12-v1",
+            account_size=100000.0, effective_from="2026-12-01T10:00",
+            effective_until="2026-12-31T21:00")
+    assert "empty allow-list" in str(exc.value)
 
 
 # -- registration ---------------------------------------------------------

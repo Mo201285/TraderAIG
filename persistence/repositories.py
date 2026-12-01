@@ -32,6 +32,8 @@ from persistence.models import (
     ChallengeProgramBindingDB,
     ChallengeStateDB,
     ExperienceRecordDB,
+    LiveGrantRequestDB,
+    LiveStateSnapshotDB,
     OpsRunRecordDB,
     ProductEntitlementDB,
     UserRecord,
@@ -883,3 +885,132 @@ def _enum_cast(value: str, enum_dotted: str) -> object:
     module = importlib.import_module(mod_name)
     enum_cls = getattr(module, attr)
     return enum_cls(value)
+
+
+class LiveStateRepository:
+    """Latest device-pushed live-trading snapshots (Phase 1 bridge)."""
+
+    def __init__(self, session: Optional[Session] = None) -> None:
+        self._session = session if session is not None else bind_test_session()
+
+    def save_snapshot(self, account_id: str, payload: Dict[str, Any], *,
+                      received_at: float, source: str = "device") -> Dict[str, Any]:
+        row = LiveStateSnapshotDB(
+            account_id=str(account_id),
+            payload_json=dumps(payload),
+            received_at=float(received_at),
+            source=str(source),
+            updated_at=float(received_at),
+        )
+        self._session.merge(row)
+        self._session.commit()
+        return self._row_to_snapshot(row)
+
+    def get_snapshot(self, account_id: str) -> Optional[Dict[str, Any]]:
+        row = self._session.get(LiveStateSnapshotDB, str(account_id))
+        return self._row_to_snapshot(row) if row is not None else None
+
+    @staticmethod
+    def _row_to_snapshot(row: LiveStateSnapshotDB) -> Dict[str, Any]:
+        return {
+            "account_id": row.account_id,
+            "payload": loads(row.payload_json),
+            "received_at": row.received_at,
+            "source": row.source or "device",
+            "updated_at": row.updated_at,
+        }
+
+
+class LiveGrantRequestRepository:
+    """Deferred live-authorization requests (bundle §5.3)."""
+
+    def __init__(self, session: Optional[Session] = None) -> None:
+        self._session = session if session is not None else bind_test_session()
+
+    def create_request(self, *, request_id: str, account_id: str,
+                       owner_user_id: str, kind: str = "grant",
+                       venue_login: str = "", venue_server: str = "",
+                       requested_at: float) -> Dict[str, Any]:
+        row = LiveGrantRequestDB(
+            request_id=str(request_id),
+            account_id=str(account_id),
+            owner_user_id=str(owner_user_id),
+            kind=str(kind),
+            venue_login=str(venue_login),
+            venue_server=str(venue_server),
+            status="pending",
+            reason="",
+            requested_at=float(requested_at),
+            resolved_at=None,
+            resolved_by="",
+        )
+        self._session.add(row)
+        self._session.commit()
+        return self._row_to_request(row)
+
+    def get_request(self, request_id: str) -> Optional[Dict[str, Any]]:
+        row = self._session.get(LiveGrantRequestDB, str(request_id))
+        return self._row_to_request(row) if row is not None else None
+
+    def pending_for_account(self, account_id: str, *,
+                            kind: Optional[str] = None) -> List[Dict[str, Any]]:
+        stmt = select(LiveGrantRequestDB).where(
+            LiveGrantRequestDB.account_id == str(account_id),
+            LiveGrantRequestDB.status == "pending",
+        )
+        if kind:
+            stmt = stmt.where(LiveGrantRequestDB.kind == str(kind))
+        rows = self._session.execute(
+            stmt.order_by(LiveGrantRequestDB.requested_at.asc())
+        ).scalars().all()
+        return [self._row_to_request(r) for r in rows]
+
+    def list_pending(self, limit: int = 100) -> List[Dict[str, Any]]:
+        rows = self._session.execute(
+            select(LiveGrantRequestDB).where(
+                LiveGrantRequestDB.status == "pending"
+            ).order_by(LiveGrantRequestDB.requested_at.asc()).limit(int(limit))
+        ).scalars().all()
+        return [self._row_to_request(r) for r in rows]
+
+    def list_for_account(self, account_id: str,
+                         limit: int = 20) -> List[Dict[str, Any]]:
+        rows = self._session.execute(
+            select(LiveGrantRequestDB).where(
+                LiveGrantRequestDB.account_id == str(account_id)
+            ).order_by(LiveGrantRequestDB.requested_at.desc()).limit(int(limit))
+        ).scalars().all()
+        return [self._row_to_request(r) for r in rows]
+
+    def resolve(self, request_id: str, *, status: str, reason: str = "",
+                resolved_by: str = "", resolved_at: float) -> Optional[Dict[str, Any]]:
+        """Transition a pending row to granted/refused.
+
+        Returns None when the row is unknown or already resolved, so a
+        duplicate resolve is a no-op rather than a second outcome.
+        """
+        row = self._session.get(LiveGrantRequestDB, str(request_id))
+        if row is None or row.status != "pending":
+            return None
+        row.status = str(status)
+        row.reason = str(reason)
+        row.resolved_by = str(resolved_by)
+        row.resolved_at = float(resolved_at)
+        self._session.commit()
+        return self._row_to_request(row)
+
+    @staticmethod
+    def _row_to_request(row: LiveGrantRequestDB) -> Dict[str, Any]:
+        return {
+            "request_id": row.request_id,
+            "account_id": row.account_id,
+            "owner_user_id": row.owner_user_id,
+            "kind": row.kind or "grant",
+            "venue_login": row.venue_login or "",
+            "venue_server": row.venue_server or "",
+            "status": row.status or "pending",
+            "reason": row.reason or "",
+            "requested_at": row.requested_at,
+            "resolved_at": row.resolved_at,
+            "resolved_by": row.resolved_by or "",
+        }

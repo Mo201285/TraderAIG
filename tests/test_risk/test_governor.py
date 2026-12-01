@@ -230,3 +230,97 @@ def test_veto_reason_falls_back_when_no_rung_is_marked():
     ]}}
     assert _first_detail(result) == "only detail here"
     assert _first_detail({"decision": {"checks": []}}) == ""
+
+# -- True trailing drawdown gate (November evaluation §3) ----------------
+# The drawdown gate measures the peak-to-current retreat, not the day's
+# PnL: `trailing_drawdown_pct(peak_equity, account.equity)`.
+# `set_account` only ever raises the peak, so the peak is set first
+# and the current equity second -- the same two-call pattern the live
+# mirror produces over successive cycles.
+
+
+def _state_with_peak(peak: float, equity: float, daily_pnl: float = 0.0):
+    s = CanonicalState()
+    s.set_account(AccountState(login=1, balance=peak, equity=peak))
+    s.set_account(AccountState(login=1, balance=equity, equity=equity))
+    s.risk.daily_pnl = daily_pnl
+    s.upsert_market(MarketState(symbol="XAUUSD", bid=2000.0, ask=2000.5,
+                                spread=0.5, last_price=2000.25, last_tick_time=1.0,
+                                tick_size=0.01, tick_value=1.0,
+                                volume_min=0.01, volume_step=0.01, volume_max=100.0))
+    return s
+
+
+def _drawdown_check(decision):
+    return next(c for c in decision.checks if c["name"] == "drawdown")
+
+
+def test_drawdown_gate_vetoes_multi_day_decline_within_daily_cap():
+    # The exact case the old gate missed: peak 100,000, current 89,000
+    # after several days of small losses. Today's loss is -500 (0.5% of
+    # peak, inside the 3% daily cap), but the account is 11% below its
+    # peak -- the trailing drawdown vetoes.
+    s = _state_with_peak(peak=100000.0, equity=89000.0, daily_pnl=-500.0)
+    d = RiskGovernor(state_ref=s).veto_reason(make_candidate())
+    assert d.kind == RiskDecisionKind.VETOED
+    assert "drawdown too high (11.00%)" in d.reason
+    check = _drawdown_check(d)
+    assert check["passed"] is False
+    assert check["detail"]["dd"] == pytest.approx(0.11)
+    daily = next(c for c in d.checks if c["name"] == "daily_loss")
+    assert daily["passed"] is True  # the veto is the drawdown, not the day
+
+
+def test_drawdown_gate_vetoes_at_exactly_10pct_from_peak():
+    # At the cap, to within float noise (1 - 90000/100000 is
+    # 0.09999999999999998): the gate and the evaluation halt agree.
+    s = _state_with_peak(peak=100000.0, equity=90000.0, daily_pnl=-200.0)
+    d = RiskGovernor(state_ref=s).veto_reason(make_candidate())
+    assert d.kind == RiskDecisionKind.VETOED
+    assert "drawdown too high (10.00%)" in d.reason
+    assert _drawdown_check(d)["detail"]["dd"] == pytest.approx(0.10)
+
+
+def test_drawdown_gate_passes_small_single_day_loss_within_peak():
+    # A 1% single-day loss on a 1% trailing retreat: within every limit.
+    s = _state_with_peak(peak=100000.0, equity=99000.0, daily_pnl=-1000.0)
+    d = RiskGovernor(state_ref=s).veto_reason(make_candidate())
+    assert d.kind == RiskDecisionKind.APPROVED
+    check = _drawdown_check(d)
+    assert check["passed"] is True
+    assert check["detail"]["dd"] == pytest.approx(0.01)
+
+
+def test_daily_loss_gate_still_vetoes_breach_without_trailing_drawdown():
+    # -3,500 on the day (3.5% > 3% cap) with equity at the peak: the
+    # daily-loss gate bites, and the drawdown check itself passes (dd 0).
+    s = _state_with_peak(peak=100000.0, equity=100000.0, daily_pnl=-3500.0)
+    d = RiskGovernor(state_ref=s).veto_reason(make_candidate())
+    assert d.kind == RiskDecisionKind.VETOED
+    assert "daily loss limit reached" in d.reason
+    assert "drawdown too high" not in d.reason
+    assert _drawdown_check(d)["passed"] is True
+    daily = next(c for c in d.checks if c["name"] == "daily_loss")
+    assert daily["passed"] is False
+
+
+def test_drawdown_gate_passes_with_uninitialized_baseline():
+    # No equity has ever been mirrored (peak 0): the gate passes, as now.
+    g = RiskGovernor(state_ref=CanonicalState())
+    check = g._check_drawdown(g._enforceable_limits(None), [])
+    assert check == {"name": "drawdown", "passed": True,
+                    "detail": {"dd": 0.0}}
+
+
+def test_new_equity_peak_resets_drawdown():
+    # Current equity at the peak: dd 0, the gate passes. A higher peak
+    # (110,000) raises the baseline and also reads dd 0 at the new peak.
+    s = _state_with_peak(peak=100000.0, equity=100000.0)
+    d = RiskGovernor(state_ref=s).veto_reason(make_candidate())
+    assert d.kind == RiskDecisionKind.APPROVED
+    assert _drawdown_check(d)["detail"]["dd"] == pytest.approx(0.0)
+    s.set_account(AccountState(login=1, balance=110000.0, equity=110000.0))
+    assert s.risk.peak_equity == pytest.approx(110000.0)
+    d = RiskGovernor(state_ref=s).veto_reason(make_candidate())
+    assert d.kind == RiskDecisionKind.APPROVED
+    assert _drawdown_check(d)["detail"]["dd"] == pytest.approx(0.0)

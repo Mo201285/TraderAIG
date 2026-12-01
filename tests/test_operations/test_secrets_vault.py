@@ -8,6 +8,7 @@ These tests must reset the process-global identity singleton AND the vault
 module singleton around themselves so sibling suites keep clean state.
 """
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -22,6 +23,8 @@ import core.secrets_vault as sv  # noqa: E402
 import governance.identity as gov  # noqa: E402
 
 from operations.api import app  # noqa: E402
+
+from cryptography.fernet import Fernet, InvalidToken  # noqa: E402
 
 
 @pytest.fixture()
@@ -324,3 +327,138 @@ def test_cex_venue_resolves_key_from_vault(client, temp_vault, monkeypatch):
     temp_vault.set("cex.okx.demo_api_secret", "vault-demo-key")
     demo2 = OKXVenue(mode="testnet")
     assert demo2._api_secret == "vault-demo-key"
+
+
+# -- Linux key backend (Fernet) ----------------------------------------------
+
+
+def _fernet_key() -> str:
+    return Fernet.generate_key().decode("ascii")
+
+
+def _linux_vault(tmp_path, monkeypatch, key=None):
+    """A vault wired to the Fernet backend, as on a Linux host with a key."""
+    monkeypatch.setenv(sv.VAULT_ENCRYPTION_KEY_ENV,
+                       key if key is not None else _fernet_key())
+    return sv.SecretsVault(data_dir=tmp_path,
+                           backend=sv._backend(os_name="posix"))
+
+
+def test_fernet_backend_roundtrip_and_tamper():
+    backend = sv._FernetBackend(_fernet_key())
+    assert backend.name == "fernet"
+    first = backend.protect(b"mt5-password-only-a-test")
+    second = backend.protect(b"mt5-password-only-a-test")
+    assert first != second  # random IV: every encrypt is unique
+    assert backend.unprotect(first) == b"mt5-password-only-a-test"
+    tampered = first[:-1] + (b"A" if first[-1:] != b"A" else b"B")
+    with pytest.raises(InvalidToken):
+        backend.unprotect(tampered)
+    other = sv._FernetBackend(_fernet_key())
+    with pytest.raises(InvalidToken):
+        other.unprotect(first)  # a different key cannot read it
+
+
+@pytest.mark.parametrize("bad_key", [
+    "",
+    "   ",
+    "not-a-fernet-key",
+    "aGVsbG8gd29ybGQ=",  # valid base64, wrong length (11 bytes)
+    _fernet_key()[:-4],  # truncated key
+])
+def test_fernet_backend_rejects_malformed_keys(bad_key):
+    with pytest.raises(ValueError):
+        sv._FernetBackend(bad_key)
+
+
+def test_backend_selection_linux_with_key(monkeypatch):
+    monkeypatch.setenv(sv.VAULT_ENCRYPTION_KEY_ENV, _fernet_key())
+    backend = sv._backend(os_name="posix")
+    assert backend is not None
+    assert backend.name == "fernet"
+
+
+def test_backend_selection_linux_without_key(monkeypatch):
+    monkeypatch.delenv(sv.VAULT_ENCRYPTION_KEY_ENV, raising=False)
+    assert sv._backend(os_name="posix") is None
+
+
+def test_backend_selection_linux_malformed_key_raises(monkeypatch):
+    monkeypatch.setenv(sv.VAULT_ENCRYPTION_KEY_ENV, "not-a-fernet-key")
+    with pytest.raises(ValueError):
+        sv._backend(os_name="posix")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="DPAPI backend requires Windows")
+def test_backend_selection_windows_uses_dpapi(monkeypatch):
+    monkeypatch.setenv(sv.VAULT_ENCRYPTION_KEY_ENV, _fernet_key())
+    backend = sv._backend(os_name="nt")
+    assert backend is not None
+    assert backend.name == "dpapi"
+
+
+def test_fernet_vault_roundtrip_encrypted_at_rest(tmp_path, monkeypatch):
+    v = _linux_vault(tmp_path, monkeypatch)
+    assert v.is_persistable()
+    assert v.backend_name() == "fernet"
+    v.set("cex.okx.demo_api_secret", "linux-secret-value-TEST")
+    assert v.read("cex.okx.demo_api_secret") == "linux-secret-value-TEST"
+    raw = v.path.read_text(encoding="utf-8")
+    assert "linux-secret-value" not in raw  # nothing plaintext on disk
+    assert v.secrets_leak() is False
+    assert json.loads(raw)["backend"] == "fernet"
+    # Persistence across restarts: a fresh vault on the same dir, same key.
+    v2 = sv.SecretsVault(data_dir=tmp_path,
+                         backend=sv._backend(os_name="posix"))
+    assert v2.read("cex.okx.demo_api_secret") == "linux-secret-value-TEST"
+
+
+def test_vault_without_backend_refuses_to_persist(tmp_path, monkeypatch):
+    """Fail-closed at the vault level: no backend -> the same RuntimeError
+    the cloud surfaced, never a plaintext write."""
+    v = sv.SecretsVault(data_dir=tmp_path)
+    monkeypatch.setattr(v, "_backend", None)
+    assert not v.is_persistable()
+    assert v.backend_name() == "unavailable"
+    assert v.status()["persistable"] is False
+    with pytest.raises(RuntimeError, match="refusing plaintext storage"):
+        v.set("cex.okx.demo_api_secret", "x")
+
+
+def test_register_flow_stores_mt5_credentials_via_fernet_vault(
+        tmp_path, monkeypatch):
+    """The exact call that 500'd on the cloud now succeeds on a Linux vault.
+
+    CredentialService.set_credentials -> vault.set per field (registry.py:240).
+    Test credentials only, never the live DB: the service gets the temp vault
+    injected and no repository is involved.
+    """
+    from accounts.registry import CredentialService
+
+    v = _linux_vault(tmp_path, monkeypatch)
+    svc = CredentialService(vault_obj=v)
+    result = svc.set_credentials("mt5", ACCT, {
+        "login": "1556265",
+        "password": "test-only-password",
+        "server": "FTTrading-Server",
+    })
+    assert result == {"venue": "mt5", "account_id": ACCT,
+                      "fields": ["login", "password", "server"],
+                      "complete": True}
+    assert v.read(f"mt5.{ACCT}.password") == "test-only-password"
+    assert svc.status("mt5", ACCT)["complete"] is True
+    assert v.resolve(f"mt5.{ACCT}.login") == "1556265"
+
+
+def test_fernet_vault_wrong_key_cannot_read(tmp_path, monkeypatch):
+    """Key loss is fail-closed: no crash, no plaintext, no stale read."""
+    key_a = _fernet_key()
+    v = _linux_vault(tmp_path, monkeypatch, key=key_a)
+    v.set("cex.okx.demo_api_secret", "written-under-key-a")
+    monkeypatch.setenv(sv.VAULT_ENCRYPTION_KEY_ENV, _fernet_key())
+    v2 = sv.SecretsVault(data_dir=tmp_path,
+                         backend=sv._backend(os_name="posix"))
+    assert v2.is_persistable()
+    assert v2.read("cex.okx.demo_api_secret") is None
+    v2.set("cex.okx.demo_api_secret", "re-enrolled-under-key-b")
+    assert v2.read("cex.okx.demo_api_secret") == "re-enrolled-under-key-b"

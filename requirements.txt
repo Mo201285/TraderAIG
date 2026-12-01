@@ -27,6 +27,11 @@ websockets==12.0
 # Authentication
 PyJWT[crypto]==2.10.1
 
+# Secrets vault (Linux backend: Fernet from `cryptography`; already installed
+# in both venvs as an undeclared transitive install — pinned here so the
+# vault's cipher is a declared direct dependency, not an accident).
+cryptography==50.0.2
+
 # Testing
 httpx==0.28.1
 pytest==8.3.2

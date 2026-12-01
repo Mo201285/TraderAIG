@@ -7,10 +7,12 @@ service read through ``resolve()`` with an env fallback for bootstrap (a fresh
 install whose operator has not yet enrolled a key keeps working from
 env vars; once a slot is written to the vault it overrides env).
 
-Encryption backend: Windows DPAPI (CryptProtectData) via ctypes — OS-backed,
-per-user, no key material on disk, stdlib-only. On non-Windows the vault
-refuses to persist (honest: no plaintext fallback, no fake security). Rotation
-= ``write`` a new value (each encrypt is unique); revoke = ``delete``.
+Encryption backends: Windows DPAPI (CryptProtectData) via ctypes — OS-backed,
+per-user, no key material on disk, stdlib-only; and, on non-Windows hosts, a
+Fernet key backend (AES-CBC + HMAC from `cryptography`) driven by the
+VAULT_ENCRYPTION_KEY env var. With neither backend available the vault
+refuses to persist (honest: no plaintext fallback, no fake security).
+Rotation = ``write`` a new value (each encrypt is unique); revoke = ``delete``.
 """
 
 from __future__ import annotations
@@ -225,24 +227,82 @@ class _DPApiBackend:
         return out
 
 
+#: Env var holding the Fernet key for the Linux backend (see _FernetBackend).
+#: A Fernet key: 44 urlsafe-base64 chars encoding 32 bytes, generated once by
+#: the operator (Fernet.generate_key()) and provisioned in the deployment's
+#: environment (the EC2 .env, loaded by systemd before the backend starts).
+#: Never in Git, never printed. Losing it makes stored credentials
+#: unrecoverable (re-enrolment needed); rotation = new key + re-enrol all.
+VAULT_ENCRYPTION_KEY_ENV = "VAULT_ENCRYPTION_KEY"
+
+
+class _FernetBackend:
+    """Key-based backend for non-Windows hosts (Fernet = AES-CBC + HMAC).
+
+    No key material is ever written to disk: the vault file holds only
+    ciphertext, exactly like the DPAPI path. A malformed key raises
+    ValueError at construction, so the vault falls back to "no backend"
+    and refuses to persist rather than storing anything weakly.
+    """
+
+    name = "fernet"
+
+    def __init__(self, key: str) -> None:
+        from cryptography.fernet import Fernet  # noqa: PLC0415
+
+        raw = str(key or "").strip()
+        if not raw:
+            raise ValueError("VAULT_ENCRYPTION_KEY is empty")
+        self._fernet = Fernet(raw.encode("ascii"))
+
+    def protect(self, data: bytes) -> bytes:
+        return self._fernet.encrypt(data)
+
+    def unprotect(self, data: bytes) -> bytes:
+        return self._fernet.decrypt(data)
+
+
 VALID_PLACEHOLDER_SLOTS = frozenset(VAULT_SLOTS)
 
 
-def _backend() -> "_DPApiBackend":
-    return _DPApiBackend()
+def _backend(os_name: str = os.name,
+               key: Optional[str] = None) -> Optional["_DPApiBackend | _FernetBackend"]:
+    """Select the encryption backend for this host.
+
+    Windows -> DPAPI (unchanged, even when a key is set). Non-Windows -> the
+    key backend when VAULT_ENCRYPTION_KEY holds a valid Fernet key;
+    otherwise None, and the vault refuses to persist (unchanged fail-closed
+    behaviour). Raises ValueError on a malformed key, which the vault
+    constructor turns into "no backend" (refuse, never plaintext).
+
+    `os_name`/`key` exist so the selection is unit-testable without patching
+    the process-global `os.name` (which breaks pathlib.Path on Windows);
+    production always calls this with no arguments.
+    """
+    if os_name == "nt":
+        return _DPApiBackend()
+    raw = os.getenv(VAULT_ENCRYPTION_KEY_ENV, "") if key is None else key
+    if raw and raw.strip():
+        return _FernetBackend(raw)
+    return None
 
 
 class SecretsVault:
     """Encrypted-at-rest key store. Values never leave through ``status()``."""
 
-    def __init__(self, data_dir: Optional[Path] = None) -> None:
+    def __init__(self, data_dir: Optional[Path] = None,
+                 backend: Optional[_DPApiBackend | _FernetBackend] = None,
+                 ) -> None:
         self.data_dir = Path(data_dir) if data_dir else (
             ROOT_DIR / "core" / "secrets" / "data")
         self.path = self.data_dir / "vault.json"
         self._lock = threading.Lock()
         self._entries: Dict[str, Dict] = {}
-        self._backend: Optional[_DPApiBackend] = None
-        if os.name == "nt":
+        # An explicit backend (tests / explicit wiring) wins; otherwise the
+        # host is probed. Any construction failure leaves "no backend", and
+        # the vault refuses to persist rather than storing plaintext.
+        self._backend: Optional[_DPApiBackend | _FernetBackend] = backend
+        if self._backend is None:
             try:
                 self._backend = _backend()
             except Exception:  # noqa: BLE001
@@ -262,9 +322,11 @@ class SecretsVault:
 
     def _persist(self) -> None:
         if self._backend is None:
+            hint = ("run on Windows" if os.name == "nt"
+                    else "set VAULT_ENCRYPTION_KEY")
             raise RuntimeError(
-                "secrets vault: encryption backend unavailable on this OS — "
-                "refusing to store plaintext (28.18): run on Windows")
+                "secrets vault: encryption backend unavailable — "
+                f"refusing to store plaintext (28.18): {hint}")
         self.data_dir.mkdir(parents=True, exist_ok=True)
         payload = {
             "version": 1,
@@ -401,7 +463,7 @@ class SecretsVault:
           string *and* is long enough that a chance match is not credible (a
           floor of ``_LEAK_MIN_LEN`` characters).
 
-        The DPAPI cipher is always base64 of a binary blob, so a stored secret is
+        A backend cipher is always base64 of a binary blob, so a stored secret is
         never itself JSON-quoted and never shorter than its plaintext; both legs
         stay honest for a genuine leak while the short-value coincidence above no
         longer trips it.

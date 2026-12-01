@@ -162,12 +162,17 @@ def _register_policy(monkeypatch, *, max_drawdown: float = 0.04,
 
 
 def _operator(email: str = "buyer@x.co") -> str:
-    """A real, entitled principal who has bought nothing. Returns the user id."""
+    """A real principal on the free plan who has bought nothing.
+
+    Returns the user id. The free plan carries no challenge access under the
+    unified model (2026-12-01), so this is the unpaid operator the veto
+    test needs; `_pay()` adds the $9.99 product on top.
+    """
     from governance.identity import SubscriptionPlan, identity
 
     identity._users.pop(email, None)
     uid = identity.create_user(email, email.split("@")[0]).user_id
-    identity.activate_subscription(uid, SubscriptionPlan.INSTITUTIONAL)
+    identity.activate_subscription(uid, SubscriptionPlan.FREE)
     return uid
 
 
@@ -259,9 +264,9 @@ def test_a_registered_policy_without_a_configured_program_does_not_engage(
 def test_a_managed_account_is_vetoed_when_nobody_has_paid(monkeypatch):
     """§34.15 + §34.18, where it actually matters: on the trade.
 
-    A fully-privileged institutional operator, correctly signed in, running a
-    registered challenge policy — and refused, because the $9.99 service is the
-    thing that authorises challenge protection and it has not been bought.
+    A free-plan operator, correctly signed in, running a registered
+    challenge policy — and refused, because the $9.99 service is the thing
+    that authorises challenge protection and it has not been bought.
     """
     _register_policy(monkeypatch)
     _operator()
@@ -279,13 +284,12 @@ def test_a_managed_account_is_vetoed_when_nobody_has_paid(monkeypatch):
     assert check["detail"]["reason"] == "not_purchased"
 
 
-def test_an_institutional_plan_does_not_count_as_paying(monkeypatch):
-    """The mistake this feature invites, made into a test.
+def test_an_institutional_plan_counts_as_paying(monkeypatch):
+    """Unified model (2026-12-01): the plan IS the payment for this service.
 
     `_pay()` activates institutional AND buys the product; here only the plan is
-    granted. If the plan alone were enough, the $9.99 tier would be unsellable to
-    exactly the customers most likely to want it, and the paid protection would
-    be indistinguishable from the free one.
+    granted -- and that is enough now. The $9.99 tier still exists for
+    non-institutional operators, whose purchase is exercised by `_pay()`.
     """
     from governance.identity import Entitlement, identity, SubscriptionPlan
     from governance.products import products
@@ -298,9 +302,11 @@ def test_an_institutional_plan_does_not_count_as_paying(monkeypatch):
 
     decision = governor.veto_reason(_candidate())
 
-    assert products.has(uid, Entitlement.CHALLENGE_MANAGEMENT) is False
-    assert decision.kind == RiskDecisionKind.VETOED
-    assert "challenge management not entitled" in decision.reason
+    assert products.has(uid, Entitlement.CHALLENGE_MANAGEMENT) is True
+    check = _challenge_check(decision)
+    assert check["active"] is True
+    assert check["passed"] is True
+    assert check["permission"] == "allow"
 
 
 def test_a_managed_account_with_no_principal_at_all_is_vetoed(monkeypatch):

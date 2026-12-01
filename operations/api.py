@@ -11461,9 +11461,11 @@ def _guard_challenge() -> Dict:
 
     `_guard(CAN_MANAGE_RISK)` is not a substitute. That entitlement answers "may
     this operator change risk policy"; `challenge_management` answers "is anyone
-    paying for the challenge service at all". An institutional operator has both
-    and has paid nothing for the $9.99 product, and §34.15 makes the second
-    question the one that governs execution.
+    paying for the challenge service at all". Since 2026-12-01 (unified model)
+    the institutional plan includes challenge management for every user on it,
+    so an institutional operator has both by plan; a non-institutional operator
+    has the second only through a $9.99 product record. §34.15 makes the
+    second question the one that governs execution.
 
     Reads stay ungated, and deliberately: a panel that cannot show WHY an account
     is unprotected is how an operator finds out about it from a halted trade.

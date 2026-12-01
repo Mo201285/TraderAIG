@@ -84,15 +84,18 @@ def test_a_silent_downgrade_is_refused_and_says_what_would_be_lost(client):
     """An explicit lower plan is still a downgrade, and must be confirmed.
 
     `institutional` holds every entitlement, so dropping to `starter` keeps
-    `can_trade` and gives up the other five — the response names all of them,
+    `can_trade` and gives up the other six — the response names all of them,
     because a refusal that only said "no" is what made this footgun survivable.
     """
     uid = _operator(client, plan="institutional")
     res = client.post(f"/users/{uid}/subscription/activate", json={"plan": "starter"})
     assert res.status_code == 409
     detail = res.json()["detail"]
+    # Unified model (2026-12-01): the institutional set now includes
+    # challenge management, so the downgrade loses six, not five.
     assert detail["would_lose"] == ["api_access", "can_copy", "can_manage_risk",
-                                    "multi_account", "read_only"]
+                                    "challenge_management", "multi_account",
+                                    "read_only"]
     assert "can_trade" not in detail["would_lose"]
     assert "confirm_downgrade" in detail["hint"]
     # nothing changed

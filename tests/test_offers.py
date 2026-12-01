@@ -348,19 +348,23 @@ def test_has_answers_the_same_for_the_enum_and_its_value(offers, referral_code):
     assert products.has(user.user_id, "no_such_entitlement") is False
 
 
-def test_primary_owner_product_access_is_not_a_fake_purchase(monkeypatch):
-    owner = identity.create_user("owner@example.com", "Owner")
-    identity.activate_subscription(owner.user_id, SubscriptionPlan.FREE)
-    non_owner = identity.create_user("non-owner@example.com", "Non-owner")
-    identity.activate_subscription(non_owner.user_id, SubscriptionPlan.FREE)
-    identity.expire_subscription(owner.user_id)
+def test_institutional_plan_access_is_not_a_fake_purchase(monkeypatch):
+    """Unified model (2026-12-01): the plan, not the identity, grants it.
+
+    An institutional user holds challenge management with NO product record
+    behind it -- `status["entitlements"]` is empty -- and the primary-owner
+    override is gone (`owner_override` is False even for the owner). A free
+    user with no record holds nothing.
+    """
+    owner = _user(plan=SubscriptionPlan.INSTITUTIONAL)
+    non_owner = _user(plan=SubscriptionPlan.FREE)
     monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", owner.email)
 
     assert products.has(owner.user_id, Entitlement.CHALLENGE_MANAGEMENT) is True
     assert products.has(non_owner.user_id, Entitlement.CHALLENGE_MANAGEMENT) is False
 
     status = products.status(owner.user_id)
-    assert status["owner_override"] is True
+    assert status["owner_override"] is False
     assert status["challenge_management"] is True
     assert status["effective_entitlements"] == ["challenge_management"]
     assert status["entitlements"] == []

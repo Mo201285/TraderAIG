@@ -11,9 +11,11 @@ REPLACES the user's whole entitlement set, so routing a $9.99 purchase through t
 plan field would take `can_trade` away from an operator who is actively trading.
 A product purchase is therefore its own record with its own lifecycle, granted by
 `payments` against a verified charge and read through its own accessor. A plan can
-never take one of these away, and one of these can never grant a plan right. The
-explicitly configured primary owner has a separate policy-level access override;
-it creates no purchase or product-entitlement record.
+never take one of these away, and one of these can never grant a plan right.
+Since 2026-12-01 (unified model, user-approved) the institutional plan also
+includes challenge management for every user on it, so `products.has()` answers
+from the plan as well as from a product record; there is no identity-based
+primary-owner override anymore.
 """
 from __future__ import annotations
 
@@ -24,7 +26,12 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 
 from core.logging import get_logger
-from governance.identity import Entitlement, identity
+from governance.identity import (
+    Entitlement,
+    PLAN_ENTITLEMENTS,
+    SubscriptionStatus,
+    identity,
+)
 
 log = get_logger("governance")
 
@@ -283,14 +290,43 @@ class ProductService:
         self._roll_all(user_id)
         return [e for e in self._entitlements.values() if e.user_id == user_id]
 
+    def _plan_entitlements(self, user_id: str) -> set:
+        """Product-catalogue entitlements the user's ACTIVE plan includes.
+
+        Unified model (2026-12-01): challenge management follows the plan, so
+        an institutional user holds it without a product record. A LIVE lookup
+        of `PLAN_ENTITLEMENTS` through `identity.get_user`, not the stored
+        `user.entitlements` set: rehydrated rows predate the model and carry
+        no `challenge_management`, and the fix must work for them with no DB
+        migration and no re-grant. Fail-closed: an unknown user or a
+        non-ACTIVE subscription holds nothing by plan. Only catalogue
+        entitlements are ever returned, so a plan can never answer for a
+        product that does not exist. Never raises.
+        """
+        try:
+            user = identity.get_user(user_id)
+            if user is None:
+                return set()
+            if user.subscription_status != SubscriptionStatus.ACTIVE:
+                return set()
+            catalogue = {p.entitlement.value for p in PRODUCTS.values()}
+            return {e.value for e in PLAN_ENTITLEMENTS.get(user.plan, set())
+                    if e.value in catalogue}
+        except Exception:  # noqa: BLE001
+            log.exception(f"product plan read failed for {user_id}")
+            return set()
+
     def has(self, user_id: str, entitlement: Entitlement | str) -> bool:
-        """True for an effective product record or the configured owner.
+        """True for an effective product record or an including plan.
+
+        Unified model (2026-12-01): challenge management follows the plan --
+        every user on the institutional plan holds it, and any other plan
+        needs an effective product record (or a governed grant). There is no
+        identity-based primary-owner override anymore.
 
         Absence of a user, an unknown entitlement or a rolled-out record all
-        answer False unless the exact user matches `IDENTITY_PRIMARY_EMAIL` and
-        the entitlement belongs to the product catalogue. This is the read the
-        risk governor asks on every candidate, so it must be cheap and must
-        never raise.
+        answer False. This is the read the risk governor asks on every
+        candidate, so it must be cheap and must never raise.
 
         Accepts the enum or its plain value: the governor passes
         `Entitlement.CHALLENGE_MANAGEMENT`, while a console or a stored row can
@@ -303,10 +339,9 @@ class ProductService:
         wanted = str(getattr(entitlement, "value", entitlement) or "").strip().lower()
         if not wanted:
             return False
-        if (identity.is_primary_owner(user_id)
-                and any(p.entitlement.value == wanted for p in PRODUCTS.values())):
-            return True
         try:
+            if wanted in self._plan_entitlements(user_id):
+                return True
             for ent in self.entitlements_for(user_id):
                 if ent.entitlement == wanted and ent.is_effective():
                     return True
@@ -321,14 +356,16 @@ class ProductService:
 
     def status(self, user_id: str) -> Dict[str, Any]:
         rows = self.entitlements_for(user_id)
-        owner_override = identity.is_primary_owner(user_id)
         effective = {e.entitlement for e in rows if e.is_effective()}
-        if owner_override:
-            effective.update(p.entitlement.value for p in PRODUCTS.values())
+        effective.update(self._plan_entitlements(user_id))
         effective_entitlements = sorted(effective)
         return {
             "user_id": user_id,
-            "owner_override": owner_override,
+            # The primary-owner override was removed by the unified model
+            # (2026-12-01): challenge management follows the plan, not the
+            # identity. The key stays, always False, because the live
+            # dashboard reads it (EconomyPage / ServicesCenterPage).
+            "owner_override": False,
             "challenge_management": (
                 Entitlement.CHALLENGE_MANAGEMENT.value in effective_entitlements
             ),

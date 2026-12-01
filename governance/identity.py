@@ -81,16 +81,18 @@ class Entitlement(str, Enum):
     READ_ONLY = "read_only"
     MULTI_ACCOUNT = "multi_account"
     API_ACCESS = "api_access"
-    # 34.2/34.18: a *product* entitlement, and deliberately the only one that
-    # does not come from a subscription plan. Buying the Challenge Management
-    # service must not be modelled as a plan, because `grant_plan_entitlements`
-    # REPLACES the whole set — so a $9.99 challenge purchase routed through the
-    # plan field would silently strip `can_trade` from the operator, which is the
-    # exact silent-downgrade footgun the runbook documents. This value is
-    # therefore granted by `governance.products` against a charge, lives on its
-    # own record with its own lifecycle, and is checked through a different
-    # accessor. The configured primary-owner exception is also evaluated by the
-    # product service; it does not turn this into a plan entitlement.
+    # 34.2/34.18: a *product* entitlement for non-institutional users, and a
+    # plan entitlement for institutional ones (unified model, 2026-12-01,
+    # user-approved: challenge management follows the plan). Buying the
+    # Challenge Management service must not be modelled as a plan, because
+    # `grant_plan_entitlements` REPLACES the whole set — so a $9.99 challenge
+    # purchase routed through the plan field would silently strip `can_trade`
+    # from the operator, which is the exact silent-downgrade footgun the
+    # runbook documents. A purchase therefore still lives on its own record
+    # in `governance.products`, with its own lifecycle, and `products.has()`
+    # is the single accessor that answers challenge access: a live plan
+    # lookup for institutional users, a product record for everyone else.
+    # There is no identity-based primary-owner override anymore.
     CHALLENGE_MANAGEMENT = "challenge_management"
 
 
@@ -103,16 +105,16 @@ PLAN_ENTITLEMENTS: Dict[SubscriptionPlan, set[Entitlement]] = {
         Entitlement.CAN_COPY,
         Entitlement.MULTI_ACCOUNT,
     },
-    # `set(Entitlement)` MINUS the product entitlement. The exclusion is the
-    # whole point: an entitlement that two subsystems can independently answer
-    # "yes" to is one fact with two sources of truth, and they will eventually
-    # disagree. `identity.can()` and `products.has()` must never both claim to
-    # decide whether challenge management is paid for, so only one of them can.
-    # Bundling it into institutional is a commercial decision the operator can
-    # make by moving the value into this set -- but it has to be made here,
-    # deliberately, rather than arriving as a side effect of a subscription.
-    SubscriptionPlan.INSTITUTIONAL: (set(Entitlement)
-                                     - {Entitlement.CHALLENGE_MANAGEMENT}),
+    # Unified model (2026-12-01, user-approved): the institutional plan
+    # INCLUDES challenge management for every user on the plan. The $9.99
+    # purchase still exists as its own product record for non-institutional
+    # users; a purchase must never be routed through the plan field, because
+    # `grant_plan_entitlements` REPLACES the whole set. `products.has()` is
+    # the single accessor that answers challenge access: it reads this map
+    # live (not the stored `user.entitlements` set, so rehydrated rows need
+    # no migration) and requires an ACTIVE subscription. There is no
+    # identity-based primary-owner override anymore.
+    SubscriptionPlan.INSTITUTIONAL: set(Entitlement),
 }
 
 

@@ -17,10 +17,10 @@ Two competition types, and the distinction is load-bearing:
   so a correction to v4 flows forward. An explicit size overrides the
   template's size. One exception, by standing owner rule (2026-12-01):
   the SYMBOLS never come from the template. A monthly competition
-  always activates Forex + indices + crypto from the fixed pairs
-  provider (``operations/pairs.yaml``) -- the template's BTCUSD/XAUUSD
-  list is superseded for symbols only. Metal (XAUUSD) is not in the
-  monthly set under this rule.
+  always activates Forex + indices + crypto + metal from the fixed
+  pairs provider (``operations/pairs.yaml``) -- the template's
+  BTCUSD/XAUUSD list is superseded for symbols only. Metal (XAUUSD)
+  is in the monthly set by the owner's 2026-12-01 addition.
 * ``wednesday`` -- Wednesday Clash, Forex-only, 10% max drawdown,
   every Wednesday year-round. Its terms are built explicitly from
   the provider's tournament card and help article 10066978, because
@@ -38,8 +38,8 @@ were $10,000; the Dec 2 Wednesday Clash is $100,000. An explicit
 ``--account-size`` always overrides the resolved size.
 
 The default competition type is ``monthly``: when no type is given,
-a registration is a monthly competition (Forex + indices + crypto,
-always).
+a registration is a monthly competition (Forex + indices + crypto
++ metal, always).
 
 Nothing here grants live consent or promotes a strategy. A policy
 is terms, not authorisation: a Forex-only account governed by a
@@ -77,23 +77,23 @@ MONTHLY_TEMPLATE_VERSION = "2026-11-v4"
 
 #: Asset classes a monthly competition always activates, per the
 #: standing owner rule of 2026-12-01 ("activate Forex, indices and
-#: crypto in the monthly competitions, always"). The set is read from
-#: the fixed pairs provider at build time, never typed here and never
-#: inherited from the November template: the template's BTCUSD/XAUUSD
-#: list is superseded for symbols only, and its other terms (drawdown,
-#: daily loss, leverage, ...) still carry forward unchanged. Metal
-#: (XAUUSD) is NOT in the monthly set under this rule -- it is not one
-#: of the three named classes. The rule is stable across months: every
-#: monthly competition, December or any later month, gets the same
-#: three classes from the provider as it stands at registration time.
-MONTHLY_CLASSES = ("forex", "indices", "crypto")
+#: crypto in the monthly competitions, always"), extended the same day
+#: by the owner to add metal (XAUUSD). The set is read from the fixed
+#: pairs provider at build time, never typed here and never inherited
+#: from the November template: the template's BTCUSD/XAUUSD list is
+#: superseded for symbols only, and its other terms (drawdown, daily
+#: loss, leverage, ...) still carry forward unchanged. The rule is
+#: stable across months: every monthly competition, December or any
+#: later month, gets the same four classes from the provider as it
+#: stands at registration time.
+MONTHLY_CLASSES = ("forex", "indices", "crypto", "metal")
 
 
 def monthly_symbols() -> List[str]:
     """The symbols a monthly competition always activates.
 
-    The provider's Forex + indices + crypto classes, in that order,
-    de-duplicated. A monthly policy never inherits the November
+    The provider's Forex + indices + crypto + metal classes, in that
+    order, de-duplicated. A monthly policy never inherits the November
     template's symbol list.
     """
     out: List[str] = []
@@ -113,7 +113,7 @@ WEDNESDAY_PROGRAM = "Wednesday Clash"
 #: balance is dynamic per competition (monthly: the November
 #: template's size; Wednesday: the published tournament card).
 #: The monthly entry carries no static symbol list: its symbols are
-#: the provider's Forex + indices + crypto, resolved from
+#: the provider's Forex + indices + crypto + metal, resolved from
 #: ``operations/pairs.yaml`` by ``competition_type_info`` at read
 #: time, so a versioned provider change reaches registrations
 #: without a second edit here.
@@ -121,9 +121,9 @@ COMPETITION_TYPE_INFO: Dict[str, Dict[str, Any]] = {
     "monthly": {
         "label": "Monthly Clash",
         "symbols_note": (
-            "Forex + indices + crypto, always -- the provider's "
-            "three classes (standing owner rule 2026-12-01); never "
-            "the November template's BTCUSD/XAUUSD list"),
+            "Forex + indices + crypto + metal, always -- the "
+            "provider's four classes (standing owner rule 2026-12-01); "
+            "never the November template's BTCUSD/XAUUSD list"),
     },
     "wednesday": {
         "label": "Wednesday Clash",
@@ -162,8 +162,9 @@ def competition_type_info(competition_type: str) -> Dict[str, Any]:
 def symbols_for_competition_type(competition_type: str) -> List[str]:
     """The symbols a competition type trades (the allow-list).
 
-    Monthly: the provider's Forex + indices + crypto (standing owner
-    rule 2026-12-01), resolved at read time. Wednesday: empty --
+    Monthly: the provider's Forex + indices + crypto + metal
+    (standing owner rule 2026-12-01), resolved at read time.
+    Wednesday: empty --
     Forex-only with no published pair list, so nothing is allow-listed.
     """
     return list(competition_type_info(competition_type)["symbols"])
@@ -301,10 +302,9 @@ def build_monthly_policy(service: Any, *, program: str,
 
     One exception: the SYMBOLS. By standing owner rule (2026-12-01)
     a monthly competition always activates Forex + indices + crypto
-    from the fixed pairs provider, so the builder replaces the
-    template's instrument list with the provider's three classes
-    (``monthly_symbols``) and never inherits BTCUSD/XAUUSD. Metal
-    (XAUUSD) is not in the monthly set under this rule.
+    + metal from the fixed pairs provider, so the builder replaces the
+    template's instrument list with the provider's four classes
+    (``monthly_symbols``) and never inherits BTCUSD/XAUUSD.
 
     Raises ValueError when the template does not resolve, or when the
     provider yields no monthly symbols: a monthly policy is never
@@ -347,12 +347,11 @@ def build_monthly_policy(service: Any, *, program: str,
             default=Restriction.DENIED,
             source=(
                 "STANDING OWNER RULE 2026-12-01: a monthly competition "
-                "always activates Forex + indices + crypto from the "
-                "fixed pairs provider (operations/pairs.yaml); the "
+                "always activates Forex + indices + crypto + metal from "
+                "the fixed pairs provider (operations/pairs.yaml); the "
                 "November Clash v4 template's BTCUSD/XAUUSD list is "
                 "superseded for symbols only -- its other terms carry "
-                "forward unchanged. Metal (XAUUSD) is not in the "
-                "monthly set under this rule."),
+                "forward unchanged."),
         ),
         notes=(
             f"Derived from the {MONTHLY_TEMPLATE_PROGRAM} "
@@ -361,7 +360,7 @@ def build_monthly_policy(service: Any, *, program: str,
             "program, version, size, and window replaced, all rule "
             "values carried over unchanged except the instrument "
             "list, which is the provider's Forex + indices + crypto "
-            "(standing owner rule 2026-12-01)."),
+            "+ metal (standing owner rule 2026-12-01)."),
     )
 
 

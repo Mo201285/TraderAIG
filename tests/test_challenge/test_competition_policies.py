@@ -156,13 +156,13 @@ def _service_with_template() -> ChallengeService:
 
 def _expected_monthly_symbols():
     """The monthly allow-list, pinned from the provider independently
-    of the builder: the provider's Forex + indices + crypto classes.
-    The test hardcodes the three classes (the standing rule) but not
-    the symbols, so a versioned provider change is picked up."""
+    of the builder: the provider's Forex + indices + crypto + metal
+    classes. The test hardcodes the four classes (the standing rule)
+    but not the symbols, so a versioned provider change is picked up."""
     from operations.pairs_provider import pairs_by_class
 
     expected = []
-    for cls in ("forex", "indices", "crypto"):
+    for cls in ("forex", "indices", "crypto", "metal"):
         expected.extend(pairs_by_class(cls))
     return expected
 
@@ -242,12 +242,12 @@ def test_competition_type_facts():
         competition_type_info("fortnightly")
 
 
-# -- monthly symbols: Forex + indices + crypto, always -------------------
+# -- monthly symbols: Forex + indices + crypto + metal, always -----------
 
 
 def test_monthly_symbols_come_from_the_provider_not_the_template():
     """The template's BTCUSD/XAUUSD list never survives into a monthly
-    policy: the builder replaces it with the provider's three classes.
+    policy: the builder replaces it with the provider's four classes.
     """
     service = _service_with_template()  # template allows BTCUSD/XAUUSD
 
@@ -258,7 +258,7 @@ def test_monthly_symbols_come_from_the_provider_not_the_template():
 
     assert policy.instruments.allowed_symbols == _expected_monthly_symbols()
     assert policy.instruments.allowed_symbols != ["BTCUSD", "XAUUSD"]
-    assert "XAUUSD" not in policy.instruments.allowed_symbols  # metal out
+    assert "XAUUSD" in policy.instruments.allowed_symbols  # metal in
     assert "BTCUSD" in policy.instruments.allowed_symbols  # crypto stays
     assert "EURUSD" in policy.instruments.allowed_symbols  # forex in
     assert "US30" in policy.instruments.allowed_symbols  # indices in

@@ -184,11 +184,16 @@ def test_resume_is_explicit_only():
 
 
 def test_competition_account_still_auto_resumes_at_midnight():
-    # Same figures as the real-account trigger, but a demo/competition
-    # account: no trailing halt, and trading continues after the reset.
+    # A competition account 1% below its peak (well inside the 10%
+    # trailing cap, so the corrected drawdown gate does not veto it):
+    # no trailing halt, and trading continues after the reset. The
+    # 10%-below-peak figures of the real-account trigger would now
+    # veto via the drawdown gate itself -- that is the corrected gate
+    # doing its job, not a halt -- so this test keeps its retreat
+    # small to prove the point it is about: no halt, auto-resume.
     account_id = _unique_account()
     store = _store()
-    state = _state(peak=100000.0, equity=90000.0, daily_pnl=-200.0)
+    state = _state(peak=100000.0, equity=99000.0, daily_pnl=-200.0)
     governor = _governor(state, account_id, False, store)
     assert governor.veto_reason(_candidate()).kind == RiskDecisionKind.APPROVED
     assert store.get_open_halt(account_id) is None
@@ -229,7 +234,11 @@ def test_open_positions_keep_existing_rules_while_halted():
 
 def test_default_governor_has_no_halt_check():
     # No scope resolver, no store: the feature is inert, existing behaviour.
-    state = _state(peak=100000.0, equity=90000.0, daily_pnl=-200.0)
+    # The retreat is 1% (inside the 10% trailing cap) so the corrected
+    # drawdown gate does not veto: this test is about the halt being
+    # inert, not about the gate, and the old 10%-below-peak setup is
+    # exactly what the corrected gate now vetoes.
+    state = _state(peak=100000.0, equity=99000.0, daily_pnl=-200.0)
     decision = RiskGovernor(state_ref=state).veto_reason(_candidate())
     assert decision.kind == RiskDecisionKind.APPROVED
     check = _halt_check(decision)

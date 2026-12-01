@@ -74,10 +74,12 @@ def _settings():
 
 def _host(tmp_path, *, ensure, engine_probe=None, engine_start=None,
           port_owner=None, clock=None):
+    # No managed list in these tests: see test_host.py.
     return HostSupervisor(
         settings=_settings(), accounts=_Accounts(),
         probe=lambda *a, **k: dict(HEALTHY_PROBE),
         ensure=ensure, state_dir=tmp_path,
+        competitions_file=tmp_path / 'no-such-competitions.json',
         supervisor_factory=_Supervisor,
         engine_probe=engine_probe,
         engine_start=engine_start,

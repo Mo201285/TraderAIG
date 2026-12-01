@@ -537,6 +537,8 @@ def _host(tmp_path, *, ensure=None, settings=None, engine_probe=None,
         probe=lambda *a, **k: dict(HEALTHY_PROBE),
         ensure=ensure if ensure is not None else _Ensure(),
         state_dir=tmp_path,
+        # No managed list in these tests: see test_host.py.
+        competitions_file=tmp_path / 'no-such-competitions.json',
         supervisor_factory=_Supervisor,
         engine_probe=engine_probe,
         engine_start=engine_start,

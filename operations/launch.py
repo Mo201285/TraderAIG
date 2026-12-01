@@ -62,6 +62,7 @@ def collect_mt5_runtime_checks(*, settings=None, engine=None, accounts=None,
                                risk_policy=None,
                                eligible_strategies: Optional[List[str]] = None,
                                include_operational: bool = True,
+                               evaluation_store=None,
                                now: Optional[float] = None) -> List[Dict[str, Any]]:
     """Measure MT5 launch evidence from the running deployment.
 
@@ -133,12 +134,19 @@ def collect_mt5_runtime_checks(*, settings=None, engine=None, accounts=None,
 
     authorization_ready = False
     authorization_detail = "explicit per-account live authorization is required"
+    # The consented environment (verified by the MT5 probe at grant time);
+    # empty unless the authorization above is verified. It feeds the §5.6
+    # real-account evaluation gate below.
+    account_environment = ""
     try:
         from accounts.live_authorization import account_live_authorizations
 
         authorization = account_live_authorizations.configured_status(
             login=login, server=server)
         authorization_ready = authorization.get("authorized") is True
+        if authorization_ready:
+            account_environment = str(
+                authorization.get("account_environment") or "").strip().lower()
         if not authorization_ready:
             authorization_detail = str(
                 authorization.get("reason") or authorization_detail)
@@ -275,6 +283,45 @@ def collect_mt5_runtime_checks(*, settings=None, engine=None, accounts=None,
         "at least one strategy is in paper or production"
         if strategy_ready else
         "no strategy has reached the paper or production stage"))
+
+    # Bundle §5.6: a real account with an open evaluation halt never
+    # starts. This is a static check, so both the route's static checks
+    # and LiveEngine.start()'s re-validation see it. Demo and contest
+    # accounts are unaffected. The environment test mirrors
+    # risk.evaluation.is_real_environment; the store is imported lazily
+    # so a deployment whose code predates risk/evaluation.py fails
+    # CLOSED for real accounts instead of crashing.
+    evaluation_ok = True
+    evaluation_detail = "not a real account — no evaluation gate"
+    if account_environment == "real":
+        account_id = str((account or {}).get("account_id") or "")
+        evaluation_ok = False
+        evaluation_detail = "evaluation status could not be verified"
+        if account_id:
+            try:
+                store = evaluation_store
+                if store is None:
+                    from risk.evaluation import EvaluationHaltStore
+
+                    store = EvaluationHaltStore()
+                halt = store.get_open_halt(account_id)
+            except ImportError:
+                evaluation_detail = (
+                    "evaluation status cannot be verified on this deployment")
+            except Exception:  # noqa: BLE001 - unverifiable halt refuses start
+                pass
+            else:
+                if halt is None:
+                    evaluation_ok = True
+                    evaluation_detail = "no open real-account evaluation"
+                else:
+                    halt_id = halt.get("halt_id") if isinstance(halt, dict) else ""
+                    evaluation_detail = (
+                        "an open real-account evaluation halt blocks live start"
+                        + (f" (halt {halt_id})" if halt_id else ""))
+    checks.append(_check(
+        "mt5_evaluation_open", "No open real-account evaluation",
+        evaluation_ok, evaluation_detail))
 
     if include_operational:
         # The terminal session belongs to the account's worker when one is

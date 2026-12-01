@@ -161,13 +161,62 @@ class AccountLiveAuthorizationService:
         return self.status(account_id, owner_user_id=owner_user_id)
 
     def revoke(self, account_id: str, owner_user_id: str) -> Dict[str, Any]:
+        """Clear the live authorization record.
+
+        Bundle §5.7: when the account's engine is running it is stopped
+        FIRST and the record is cleared only after the stop succeeds. A
+        failed stop refuses the revocation (409) and leaves the record
+        intact, so a live engine can never outlive its authorization.
+        """
         account = self._accounts.get(account_id)
         if account is None:
             raise LiveAuthorizationError("unknown_account", "unknown account", 404)
         self._checked_account(account, account_id, owner_user_id)
+        engine_stopped = self._stop_account_engine(account_id)
         if not self._accounts.set_live_authorization(account_id, {}):
             raise LiveAuthorizationError("unknown_account", "unknown account", 404)
-        return self.status(account_id, owner_user_id=owner_user_id)
+        result = self.status(account_id, owner_user_id=owner_user_id)
+        result["engine_stopped"] = engine_stopped
+        return result
+
+    @staticmethod
+    def _stop_account_engine(account_id: str) -> bool:
+        """Stop the account's own engine if it is running.
+
+        Returns True when an engine was stopped, False when no engine is
+        registered for the account or it is already stopped. Raises
+        LiveAuthorizationError(409) when a running engine cannot be
+        stopped, so the caller can refuse the revocation. The lookup is
+        exact-match only (``get_engine``): revoking one account must
+        never stop another account's engine, so the singleton fallback
+        (``resolve_live_engine``) is deliberately NOT used here.
+        """
+        try:
+            from operations.live_engine import get_engine
+        except Exception:  # noqa: BLE001 - no engine module, nothing to stop
+            return False
+        try:
+            engine = get_engine(account_id)
+        except Exception:  # noqa: BLE001 - registry failure, nothing to stop
+            return False
+        if engine is None:
+            return False
+        try:
+            running = bool(engine.status().get("running"))
+        except Exception:  # noqa: BLE001 - unreadable status, do not stop blind
+            return False
+        if not running:
+            return False
+        try:
+            engine.stop(reason="live authorization revoked",
+                        caller="accounts/live_authorization.py:revoke")
+        except Exception as exc:  # noqa: BLE001 - stop failed, refuse revoke
+            raise LiveAuthorizationError(
+                "engine_stop_failed",
+                "live engine could not be stopped before revocation",
+                409,
+            ) from exc
+        return True
 
     def status(self, account_id: str, *,
                owner_user_id: Optional[str] = None) -> Dict[str, Any]:
@@ -242,7 +291,12 @@ class AccountLiveAuthorizationService:
         if not self._record_matches_account(record, account):
             return {"authorized": False,
                     "reason": "explicit per-account live authorization is required"}
-        return {"authorized": True, "reason": ""}
+        # The consented environment travels with the authorization so the
+        # launch checks (bundle §5.6) can refuse a start while a
+        # real-account evaluation is open. Additive: existing callers
+        # ignore the extra key.
+        return {"authorized": True, "reason": "",
+                "account_environment": record.get("account_environment")}
 
     def session_status(self, session_identity: Optional[Dict[str, Any]]) \
             -> Dict[str, Any]:

@@ -1887,6 +1887,96 @@ def register_account(payload: Dict) -> Dict:
     return result
 
 
+@app.post("/accounts/mt5/register")
+def register_mt5_account_route(payload: Dict) -> Dict:
+    """Register an MT5 competition account in one orchestrated call.
+
+    The website form's single entry point: the browser sends only
+    ``{login, password, competition_type, effective_from,
+    effective_until}`` and the server performs the whole registration
+    -- policy from the server-side template, registry upsert (plain
+    kind first), vault credential enrolment with the MT5 identity
+    probe, program binding, challenge state ACTIVE, and the Host's
+    managed list -- reusing the same services the operator script and
+    the individual routes use.
+
+    Gates are the union of the individual routes' gates, so this route
+    cannot become a privilege-escalation bypass: the registration
+    access check (subscription + CAN_TRADE), CAN_MANAGE_RISK, and the
+    `challenge_management` gate all apply. The owner is always the
+    session principal; server, provider, program, policy version and
+    size are derived server-side, and a caller that supplies them is
+    refused rather than silently ignored.
+
+    The password is never logged, audited, or returned. The response
+    carries field names and verification flags only. This route never
+    grants live consent, binds or promotes a strategy, or starts an
+    engine, a runtime, or a worker: a registered account stays
+    monitoring-only until those separate, governed steps happen.
+    """
+    from accounts.live_authorization import LiveAuthorizationError
+    from accounts.mt5_registration import (
+        register_mt5_account as _register_mt5_account,
+    )
+    from accounts.risk_profiles import AccountRiskProfileError
+
+    payload = payload or {}
+    principal = owner_scope() or identity.principal_user_id()
+    _require_account_registration_access(
+        principal, action="account.mt5.register")
+    _guard(Entitlement.CAN_MANAGE_RISK, owner_user_id=principal)
+    _guard_challenge()
+
+    forbidden = {"server", "venue_server", "provider", "program",
+                 "policy_version", "account_size", "policy"}
+    supplied = sorted(forbidden & set(payload))
+    if supplied:
+        raise HTTPException(status_code=400, detail={
+            "code": "mt5_registration_overrides_rejected",
+            "fields": supplied,
+            "message": "server, provider, program, policy and size are "
+                       "derived server-side and are not accepted from the "
+                       "browser"})
+    login = str(payload.get("login") or payload.get("venue_login")
+                or "").strip()
+    password = payload.get("password") or ""
+    competition_type = str(
+        payload.get("competition_type") or "monthly").strip().lower()
+    effective_from = payload.get("effective_from")
+    effective_until = payload.get("effective_until")
+    if not login or not str(password or ""):
+        raise HTTPException(
+            status_code=400, detail="login and password are required")
+    try:
+        result = _register_mt5_account(
+            login=login, password=str(password),
+            competition_type=competition_type,
+            effective_from=(str(effective_from)
+                            if effective_from is not None else None),
+            effective_until=(str(effective_until)
+                             if effective_until is not None else None),
+            owner_user_id=principal)
+    except LiveAuthorizationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    except AccountRiskProfileError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    identity.record_audit(
+        principal, "account.mt5.register", "Account",
+        result.get("account_id") or "",
+        {"login": login, "competition_type": competition_type,
+         "program": result.get("program"),
+         "verification": result.get("verification"),
+         "server_status": (result.get("server") or {}).get("status")},
+        account_id=result.get("account_id") or "")
+    return result
+
+
 def _credential_required_fields(venue: str) -> list:
     from accounts.registry import CredentialService
 

@@ -290,3 +290,74 @@ def test_poller_refuses_a_request_with_missing_venue_identity(_test_db):
     assert outcomes[0]["status"] == "refused"
     assert outcomes[0]["reason"] == "missing venue identity"
     assert service.calls == []
+
+
+# -- session middleware: the bridge must survive enforcement ON -------------
+
+
+def test_bridge_device_routes_pass_the_session_middleware_with_enforcement_on(
+        client, _test_db, _bridge_token, monkeypatch):
+    """Regression: the session middleware must not 401 the bridge routes.
+
+    The bridge authenticates with its own provisioned token, so demanding a
+    session would make it unreachable in production, where enforcement is ON
+    (multi-tenant). The suite runs with TRADERAIG_AUTH=0 (conftest), so only
+    this test -- with enforcement forced on -- can see the gap.
+    """
+    monkeypatch.setenv("TRADERAIG_AUTH", "1")
+    login = _unique_login()
+    cloud = _seed_cloud_account(_test_db, login)
+    pushed = client.post(
+        "/live-state/snapshots",
+        headers=_device_headers(_bridge_token),
+        json={"account_id": "dev-acct-1",
+              "payload": {"authorized": True, "venue": "mt5",
+                          "venue_login": login, "venue_server": SERVER},
+              "received_at": time.time()})
+    assert pushed.status_code == 200
+    assert pushed.json()["account_id"] == cloud["account_id"]
+
+    # The site-facing read stays session-gated: no session, no snapshot.
+    assert client.get(
+        f"/live-state/snapshots/{cloud['account_id']}").status_code == 401
+
+
+# -- cloud-safe readiness: an engine with no terminal adapter --------------
+
+
+def test_live_engine_readiness_with_no_terminal_adapter_refuses_without_raising(
+        _test_db, monkeypatch):
+    """Cloud guard: live_engine_readiness must not crash on an adapter-less engine.
+
+    On the cloud there is no MT5 terminal, so an engine with no adapter
+    has no identity to check: the authorization reads as unauthorized (a
+    refusal), the status reads as not running, and would_start stays
+    False. The real configured_status runs here against the test DB
+    (injected registry), so the refusal is the production reason, not a
+    stubbed one.
+    """
+    import operations.live_engine as live_engine_module
+
+    from accounts.live_authorization import AccountLiveAuthorizationService
+    from persistence.repositories_accounts import AccountRegistryRepository
+
+    monkeypatch.setattr(
+        "accounts.live_authorization.account_live_authorizations",
+        AccountLiveAuthorizationService(
+            accounts=AccountRegistryRepository(_test_db)))
+
+    engine = live_engine_module.LiveEngine.__new__(
+        live_engine_module.LiveEngine)
+    engine._account_id = "cloud-acct-1"
+    engine._adapter = None
+    live_engine_module.register_engine(engine)
+    try:
+        result = live_engine_module.live_engine_readiness("cloud-acct-1")
+    finally:
+        live_engine_module._engine_registry.pop("cloud-acct-1", None)
+
+    assert result["would_start"] is False
+    assert result["account_authorization"]["authorized"] is False
+    assert ("configured MT5 identity is not a registered account"
+            in result["refusals"])
+    assert result["status"]["running"] is False

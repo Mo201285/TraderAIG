@@ -1180,9 +1180,19 @@ def live_engine_readiness(account_id: Optional[str] = None, *,
     cleared = promotion_cleared_strategies()
     quarantined = quarantined_strategies()
     armed = mt5_live_armed()
+    # No terminal adapter (cloud): the engine has no MT5 identity to
+    # check, so the authorization reads as unauthorized -- a refusal,
+    # never a crash on engine.adapter.login. A real adapter still
+    # reports its own login/server unchanged.
+    adapter = getattr(engine, "adapter", None)
+    if adapter is None:
+        adapter_login, adapter_server = "", ""
+    else:
+        adapter_login = getattr(adapter, "login", "") or ""
+        adapter_server = getattr(adapter, "server", "") or ""
     account_authorization = account_live_authorizations.configured_status(
-        login=engine.adapter.login,
-        server=engine.adapter.server,
+        login=adapter_login,
+        server=adapter_server,
     )
     launch_checks = (
         collect_mt5_runtime_checks(
@@ -1218,7 +1228,9 @@ def live_engine_readiness(account_id: Optional[str] = None, *,
                 "account_environment"),
         },
         "refusals": refusals,
-        "status": engine.status(),
+        "status": (engine.status() if adapter is not None else {
+            "running": False, "connected": False, "available": False,
+            "login": "", "server": ""}),
     }
 
 

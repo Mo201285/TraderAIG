@@ -14,8 +14,14 @@ from governance.identity import RiskPolicy
 from risk.governor import RiskDecisionKind, RiskGovernor
 
 
-def make_state(equity: float = 10000.0, daily_pnl: float = 0.0):
+def make_state(equity: float = 10000.0, daily_pnl: float = 0.0,
+               peak: float = None):
     s = CanonicalState()
+    if peak is None:
+        peak = equity
+    # `set_account` only ever raises the peak, so the peak is set first
+    # and the current equity second -- the live mirror's pattern.
+    s.set_account(AccountState(login=1, balance=peak, equity=peak))
     s.set_account(AccountState(login=1, balance=equity, equity=equity))
     s.upsert_market(MarketState(symbol="XAUUSD", bid=2000.0, ask=2000.5,
                                 spread=0.5, last_price=2000.25, last_tick_time=1.0,
@@ -145,18 +151,20 @@ def test_an_initialized_account_still_vetoes_a_real_daily_loss():
 def test_drawdown_check_uses_full_10_percent_cap_without_0_8_margin():
     """§70: the effective drawdown cap is the configured 10%, not 8%.
 
-    A 9% loss used to be refused by the hidden `*0.8` action margin even though
-    max_drawdown is 10%. Removing that factor is a deliberate loosening, not a
-    safety improvement.
+    A 9% trailing retreat used to be refused by the hidden `*0.8` action
+    margin even though max_drawdown is 10%. Removing that factor is a
+    deliberate loosening, not a safety improvement. (November
+    evaluation §3: the measure is the peak-to-current retreat, not the
+    day's PnL -- a 9% daily loss at the peak is dd 0, not dd 0.09.)
     """
-    g = RiskGovernor(make_state(daily_pnl=-900.0))  # 9% of 10_000 equity
+    g = RiskGovernor(make_state(equity=9100.0, peak=10000.0))  # 9% below peak
     reasons = []
     check = g._check_drawdown(g._enforceable_limits(None), reasons)
     assert check["detail"]["dd"] == pytest.approx(0.09)
     assert check["passed"] is True
     assert reasons == []
 
-    at_cap = RiskGovernor(make_state(daily_pnl=-1000.0))  # 10% == the cap
+    at_cap = RiskGovernor(make_state(equity=9000.0, peak=10000.0))  # 10% == the cap
     reasons_at = []
     check_at = at_cap._check_drawdown(at_cap._enforceable_limits(None), reasons_at)
     assert check_at["passed"] is False

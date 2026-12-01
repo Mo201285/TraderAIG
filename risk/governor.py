@@ -162,6 +162,28 @@ def _sl_guard_params() -> tuple[float, float]:
     return (spreads if spreads > 0 else 0.0, ticks if ticks > 0 else 0.0)
 
 
+def trailing_drawdown_pct(peak_equity: Any, current_equity: Any) -> Optional[float]:
+    """True trailing drawdown from the equity peak, as a fraction.
+
+    ``1 - equity / peak``: 0.0 at a new peak, 0.10 at a 10% retreat from it.
+    Returns None when the peak was never measured (peak <= 0) or either
+    value is not a number -- an unmeasurable drawdown is not a zero one.
+
+    Local copy of ``risk.evaluation.trailing_drawdown_pct`` from main:
+    this branch predates the real-account evaluation cycle (which owns
+    ``risk/evaluation.py``), so the gate's helper lives here until the
+    branches converge. Same formula, same contract.
+    """
+    try:
+        peak = float(peak_equity)
+        equity = float(current_equity)
+    except (TypeError, ValueError):
+        return None
+    if peak <= 0:
+        return None
+    return 1.0 - equity / peak
+
+
 class RiskGovernor:
     """Hard gate for every trade. Cannot be bypassed by other components."""
 
@@ -405,11 +427,32 @@ class RiskGovernor:
         rs = self._state.risk
         if rs.peak_equity <= 0:
             return {"name": "drawdown", "passed": True, "detail": {"dd": 0.0}}
-        dd = abs(rs.daily_pnl) / rs.peak_equity
+        account = getattr(self._state, "account", None)
+        equity = float(getattr(account, "equity", 0.0) or 0.0) if account else 0.0
+        # True trailing drawdown from the equity peak -- the same measure
+        # the real-account evaluation halt uses (`trailing_drawdown_pct`):
+        # the peak-to-current retreat, not the day's PnL. The former
+        # formula `|daily_pnl| / peak` is a same-day 10% cap: an account
+        # losing 1% a day for ten days never trips it, while a 10%
+        # trailing retreat is the policy's actual limit (November
+        # evaluation §3). `account.equity` is the live mirrored equity:
+        # the engine syncs the account at the top of every cycle
+        # (`LiveEngine.cycle` -> `sync_account`), and `set_account`
+        # maintains `peak_equity` as its running peak.
+        dd = trailing_drawdown_pct(rs.peak_equity, equity)
+        if dd is None:
+            # Unmeasurable drawdown is not a zero one (the peak was
+            # guarded above, so this is unreachable in practice): pass,
+            # as the halt does when it cannot measure.
+            return {"name": "drawdown", "passed": True, "detail": {"dd": 0.0}}
         # §70: the configured max_drawdown is the effective cap (10%).
         # The former *0.8 action margin made the real cap 8%; removing it is a
         # deliberate loosening, not a safety improvement.
-        ok = dd < limit["max_drawdown"]
+        # Float noise: 1 - 90000/100000 is 0.09999999999999998, a hair
+        # below the 10% cap. A retreat at the cap to within 1e-9 is at
+        # it -- the same epsilon `_maybe_open_trailing_drawdown_halt`
+        # uses, so the gate and the halt agree at the boundary.
+        ok = dd + 1e-9 < limit["max_drawdown"]
         if not ok:
             reasons.append(f"drawdown too high ({dd:.2%})")
         return {"name": "drawdown", "passed": ok, "detail": {"dd": dd}}

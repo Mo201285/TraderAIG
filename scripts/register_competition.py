@@ -45,7 +45,8 @@ USAGE
     # it up on its next cycle.
     python -m scripts.register_competition --apply ... < password.txt
 
-    # Wednesday Clash (Forex-only, $10,000, 24h):
+    # Wednesday Clash (Forex-only, 24h; size from the published card --
+    # $10,000 for the Nov 25 event, $100,000 for Dec 2):
     python -m scripts.register_competition --apply \
         --program "Wednesday Clash" --login 1705779 \
         --competition-type wednesday --account-size 10000 \
@@ -99,11 +100,14 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--provider", default=PROVIDER,
                         help="the provider running the competition")
     parser.add_argument("--account-size", type=float, default=None,
-                        help="the account size (default: the type's size)")
+                        help="explicit opening-balance override; when "
+                             "omitted, monthly resolves from the November "
+                             "template and Wednesday requires the size "
+                             "from the published tournament card")
     parser.add_argument("--competition-type", default="monthly",
                         choices=("monthly", "wednesday"),
-                        help="monthly (BTCUSD/XAUUSD, $100,000) or "
-                             "wednesday (Forex-only, $10,000)")
+                        help="monthly (BTCUSD/XAUUSD) or wednesday "
+                             "(Forex-only; size varies per competition)")
     parser.add_argument("--effective-from", default=None,
                         help="the competition window start (ISO)")
     parser.add_argument("--effective-until", default=None,
@@ -204,9 +208,13 @@ def register(args: argparse.Namespace, password: str, *,
     creds = creds if creds is not None else CredentialService()
 
     info = competition_type_info(args.competition_type)
+    # The size is dynamic per competition, never a hardcoded default:
+    # --account-size is an explicit override; otherwise the monthly
+    # builder takes the November template's size and the Wednesday
+    # builder requires the size from the published tournament card
+    # (it refuses rather than defaulting).
     account_size = (float(args.account_size)
-                    if args.account_size is not None
-                    else float(info["default_account_size"]))
+                    if args.account_size is not None else None)
     policy_version = args.policy_version or (
         f"{args.effective_from[:7]}-v1" if args.effective_from else None)
     if not policy_version:
@@ -230,7 +238,7 @@ def register(args: argparse.Namespace, password: str, *,
         "login": args.login,
         "server": args.server,
         "provider": args.provider,
-        "account_size": account_size,
+        "account_size": float(policy.account_size),
         "policy_version": policy_version,
         "policy_fully_specified": policy.is_fully_specified,
         "policy_fully_resolved": policy.is_fully_resolved,

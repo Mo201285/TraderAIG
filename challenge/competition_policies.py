@@ -10,21 +10,30 @@ Two competition types, and the distinction is load-bearing:
 * ``monthly`` -- the month-named tournament (October Clash, November
   Clash, December Clash, ...). Its terms are the November Clash
   policy (2026-11-v4) carried forward: trailing drawdown, BTCUSD /
-  XAUUSD, 3% daily, 10% max, $100,000. Only the month name, the
-  account login, and the password change. The builder therefore
-  resolves the November Clash template from the registry and
-  replaces the program, version, size, and window -- it never
-  re-types the numbers, so a correction to v4 flows forward.
-* ``wednesday`` -- Wednesday Clash, Forex-only, $10,000, 10% max
-  drawdown, every Wednesday year-round. Its terms are built
-  explicitly from the provider's tournament card and help article
-  10066978, because there is no earlier Wednesday Clash policy to
-  carry forward. Rules the provider does not publish stay UNKNOWN
-  (never defaulted); rules the provider establishes do not exist
-  are NOT_APPLICABLE with the document cited.
+  XAUUSD, 3% daily, 10% max, and the template's own account size.
+  Only the month name, the account login, and the password change.
+  The builder therefore resolves the November Clash template from
+  the registry and replaces the program, version, and window -- it
+  never re-types the numbers, so a correction to v4 flows forward.
+  An explicit size overrides the template's size.
+* ``wednesday`` -- Wednesday Clash, Forex-only, 10% max drawdown,
+  every Wednesday year-round. Its terms are built explicitly from
+  the provider's tournament card and help article 10066978, because
+  there is no earlier Wednesday Clash policy to carry forward.
+  Rules the provider does not publish stay UNKNOWN (never
+  defaulted); rules the provider establishes do not exist are
+  NOT_APPLICABLE with the document cited.
+
+The opening balance is dynamic per competition, never a hardcoded
+default: it resolves from the competition's own policy -- the
+monthly builder takes the November template's size, the Wednesday
+builder takes the size from the competition's published tournament
+card (the operator passes it at registration). Earlier Wednesdays
+were $10,000; the Dec 2 Wednesday Clash is $100,000. An explicit
+``--account-size`` always overrides the resolved size.
 
 The default competition type is ``monthly``: when no type is given,
-a registration is a monthly competition (BTCUSD/XAUUSD, $100,000).
+a registration is a monthly competition (BTCUSD/XAUUSD).
 
 Nothing here grants live consent or promotes a strategy. A policy
 is terms, not authorisation: a Forex-only account governed by a
@@ -57,20 +66,20 @@ COMPETITION_TYPES = ("monthly", "wednesday")
 
 MONTHLY_TEMPLATE_PROGRAM = "November Clash"
 MONTHLY_TEMPLATE_VERSION = "2026-11-v4"
-MONTHLY_ACCOUNT_SIZE = 100000.0
 MONTHLY_SYMBOLS = ("BTCUSD", "XAUUSD")
 
 WEDNESDAY_PROGRAM = "Wednesday Clash"
-WEDNESDAY_ACCOUNT_SIZE = 10000.0
 
 #: Per-type facts the registration script and the operator surface
 #: read instead of re-deriving them. ``symbols`` is the explicit
 #: allow-list for the type; an empty list means the provider
 #: publishes no pair list, so nothing is allow-listed (fail-closed).
+#: There is deliberately no default account size here: the opening
+#: balance is dynamic per competition (monthly: the November
+#: template's size; Wednesday: the published tournament card).
 COMPETITION_TYPE_INFO: Dict[str, Dict[str, Any]] = {
     "monthly": {
         "label": "Monthly Clash",
-        "default_account_size": MONTHLY_ACCOUNT_SIZE,
         "symbols": list(MONTHLY_SYMBOLS),
         "symbols_note": (
             "BTCUSD/XAUUSD -- the symbols the account is provisioned "
@@ -78,7 +87,6 @@ COMPETITION_TYPE_INFO: Dict[str, Dict[str, Any]] = {
     },
     "wednesday": {
         "label": "Wednesday Clash",
-        "default_account_size": WEDNESDAY_ACCOUNT_SIZE,
         "symbols": [],
         "symbols_note": (
             "Forex only; the provider publishes no pair list, so no "
@@ -113,7 +121,7 @@ def symbols_for_competition_type(competition_type: str) -> List[str]:
 
 
 def build_wednesday_clash_policy(
-        *, account_size: float = WEDNESDAY_ACCOUNT_SIZE,
+        *, account_size: Optional[float] = None,
         policy_version: str = "2026-11-v1",
         effective_from: str = "2026-11-25T12:00",
         effective_until: str = "2026-11-26T12:00",
@@ -121,12 +129,16 @@ def build_wednesday_clash_policy(
     """The Wednesday Clash policy, from the provider's published terms.
 
     Verified provider facts (tournament card + help article 10066978,
-    re-checked 2026-11-25): starting balance $10,000, max drawdown
-    10%, instruments Forex, one account per player, fee free, fixed
-    start/end, open strategy (trade anytime, any strategy, including
-    around news), 18+, hedging / margin-release techniques
-    prohibited. This event: Start Nov 25, 12:00 -> End Nov 26, 12:00
-    (24h).
+    re-checked 2026-11-25): max drawdown 10%, instruments Forex, one
+    account per player, fee free, fixed start/end, open strategy
+    (trade anytime, any strategy, including around news), 18+,
+    hedging / margin-release techniques prohibited. This event:
+    Start Nov 25, 12:00 -> End Nov 26, 12:00 (24h).
+
+    The starting balance is per-competition, never a default: the
+    Nov 25 event was $10,000 and the Dec 2 event is $100,000, so the
+    caller passes the size from the competition's published
+    tournament card. A missing size refuses rather than defaulting.
 
     Rules the provider does not publish stay UNKNOWN, never
     defaulted: ``max_leverage`` is unknown because the provider
@@ -143,6 +155,12 @@ def build_wednesday_clash_policy(
     instrument policy (Forex-only with no published pair list, so
     no symbol is allow-listed and default DENIED refuses everything).
     """
+    if account_size is None:
+        raise ValueError(
+            "a Wednesday Clash size is never defaulted: it changes "
+            "per competition ($10,000 for earlier Wednesdays, "
+            "$100,000 for the Dec 2 Clash) -- pass the size from the "
+            "competition's published tournament card")
     return ChallengePolicy(
         provider=PROVIDER,
         program=WEDNESDAY_PROGRAM,
@@ -216,7 +234,7 @@ def build_wednesday_clash_policy(
 
 def build_monthly_policy(service: Any, *, program: str,
                          policy_version: str,
-                         account_size: float = MONTHLY_ACCOUNT_SIZE,
+                         account_size: Optional[float] = None,
                          effective_from: Optional[str] = None,
                          effective_until: Optional[str] = None,
                          server: str = SERVER) -> ChallengePolicy:
@@ -227,8 +245,10 @@ def build_monthly_policy(service: Any, *, program: str,
     December Clash -> ...), so the builder resolves the November
     Clash template from the registry -- ignoring its window, so a
     December registration still finds it after November ends -- and
-    replaces only the program, version, size, and window. Every rule
-    value is carried over unchanged.
+    replaces only the program, version, and window. Every rule
+    value is carried over unchanged, and the account size resolves
+    from the template itself unless the caller passes one explicitly
+    (an explicit size overrides the template's size).
 
     Raises ValueError when the template does not resolve: a monthly
     policy is never invented from defaults. Register the November
@@ -244,11 +264,13 @@ def build_monthly_policy(service: Any, *, program: str,
             f"for {PROVIDER}/{server}; a monthly policy is never "
             "invented from defaults -- register the November Clash "
             "policy first")
+    resolved_size = (float(account_size) if account_size is not None
+                     else float(template.account_size))
     return dataclasses.replace(
         template,
         program=program,
         policy_version=policy_version,
-        account_size=float(account_size),
+        account_size=resolved_size,
         effective_from=effective_from,
         effective_until=effective_until,
         effective_window_source=(
@@ -264,15 +286,17 @@ def build_monthly_policy(service: Any, *, program: str,
 
 
 def build_policy(service: Any, *, competition_type: str, program: str,
-                 policy_version: str, account_size: float,
+                 policy_version: str, account_size: Optional[float] = None,
                  effective_from: Optional[str] = None,
                  effective_until: Optional[str] = None,
                  server: str = SERVER) -> ChallengePolicy:
     """Build the policy for one competition registration.
 
     Dispatches on ``competition_type``: ``monthly`` carries the
-    November Clash template forward, ``wednesday`` builds explicitly
-    from the provider's published terms.
+    November Clash template forward (the size resolves from the
+    template unless one is passed explicitly), ``wednesday`` builds
+    explicitly from the provider's published terms (the size is
+    required -- it changes per competition and is never defaulted).
     """
     key = str(competition_type or "").strip().lower()
     if key == "wednesday":

@@ -50,7 +50,9 @@ PASSWORD = "S3cret-Pw-9zX"
 
 
 def test_wednesday_clash_policy_carries_the_verified_provider_terms():
-    policy = build_wednesday_clash_policy()
+    # The Nov 25 event's published size, passed explicitly: the
+    # size is per-competition, never a default.
+    policy = build_wednesday_clash_policy(account_size=10000.0)
 
     assert policy.provider == "For Traders"
     assert policy.program == "Wednesday Clash"
@@ -76,7 +78,9 @@ def test_wednesday_clash_policy_is_missing_only_the_leverage_cap():
     against a limit nobody published. The honest report is exactly
     one missing rule.
     """
-    policy = build_wednesday_clash_policy()
+    # The Nov 25 event's published size, passed explicitly: the
+    # size is per-competition, never a default.
+    policy = build_wednesday_clash_policy(account_size=10000.0)
 
     assert policy.is_fully_specified is False
     assert policy.missing_rules() == ["max_leverage"]
@@ -92,7 +96,9 @@ def test_wednesday_clash_policy_refuses_every_symbol():
     A symbol nobody named is refused, which is the fail-closed
     direction for an instrument list that cannot be fully verified.
     """
-    policy = build_wednesday_clash_policy()
+    # The Nov 25 event's published size, passed explicitly: the
+    # size is per-competition, never a default.
+    policy = build_wednesday_clash_policy(account_size=10000.0)
 
     assert policy.instruments.default == Restriction.DENIED
     assert policy.instruments.allowed_symbols == []
@@ -212,9 +218,11 @@ def test_build_policy_dispatches_on_competition_type():
 def test_competition_type_facts():
     assert symbols_for_competition_type("monthly") == ["BTCUSD", "XAUUSD"]
     assert symbols_for_competition_type("wednesday") == []
-    assert competition_type_info("monthly")["default_account_size"] == 100000.0
-    assert (competition_type_info("wednesday")["default_account_size"]
-            == 10000.0)
+    # There is deliberately no default account size: the opening
+    # balance is dynamic per competition (monthly: the November
+    # template; Wednesday: the published tournament card).
+    assert "default_account_size" not in competition_type_info("monthly")
+    assert "default_account_size" not in competition_type_info("wednesday")
     with pytest.raises(ValueError):
         competition_type_info("fortnightly")
 
@@ -387,3 +395,109 @@ def test_wednesday_registration_never_grants_live_consent(session, tmp_path):
     assert not (row.get("live_authorization_json") or {}).get("consent")
     assert "consent" not in repr(report)
     assert "promot" not in repr(report).lower()
+
+
+# -- dynamic opening balance (per competition, never a default) --------
+
+
+def test_monthly_policy_size_resolves_from_the_template():
+    """No explicit size: the monthly size comes from the template."""
+    service = _service_with_template()
+
+    policy = build_monthly_policy(
+        service, program="December Clash", policy_version="2026-12-v1",
+        account_size=None, effective_from="2026-12-01T10:00",
+        effective_until="2026-12-31T21:00")
+
+    assert policy.account_size == 100000.0  # the v4 template's size
+
+
+def test_monthly_policy_explicit_size_overrides_the_template():
+    """An explicit size wins over the template's size."""
+    service = _service_with_template()
+
+    policy = build_monthly_policy(
+        service, program="December Clash", policy_version="2026-12-v1",
+        account_size=50000.0, effective_from="2026-12-01T10:00",
+        effective_until="2026-12-31T21:00")
+
+    assert policy.account_size == 50000.0
+
+
+def test_wednesday_policy_size_is_per_competition():
+    """Wednesday has no default: $10,000 and $100,000 both come from
+    the competition's own published card, and a missing size refuses.
+    """
+    assert (build_wednesday_clash_policy(account_size=10000.0)
+            .account_size == 10000.0)  # the Nov 25 event
+    assert (build_wednesday_clash_policy(account_size=100000.0)
+            .account_size == 100000.0)  # the Dec 2 event
+    with pytest.raises(ValueError) as exc:
+        build_wednesday_clash_policy()
+    assert "never defaulted" in str(exc.value)
+
+
+def test_build_policy_wednesday_requires_an_explicit_size():
+    service = _service_with_template()
+
+    with pytest.raises(ValueError) as exc:
+        build_policy(service, competition_type="wednesday",
+                     program="Wednesday Clash", policy_version="2026-12-w1",
+                     account_size=None,
+                     effective_from="2026-12-02T12:00",
+                     effective_until="2026-12-03T12:00")
+    assert "never defaulted" in str(exc.value)
+
+    monthly = build_policy(
+        service, competition_type="monthly", program="December Clash",
+        policy_version="2026-12-v1", account_size=None,
+        effective_from="2026-12-01T10:00",
+        effective_until="2026-12-31T21:00")
+    assert monthly.account_size == 100000.0
+
+
+def test_registration_monthly_size_resolves_from_the_template(session,
+                                                              tmp_path):
+    """A monthly dry-run without --account-size reports the template's
+    size and writes nothing."""
+    from scripts.register_competition import register
+
+    service = _service_with_template()
+    repo = AccountRegistryRepository(session)
+    from accounts.registry import CredentialService
+
+    creds = CredentialService(vault_obj=_FakeVault())
+    competitions_file = tmp_path / "competitions.json"
+    args = _args(account_size=None, apply=False,
+                 competitions_file=str(competitions_file))
+
+    report = register(args, PASSWORD, challenge=service, repo=repo,
+                      creds=creds)
+
+    assert report["dry_run"] is True
+    assert report["account_size"] == 100000.0
+    assert report["policy_fully_specified"] is True
+    assert not competitions_file.exists()
+
+
+def test_registration_wednesday_requires_an_explicit_size(session, tmp_path):
+    """A Wednesday registration without --account-size refuses before
+    writing anything: the size changes per competition."""
+    from scripts.register_competition import register
+
+    service = ChallengeService(registry=PolicyRegistry(), store=None)
+    repo = AccountRegistryRepository(session)
+    from accounts.registry import CredentialService
+
+    creds = CredentialService(vault_obj=_FakeVault())
+    competitions_file = tmp_path / "competitions.json"
+    args = _args(program="Wednesday Clash", competition_type="wednesday",
+                 account_size=None, policy_version="2026-11-v1",
+                 effective_from="2026-11-25T12:00",
+                 effective_until="2026-11-26T12:00",
+                 competitions_file=str(competitions_file))
+
+    with pytest.raises(ValueError) as exc:
+        register(args, PASSWORD, challenge=service, repo=repo, creds=creds)
+    assert "never defaulted" in str(exc.value)
+    assert not competitions_file.exists()

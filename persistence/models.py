@@ -353,3 +353,53 @@ def loads(text: str):
         return json.loads(text)
     except (TypeError, ValueError):
         return {}
+
+
+class LiveStateSnapshotDB(Base):
+    """Latest live-trading snapshot pushed by the device (Phase 1 bridge).
+
+    One row per account. The payload is the device's own authorization +
+    readiness reading, stored verbatim as JSON. The cloud never derives
+    authorization from its own tables while a snapshot exists: a missing
+    or stale row means "unavailable", never "unauthorized" (bundle §3.3).
+    """
+
+    __tablename__ = "live_state_snapshots"
+
+    account_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    received_at: Mapped[float] = mapped_column(Float, default=0.0)
+    source: Mapped[str] = mapped_column(String(32), default="device")
+    updated_at: Mapped[float] = mapped_column(
+        Float, default=lambda: datetime.now(timezone.utc).timestamp())
+
+
+class LiveGrantRequestDB(Base):
+    """Deferred live-authorization request (bundle §5.3).
+
+    The site records the request; the device polls for pending rows,
+    verifies MT5 identity through the existing probe + grant path, and
+    resolves the row (granted/refused + reason). A grant never completes
+    without the device probe. ``kind`` is "grant" or "revoke": a revoke
+    request goes through the same device-owned path, so the site can
+    never claim a revocation the device did not perform.
+    """
+
+    __tablename__ = "live_grant_requests"
+
+    request_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(String(64), index=True)
+    owner_user_id: Mapped[str] = mapped_column(String(64), default="")
+    kind: Mapped[str] = mapped_column(String(16), default="grant")
+    # Venue identity (MT5 login + server) attached by the cloud from its
+    # own accounts table when the request is recorded. Device and cloud
+    # use different account_id namespaces for the same account, so the
+    # device resolves its own account by this identity, never by the
+    # cloud account_id. The cloud owner_user_id stays for audit only.
+    venue_login: Mapped[str] = mapped_column(String(64), default="")
+    venue_server: Mapped[str] = mapped_column(String(64), default="")
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    requested_at: Mapped[float] = mapped_column(Float, default=0.0)
+    resolved_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    resolved_by: Mapped[str] = mapped_column(String(64), default="")

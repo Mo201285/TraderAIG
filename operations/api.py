@@ -2352,12 +2352,105 @@ def revoke_account_live_authorization(account_id: str) -> Dict:
             "code": exc.code, "message": str(exc)}) from exc
     identity.record_audit(
         principal, "account.live_authorization.revoke",
-        "Account", account_id, {}, account_id=account_id)
+        "Account", account_id,
+        {"engine_stopped": bool(result.get("engine_stopped", False))},
+        account_id=account_id)
     result["isolation"] = {
         "caller_authenticated": access["caller_authenticated"],
         "ownership_verified": access["ownership_verified"],
     }
     return result
+
+
+@app.post("/accounts/{account_id}/live-authorization/requests")
+def create_live_authorization_request(account_id: str, payload: Dict) -> Dict:
+    """Record a deferred live-authorization request (bundle §5.3).
+
+    The site records the request; the device polls for pending rows,
+    verifies MT5 identity through its probe + grant path, and resolves
+    the row. Nothing here grants or revokes anything. An open request
+    of the same kind makes the call idempotent (the existing row is
+    returned), so a double tap cannot queue two grants.
+
+    The request row carries the account's venue identity (venue_login +
+    venue_server) from the cloud accounts table: device and cloud use
+    different account_id namespaces for the same account, so the device
+    resolves its own account by this identity, never by the cloud id.
+    """
+    import uuid
+
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import LiveGrantRequestRepository
+    from persistence.repositories_accounts import AccountRegistryRepository
+
+    principal, access = _account_risk_policy_access(account_id)
+    _guard(Entitlement.CAN_TRADE, owner_user_id=principal)
+    kind = str((payload or {}).get("kind") or "grant").strip().lower()
+    if kind not in ("grant", "revoke"):
+        raise HTTPException(
+            status_code=400, detail="kind must be grant or revoke")
+    if (payload or {}).get("consent") is not True:
+        raise HTTPException(
+            status_code=400,
+            detail="explicit consent=true is required")
+    if not persistence_enabled():
+        raise HTTPException(
+            status_code=503, detail="persistence is unavailable")
+    session = make_live_session()
+    try:
+        repo = LiveGrantRequestRepository(session)
+        pending = repo.pending_for_account(account_id, kind=kind)
+        if pending:
+            result = pending[0]
+        else:
+            account = AccountRegistryRepository(session).get(account_id)
+            if account is None:
+                raise HTTPException(
+                    status_code=404, detail="unknown account")
+            result = repo.create_request(
+                request_id=f"lgr_{uuid.uuid4().hex}",
+                account_id=account_id, owner_user_id=principal, kind=kind,
+                venue_login=str(account.get("venue_login") or ""),
+                venue_server=str(account.get("venue_server") or ""),
+                requested_at=time.time())
+    finally:
+        session.close()
+    identity.record_audit(
+        principal, "account.live_authorization.request",
+        "Account", account_id,
+        {"request_id": result["request_id"], "kind": kind},
+        account_id=account_id)
+    result["isolation"] = {
+        "caller_authenticated": access["caller_authenticated"],
+        "ownership_verified": access["ownership_verified"],
+    }
+    return result
+
+
+@app.get("/accounts/{account_id}/live-authorization/requests")
+def list_live_authorization_requests(account_id: str) -> Dict:
+    """Deferred live-authorization requests for an owned account."""
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import LiveGrantRequestRepository
+
+    principal, access = _account_risk_policy_access(account_id)
+    if not persistence_enabled():
+        raise HTTPException(
+            status_code=503, detail="persistence is unavailable")
+    session = make_live_session()
+    try:
+        requests = LiveGrantRequestRepository(session).list_for_account(
+            account_id)
+    finally:
+        session.close()
+    return {
+        "account_id": account_id,
+        "requests": requests,
+        "isolation": {
+            "caller_authenticated": access["caller_authenticated"],
+            "ownership_verified": access["ownership_verified"],
+        },
+    }
 
 
 @app.delete("/accounts/{account_id}")
@@ -8262,6 +8355,186 @@ def mt5_engine_status() -> Dict:
         "refusals": refusals,
         "status": live_engine.status(),
     }
+
+
+# -- Live-trading state bridge (Phase 1, bundle §3) ----------------------
+# The device is the source of truth for live-trading state. The device
+# pushes snapshots to the cloud and polls for pending deferred requests;
+# the site reads snapshots here. The cloud never initiates a connection
+# to the device, and the device backend stays localhost-only.
+
+
+def _live_state_device_token(request: Request) -> None:
+    """Machine-to-machine auth for the device->cloud bridge.
+
+    The token is a provisioned env secret (TRADERAIG_LIVE_STATE_TOKEN);
+    the value is never generated, printed, or stored by this code. A
+    missing env value means the bridge is not configured: every
+    device-side call refuses (503), never falls back to open access.
+    """
+    from operations.live_state import (
+        LIVE_STATE_TOKEN_ENV, device_token_valid)
+
+    expected = os.getenv(LIVE_STATE_TOKEN_ENV, "")
+    if not expected:
+        raise HTTPException(
+            status_code=503, detail="live-state bridge is not configured")
+    if not device_token_valid(request.headers.get("authorization", ""),
+                              expected=expected):
+        raise HTTPException(
+            status_code=401, detail="invalid live-state token")
+
+
+@app.post("/live-state/snapshots")
+def receive_live_state_snapshot(request: Request, payload: Dict) -> Dict:
+    """Accept one device-pushed live-trading snapshot (device auth only).
+
+    The snapshot is keyed by its venue identity (venue_login +
+    venue_server), resolved here against the cloud accounts table:
+    device and cloud use different account_id namespaces for the same
+    account, so the device id in the payload can never be the storage
+    key. A venue identity with no cloud account is refused (404) and
+    nothing is stored. The device account_id travels inside the payload
+    for audit only.
+    """
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import LiveStateRepository
+    from persistence.repositories_accounts import AccountRegistryRepository
+
+    _live_state_device_token(request)
+    account_id = str((payload or {}).get("account_id") or "").strip()
+    snapshot = (payload or {}).get("payload")
+    if not account_id or not isinstance(snapshot, dict):
+        raise HTTPException(
+            status_code=400,
+            detail="account_id and a payload object are required")
+    venue = str(snapshot.get("venue") or "mt5").strip().lower()
+    if venue != "mt5":
+        raise HTTPException(
+            status_code=400, detail="live-state bridge is MT5-only")
+    venue_login = str(snapshot.get("venue_login") or "").strip()
+    venue_server = str(snapshot.get("venue_server") or "").strip()
+    if not venue_login or not venue_server:
+        raise HTTPException(
+            status_code=400,
+            detail="venue_login and venue_server are required in the snapshot")
+    if not persistence_enabled():
+        raise HTTPException(
+            status_code=503, detail="persistence is unavailable")
+    received_at = float((payload or {}).get("received_at") or time.time())
+    source = str((payload or {}).get("source") or "device")
+    session = make_live_session()
+    try:
+        cloud_account = AccountRegistryRepository(session).get_by_identity(
+            "mt5", venue_login, venue_server)
+        if cloud_account is None:
+            raise HTTPException(
+                status_code=404,
+                detail="unknown venue identity: no cloud account matches "
+                       "this MT5 login/server")
+        cloud_account_id = str(cloud_account["account_id"])
+        saved = LiveStateRepository(session).save_snapshot(
+            cloud_account_id, snapshot, received_at=received_at,
+            source=source)
+    finally:
+        session.close()
+    return {"ok": True, "account_id": cloud_account_id,
+            "device_account_id": account_id,
+            "received_at": saved["received_at"], "source": saved["source"]}
+
+
+@app.get("/live-state/snapshots/{account_id}")
+def get_live_state_snapshot(account_id: str) -> Dict:
+    """The device's latest live-trading snapshot for an owned account.
+
+    A missing or stale snapshot is reported as unavailable, never as
+    unauthorized: the cloud does not hold this account's live-trading
+    truth (bundle §3.3). The site shows "unavailable" and must not
+    read the cloud's own authorization row in its place.
+    """
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import LiveStateRepository
+    from operations.live_state import (
+        SNAPSHOT_MAX_AGE_SECONDS, snapshot_state)
+
+    principal, access = _account_risk_policy_access(account_id)
+    if not persistence_enabled():
+        raise HTTPException(
+            status_code=503, detail="persistence is unavailable")
+    session = make_live_session()
+    try:
+        snapshot = LiveStateRepository(session).get_snapshot(account_id)
+    finally:
+        session.close()
+    freshness = snapshot_state(snapshot)
+    return {
+        "account_id": account_id,
+        "state": freshness,
+        "fresh": freshness == "fresh",
+        "max_age_seconds": SNAPSHOT_MAX_AGE_SECONDS,
+        "snapshot": snapshot["payload"] if snapshot else None,
+        "received_at": snapshot["received_at"] if snapshot else None,
+        "source": snapshot["source"] if snapshot else None,
+        "isolation": {
+            "caller_authenticated": access["caller_authenticated"],
+            "ownership_verified": access["ownership_verified"],
+        },
+    }
+
+
+@app.get("/live-state/grant-requests/pending")
+def list_pending_live_grant_requests(request: Request) -> Dict:
+    """Pending deferred requests, for the device poller (device auth only)."""
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import LiveGrantRequestRepository
+
+    _live_state_device_token(request)
+    if not persistence_enabled():
+        raise HTTPException(
+            status_code=503, detail="persistence is unavailable")
+    session = make_live_session()
+    try:
+        requests = LiveGrantRequestRepository(session).list_pending()
+    finally:
+        session.close()
+    return {"requests": requests}
+
+
+@app.post("/live-state/grant-requests/{request_id}/resolve")
+def resolve_live_grant_request(request: Request, request_id: str,
+                               payload: Dict) -> Dict:
+    """Record the device's outcome for one deferred request (device auth only).
+
+    Idempotent: resolving an already-resolved row returns its current
+    state instead of a second outcome.
+    """
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import LiveGrantRequestRepository
+
+    _live_state_device_token(request)
+    status = str((payload or {}).get("status") or "").strip().lower()
+    if status not in ("granted", "refused"):
+        raise HTTPException(
+            status_code=400, detail="status must be granted or refused")
+    reason = str((payload or {}).get("reason") or "")
+    resolved_by = str((payload or {}).get("resolved_by") or "device")
+    if not persistence_enabled():
+        raise HTTPException(
+            status_code=503, detail="persistence is unavailable")
+    session = make_live_session()
+    try:
+        repo = LiveGrantRequestRepository(session)
+        result = repo.resolve(
+            request_id, status=status, reason=reason,
+            resolved_by=resolved_by, resolved_at=time.time())
+        if result is None:
+            existing = repo.get_request(request_id)
+            if existing is None:
+                raise HTTPException(status_code=404, detail="unknown request")
+            result = existing
+    finally:
+        session.close()
+    return result
 
 
 @app.post("/mt5/engine/start")

@@ -884,6 +884,120 @@ def _resolve_account_risk_policy(account_id: str) -> RiskPolicy:
 
 live_engine = LiveEngine(risk_policy_resolver=_resolve_account_risk_policy)
 
+# -- Per-account engine registry (Option A, Phase 2) ----------------------
+# One live engine per trading account, keyed by registry account_id. The
+# configured account's engine is the module-level singleton `live_engine`,
+# registered here; a second engine is registered by whoever builds it
+# (Phase 3). The registry never starts an engine -- it only resolves one
+# for the API and the Host. `paper_engine` is deliberately NOT registered:
+# it is a paper desk, not a live trading engine.
+_engine_registry: Dict[str, "LiveEngine"] = {}
+
+
+def register_engine(engine: "LiveEngine") -> "LiveEngine":
+    """Register an engine under its account_id; returns the engine.
+
+    An engine with no account id (identity unresolvable) is not
+    registered -- the API falls back to the singleton for it.
+    """
+    if engine is not None and getattr(engine, "account_id", ""):
+        _engine_registry[str(engine.account_id)] = engine
+    return engine
+
+
+def get_engine(account_id: str) -> Optional["LiveEngine"]:
+    """The registered live engine for an account_id, or None."""
+    return _engine_registry.get(str(account_id or "").strip())
+
+
+def registered_engines() -> Dict[str, "LiveEngine"]:
+    """A copy of the account_id -> live engine registry."""
+    return dict(_engine_registry)
+
+
+def clear_engine_registry() -> None:
+    """Drop every registration (tests only; production never calls this)."""
+    _engine_registry.clear()
+
+
+def resolve_live_engine(account_id: str) -> "LiveEngine":
+    """Resolve the live engine for an account_id (Option A registry).
+
+    A registered engine for the id wins. Otherwise the singleton
+    ``live_engine`` serves -- the pre-existing behaviour, which never
+    checked the id against the engine. That fallback is what keeps the
+    single-account path (and its tests, which start with a synthetic
+    account id) working unchanged.
+    """
+    engine = get_engine(account_id) if account_id else None
+    return engine if engine is not None else live_engine
+
+
+register_engine(live_engine)
+
+
+def live_engine_readiness(account_id: Optional[str] = None, *,
+                          evaluation_store: Any = None) -> Dict[str, Any]:
+    """The GET /mt5/engine payload, shared by the route and the Phase 1 bridge.
+
+    Read-only: arm state, promotion-cleared strategies, launch evidence
+    (including the §5.6 real-account evaluation gate, via
+    ``collect_mt5_runtime_checks``), and engine status. No position,
+    credential, or order data. The snapshot builder
+    (``operations.live_state``) calls this instead of duplicating the
+    route's assembly, so the site and the API can never disagree about
+    what "ready" means.
+    """
+    from accounts.live_authorization import account_live_authorizations
+    from operations.launch import collect_mt5_runtime_checks
+
+    engine = (resolve_live_engine(account_id) if account_id
+              else live_engine)
+    cleared = promotion_cleared_strategies()
+    quarantined = quarantined_strategies()
+    armed = mt5_live_armed()
+    account_authorization = account_live_authorizations.configured_status(
+        login=engine.adapter.login,
+        server=engine.adapter.server,
+    )
+    launch_checks = (
+        collect_mt5_runtime_checks(
+            engine=engine, eligible_strategies=cleared,
+            evaluation_store=evaluation_store)
+        if armed and cleared else [])
+    launch_blockers = [check for check in launch_checks if not check["ok"]]
+    refusals = ([] if armed else ["MT5_LIVE_TRADING is not enabled"])
+    if not account_authorization["authorized"]:
+        refusals.append(account_authorization["reason"])
+    if not cleared:
+        refusals.extend(
+            ["no strategy is at the paper/production stage"] + [
+                f"quarantined: {q['strategy_id']} ({q['reason']})"
+                for q in quarantined])
+    refusals.extend(
+        f"{check['id']}: {check['detail']}" for check in launch_blockers)
+    return {
+        "armed": armed,
+        "arm_flag": "MT5_LIVE_TRADING",
+        "promotion_cleared": cleared,
+        "promotion_cleared_count": len(cleared),
+        "quarantined": quarantined,
+        "eligible_stages": list(ORDER_ELIGIBLE_STAGES),
+        "would_start": bool(
+            armed and cleared and not launch_blockers
+            and account_authorization["authorized"]),
+        "launch_checks": launch_checks,
+        "account_authorization": {
+            "authorized": account_authorization["authorized"],
+            "reason": account_authorization["reason"],
+            "account_environment": account_authorization.get(
+                "account_environment"),
+        },
+        "refusals": refusals,
+        "status": engine.status(),
+    }
+
+
 # The paper watch is a SECOND ENGINE IN THIS PROCESS, never a second process.
 #
 # `scripts/paper_engine.py` proved a standalone runner can cycle the pipeline

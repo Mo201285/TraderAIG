@@ -114,6 +114,31 @@ PUBLIC_REDIRECT_PATHS = frozenset({"/r/fortraders"})
 WEBHOOK_PREFIX = "/webhooks"
 WEBHOOK_OPEN_EXCLUDES = frozenset({"/webhooks/deliveries"})
 
+# Device bridge (Phase 1, bundle §3): the device pushes snapshots and polls
+# deferred grant/revoke requests with its own provisioned token
+# (TRADERAIG_LIVE_STATE_TOKEN). Like the partner webhooks above, the device
+# has no session and never will, so demanding one would make the bridge
+# unreachable in production while adding no security: the route itself
+# authenticates the bridge token (503 unconfigured, 401 invalid).
+# Only the three device-authenticated routes match -- GET
+# /live-state/snapshots/{account_id} is deliberately NOT here: the site reads
+# it with a session, and the route enforces ownership.
+def _live_state_device_route(method: str, path: str) -> bool:
+    """Whether (method, path) is a device-authenticated bridge route."""
+    clean = path.split("?")[0].rstrip("/") or "/"
+    segments = clean.strip("/").split("/")
+    if method.upper() == "POST" and clean == "/live-state/snapshots":
+        return True
+    if (method.upper() == "GET"
+            and clean == "/live-state/grant-requests/pending"):
+        return True
+    if (method.upper() == "POST" and len(segments) == 4
+            and segments[0] == "live-state"
+            and segments[1] == "grant-requests"
+            and segments[3] == "resolve"):
+        return True
+    return False
+
 # The machine rails the 24/7 supervisor is allowed to drive with the service
 # token. The service token is a MACHINE credential for keeping the engine and the
 # venue connections alive — `scripts/ensure_backend.py` POSTs exactly these after
@@ -660,6 +685,8 @@ class AuthService:
         if clean == WEBHOOK_PREFIX or (
                 clean.startswith(WEBHOOK_PREFIX + "/")
                 and clean not in WEBHOOK_OPEN_EXCLUDES):
+            return False
+        if _live_state_device_route(method, clean):
             return False
         # No docs carve-out (health-gating, Phase 4): /docs, /redoc and
         # /openapi.json are gated like any other read. An operator reads them

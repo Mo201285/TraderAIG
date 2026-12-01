@@ -16,7 +16,10 @@ two apart is deliberate:
   part worth testing exhaustively, and testing it must not spawn a process.
 * `AccountSupervisor` records which process serves which account, in
   `account_connections` (`pid`/`port`/`instance`, F5's additive columns), so a
-  restart can reconcile an orphan rather than leak it.
+  restart can reconcile an orphan rather than leak it. `start()` adopts a
+  live worker already serving the account on its recorded port instead of
+  spawning a replacement that would die at attach on the terminal the
+  orphan already owns.
 
 The supervisor refuses to start an account whose credentials are incomplete. A
 half-set MT5 account connects by *attach* to whatever terminal is already
@@ -337,6 +340,14 @@ class AccountSupervisor:
         Refuses (raises `SupervisorError`) when a process is already recorded as
         running for the account -- starting a second worker on the same logins
         is not idempotent, it is two engines trading one account.
+
+        Before planning a launch, a live worker already serving this account
+        on its recorded port is *adopted* instead (`_try_adopt`): the Host
+        may have died and restarted while the worker survived, and spawning a
+        replacement would die at attach on the terminal the orphan already
+        owns. Adoption records the live pid and returns it with
+        `"adopted": True` and no plan; a worker on the port that answers for
+        a different login/server is refused, never adopted, never killed.
         """
         existing = self.runtime(account_id)
         if existing.get("known_connection") and existing.get("pid"):
@@ -344,6 +355,10 @@ class AccountSupervisor:
                 raise SupervisorError(
                     f"account {account_id!r} already has a running engine "
                     f"(pid {existing['pid']}, port {existing['port']})")
+
+        adopted = self._try_adopt(account_id, existing)
+        if adopted is not None:
+            return adopted
 
         plan = self.plan(account_id, instance=instance)
 
@@ -360,6 +375,115 @@ class AccountSupervisor:
             instance=plan.instance, status=STATUS_STARTING)
         return {**self.runtime(account_id), "plan": plan.as_public(),
                 "started": True}
+
+    def adopt(self, account_id: str, *, pid: int, port: int) -> Dict[str, Any]:
+        """Record a live worker this supervisor did not spawn.
+
+        The worker is already serving the account (its identity was verified
+        by the caller, see `_try_adopt`); this only writes the durable
+        record, with status `connected` so the rail is routable at once.
+        Refuses (raises `SupervisorError`) when the pid is not alive, when
+        the recorded pid is alive and different (never clobber a live
+        record), and when there is no connection row to record.
+        """
+        pid = int(pid)
+        if not pid_alive(pid):
+            raise SupervisorError(
+                f"cannot adopt pid {pid} for account {account_id!r}: "
+                "process is not alive")
+        existing = self.runtime(account_id)
+        recorded_pid = existing.get("pid")
+        if (recorded_pid and pid_alive(recorded_pid)
+                and int(recorded_pid) != pid):
+            raise SupervisorError(
+                f"account {account_id!r} already has a running engine "
+                f"(pid {recorded_pid}); refusing to adopt pid {pid}")
+        if not self._connections.set_runtime(
+                account_id, MT5_TERMINAL, pid=pid, port=int(port),
+                status="connected"):
+            raise SupervisorError(
+                f"no connection recorded for {account_id!r}; "
+                "cannot adopt a worker")
+        return {**self.runtime(account_id), "adopted": True}
+
+    def _try_adopt(self, account_id: str,
+                   existing: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Adopt a live worker on the account's recorded port, if one answers.
+
+        Returns the adopted runtime, or None when nothing adoptable is there
+        (no recorded port, no listener, a listener that is not this
+        account's worker, or a worker whose terminal is not attached) -- the
+        caller then plans a fresh launch as before. Raises `SupervisorError`
+        only for a live worker attached to a *different* login/server: a
+        foreign session is a human matter, never adopted and never killed,
+        and the refusal names it so the Host logs a truthful start failure
+        instead of another attach failure.
+
+        The pid comes from the port's listener (`tools.tradraig.pid_on_port`,
+        the same helper the Host uses for :8000), never from the HTTP
+        payloads -- the worker does not report its own pid. The listener is
+        adopted only together with the identity the HTTP probe verified:
+        the process on the port must answer `/worker/health` with this
+        account_id and `attached: true`, and `/worker/account` with the
+        configured login/server. Either check failing means "not ours".
+        """
+        port = (existing.get("port")
+                if existing.get("known_connection") else None)
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            return None
+        if not 1 <= port <= 65535:
+            return None
+        try:
+            account = self._registry.by_id(account_id)
+            if account is None:
+                return None
+            venue = str(account.get("venue") or "").strip().lower()
+            if venue != "mt5":
+                return None
+            status = self._credentials.status(venue, account_id)
+            if not status.get("complete"):
+                return None
+            values = self._credentials.resolve_for_account(venue, account_id)
+        except Exception:  # noqa: BLE001 - identity unresolvable: defer to plan()
+            return None
+        expected_login = str(values.get("login") or "").strip()
+        expected_server = str(values.get("server") or "").strip()
+        if not expected_login or not expected_server:
+            return None
+        try:
+            health = self._worker_request(
+                account_id, port, "/worker/health", method="GET")
+        except SupervisorError:
+            return None
+        if (health.get("role") != "mt5_account_worker"
+                or health.get("account_id") != account_id
+                or health.get("attached") is not True):
+            return None
+        try:
+            payload = self._worker_request(
+                account_id, port, "/worker/account", method="GET")
+        except SupervisorError:
+            return None
+        if payload.get("account_id") != account_id:
+            return None
+        worker_account = payload.get("account") or {}
+        login = str(worker_account.get("login") or "").strip()
+        server = str(worker_account.get("server") or "").strip()
+        if login != expected_login or server != expected_server:
+            raise SupervisorError(
+                f"worker on port {port} is attached to a different "
+                f"login/server ({login or '?'} / {server or '?'}); "
+                "left running for a human decision")
+        from tools.tradraig import pid_on_port
+
+        pid = pid_on_port(port)
+        if pid is None or not pid_alive(pid):
+            return None
+        adopted = self.adopt(account_id, pid=pid, port=port)
+        adopted["identity"] = payload.get("identity")
+        return adopted
 
     def stop(self, account_id: str, *, reason: str = "") -> Dict[str, Any]:
         """Gracefully stop the account worker, then clear its durable runtime.

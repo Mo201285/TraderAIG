@@ -593,8 +593,8 @@ def test_live_engine_cycle_reads_market_through_the_canonical_plane():
     engine = LiveEngine(symbols=["XAUUSD"], adapter=adapter, htf_timeframe=None,
                         use_school_board=False, plane=plane, poll_seconds=0.0)
 
-    assert plane.feeds() == ["cex", "mt5", "twelvedata"], \
-        "the engine wires all three feeds into the plane"
+    assert plane.feeds() == ["cex", "cloud", "mt5", "twelvedata"], \
+        "the engine wires all four feeds into the plane"
     assert engine.cycle() == 1
     assert adapter.fetch_candles.call_count == 1, "one shared read, not one per consumer"
 

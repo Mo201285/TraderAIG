@@ -119,7 +119,7 @@ WEBHOOK_OPEN_EXCLUDES = frozenset({"/webhooks/deliveries"})
 # has no session and never will, so demanding one would make the bridge
 # unreachable in production while adding no security: the route itself
 # authenticates the bridge token (503 unconfigured, 401 invalid).
-# Only the three device-authenticated routes match -- GET
+# Only the four device-authenticated routes match -- GET
 # /live-state/snapshots/{account_id} is deliberately NOT here: the site reads
 # it with a session, and the route enforces ownership.
 # The routes are declared as importable constants (webhook precedent) so the
@@ -128,6 +128,7 @@ WEBHOOK_OPEN_EXCLUDES = frozenset({"/webhooks/deliveries"})
 LIVE_STATE_DEVICE_ROUTES = frozenset({
     ("POST", "/live-state/snapshots"),
     ("GET", "/live-state/grant-requests/pending"),
+    ("GET", "/market/candles"),
 })
 # The resolve route carries a variable request id: POST
 # /live-state/grant-requests/<request_id>/resolve. None marks the variable

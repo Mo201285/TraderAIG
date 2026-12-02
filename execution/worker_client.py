@@ -218,3 +218,27 @@ class WorkerClient:
             "position_id": str(position_id),
             "volume": float(volume),
         })
+
+    def engine_status(self) -> Dict[str, Any]:
+        """The worker-hosted engine's readiness (GET /worker/engine)."""
+        return self._request("GET", "/worker/engine")
+
+    def engine_start(self, interval: float = 30.0) -> Dict[str, Any]:
+        """Start the worker-hosted engine (POST /worker/engine/start).
+
+        A start re-validates the whole launch gate inside the worker
+        (authorization, account proof, launch checks), so it gets the
+        same long floor as an order send rather than the 5 s read
+        default.
+        """
+        return self._request("POST", "/worker/engine/start",
+                             {"interval": float(interval)},
+                             timeout=max(self.timeout, 30.0))
+
+    def engine_stop(self, reason: str = "",
+                    caller: str = "") -> Dict[str, Any]:
+        """Stop the worker-hosted engine (POST /worker/engine/stop)."""
+        return self._request("POST", "/worker/engine/stop", {
+            "reason": str(reason or ""),
+            "caller": str(caller or ""),
+        })

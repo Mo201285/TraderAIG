@@ -74,10 +74,17 @@ def _settings():
 
 def _host(tmp_path, *, ensure, engine_probe=None, engine_start=None,
           port_owner=None, clock=None):
+    # Pin an empty managed list: `_trading_accounts()` now reads
+    # `competitions.json`, and the real repo file lists enabled
+    # accounts -- without this pin these tests would supervise (and
+    # try to restart) those accounts' engines too. These tests pin
+    # the configured account's supervision only; the managed-list
+    # inclusion is pinned in test_per_account_engine_start.py.
     return HostSupervisor(
         settings=_settings(), accounts=_Accounts(),
         probe=lambda *a, **k: dict(HEALTHY_PROBE),
         ensure=ensure, state_dir=tmp_path,
+        competitions_file=tmp_path / "competitions.json",
         supervisor_factory=_Supervisor,
         engine_probe=engine_probe,
         engine_start=engine_start,

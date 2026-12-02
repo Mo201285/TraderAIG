@@ -276,7 +276,10 @@ class LiveEngine:
                  history_sync_enabled: bool = True,
                  history_sync_interval: float = 0.0,
                  history_initial_days: int = 7,
-                 stop_paper_engine_on_live: bool = True) -> None:
+                 stop_paper_engine_on_live: bool = True,
+                 disconnect_on_stop: bool = True,
+                 reconciliation_evidence: Optional[Any] = None,
+                 stop_record_name: Optional[str] = None) -> None:
         self._adapter = adapter or mt5_adapter
         # The configured universe: the operator's explicit list, or
         # MT5_SYMBOLS. It narrows the fixed pairs provider's ceiling, never
@@ -318,6 +321,23 @@ class LiveEngine:
         self._history_last_sync = 0.0
         self._history_initial_pending = True
         self._stop_paper_engine_on_live = bool(stop_paper_engine_on_live)
+        # A worker-hosted engine shares its worker's adapter: stopping
+        # the engine must never disconnect the terminal session the
+        # worker itself serves (candles/health/sync), so the worker
+        # build passes disconnect_on_stop=False. The singleton keeps
+        # the default: a stop releases the terminal.
+        self._disconnect_on_stop = bool(disconnect_on_stop)
+        # The launch gate's reconciliation evidence. None means the
+        # process-global reconciliation engine (the singleton's path).
+        # A worker engine passes its own sync evidence: the worker's
+        # 5s sync loop is its reconciliation pass, and the global
+        # engine in the worker process has no data before a first
+        # start, so the gate would never go green without it.
+        self._reconciliation_evidence = reconciliation_evidence
+        # The stop-record file suffix (an account id8). None keeps the
+        # legacy shared file, which is the singleton's behaviour.
+        self._stop_record_name = (
+            str(stop_record_name).strip() if stop_record_name else None)
         self._paper_seeded = False
         self._paper_desks: Dict[str, PaperExecutor] = {}
         # The engine's account: explicit when constructed for a named
@@ -708,6 +728,28 @@ class LiveEngine:
             return self._eligible_strategies_provider()
         return promotion_cleared_strategies()
 
+    def _launch_check_kwargs(self) -> Dict[str, Any]:
+        """The per-account identity + evidence for this engine's gate.
+
+        The launch checks grade THIS engine's account (its adapter's
+        login/server), never the configured account -- for the
+        singleton the two are the same, so its behaviour is unchanged.
+        The reconciliation evidence is the worker's own sync evidence
+        for a worker engine, else None (the process-global engine).
+        An engine without an adapter (a hand-built test double) falls
+        back to the configured account, as before.
+        """
+        from core.config import settings as _settings
+
+        try:
+            login, server = self._adapter_login_server(_settings)
+        except Exception:  # noqa: BLE001 - no adapter, grade the configured account
+            login = str(getattr(_settings.mt5, "login", 0) or "").strip()
+            server = str(getattr(_settings.mt5, "server", "") or "").strip()
+        return {"login": login, "server": server,
+                "reconciliation": getattr(
+                    self, "_reconciliation_evidence", None)}
+
     def _launch_checks(self, include_operational: bool
                        ) -> List[Dict[str, Any]]:
         if self._launch_checks_provider is not None:
@@ -715,7 +757,8 @@ class LiveEngine:
         from operations.launch import collect_mt5_runtime_checks
 
         return collect_mt5_runtime_checks(
-            engine=self, include_operational=include_operational)
+            engine=self, include_operational=include_operational,
+            **self._launch_check_kwargs())
 
     def _worker_session_probe(self) -> Optional[Dict[str, Any]]:
         """The recorded worker's session evidence for this engine's account.
@@ -960,7 +1003,8 @@ class LiveEngine:
                 self._errors.append(
                     f"{kind} start refused: account risk policy could "
                     f"be verified ({type(exc).__name__}: {exc})")
-                self._adapter.disconnect()
+                if getattr(self, "_disconnect_on_stop", True):
+                    self._adapter.disconnect()
                 return False
         if not self._paper:
             try:
@@ -971,7 +1015,8 @@ class LiveEngine:
                 self._errors.append(
                     "live start refused: account authorization could not be "
                     f"verified ({type(exc).__name__}: {exc})")
-                self._adapter.disconnect()
+                if getattr(self, "_disconnect_on_stop", True):
+                    self._adapter.disconnect()
                 return False
         if not self._paper:
             # A live desk must prove the venue account before it starts: an
@@ -986,7 +1031,8 @@ class LiveEngine:
                 self._errors.append(
                     "live start refused: initial account verification failed "
                     f"({type(exc).__name__})")
-                self._adapter.disconnect()
+                if getattr(self, "_disconnect_on_stop", True):
+                    self._adapter.disconnect()
                 return False
         if not self._paper:
             operational_checks = self._launch_checks(include_operational=True)
@@ -998,7 +1044,8 @@ class LiveEngine:
                           f"failed ({reason})")
                 self._errors.append(
                     f"live start refused: operational evidence failed ({reason})")
-                self._adapter.disconnect()
+                if getattr(self, "_disconnect_on_stop", True):
+                    self._adapter.disconnect()
                 return False
 
         def _run() -> None:
@@ -1047,13 +1094,30 @@ class LiveEngine:
         }
         self._last_stop = record
         try:
-            path = _stop_record_path()
+            path = self._stop_record_path()
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(record, indent=1), encoding="utf-8")
             tmp.replace(path)
         except OSError:
             pass
+
+    def _stop_record_path(self) -> Path:
+        """This engine's stop-record file.
+
+        The module path is the singleton's legacy file; a per-account
+        engine (built with ``stop_record_name``) writes its own
+        ``engine_last_stop_<name>.json`` beside it, so one engine's
+        stop never overwrites another's. The Host reads the record
+        through the engine's own status, so the file name only matters
+        for isolation. ``getattr`` keeps engines built by hand (tests
+        that drive a bare ``__new__`` engine) on the legacy file.
+        """
+        base = _stop_record_path()
+        suffix = getattr(self, "_stop_record_name", None)
+        if not suffix:
+            return base
+        return base.with_name(f"engine_last_stop_{suffix}.json")
 
     def _clear_stop_record(self) -> None:
         """A successful start supersedes the previous stop record.
@@ -1063,16 +1127,15 @@ class LiveEngine:
         """
         self._last_stop = None
         try:
-            _stop_record_path().unlink(missing_ok=True)
+            self._stop_record_path().unlink(missing_ok=True)
         except OSError:
             pass
 
-    @staticmethod
-    def _read_last_stop() -> Optional[Dict[str, Any]]:
+    def _read_last_stop(self) -> Optional[Dict[str, Any]]:
         """The previous process's stop record, or None when absent."""
         try:
             data = json.loads(
-                _stop_record_path().read_text(encoding="utf-8"))
+                self._stop_record_path().read_text(encoding="utf-8"))
             return data if isinstance(data, dict) else None
         except (OSError, ValueError):
             return None
@@ -1083,7 +1146,8 @@ class LiveEngine:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=5)
-        self._adapter.disconnect()
+        if getattr(self, "_disconnect_on_stop", True):
+            self._adapter.disconnect()
         log.info("LiveEngine stopped")
 
     # -- Status ---------------------------------------------------------
@@ -1172,23 +1236,135 @@ def resolve_live_engine(account_id: str) -> "LiveEngine":
 register_engine(live_engine)
 
 
-def live_engine_readiness(account_id: Optional[str] = None, *,
-                          evaluation_store: Any = None) -> Dict[str, Any]:
-    """The GET /mt5/engine payload, shared by the route and the Phase 1 bridge.
+def managed_account_row(account_id: str) -> Optional[Dict[str, Any]]:
+    """The registry row for a known managed account, or None.
 
-    Read-only: arm state, promotion-cleared strategies, launch evidence
-    (including the §5.6 real-account evaluation gate, via
-    ``collect_mt5_runtime_checks``), and engine status. No position,
-    credential, or order data. The snapshot builder
-    (``operations.live_state``) calls this instead of duplicating the
-    route's assembly, so the site and the API can never disagree about
-    what "ready" means.
+    "Managed" means the account is registered AND is not the
+    configured account (its login/server differ from settings.mt5).
+    The configured account is never managed: its engine is the
+    singleton, resolved locally. An unknown id is not managed either,
+    so the pre-existing singleton fallback (which the route tests rely
+    on) is preserved. An unreadable registry is not managed: the
+    caller falls back to the local engine rather than guessing.
+    """
+    account_id = str(account_id or "").strip()
+    if not account_id:
+        return None
+    try:
+        from core.config import settings as _settings
+        from persistence.repositories_accounts import (
+            AccountRegistryRepository,
+        )
+
+        row = AccountRegistryRepository().get(account_id)
+    except Exception:  # noqa: BLE001 - an unreadable registry is not managed
+        return None
+    if not isinstance(row, dict):
+        return None
+    login = str(row.get("venue_login") or "").strip()
+    server = str(row.get("venue_server") or "").strip()
+    if not login or not server:
+        return None
+    cfg_login = str(getattr(_settings.mt5, "login", 0) or "").strip()
+    cfg_server = str(getattr(_settings.mt5, "server", "") or "").strip()
+    if login == cfg_login and server.casefold() == cfg_server.casefold():
+        return None
+    return row
+
+
+def _worker_engine_readiness(account_id: str,
+                             row: Dict[str, Any]) -> Dict[str, Any]:
+    """The readiness of a managed account's worker-hosted engine.
+
+    The backend has no engine for this account and no reconciliation
+    evidence for it, so it asks the worker -- the only process that
+    can measure the gate. A worker that cannot be reached is a red
+    gate, never a reason to grade the singleton instead: the payload
+    below names the worker as the refusal. A worker that answers
+    returns its own readiness verbatim (it already carries the same
+    shape: armed, would_start, launch_checks, refusals, status).
+    """
+    login = str(row.get("venue_login") or "").strip()
+    server = str(row.get("venue_server") or "").strip()
+    armed = mt5_live_armed()
+    cleared = promotion_cleared_strategies()
+    quarantined = quarantined_strategies()
+    from accounts.live_authorization import account_live_authorizations
+
+    account_authorization = account_live_authorizations.configured_status(
+        login=login, server=server)
+    refusals = ([] if armed else ["MT5_LIVE_TRADING is not enabled"])
+    if not account_authorization["authorized"]:
+        refusals.append(account_authorization["reason"])
+    if not cleared:
+        refusals.extend(
+            ["no strategy is at the paper/production stage"] + [
+                f"quarantined: {q['strategy_id']} ({q['reason']})"
+                for q in quarantined])
+    base_status = {"running": False, "connected": False,
+                   "available": False, "login": login, "server": server,
+                   "last_stop": None}
+
+    def _unreachable(reason: str) -> Dict[str, Any]:
+        return {
+            "armed": armed,
+            "arm_flag": "MT5_LIVE_TRADING",
+            "promotion_cleared": cleared,
+            "promotion_cleared_count": len(cleared),
+            "quarantined": quarantined,
+            "eligible_stages": list(ORDER_ELIGIBLE_STAGES),
+            "would_start": False,
+            "launch_checks": [],
+            "account_authorization": {
+                "authorized": account_authorization["authorized"],
+                "reason": account_authorization["reason"],
+                "account_environment": account_authorization.get(
+                    "account_environment"),
+            },
+            "refusals": [*refusals, reason],
+            "status": dict(base_status),
+        }
+
+    try:
+        from execution.worker_client import (
+            WorkerClient,
+            endpoint_for,
+        )
+
+        endpoint = endpoint_for(account_id)
+        if endpoint is None:
+            return _unreachable(
+                f"no worker recorded for account {account_id}")
+        payload = WorkerClient(endpoint).engine_status()
+    except Exception as exc:  # noqa: BLE001 - an unreadable worker is a red gate
+        return _unreachable(
+            f"worker engine state unavailable "
+            f"({type(exc).__name__}: {exc})")
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        detail = ""
+        if isinstance(payload, dict):
+            detail = str(payload.get("error") or "")
+        return _unreachable(
+            "worker engine state unavailable"
+            + (f": {detail}" if detail else ""))
+    return payload
+
+
+def live_engine_readiness_for_engine(
+        engine: "LiveEngine", account_id: Optional[str] = None, *,
+        evaluation_store: Any = None) -> Dict[str, Any]:
+    """The readiness of one known engine, measured in this process.
+
+    The worker calls this directly for its own engine: it must never
+    call ``live_engine_readiness`` (which would proxy back to itself
+    over HTTP). The backend calls it for the singleton / a locally
+    registered engine. The launch checks grade the engine's own
+    account (its adapter's login/server, via
+    ``_launch_check_kwargs``), never the configured account.
     """
     from accounts.live_authorization import account_live_authorizations
     from operations.launch import collect_mt5_runtime_checks
 
-    engine = (resolve_live_engine(account_id) if account_id
-              else live_engine)
     cleared = promotion_cleared_strategies()
     quarantined = quarantined_strategies()
     armed = mt5_live_armed()
@@ -1206,10 +1382,14 @@ def live_engine_readiness(account_id: Optional[str] = None, *,
         login=adapter_login,
         server=adapter_server,
     )
+    launch_kwargs: Dict[str, Any] = {}
+    launch_kwargs_fn = getattr(engine, "_launch_check_kwargs", None)
+    if callable(launch_kwargs_fn):
+        launch_kwargs = launch_kwargs_fn()
     launch_checks = (
         collect_mt5_runtime_checks(
             engine=engine, eligible_strategies=cleared,
-            evaluation_store=evaluation_store)
+            evaluation_store=evaluation_store, **launch_kwargs)
         if armed and cleared else [])
     launch_blockers = [check for check in launch_checks if not check["ok"]]
     refusals = ([] if armed else ["MT5_LIVE_TRADING is not enabled"])
@@ -1244,6 +1424,33 @@ def live_engine_readiness(account_id: Optional[str] = None, *,
             "running": False, "connected": False, "available": False,
             "login": "", "server": ""}),
     }
+
+
+def live_engine_readiness(account_id: Optional[str] = None, *,
+                          evaluation_store: Any = None) -> Dict[str, Any]:
+    """The GET /mt5/engine payload, shared by the route and the Phase 1 bridge.
+
+    Read-only: arm state, promotion-cleared strategies, launch evidence
+    (including the §5.6 real-account evaluation gate, via
+    ``collect_mt5_runtime_checks``), and engine status. No position,
+    credential, or order data. The snapshot builder
+    (``operations.live_state``) calls this instead of duplicating the
+    route's assembly, so the site and the API can never disagree about
+    what "ready" means.
+
+    A managed account with no locally registered engine is proxied to
+    its worker (``_worker_engine_readiness``): the backend cannot
+    measure a gate for a terminal it does not hold. An unknown id
+    keeps the pre-existing singleton fallback.
+    """
+    if account_id and get_engine(account_id) is None:
+        managed = managed_account_row(account_id)
+        if managed is not None:
+            return _worker_engine_readiness(account_id, managed)
+    engine = (resolve_live_engine(account_id) if account_id
+              else live_engine)
+    return live_engine_readiness_for_engine(
+        engine, account_id, evaluation_store=evaluation_store)
 
 
 # The paper watch is a SECOND ENGINE IN THIS PROCESS, never a second process.

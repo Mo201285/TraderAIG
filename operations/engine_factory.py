@@ -150,6 +150,29 @@ def build_engine_for_managed_account(
         paper=paper, risk_policy_resolver=risk_policy_resolver)
 
 
+def _is_worker_engine(engine: Any, account_id: str,
+                      symbols: Sequence[str]) -> bool:
+    """True only for an engine this factory built for this worker.
+
+    The module-level singleton registers itself under whatever account
+    the process's adapter reports -- in a worker process that is the
+    worker's own account -- so the registry can already hold an engine
+    for this id that is NOT a worker engine: the default scope, no
+    sync evidence, the shared stop record, and disconnect-on-stop.
+    Handing it back would give the worker the singleton's scope and
+    starve its launch gate (no reconciliation evidence ever arrives).
+    A genuine worker engine carries the factory's own markers: the
+    deployment scope, a per-account stop record, and
+    disconnect_on_stop=False. Only then is a rebuild a no-op.
+    """
+    if getattr(engine, "_stop_record_name", None) != account_id[:8]:
+        return False
+    if getattr(engine, "_disconnect_on_stop", True) is not False:
+        return False
+    configured = list(getattr(engine, "_configured_symbols", []) or [])
+    return configured == list(symbols)
+
+
 def build_engine_for_worker(
         account_id: str, *, adapter: Any, login: Any, server: str,
         symbols: Sequence[str],
@@ -157,6 +180,12 @@ def build_engine_for_worker(
         risk_policy_resolver: Optional[Callable[[str], RiskPolicy]] = None
         ) -> LiveEngine:
     """Build the engine for one account inside its own worker process.
+
+    An engine already registered for the account is returned only if
+    this factory built it for this worker (deployment scope,
+    per-account stop record, no disconnect on stop). The import-time
+    singleton registered under the worker's id fails that check and is
+    replaced by the real worker engine, never handed back.
 
     The worker already owns a connected adapter for this account, so
     the adapter is taken as given -- never built here. The adapter's
@@ -188,7 +217,8 @@ def build_engine_for_worker(
         raise ValueError(
             "engine factory: symbols is required for a worker engine")
     existing = get_engine(account_id)
-    if existing is not None:
+    if existing is not None and _is_worker_engine(
+            existing, account_id, symbols):
         return existing
     engine = LiveEngine(
         symbols=list(symbols),

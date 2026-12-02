@@ -185,6 +185,43 @@ def test_worker_engine_rebuild_returns_the_same_engine():
     assert second is first, "building twice must not fork the registry"
 
 
+def test_worker_engine_replaces_a_singleton_registered_under_its_id():
+    """A worker process imports live_engine before its factory call.
+
+    At import the module singleton registers under whatever account the
+    process's adapter reports -- in a worker that is the worker's own
+    account -- so the registry already holds an engine for this id that
+    is NOT a worker engine: default scope, no sync evidence, shared
+    stop record, disconnects on stop. The factory must build the real
+    worker engine instead of handing the singleton back.
+    """
+    adapter = _StubAdapter()
+    adapter.connect()
+    # The import-time singleton, as a worker process sees it: default
+    # scope, no reconciliation evidence, shared stop record.
+    singleton = LiveEngine(
+        adapter=_StubAdapter(), account_id=MANAGED_ID,
+        symbols=["BTCUSD", "XAUUSD"],
+        ledger_name="position_manager_singleton_standin.json")
+    assert singleton.status()["configured_symbols"] == ["BTCUSD", "XAUUSD"]
+    register_engine(singleton)
+    assert get_engine(MANAGED_ID) is singleton
+
+    evidence = object()
+    engine = build_engine_for_worker(
+        MANAGED_ID, adapter=adapter, login=1556265,
+        server="FTTrading-Server", symbols=["BTCUSD"],
+        reconciliation_evidence=evidence)
+
+    assert engine is not singleton, "the singleton is not a worker engine"
+    assert engine.adapter is adapter
+    assert engine.status()["symbols"] == ["BTCUSD"]
+    assert engine.status()["configured_symbols"] == ["BTCUSD"]
+    assert engine._reconciliation_evidence is evidence
+    assert engine._stop_record_name == MANAGED_ID8
+    assert get_engine(MANAGED_ID) is engine
+
+
 def test_worker_engine_stop_never_disconnects_the_adapter(tmp_path):
     adapter = _StubAdapter()
     adapter.connect()

@@ -13,6 +13,7 @@ import urllib.error
 from unittest import mock
 
 from operations.twelvedata_client import (
+    INDEX_SYMBOL_MAP,
     TwelveDataClient,
     TwelveDataError,
     provider_symbol_map,
@@ -284,6 +285,40 @@ class TestIndicator(unittest.TestCase):
         self.transport.payloads = [ERROR_PAYLOAD]
         with self.assertRaises(TwelveDataError):
             self.client.rsi("EURUSD", "1day", 14, 2)
+
+
+
+class TestIndexSymbolMap(unittest.TestCase):
+    """The 8 indices need an explicit map (they are not six letters)."""
+
+    EXPECTED_INDICES = {
+        "US30": "DJI", "US100": "NDX", "US500": "SPX", "GER30": "DAX",
+        "UK100": "FTSE", "AUS200": "AXJO", "EU50": "STOXX50E",
+        "FRA40": "CAC",
+    }
+
+    def test_all_indices_map(self):
+        for mt5_symbol, td_symbol in self.EXPECTED_INDICES.items():
+            with self.subTest(symbol=mt5_symbol):
+                self.assertEqual(to_twelvedata_symbol(mt5_symbol), td_symbol)
+
+    def test_index_map_is_complete(self):
+        self.assertEqual(INDEX_SYMBOL_MAP, self.EXPECTED_INDICES)
+
+    def test_universe_map_covers_all_23_provider_symbols(self):
+        from operations.pairs_provider import provider_symbols
+
+        symbols = provider_symbols()
+        self.assertEqual(len(symbols), 23)
+        mapped = provider_universe_map()
+        self.assertEqual(sorted(mapped), sorted(symbols))
+        for symbol in symbols:
+            self.assertTrue(mapped[symbol])
+
+    def test_has_api_key(self):
+        self.assertTrue(TwelveDataClient(api_key="test-key").has_api_key())
+        self.assertFalse(TwelveDataClient(api_key="").has_api_key())
+        self.assertFalse(TwelveDataClient(api_key="   ").has_api_key())
 
 
 if __name__ == "__main__":

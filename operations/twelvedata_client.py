@@ -73,19 +73,39 @@ class TwelveDataError(RuntimeError):
     malformed response). The message never contains the API key."""
 
 
+#: MT5 index symbol -> Twelve Data index symbol. Indices are not six
+#: letters, so the generic rule below cannot map them; the table is explicit
+#: on purpose. CANDIDATE map (bundle §5.2): verify every entry live against
+#: Twelve Data before relying on it — a wrong entry is worse than a missing
+#: one, because the feed would fetch the wrong index.
+INDEX_SYMBOL_MAP: Dict[str, str] = {
+    "US30": "DJI",
+    "US100": "NDX",
+    "US500": "SPX",
+    "GER30": "DAX",
+    "UK100": "FTSE",
+    "AUS200": "AXJO",
+    "EU50": "STOXX50E",
+    "FRA40": "CAC",
+}
+
+
 def to_twelvedata_symbol(mt5_symbol: str) -> str:
     """Map one MT5 symbol to its Twelve Data symbol.
 
     MT5 symbols are six uppercase letters (three-letter base + three-letter
     quote): ``EURUSD`` -> ``EUR/USD``, ``BTCUSD`` -> ``BTC/USD``,
-    ``XAUUSD`` -> ``XAU/USD``. Input is case-insensitive; anything that is
-    not six alphabetic characters raises ``ValueError``.
+    ``XAUUSD`` -> ``XAU/USD``. Indices use the explicit ``INDEX_SYMBOL_MAP``
+    above. Input is case-insensitive; anything that is neither an index nor
+    six alphabetic characters raises ``ValueError``.
     """
     sym = str(mt5_symbol or "").strip().upper()
+    if sym in INDEX_SYMBOL_MAP:
+        return INDEX_SYMBOL_MAP[sym]
     if len(sym) != 6 or not sym.isalpha():
         raise ValueError(
             "cannot map %r to a Twelve Data symbol: expected six letters "
-            "(e.g. EURUSD)" % (mt5_symbol,)
+            "or a known index (e.g. EURUSD, US30)" % (mt5_symbol,)
         )
     return "%s/%s" % (sym[:3], sym[3:])
 
@@ -149,6 +169,10 @@ class TwelveDataClient:
     def clear_cache(self) -> None:
         """Drop every cached response."""
         self._cache.clear()
+
+    def has_api_key(self) -> bool:
+        """True when a non-empty API key is configured (no network call)."""
+        return bool((self._api_key or "").strip())
 
     def _cached(self, key: tuple):
         entry = self._cache.get(key)

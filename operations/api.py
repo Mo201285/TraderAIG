@@ -1718,6 +1718,42 @@ def _account_risk_policy_access(account_id: str) -> tuple[str, Dict]:
     return principal, access
 
 
+def _managed_start_principal(account_id: str, managed: Dict) -> str:
+    """The principal a managed-account engine start runs as: the account's
+    recorded owner.
+
+    The Host supervises managed accounts for every owner, but the backend
+    process runs as the primary owner, so the route's ownership gate would
+    refuse any managed account that is not the primary owner's -- even
+    though the grant downstream (require_for_start, by the account's own
+    identity) is the check that decides whether this account may trade.
+    For a managed account the principal is therefore the row's recorded
+    owner, verified through the same isolation check the gate uses: an
+    unowned row, an unknown account, or an unreadable registry is refused
+    here, exactly as the gate refuses it. This admits the Host acting for
+    the owner; it does not admit starting without a grant, which
+    require_for_start still enforces downstream.
+    """
+    from accounts import isolation
+
+    owner = str(managed.get("owner_user_id") or "").strip()
+    if not owner:
+        raise HTTPException(status_code=403, detail={
+            "reason": "unowned_account",
+            "detail": "this managed account has no recorded owner",
+            "caller_authenticated": False})
+    access = isolation.own_record_access(owner, account_id)
+    if access["reason"] == "unknown_account":
+        raise HTTPException(status_code=404, detail="unknown account")
+    if not access["allowed"]:
+        raise HTTPException(status_code=403, detail={
+            "reason": access["reason"],
+            "detail": access["detail"],
+            "caller_authenticated": access["caller_authenticated"],
+        })
+    return owner
+
+
 @app.get("/accounts/{account_id}/risk-policy")
 def get_account_risk_policy(account_id: str) -> Dict:
     """Effective risk limits for an owned account; this is not trade approval."""
@@ -8312,17 +8348,24 @@ def mt5_engine_start(payload: Dict) -> Dict:
     account_id = str(payload.get("account_id") or "").strip()
     if not account_id:
         raise HTTPException(status_code=400, detail="account_id is required")
-    principal, _ = _account_risk_policy_access(account_id)
-    _guard(Entitlement.CAN_TRADE, owner_user_id=principal)
     from operations.live_engine import managed_account_row
 
     # A managed account's engine lives in its worker, not in this
     # process: delegate the start (and its full re-validation) to the
     # worker. The singleton is never touched for a managed account.
+    # The managed row is resolved BEFORE the ownership gate: the gate
+    # runs as the backend process's primary owner, so it would refuse
+    # any managed account that is not the primary owner's -- even though
+    # the grant is enforced downstream by require_for_start. For a
+    # managed account the principal is the row's recorded owner.
     managed = managed_account_row(account_id)
     if managed is not None:
+        principal = _managed_start_principal(account_id, managed)
+        _guard(Entitlement.CAN_TRADE, owner_user_id=principal)
         return _start_managed_engine(account_id, managed, payload,
                                      principal)
+    principal, _ = _account_risk_policy_access(account_id)
+    _guard(Entitlement.CAN_TRADE, owner_user_id=principal)
     from operations.live_engine import (mt5_live_armed,
                                         promotion_cleared_strategies,
                                         resolve_live_engine)

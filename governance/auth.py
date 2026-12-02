@@ -122,7 +122,7 @@ WEBHOOK_OPEN_EXCLUDES = frozenset({"/webhooks/deliveries"})
 # has no session and never will, so demanding one would make the bridge
 # unreachable in production while adding no security: the route itself
 # authenticates the bridge token (503 unconfigured, 401 invalid).
-# Only the three device-authenticated routes match -- GET
+# Only the four device-authenticated routes match -- GET
 # /live-state/snapshots/{account_id} is deliberately NOT here: the site reads
 # it with a session, and the route enforces ownership.
 def _live_state_device_route(method: str, path: str) -> bool:
@@ -133,6 +133,9 @@ def _live_state_device_route(method: str, path: str) -> bool:
         return True
     if (method.upper() == "GET"
             and clean == "/live-state/grant-requests/pending"):
+        return True
+    if (method.upper() == "GET"
+            and clean == "/market/candles"):
         return True
     if (method.upper() == "POST" and len(segments) == 4
             and segments[0] == "live-state"

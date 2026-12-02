@@ -8537,6 +8537,34 @@ def resolve_live_grant_request(request: Request, request_id: str,
     return result
 
 
+@app.get("/market/candles")
+def get_market_candles(request: Request, symbol: str = "",
+                       timeframe: str = "M15", count: int = 300) -> Dict:
+    """Twelve Data candles, served by the cloud (device auth only).
+
+    The device's market plane pulls its primary feed from here; the
+    cloud is the one place that spends Twelve Data credits, behind a
+    shared TTL cache and a daily budget guard. The device authenticates
+    with the same bridge token as the live-state routes (503
+    unconfigured, 401 invalid). Symbols are the canonical TraderAIG
+    spellings (EURUSD); the service maps them to Twelve Data.
+    """
+    from operations.cloud_candles import (
+        CloudCandlesError, get_cloud_candle_service)
+
+    _live_state_device_token(request)
+    try:
+        result = get_cloud_candle_service().candles(
+            symbol, timeframe=timeframe, count=count)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except CloudCandlesError as exc:
+        raise HTTPException(
+            status_code=exc.http_status, detail=str(exc)) from exc
+    return {"ok": True, "source": "twelvedata", "served_by": "cloud",
+            **result}
+
+
 @app.post("/mt5/engine/start")
 def mt5_engine_start(payload: Dict) -> Dict:
     """Start the live MT5 decision loop, placing real venue orders.

@@ -220,8 +220,18 @@ class WorkerClient:
         })
 
     def engine_status(self) -> Dict[str, Any]:
-        """The worker-hosted engine's readiness (GET /worker/engine)."""
-        return self._request("GET", "/worker/engine")
+        """The worker-hosted engine's readiness (GET /worker/engine).
+
+        A status read re-validates the launch gate inside the worker
+        (authorization, account proof, launch checks), so it gets the
+        same long floor as a start rather than the 5 s read default:
+        the first reads after a worker restart take 11-20 s, and
+        timing one out early makes a slow-but-healthy worker look
+        unreachable -- which refuses the auto-start and exhausts the
+        Host's restart budget.
+        """
+        return self._request("GET", "/worker/engine",
+                             timeout=max(self.timeout, 30.0))
 
     def engine_start(self, interval: float = 30.0) -> Dict[str, Any]:
         """Start the worker-hosted engine (POST /worker/engine/start).

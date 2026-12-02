@@ -608,8 +608,14 @@ def test_place_order_uses_a_longer_timeout_than_reads():
 
     client = WorkerClient(WorkerEndpoint(ACCOUNT_B, 8100), opener=opener)
     client.place_order(_frame())
+    client.engine_status()
     client.positions()
     assert seen["http://127.0.0.1:8100/worker/order"] >= 30.0
+    # A readiness read re-validates the launch gate inside the worker,
+    # so it gets the same 30 s floor as a start (2026-12-02: the 5 s
+    # read default timed out the first reads after a restart and the
+    # Host's auto-start budget was exhausted on a healthy worker).
+    assert seen["http://127.0.0.1:8100/worker/engine"] >= 30.0
     assert seen["http://127.0.0.1:8100/worker/positions"] == 5.0
 
 

@@ -612,10 +612,12 @@ def test_place_order_uses_a_longer_timeout_than_reads():
     client.positions()
     assert seen["http://127.0.0.1:8100/worker/order"] >= 30.0
     # A readiness read re-validates the launch gate inside the worker,
-    # so it gets the same 30 s floor as a start (2026-12-02: the 5 s
-    # read default timed out the first reads after a restart and the
-    # Host's auto-start budget was exhausted on a healthy worker).
-    assert seen["http://127.0.0.1:8100/worker/engine"] >= 30.0
+    # so it gets a longer floor than a start (2026-12-03: the 30 s floor
+    # was still too short -- the slowest observed warm reads are ~42 s,
+    # and reads on a running-engine worker exceeded 60 s; a timed-out
+    # read makes a healthy worker look unreachable, refuses the
+    # auto-start and exhausts the Host's restart budget).
+    assert seen["http://127.0.0.1:8100/worker/engine"] >= 60.0
     assert seen["http://127.0.0.1:8100/worker/positions"] == 5.0
 
 

@@ -8147,9 +8147,15 @@ def _start_managed_engine(account_id: str, managed: Dict,
             account_id, owner_user_id=principal,
             login=login, server=server)
     except LiveAuthorizationError as exc:
+        log.warning(
+            "managed engine start refused: account %s (login %s, server %s): %s: %s",
+            account_id, login, server, exc.code, exc)
         raise HTTPException(status_code=exc.status_code, detail={
             "code": exc.code, "message": str(exc)}) from exc
     if not mt5_live_armed():
+        log.warning(
+            "managed engine start refused: account %s (login %s, server %s): MT5_LIVE_TRADING is not enabled",
+            account_id, login, server)
         raise HTTPException(
             status_code=403,
             detail="MT5_LIVE_TRADING is not enabled. Real venue orders stay off "
@@ -8157,6 +8163,9 @@ def _start_managed_engine(account_id: str, managed: Dict,
                    "default-off convention as CEX_LIVE_ALLOWED.")
     cleared = promotion_cleared_strategies()
     if not cleared:
+        log.warning(
+            "managed engine start refused: account %s (login %s, server %s): no strategy is at the paper/production stage",
+            account_id, login, server)
         raise HTTPException(
             status_code=403,
             detail="no strategy is at the paper/production stage, so the "
@@ -8183,18 +8192,33 @@ def _start_managed_engine(account_id: str, managed: Dict,
         client = WorkerClient(endpoint)
         readiness = client.engine_status()
     except WorkerError as exc:
+        log.warning(
+            "managed engine start refused: account %s (login %s, server %s): worker engine state unavailable: %s",
+            account_id, login, server, exc)
         raise HTTPException(
             status_code=503,
             detail=f"worker engine state unavailable: {exc}") from exc
     if not isinstance(readiness, dict) or readiness.get("ok") is not True:
         detail = (str(readiness.get("error") or "")
                   if isinstance(readiness, dict) else "")
+        log.warning(
+            "managed engine start refused: account %s "
+            "(login %s, server %s): worker engine state "
+            "unavailable%s",
+            account_id, login, server,
+            (f": {detail}" if detail else "")),
         raise HTTPException(
             status_code=503,
             detail="worker engine state unavailable"
                    + (f": {detail}" if detail else ""))
     if readiness.get("would_start") is not True:
         blockers = readiness.get("refusals") or ["launch gate is not green"]
+        log.warning(
+            "managed engine start refused: account %s "
+            "(login %s, server %s): live launch evidence "
+            "failed: %s",
+            account_id, login, server,
+            ", ".join(str(b) for b in blockers)),
         raise HTTPException(
             status_code=403,
             detail="live launch evidence failed: " + ", ".join(
@@ -8205,6 +8229,9 @@ def _start_managed_engine(account_id: str, managed: Dict,
     try:
         result = client.engine_start(interval)
     except WorkerError as exc:
+        log.warning(
+            "managed engine start refused: account %s (login %s, server %s): worker engine start failed: %s",
+            account_id, login, server, exc)
         raise HTTPException(
             status_code=503,
             detail=f"worker engine start failed: {exc}") from exc
@@ -8212,6 +8239,13 @@ def _start_managed_engine(account_id: str, managed: Dict,
         detail = (str(result.get("error") or "")
                   if isinstance(result, dict) else "")
         errors = (result.get("errors") if isinstance(result, dict) else None)
+        log.warning(
+            "managed engine start refused: account %s "
+            "(login %s, server %s): live engine refused "
+            "to start%s%s",
+            account_id, login, server,
+            (f": {detail}" if detail else ""),
+            (f" ({errors})" if errors else "")),
         raise HTTPException(
             status_code=409,
             detail="live engine refused to start"

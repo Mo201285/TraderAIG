@@ -52,6 +52,25 @@ class TestMarketPlaneFeedFallback(unittest.TestCase):
         self.assertEqual(len(primary.calls), 1)
         self.assertEqual(len(fallback.calls), 1)
 
+    def test_falls_back_to_cex_when_both_higher_feeds_fail(self):
+        primary = _FakeFetcher(error=RuntimeError("twelvedata down"))
+        middle = _FakeFetcher(error=RuntimeError("mt5 down"))
+        third = _FakeFetcher(bars=[_candle("BTCUSD", "M1", 50000.0)])
+        plane = MarketPlane(min_pull_interval=0.0)
+        plane.register_feed("twelvedata", primary)
+        plane.register_feed("mt5", middle)
+        plane.register_feed("cex", third)
+        read = plane.read("BTCUSD", "M1", 2)
+        self.assertEqual(len(read.candles), 1)
+        self.assertEqual(read.candles[0].close, 50000.0)
+        win = plane.window("BTCUSD", "M1")
+        self.assertEqual(win.source, "cex")
+        self.assertTrue(any("twelvedata" in err for err in win.errors))
+        self.assertTrue(any("mt5" in err for err in win.errors))
+        self.assertEqual(len(primary.calls), 1)
+        self.assertEqual(len(middle.calls), 1)
+        self.assertEqual(len(third.calls), 1)
+
     def test_stays_with_fallback_until_restart(self):
         primary = _FakeFetcher(error=RuntimeError("boom"))
         fallback = _FakeFetcher(bars=[_candle("EURUSD", "M1", 1.1000)])

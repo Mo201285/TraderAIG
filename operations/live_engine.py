@@ -27,6 +27,7 @@ from governance.identity import RiskPolicy
 from learning.experience import ledger
 from operations.backtest import PaperExecutor
 from operations.macro_feed import macro_updater
+from operations.cloud_feed import CloudFeed
 from operations.okx_feed import OKXFeed
 from operations.position_manager import PositionManager
 from operations.twelvedata_feed import TwelveDataFeed
@@ -327,7 +328,12 @@ class LiveEngine:
         # keeps tests and simulations off the live singleton.
         self._plane = plane if plane is not None else market_plane
         self._plane.register_feed("mt5", self._adapter.fetch_candles)
-        # Twelve Data is the primary candle source for every symbol class.
+        # The cloud is the primary candle source: one shared Twelve Data
+        # cache and budget on the cloud backend. When it raises (cloud
+        # unreachable, no key, budget spent) the pull falls back to the
+        # direct Twelve Data feed below, then MT5, then OKX.
+        self._plane.register_feed("cloud", CloudFeed())
+        # Twelve Data direct is the fallback when the cloud feed fails.
         # The plane tries its registered feeds in rank order, so when this
         # feed raises (no key, API failure, budget spent) the pull falls
         # back to the MT5 feed above and the window honestly says so.

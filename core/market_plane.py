@@ -66,6 +66,7 @@ VENUE_TIMEFRAME_ALIASES: Dict[str, str] = {
 # Source priority: a direct live feed outranks the file bridge, which outranks
 # a local pull used only as a fallback. Equal priorities never mix.
 SOURCE_PRIORITY: Dict[str, int] = {
+    "cloud": 115,  # the cloud-served Twelve Data feed
     "twelvedata": 110,
     "mt5": 100,
     "cex": 90,

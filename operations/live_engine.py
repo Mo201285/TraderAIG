@@ -1405,7 +1405,9 @@ def live_engine_readiness_for_engine(
                 "account_environment"),
         },
         "refusals": refusals,
-        "status": engine.status(),
+        "status": (engine.status() if adapter is not None else {
+            "running": False, "connected": False, "available": False,
+            "login": "", "server": ""}),
     }
 
 

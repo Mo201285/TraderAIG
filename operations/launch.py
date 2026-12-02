@@ -63,6 +63,8 @@ def collect_mt5_runtime_checks(*, settings=None, engine=None, accounts=None,
                                eligible_strategies: Optional[List[str]] = None,
                                include_operational: bool = True,
                                evaluation_store=None,
+                               login: Optional[Any] = None,
+                               server: Optional[Any] = None,
                                now: Optional[float] = None) -> List[Dict[str, Any]]:
     """Measure MT5 launch evidence from the running deployment.
 
@@ -112,8 +114,18 @@ def collect_mt5_runtime_checks(*, settings=None, engine=None, accounts=None,
         "authentication is enforced" if enforcement else
         "authentication is off; live start is refused"))
 
-    login = str(getattr(settings.mt5, "login", 0) or "").strip()
-    server = str(getattr(settings.mt5, "server", "") or "").strip()
+    # A per-account caller (a worker engine) grades its own account:
+    # the override wins when given, else the configured account. This
+    # is the only use of `settings` in this function, so the override
+    # fully de-configures the static checks.
+    if login is None or not str(login).strip():
+        login = str(getattr(settings.mt5, "login", 0) or "").strip()
+    else:
+        login = str(login).strip()
+    if server is None or not str(server).strip():
+        server = str(getattr(settings.mt5, "server", "") or "").strip()
+    else:
+        server = str(server).strip()
     account = None
     account_error = ""
     try:

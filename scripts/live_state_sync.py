@@ -6,6 +6,12 @@ Operator entry point for the device side of the bridge. Two commands:
         Collect the device's authorization + readiness snapshot for one
         account and push it to the cloud (outbound HTTPS only).
 
+    python -m scripts.live_state_sync push --all-managed
+        Push one snapshot per account: the configured account plus
+        every managed account in competitions.json, so the site shows
+        the same readiness for every trading account (bundle §9:
+        readiness lives in the cloud and is the same everywhere).
+
     python -m scripts.live_state_sync poll-grants
         Fetch pending deferred grant/revoke requests from the cloud,
         carry each out through the existing probe + grant/revoke path,
@@ -29,6 +35,7 @@ import argparse
 import os
 import sys
 from pathlib import Path
+from typing import List
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
@@ -79,7 +86,45 @@ def _client() -> LiveStateClient:
     return LiveStateClient(base_url, token)
 
 
+def _all_push_account_ids() -> List[str]:
+    """The configured account plus every managed account.
+
+    The configured account resolves through the registry (its
+    login/server from settings); the managed accounts come from
+    competitions.json. A missing configured account is not fatal: the
+    managed accounts still push.
+    """
+    from operations.managed_accounts import load_managed_accounts
+
+    ids: List[str] = []
+    try:
+        from core.config import settings as _settings
+        from persistence.repositories_accounts import (
+            AccountRegistryRepository,
+        )
+
+        login = str(getattr(_settings.mt5, "login", 0) or "").strip()
+        server = str(getattr(_settings.mt5, "server", "") or "").strip()
+        row = AccountRegistryRepository().get_by_identity(
+            "mt5", login, server)
+        if row:
+            ids.append(str(row.get("account_id") or ""))
+    except Exception as exc:  # noqa: BLE001 - a missing configured account is not fatal
+        print(f"live_state_sync: configured account lookup skipped: {exc}",
+              file=sys.stderr)
+    for entry in load_managed_accounts():
+        account_id = str(entry.get("account_id") or "").strip()
+        if account_id and account_id not in ids:
+            ids.append(account_id)
+    return [account_id for account_id in ids if account_id]
+
+
 def _cmd_push(args: argparse.Namespace) -> int:
+    if getattr(args, "all_managed", False):
+        return _cmd_push_all(args)
+    if not str(getattr(args, "account_id", "") or "").strip():
+        print("push needs --account-id or --all-managed", file=sys.stderr)
+        return 2
     # The client is built first: a missing bridge configuration refuses
     # before any registry read, and no snapshot is fabricated.
     client = _client()
@@ -99,6 +144,33 @@ def _cmd_push(args: argparse.Namespace) -> int:
     print(f"pushed snapshot for {args.account_id} "
           f"(received_at={result.get('received_at')})")
     return 0
+
+
+def _cmd_push_all(_args: argparse.Namespace) -> int:
+    """Push one snapshot per account (configured + managed)."""
+    client = _client()
+    _rehydrate_identity()
+    account_ids = _all_push_account_ids()
+    if not account_ids:
+        print("no accounts to push", file=sys.stderr)
+        return 1
+    failures = 0
+    for account_id in account_ids:
+        try:
+            snapshot = build_snapshot(account_id)
+        except Exception as exc:  # noqa: BLE001 - unknown account, no snapshot
+            print(f"snapshot failed for {account_id}: {exc}", file=sys.stderr)
+            failures += 1
+            continue
+        try:
+            result = client.push_snapshot(snapshot)
+        except LiveStateError as exc:
+            print(f"push failed for {account_id}: {exc}", file=sys.stderr)
+            failures += 1
+            continue
+        print(f"pushed snapshot for {account_id} "
+              f"(received_at={result.get('received_at')})")
+    return 1 if failures else 0
 
 
 def _cmd_poll_grants(_args: argparse.Namespace) -> int:
@@ -123,8 +195,10 @@ def main(argv=None) -> int:
         description="Device -> cloud live-trading state bridge (Phase 1).")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    push = sub.add_parser("push", help="push one account snapshot to the cloud")
-    push.add_argument("--account-id", required=True)
+    push = sub.add_parser("push", help="push account snapshots to the cloud")
+    push.add_argument("--account-id", default="")
+    push.add_argument("--all-managed", action="store_true",
+                      help="push the configured account plus every managed account")
     push.set_defaults(func=_cmd_push)
 
     poll = sub.add_parser(

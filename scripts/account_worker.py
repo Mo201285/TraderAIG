@@ -222,6 +222,11 @@ class WorkerState:
         self._orders_lock = threading.Lock()
         self.orders = 0
         self.last_order_at: Optional[float] = None
+        # The hosted live engine (Phase 3, per-account engine start).
+        # Built lazily on the first engine request, never at worker
+        # startup: a build failure must not kill the worker, whose
+        # primary job is serving the terminal.
+        self._engine: Any = None
 
     def attach(self, adapter: Any) -> bool:
         """Record the adapter and connect it. False on an attach failure."""
@@ -616,6 +621,143 @@ class WorkerState:
     def stop(self) -> None:
         self._stop.set()
 
+    # -- hosted live engine (Phase 3, per-account engine start) --------
+    #
+    # The engine lives in THIS process because this process owns the
+    # account's terminal session (one mt5.initialize() per process per
+    # terminal). It shares the worker's already-connected adapter and
+    # never disconnects it: stopping the engine must not kill the
+    # terminal session this worker serves. The engine is built lazily
+    # on the first engine request; a build failure is reported, never
+    # fatal to the worker.
+
+    def _ensure_engine(self) -> Any:
+        """The account's engine, built on first use, or raise the reason."""
+        if self._engine is not None:
+            return self._engine
+        from operations.managed_accounts import managed_account_entry
+
+        entry = managed_account_entry(self.account_id)
+        if entry is None:
+            raise RuntimeError(
+                f"no managed entry for account {self.account_id} "
+                "in competitions.json")
+        symbols = entry.get("symbols") or []
+        if not symbols:
+            raise RuntimeError(
+                f"no symbols configured for account {self.account_id} "
+                "in competitions.json; the engine scope is required")
+        adapter = self._adapter
+        if adapter is None or not getattr(adapter, "connected", False):
+            raise RuntimeError("no terminal attached")
+        from operations.engine_factory import build_engine_for_worker
+
+        engine = build_engine_for_worker(
+            self.account_id, adapter=adapter,
+            login=entry["login"], server=entry["server"],
+            symbols=list(symbols),
+            reconciliation_evidence=_WorkerSyncEvidence(self))
+        self._engine = engine
+        return engine
+
+    def engine_status(self) -> Dict[str, Any]:
+        """This account's engine readiness, measured in this process.
+
+        The backend proxies its GET /mt5/engine here for a managed
+        account; the worker must never call the backend's readiness
+        (which would proxy back to itself).
+        """
+        try:
+            engine = self._ensure_engine()
+        except Exception as exc:  # noqa: BLE001 - reported, not swallowed
+            self.last_error = str(exc)
+            return {"ok": False, "status": 503, "error": str(exc)}
+        try:
+            from operations.live_engine import (
+                live_engine_readiness_for_engine,
+            )
+
+            readiness = live_engine_readiness_for_engine(
+                engine, self.account_id)
+        except Exception as exc:  # noqa: BLE001 - reported, not swallowed
+            self.last_error = str(exc)
+            return {"ok": False, "status": 503, "error": str(exc)}
+        return {"ok": True, "account_id": self.account_id, **readiness}
+
+    def engine_start(self, interval: Any = 30.0) -> Dict[str, Any]:
+        """Start the hosted engine (full re-validation inside start())."""
+        try:
+            engine = self._ensure_engine()
+        except Exception as exc:  # noqa: BLE001 - reported, not swallowed
+            self.last_error = str(exc)
+            return {"ok": False, "status": 503, "error": str(exc)}
+        try:
+            interval = float(interval)
+        except (TypeError, ValueError):
+            return {"ok": False, "status": 400,
+                    "error": "interval must be a number"}
+        if not 1.0 <= interval <= 3600.0:
+            return {"ok": False, "status": 400,
+                    "error": "interval must be between 1 and 3600 seconds"}
+        started = bool(engine.start(interval))
+        status = engine.status()
+        if not started:
+            return {"ok": False, "status": 409,
+                    "error": "live engine refused to start",
+                    "errors": status.get("errors") or [],
+                    "engine_status": status}
+        return {"ok": True, "started": True, "account_id": self.account_id,
+                "engine_status": status}
+
+    def engine_stop(self, reason: str = "", caller: str = ""
+                    ) -> Dict[str, Any]:
+        """Stop the hosted engine without disconnecting the terminal."""
+        engine = self._engine
+        if engine is None:
+            return {"ok": True, "stopped": False,
+                    "account_id": self.account_id,
+                    "reason": "no engine built for this account"}
+        was_running = bool(engine.status().get("running"))
+        engine.stop(reason=reason or "operator stop via API",
+                    caller=caller or "worker:engine_stop")
+        return {"ok": True, "stopped": was_running,
+                "account_id": self.account_id,
+                "engine_status": engine.status()}
+
+    def stop_engine(self) -> None:
+        """Stop the hosted engine (if any) for worker shutdown."""
+        engine = self._engine
+        if engine is None:
+            return
+        try:
+            engine.stop(reason="worker shutting down",
+                        caller="worker:shutdown")
+        except Exception as exc:  # noqa: BLE001 - shutdown must not fail
+            self.last_error = str(exc)
+
+
+class _WorkerSyncEvidence:
+    """The worker's own reconciliation evidence for the launch gate.
+
+    The sync loop is a reconciliation pass (its own docstring says
+    so): each successful cycle reconciles the terminal session with
+    the durable store. The gate's freshness check reads this, not the
+    process-global reconciliation engine, which has no data in the
+    worker process before a first start -- so without it the gate
+    could never go green.
+    """
+
+    def __init__(self, state: "WorkerState") -> None:
+        self._state = state
+
+    def summary(self, recent: int = 1) -> Dict[str, Any]:
+        return {
+            "attempted": int(self._state.cycles),
+            "last_ok": bool(self._state.cycles > 0
+                            and self._state.last_error is None),
+            "last_at": self._state.last_cycle_at,
+        }
+
 
 def build_handler(state: WorkerState, *, token: str = "",
                   shutdown: Optional[Callable[[], None]] = None) -> type:
@@ -677,6 +819,12 @@ def build_handler(state: WorkerState, *, token: str = "",
                 result = state.quotes([s for s in raw.split(",") if s.strip()])
                 return self._send(int(result.get("status") or
                                       (200 if result.get("ok") else 503)), result)
+            if path in ("/worker/engine", "/engine"):
+                result = state.engine_status()
+                # The code comes from ok, not from result["status"]: the
+                # readiness payload carries its own "status" (the engine
+                # status dict), which is not an HTTP code.
+                return self._send(200 if result.get("ok") else 503, result)
             return self._send(404, {"ok": False, "error": "unknown route",
                                     "routes": ["/worker/health",
                                     "/worker/account",
@@ -684,6 +832,7 @@ def build_handler(state: WorkerState, *, token: str = "",
                                                "/worker/history",
                                                "/worker/candles",
                                                "/worker/quotes",
+                                               "/worker/engine",
                                                "/worker/order",
                                                "/worker/sync"]})
 
@@ -738,12 +887,27 @@ def build_handler(state: WorkerState, *, token: str = "",
                 symbols = body.get("symbols") if isinstance(body, dict) else None
                 result = state.sync(symbols)
                 return self._send(200 if result.get("ok") else 503, result)
+            if path in ("/worker/engine/start", "/engine/start"):
+                body = self._read_json()
+                if body is None:
+                    return
+                result = state.engine_start(body.get("interval", 30))
+                return self._send(int(result.get("status") or 200), result)
+            if path in ("/worker/engine/stop", "/engine/stop"):
+                body = self._read_json()
+                if body is None:
+                    return
+                result = state.engine_stop(str(body.get("reason") or ""),
+                                           str(body.get("caller") or ""))
+                return self._send(int(result.get("status") or 200), result)
             return self._send(404, {"ok": False, "error": "unknown route",
                                     "routes": ["/worker/health",
                                                "/worker/positions",
                                                "/worker/shutdown",
                                                "/worker/order",
-                                               "/worker/sync"]})
+                                               "/worker/sync",
+                                               "/worker/engine/start",
+                                               "/worker/engine/stop"]})
 
         def _read_json(self) -> Optional[Dict[str, Any]]:
             length = int(self.headers.get("Content-Length", "0") or 0)
@@ -872,6 +1036,11 @@ def run(*, port: int, account_id: str, symbols: Optional[list] = None,
         worker_lifecycle.record(account_id, "loop_ended_cleanup")
         print("account_worker: serving loop ended; starting cleanup",
               file=sys.stderr)
+        # The hosted engine first: its thread must end while the
+        # session is still up, and its stop never disconnects the
+        # adapter -- the disconnect below is what releases the
+        # terminal at process exit.
+        state.stop_engine()
         state.stop()
         try:
             mt5_adapter.disconnect()

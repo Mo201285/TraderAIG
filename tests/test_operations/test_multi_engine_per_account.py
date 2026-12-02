@@ -537,8 +537,12 @@ def _host(tmp_path, *, ensure=None, settings=None, engine_probe=None,
         probe=lambda *a, **k: dict(HEALTHY_PROBE),
         ensure=ensure if ensure is not None else _Ensure(),
         state_dir=tmp_path,
-        # No managed list in these tests: see test_host.py.
-        competitions_file=tmp_path / 'no-such-competitions.json',
+        # Pin an empty managed list: `_trading_accounts()` now reads
+        # `competitions.json`, and the real repo file lists enabled
+        # accounts -- without this pin these tests would supervise (and
+        # try to restart) those accounts' engines too. The managed-list
+        # inclusion is pinned in test_per_account_engine_start.py.
+        competitions_file=tmp_path / "competitions.json",
         supervisor_factory=_Supervisor,
         engine_probe=engine_probe,
         engine_start=engine_start,

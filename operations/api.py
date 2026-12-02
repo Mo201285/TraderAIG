@@ -8111,6 +8111,161 @@ def resolve_live_grant_request(request: Request, request_id: str,
     return result
 
 
+def _start_managed_engine(account_id: str, managed: Dict,
+                          payload: Dict, principal: str) -> Dict:
+    """Start a managed account's worker-hosted engine.
+
+    The backend is the operator-facing gate (CAN_TRADE was checked by
+    the caller; the grant is checked here by identity, the rail and
+    the cleared set are checked here); the worker is the execution
+    gate (its engine.start() re-validates everything, including the
+    operational checks, before the loop starts). No local engine is
+    resolved, no symbols are configured here (they are the account's
+    deployment record in competitions.json), and the configured
+    account's reconciliation loop is never started for a managed
+    account.
+    """
+    from accounts.live_authorization import (
+        LiveAuthorizationError,
+        account_live_authorizations,
+    )
+    from execution.worker_client import (
+        WorkerClient,
+        WorkerError,
+        endpoint_for,
+    )
+    from operations.live_engine import (
+        mt5_live_armed,
+        paper_engine,
+        promotion_cleared_strategies,
+    )
+
+    login = str(managed.get("venue_login") or "").strip()
+    server = str(managed.get("venue_server") or "").strip()
+    try:
+        account_live_authorizations.require_for_start(
+            account_id, owner_user_id=principal,
+            login=login, server=server)
+    except LiveAuthorizationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    if not mt5_live_armed():
+        raise HTTPException(
+            status_code=403,
+            detail="MT5_LIVE_TRADING is not enabled. Real venue orders stay off "
+                   "until the operator arms them explicitly; this is the same "
+                   "default-off convention as CEX_LIVE_ALLOWED.")
+    cleared = promotion_cleared_strategies()
+    if not cleared:
+        raise HTTPException(
+            status_code=403,
+            detail="no strategy is at the paper/production stage, so the "
+                   "governor would veto every candidate. Promote a validated "
+                   "strategy first.")
+    if payload.get("symbols") is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="symbols are the account's deployment record in "
+                   "competitions.json, not a per-call override")
+    try:
+        interval = float(payload.get("interval", 30))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400,
+                            detail="interval must be a number") from None
+    # The worker's readiness is the launch gate for this account: a
+    # red gate refuses here with the named blockers instead of asking
+    # the worker to start an engine it must refuse.
+    try:
+        endpoint = endpoint_for(account_id)
+        if endpoint is None:
+            raise WorkerError(
+                f"no worker recorded for account {account_id}")
+        client = WorkerClient(endpoint)
+        readiness = client.engine_status()
+    except WorkerError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"worker engine state unavailable: {exc}") from exc
+    if not isinstance(readiness, dict) or readiness.get("ok") is not True:
+        detail = (str(readiness.get("error") or "")
+                  if isinstance(readiness, dict) else "")
+        raise HTTPException(
+            status_code=503,
+            detail="worker engine state unavailable"
+                   + (f": {detail}" if detail else ""))
+    if readiness.get("would_start") is not True:
+        blockers = readiness.get("refusals") or ["launch gate is not green"]
+        raise HTTPException(
+            status_code=403,
+            detail="live launch evidence failed: " + ", ".join(
+                str(b) for b in blockers))
+    if paper_engine is not None:
+        if paper_engine.status().get("running"):
+            paper_engine.stop()
+    try:
+        result = client.engine_start(interval)
+    except WorkerError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"worker engine start failed: {exc}") from exc
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        detail = (str(result.get("error") or "")
+                  if isinstance(result, dict) else "")
+        errors = (result.get("errors") if isinstance(result, dict) else None)
+        raise HTTPException(
+            status_code=409,
+            detail="live engine refused to start"
+                   + (f": {detail}" if detail else "")
+                   + (f" ({errors})" if errors else ""))
+    st = result.get("engine_status") or {}
+    return {"started": True, "interval": interval, "live": True,
+            "account_id": account_id,
+            "promotion_cleared": cleared,
+            "worker_engine": True,
+            "symbols": st.get("symbols"), "status": st}
+
+
+def _stop_managed_engine(account_id: str) -> Dict:
+    """Stop a managed account's worker-hosted engine.
+
+    The configured account's reconciliation loop is NOT stopped here:
+    it belongs to the singleton's engine, and stopping it for a
+    managed stop would kill the singleton's freshness evidence. The
+    worker engine's stop records caller "api:/mt5/engine/stop", so
+    the Host respects the operator stop and does not auto-restart.
+    A missing worker means nothing is running to stop.
+    """
+    from execution.worker_client import (
+        WorkerClient,
+        WorkerError,
+        endpoint_for,
+    )
+
+    try:
+        endpoint = endpoint_for(account_id)
+        if endpoint is None:
+            return {"stopped": False, "account_id": account_id,
+                    "reason": "no worker recorded for this account",
+                    "status": {"running": False}}
+        result = WorkerClient(endpoint).engine_stop(
+            reason="operator stop via API",
+            caller="api:/mt5/engine/stop")
+    except WorkerError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"worker engine stop failed: {exc}") from exc
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        detail = (str(result.get("error") or "")
+                  if isinstance(result, dict) else "")
+        raise HTTPException(
+            status_code=503,
+            detail="worker engine stop failed"
+                   + (f": {detail}" if detail else ""))
+    return {"stopped": True, "account_id": account_id,
+            "was_running": bool(result.get("stopped")),
+            "status": result.get("engine_status") or {}}
+
+
 @app.post("/mt5/engine/start")
 def mt5_engine_start(payload: Dict) -> Dict:
     """Start the live MT5 decision loop, placing real venue orders.
@@ -8125,6 +8280,15 @@ def mt5_engine_start(payload: Dict) -> Dict:
         raise HTTPException(status_code=400, detail="account_id is required")
     principal, _ = _account_risk_policy_access(account_id)
     _guard(Entitlement.CAN_TRADE, owner_user_id=principal)
+    from operations.live_engine import managed_account_row
+
+    # A managed account's engine lives in its worker, not in this
+    # process: delegate the start (and its full re-validation) to the
+    # worker. The singleton is never touched for a managed account.
+    managed = managed_account_row(account_id)
+    if managed is not None:
+        return _start_managed_engine(account_id, managed, payload,
+                                     principal)
     from operations.live_engine import (mt5_live_armed,
                                         promotion_cleared_strategies,
                                         resolve_live_engine)
@@ -8223,10 +8387,15 @@ def mt5_engine_stop(payload: Optional[Dict] = None) -> Dict:
     engine is stopped, exactly as before.
     """
     _guard(Entitlement.CAN_TRADE)
-    from operations.live_engine import live_engine, resolve_live_engine
+    from operations.live_engine import (
+        live_engine, managed_account_row, resolve_live_engine)
     from operations.worker_reconciliation import worker_reconciliation_loop
 
     account_id = str((payload or {}).get("account_id") or "").strip()
+    if account_id:
+        managed = managed_account_row(account_id)
+        if managed is not None:
+            return _stop_managed_engine(account_id)
     engine = (resolve_live_engine(account_id) if account_id
               else live_engine)
     worker_reconciliation_loop.stop()

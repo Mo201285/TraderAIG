@@ -351,11 +351,16 @@ class HostSupervisor:
     def _trading_accounts(self) -> List[Dict[str, Any]]:
         """Accounts whose live engines this Host supervises (Option A).
 
-        Phase 2: the configured account only. A managed account joins
-        this list only when it is explicitly enabled for trading
-        (``settings.mt5.managed_accounts``, ``enabled=True``) -- Phase 3.
-        Until then the Host supervises exactly one engine, as before,
-        and no second engine is ever started.
+        The configured account, plus every managed account that is
+        explicitly enabled -- from the managed list
+        (``competitions.json``, ``enabled=True``) and from
+        ``settings.mt5.managed_accounts`` (``enabled=True``). The list
+        is a supervision source, NOT activation: it says which
+        accounts have workers on this device. Activation is the
+        cloud-defined live authorization, checked by the launch gate
+        (``would_start``) -- a listed account without a grant is
+        supervised but never started, and no device-only flag gates
+        activation (bundle §9, cloud-defined services).
         """
         accounts: List[Dict[str, Any]] = []
         configured = self._configured_account()
@@ -378,6 +383,19 @@ class HostSupervisor:
                 "login": str(getattr(entry, "login", "") or "").strip(),
                 "server": str(getattr(entry, "server", "") or "").strip(),
                 "status": "active",
+            })
+        for entry in self._load_managed_accounts():
+            account_id = str(entry.get("account_id") or "").strip()
+            if not account_id or not entry.get("enabled", True):
+                continue
+            if account_id in seen:
+                continue
+            seen.add(account_id)
+            accounts.append({
+                "account_id": account_id,
+                "login": str(entry.get("login") or "").strip(),
+                "server": str(entry.get("server") or "").strip(),
+                "status": str(entry.get("status") or "active"),
             })
         return accounts
 

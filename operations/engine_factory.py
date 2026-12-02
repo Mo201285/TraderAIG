@@ -32,7 +32,14 @@ engine, never grants consent, and never reads a credential:
   engines in ONE process would still share one account mirror. That
   is why the factory is construction, not co-location: one engine per
   worker process is the deployment shape that makes the isolation
-  real.
+  real. The worker variant (``build_engine_for_worker``) is the Phase 3
+  shape: the worker already owns a connected adapter for its account,
+  so the factory takes that adapter instead of building a second one
+  (a second adapter would re-acquire the terminal lock and
+  re-initialize the session). The worker engine never disconnects its
+  adapter: stopping the engine must not kill the worker's own terminal
+  session, so ``disconnect_on_stop=False`` and the stop record is per
+  account.
 """
 from __future__ import annotations
 
@@ -143,4 +150,58 @@ def build_engine_for_managed_account(
         paper=paper, risk_policy_resolver=risk_policy_resolver)
 
 
-__all__ = ["build_engine_for_account", "build_engine_for_managed_account"]
+def build_engine_for_worker(
+        account_id: str, *, adapter: Any, login: Any, server: str,
+        symbols: Sequence[str],
+        reconciliation_evidence: Any = None,
+        risk_policy_resolver: Optional[Callable[[str], RiskPolicy]] = None
+        ) -> LiveEngine:
+    """Build the engine for one account inside its own worker process.
+
+    The worker already owns a connected adapter for this account, so
+    the adapter is taken as given -- never built here. The adapter's
+    own login/server must match the requested account (fail closed: a
+    worker engine bound to the wrong terminal is a misconfiguration,
+    never a silent fall back). ``symbols`` is required and non-empty:
+    the configured universe is the fail-closed scope control (for
+    December: ``["BTCUSD"]``), so an engine without an explicit scope
+    is never built. The engine never disconnects the shared adapter
+    (``disconnect_on_stop=False``) and records its stops per account,
+    so stopping it cannot kill the worker's terminal session or
+    contaminate another engine's stop record.
+    """
+    account_id = _clean(account_id, "account_id")
+    login = _clean_login(login)
+    server = _clean(server, "server")
+    if adapter is None:
+        raise ValueError(
+            "engine factory: a worker engine needs the worker's adapter")
+    adapter_login = str(getattr(adapter, "login", "") or "").strip()
+    adapter_server = str(getattr(adapter, "server", "") or "").strip()
+    if adapter_login != str(login) or adapter_server.casefold() != server.casefold():
+        raise ValueError(
+            "engine factory: the worker adapter is attached to a "
+            "different login/server than the requested account")
+    symbols = [str(s).strip().upper() for s in (symbols or [])
+               if str(s).strip()]
+    if not symbols:
+        raise ValueError(
+            "engine factory: symbols is required for a worker engine")
+    existing = get_engine(account_id)
+    if existing is not None:
+        return existing
+    engine = LiveEngine(
+        symbols=list(symbols),
+        adapter=adapter, account_id=account_id,
+        risk_policy_resolver=risk_policy_resolver or policy_for_account,
+        ledger_name=f"position_manager_{account_id[:8]}.json",
+        plane=market_plane.scope(account_id),
+        paper=False,
+        disconnect_on_stop=False,
+        reconciliation_evidence=reconciliation_evidence,
+        stop_record_name=account_id[:8])
+    return register_engine(engine)
+
+
+__all__ = ["build_engine_for_account", "build_engine_for_managed_account",
+           "build_engine_for_worker"]

@@ -247,6 +247,27 @@ class _RecoveryBudget:
         self._last_attempt.pop(key, None)
 
 
+def _engine_start_refusal(body: Any) -> str:
+    """The backend's named engine-start refusal, in one short line.
+
+    The backend names every refusal (owner gate, grant, rail, worker
+    state); the Host used to throw that body away, so a 403 and a
+    timeout looked identical in the Host log ("refused by the backend").
+    Render the detail compactly -- at most one short line -- for the
+    engine_restart_failed event.
+    """
+    detail = body.get("detail") if isinstance(body, dict) else body
+    if isinstance(detail, dict):
+        reason = str(detail.get("reason") or "").strip()
+        text = str(detail.get("detail") or detail.get("message") or "").strip()
+        rendered = f"{reason}: {text}" if reason and text else reason or text
+    elif detail is None:
+        rendered = ""
+    else:
+        rendered = str(detail).strip()
+    return " ".join(rendered.split())[:200]
+
+
 class HostSupervisor:
     """One supervision loop over the platform's long-lived processes."""
 
@@ -295,6 +316,7 @@ class HostSupervisor:
             engine_probe) if engine_probe is not None else False
         self._backend_kill_fn = backend_kill
         self._last_kill_detail = ""
+        self._last_engine_start_refusal = ""
         self._sleep = sleep or time.sleep
         self._clock = clock or time.time
         self._state_dir = Path(state_dir) if state_dir else _log_dir()
@@ -784,6 +806,7 @@ class HostSupervisor:
 
     def _start_engine(self, account_id: str) -> bool:
         """Start the live engine through the backend API (gate decides)."""
+        self._last_engine_start_refusal = ""
         if self._engine_start_fn is not None:
             return bool(self._engine_start_fn(account_id))
         ensure = self._ensure_module()
@@ -791,12 +814,15 @@ class HostSupervisor:
         if not callable(http_post):
             return False
         try:
-            status, _body = http_post(
+            status, body = http_post(
                 "http://127.0.0.1:8000/mt5/engine/start",
                 {"account_id": account_id})
         except Exception:  # noqa: BLE001
             return False
-        return status in (200, 201)
+        if status not in (200, 201):
+            self._last_engine_start_refusal = _engine_start_refusal(body)
+            return False
+        return True
 
     def _kill_backend(self) -> bool:
         """End the backend process on :8000; True when THAT pid is dead.
@@ -1188,9 +1214,11 @@ class HostSupervisor:
                 "live engine auto-restarted (gate green)"))
             state["detail"] = "live engine auto-restarted"
         else:
+            detail = "live engine auto-restart refused by the backend"
+            if self._last_engine_start_refusal:
+                detail += f": {self._last_engine_start_refusal}"
             events.append(self._event(
-                "engine_restart_failed", service,
-                "live engine auto-restart refused by the backend"))
+                "engine_restart_failed", service, detail))
             state["detail"] = "live engine auto-restart refused"
         return state
 

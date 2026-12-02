@@ -237,3 +237,33 @@ def test_engine_auto_restart_is_bounded_then_escalates(tmp_path):
     assert engine["escalated"] is True
     assert engine["auto_restarts"] == 3
     assert "escalated" in _kinds(snapshot)
+
+
+def test_a_refused_engine_start_names_the_reason_in_the_event(tmp_path):
+    """A named backend refusal reaches the Host event.
+
+    The Host used to throw the response body away, so a 403 and a
+    timeout looked identical in the Host log ("refused by the backend").
+    """
+
+    class _RefusingEnsure(_Ensure):
+        def http_post(self, url, payload):
+            return 403, {"detail": {
+                "reason": "not_owner",
+                "detail": "this account is registered to another user",
+                "caller_authenticated": False}}
+
+    host = _host(
+        tmp_path, ensure=_RefusingEnsure(),
+        engine_probe=lambda: {"running": False, "would_start": True,
+                              "last_stop": None})
+
+    snapshot = host.run_once()
+
+    failed = [event for event in snapshot["events"]
+              if event["kind"] == "engine_restart_failed"]
+    assert len(failed) == 1
+    assert "refused by the backend" in failed[0]["detail"]
+    assert "not_owner" in failed[0]["detail"]
+    assert "this account is registered to another user" in failed[0]["detail"]
+    assert "not_owner" in host._last_engine_start_refusal

@@ -22,6 +22,9 @@ from accounts.live_authorization import (  # noqa: E402
     account_live_authorizations,
 )
 from execution.worker_client import WorkerClient, WorkerError  # noqa: E402
+from operations.api import (  # noqa: E402
+    _account_risk_policy_access as _real_account_risk_policy_access,
+)
 from operations.live_engine import (  # noqa: E402
     clear_engine_registry,
     live_engine,
@@ -31,7 +34,8 @@ from operations.live_engine import (  # noqa: E402
 
 MANAGED_ID = "c5739f2850b645cf8970d36c670fc360"
 MANAGED_ROW = {"account_id": MANAGED_ID, "venue_login": "1556265",
-               "venue_server": "FTTrading-Server", "status": "active"}
+               "venue_server": "FTTrading-Server", "status": "active",
+               "owner_user_id": "test-owner"}
 WORKER_ENDPOINT = "http://127.0.0.1:8100"
 WORKER_READINESS = {
     "ok": True, "account_id": MANAGED_ID, "armed": True,
@@ -95,11 +99,21 @@ def _api_guards(monkeypatch):
 
 @pytest.fixture()
 def managed(monkeypatch):
-    """The managed row exists for MANAGED_ID and nothing else."""
+    """The managed row exists for MANAGED_ID and nothing else.
+
+    The row carries its recorded owner and the isolation registry
+    agrees with it: since the owner-principal admission, the managed
+    start resolves its principal from the row, so a row without an
+    owner is refused as unowned (fail-closed) instead of starting.
+    `_Registry` is defined with the principal tests below.
+    """
     monkeypatch.setattr(
         "operations.live_engine.managed_account_row",
         lambda account_id: dict(MANAGED_ROW)
         if account_id == MANAGED_ID else None)
+    monkeypatch.setattr(
+        "accounts.isolation.AccountRegistryRepository",
+        lambda: _Registry({MANAGED_ID: MANAGED_ROW}))
     return MANAGED_ROW
 
 
@@ -268,6 +282,118 @@ def test_configured_account_still_uses_the_singleton(
     assert singleton_spy["starts"] == [30.0]
     assert worker["calls"]["starts"] == []
     assert resp.json()["account_id"] == "test-account"
+
+
+# ----------------------------------------------------------------------
+# The managed-start principal (2026-12-03): the route's ownership gate
+# runs as the backend process's primary owner, so it refused every
+# managed account that was not the primary owner's -- 1848210 (n.abohindy)
+# could never start although its grant was recorded. For a managed
+# account the principal is the row's recorded owner; the grant still
+# gates the start downstream (require_for_start). These tests use the
+# real device ids for the incident account and its owner.
+# ----------------------------------------------------------------------
+
+SECOND_OWNER_ID = "21787a12-78d8-44da-8af9-f88db8eefa83"
+SECOND_MANAGED_ID = "59198dfd6c9d46c0b20b506af18bd559"
+SECOND_MANAGED_ROW = {
+    "account_id": SECOND_MANAGED_ID, "venue_login": "1848210",
+    "venue_server": "FTTrading-Server", "status": "active",
+    "owner_user_id": SECOND_OWNER_ID}
+NON_MANAGED_ID = "non-managed-second-owner"
+
+
+class _Registry:
+    """A stub AccountRegistryRepository serving fixed rows."""
+
+    def __init__(self, rows):
+        self._rows = rows
+
+    def get(self, account_id):
+        row = self._rows.get(account_id)
+        return dict(row) if row else None
+
+
+def _second_owner_setup(monkeypatch, managed_row):
+    """The managed row and the isolation registry agree on the owner."""
+    monkeypatch.setattr(
+        "operations.live_engine.managed_account_row",
+        lambda account_id: dict(managed_row)
+        if account_id == managed_row["account_id"] else None)
+    monkeypatch.setattr(
+        "accounts.isolation.AccountRegistryRepository",
+        lambda: _Registry({managed_row["account_id"]: managed_row}))
+
+
+def test_managed_start_runs_as_the_second_owner_with_a_grant(
+        api_client, worker, singleton_spy, monkeypatch):
+    _second_owner_setup(monkeypatch, SECOND_MANAGED_ROW)
+    seen = {}
+    monkeypatch.setattr(
+        account_live_authorizations, "require_for_start",
+        lambda account_id, owner_user_id, **kwargs: seen.setdefault(
+            "owner_user_id", owner_user_id))
+
+    resp = api_client.post("/mt5/engine/start",
+                           json={"account_id": SECOND_MANAGED_ID,
+                                 "interval": 30})
+
+    assert resp.status_code == 200, resp.text
+    # The start runs as the account's recorded owner, not the backend
+    # process's primary owner -- that is the admission. (The owner's
+    # CAN_TRADE itself is _guard's job, stubbed no-op by the fixture.)
+    assert seen["owner_user_id"] == SECOND_OWNER_ID
+    assert worker["calls"]["starts"] == [30.0]
+    assert singleton_spy["starts"] == [], "the singleton never starts"
+
+
+def test_managed_start_still_refuses_a_second_owner_without_a_grant(
+        api_client, worker, singleton_spy, monkeypatch):
+    _second_owner_setup(monkeypatch, SECOND_MANAGED_ROW)
+
+    def _refuse(*args, **kwargs):
+        raise LiveAuthorizationError(
+            "account_live_authorization_required",
+            "explicit live authorization is required for this account", 403)
+
+    monkeypatch.setattr(
+        account_live_authorizations, "require_for_start", _refuse)
+
+    resp = api_client.post("/mt5/engine/start",
+                           json={"account_id": SECOND_MANAGED_ID})
+
+    assert resp.status_code == 403, resp.text
+    assert "live authorization is required" in resp.text
+    assert worker["calls"]["starts"] == []
+    assert singleton_spy["starts"] == []
+
+
+def test_non_managed_start_still_refuses_a_second_owners_account(
+        api_client, worker, singleton_spy, monkeypatch):
+    # Not a managed account: the route keeps the primary-owner gate, so
+    # the backend process's principal still cannot aim its authority at
+    # another user's account. The real gate runs here (not the autouse
+    # stub) with a stubbed registry row owned by the second owner.
+    monkeypatch.setattr("operations.live_engine.managed_account_row",
+                        lambda account_id: None)
+    monkeypatch.setattr(
+        "accounts.isolation.AccountRegistryRepository",
+        lambda: _Registry({NON_MANAGED_ID: {
+            "account_id": NON_MANAGED_ID, "venue_login": "9999999",
+            "venue_server": "FTTrading-Server", "status": "active",
+            "owner_user_id": SECOND_OWNER_ID}}))
+    monkeypatch.setattr("operations.api._account_risk_policy_access",
+                        _real_account_risk_policy_access)
+    monkeypatch.setattr("operations.api.owner_scope",
+                        lambda: "primary-owner")
+
+    resp = api_client.post("/mt5/engine/start",
+                           json={"account_id": NON_MANAGED_ID})
+
+    assert resp.status_code == 403, resp.text
+    assert "not_owner" in resp.text
+    assert worker["calls"]["starts"] == []
+    assert singleton_spy["starts"] == []
 
 
 # ----------------------------------------------------------------------

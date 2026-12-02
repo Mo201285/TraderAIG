@@ -43,6 +43,32 @@ from operations.live_state import (  # noqa: E402
 )
 
 
+def _rehydrate_identity() -> int:
+    """Load the identity mirror into this pusher process (§55).
+
+    Mirrors `scripts.account_worker._rehydrate_identity`: the snapshot's
+    readiness checks resolve owners through `identity.get_user`, which
+    reads the in-memory mirror, and a fresh process starts with an empty
+    one. Without this step every snapshot reports the owner checks as
+    failed (2026-12-02: the site card showed `owner_can_trade` and
+    `risk_policy` refused for every account, including the demo account
+    that traded 30 trips in November). A failed rehydrate only warns:
+    the snapshot still carries the other checks, and the card degrades
+    to the previous (false-refusal) state rather than going missing.
+    """
+    try:
+        from governance.identity import identity
+
+        restored = identity.rehydrate()
+        print(f"live_state_sync: governance rehydrated: users={restored}",
+              file=sys.stderr)
+        return restored
+    except Exception as exc:  # noqa: BLE001
+        print(f"live_state_sync: identity rehydrate skipped: {exc}",
+              file=sys.stderr)
+        return 0
+
+
 def _client() -> LiveStateClient:
     base_url = os.getenv(LIVE_STATE_CLOUD_URL_ENV, "").strip()
     token = os.getenv(LIVE_STATE_TOKEN_ENV, "").strip()
@@ -57,6 +83,9 @@ def _cmd_push(args: argparse.Namespace) -> int:
     # The client is built first: a missing bridge configuration refuses
     # before any registry read, and no snapshot is fabricated.
     client = _client()
+    # Rehydrate before building: the readiness checks read owners from
+    # the in-memory identity mirror, which a fresh process starts empty.
+    _rehydrate_identity()
     try:
         snapshot = build_snapshot(args.account_id)
     except Exception as exc:  # noqa: BLE001 - unknown account, no snapshot

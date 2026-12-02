@@ -9,6 +9,8 @@ reconciled.
 """
 from __future__ import annotations
 
+import os
+import socket
 import sys
 from pathlib import Path
 
@@ -761,3 +763,86 @@ def test_adopt_refuses_to_clobber_a_live_recorded_pid(stack, monkeypatch):
         sup.adopt(account["account_id"], pid=LIVE_PID, port=ADOPT_PORT)
     assert "already has a running engine" in str(exc.value)
     assert sup.runtime(account["account_id"])["pid"] == 6001
+
+def _drop_connection_row(session, account_id):
+    """Remove the account's connection row, as the December enrolment
+    wrappers did by writing accounts + bindings directly to the DB
+    instead of going through the registry (which declares the row)."""
+    from sqlalchemy import delete
+
+    session.execute(delete(AccountConnectionRecord).where(
+        AccountConnectionRecord.account_id == account_id))
+    session.commit()
+
+
+def test_start_declares_the_connection_row_when_none_exists(stack, session):
+    """2026-12-02: the December accounts had no `account_connections`
+    row, so `start` spawned a real worker whose pid/port were silently
+    dropped by the update-only `set_runtime` -- the Host then recorded
+    pid=None, saw no ports in use, and handed both workers :8100. A
+    start must declare the route before recording its runtime."""
+    registry, connections, credentials = stack
+    account = _mt5_account(registry, None, credentials)
+    _drop_connection_row(session, account["account_id"])
+    assert connections.get(account["account_id"], MT5_TERMINAL) is None
+
+    sup = AccountSupervisor(registry=registry, connections=connections,
+                            credentials=credentials, spawn=lambda p: 4242)
+    result = sup.start(account["account_id"])
+    assert result["started"] is True
+    assert result["pid"] == 4242
+    assert result["port"] is not None
+    row = connections.get(account["account_id"], MT5_TERMINAL)
+    assert row is not None
+    assert row["pid"] == 4242
+    assert row["port"] == result["port"]
+
+
+def test_adopt_declares_the_connection_row_when_none_exists(stack, session):
+    """Same gap on the adoption path: a live worker the Host never
+    recorded (the December workers, pid 1312/572 on :8100) must be
+    adoptable, not refused for a missing row the identity probe
+    already closed."""
+    registry, connections, credentials = stack
+    account = _mt5_account(registry, None, credentials)
+    _drop_connection_row(session, account["account_id"])
+    assert connections.get(account["account_id"], MT5_TERMINAL) is None
+
+    sup = AccountSupervisor(registry=registry, connections=connections,
+                            credentials=credentials)
+    result = sup.adopt(account["account_id"], pid=os.getpid(), port=8199)
+    assert result["adopted"] is True
+    assert result["pid"] == os.getpid()
+    row = connections.get(account["account_id"], MT5_TERMINAL)
+    assert row is not None
+    assert row["pid"] == os.getpid()
+    assert row["port"] == 8199
+
+
+def test_port_in_use_detects_a_listener_and_a_bound_socket():
+    """2026-12-02: a bind-only probe with SO_REUSEADDR succeeds against
+    a live listener on Windows, so both December workers were allocated
+    :8100. A listener must answer the probe, and so must a socket that
+    is bound but not listening; a port that was bound and released is
+    free."""
+    from accounts.supervisor import port_in_use
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    listener_port = listener.getsockname()[1]
+    try:
+        assert port_in_use(listener_port) is True
+    finally:
+        listener.close()
+
+    bound = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    bound.bind(("127.0.0.1", 0))
+    bound_port = bound.getsockname()[1]
+    try:
+        assert port_in_use(bound_port) is True
+    finally:
+        bound.close()
+
+    assert port_in_use(bound_port) is False

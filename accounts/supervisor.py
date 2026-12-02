@@ -97,14 +97,25 @@ def port_range() -> Tuple[int, int]:
 
 
 def port_in_use(port: int, host: str = "127.0.0.1") -> bool:
-    """Is `port` already bound on `host`?
+    """Is `port` already held on `host`?
 
-    A bind probe rather than a netstat parse: it asks the OS the exact question
-    the worker will ask when it binds, and it does not depend on `netstat`
-    output format. It is not a reservation -- two callers can probe free and both
-    then bind -- so the supervisor allocates under a lock; this only stops it
-    handing out a port something *already* holds.
+    A connect probe first, then a bind probe: on Windows a bind with
+    `SO_REUSEADDR` succeeds against a live listener, so a bind-only
+    probe reports a held port as free (2026-12-02: both December
+    workers were allocated :8100, one shadowing the other). A listener
+    answers a connect, and that answer is the authoritative signal;
+    the bind probe only catches a socket that is bound but not
+    listening, and it keeps `SO_REUSEADDR` so a dead worker's TIME_WAIT
+    does not read as "in use" and fool `stop()` into retaining the
+    runtime. It is not a reservation -- two callers can probe free
+    and both then bind -- so the supervisor allocates under a lock;
+    this only stops it handing out a port something *already* holds.
     """
+    try:
+        with socket.create_connection((host, int(port)), timeout=0.25):
+            return True
+    except OSError:
+        pass
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
@@ -370,6 +381,15 @@ class AccountSupervisor:
                 "no process launcher is configured, so no worker was started")
 
         pid = int(self._spawn(plan))
+        # The route must exist before its runtime can be recorded:
+        # `set_runtime` is update-only and silently drops the pid/port
+        # when no `account_connections` row exists (2026-12-02: both
+        # December accounts had none, so the Host recorded pid=None, saw
+        # no ports in use, and spawned duplicates on :8100). `register`
+        # upserts on (account, kind), so this is a no-op for accounts
+        # that already have a row.
+        self._connections.register(
+            account_id=account_id, connection_kind=MT5_TERMINAL)
         self._connections.set_runtime(
             account_id, MT5_TERMINAL, pid=pid, port=plan.port,
             instance=plan.instance, status=STATUS_STARTING)
@@ -382,9 +402,12 @@ class AccountSupervisor:
         The worker is already serving the account (its identity was verified
         by the caller, see `_try_adopt`); this only writes the durable
         record, with status `connected` so the rail is routable at once.
-        Refuses (raises `SupervisorError`) when the pid is not alive, when
-        the recorded pid is alive and different (never clobber a live
-        record), and when there is no connection row to record.
+        Refuses (raises `SupervisorError`) when the pid is not alive and
+        when the recorded pid is alive and different (never clobber a live
+        record). The connection row is declared here when it does not
+        exist yet -- a live worker the Host never recorded (2026-12-02:
+        the December workers) must be adoptable, not refused for a
+        bookkeeping gap the caller's identity probe already closed.
         """
         pid = int(pid)
         if not pid_alive(pid):
@@ -398,11 +421,16 @@ class AccountSupervisor:
             raise SupervisorError(
                 f"account {account_id!r} already has a running engine "
                 f"(pid {recorded_pid}); refusing to adopt pid {pid}")
+        # Declare the route first (see `start`): `set_runtime` is
+        # update-only, and an unrecorded live worker is adoptable -- the
+        # caller's identity probe, not the row, is the safety.
+        self._connections.register(
+            account_id=account_id, connection_kind=MT5_TERMINAL)
         if not self._connections.set_runtime(
                 account_id, MT5_TERMINAL, pid=pid, port=int(port),
                 status="connected"):
             raise SupervisorError(
-                f"no connection recorded for {account_id!r}; "
+                f"could not record the runtime for {account_id!r}; "
                 "cannot adopt a worker")
         return {**self.runtime(account_id), "adopted": True}
 

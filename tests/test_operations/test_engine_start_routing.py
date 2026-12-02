@@ -184,7 +184,21 @@ def test_managed_start_refuses_a_symbols_payload(
 
 
 def test_managed_start_refuses_a_red_worker_gate(
-        api_client, managed, worker, singleton_spy):
+        api_client, managed, worker, singleton_spy, monkeypatch):
+    # The refusal is logged with the account id and the named blockers
+    # (2026-12-03: six auto-start refusals left no reason anywhere --
+    # the backend log is where the reason must land, since the Host
+    # discards the response body).
+    seen = {"warnings": []}
+
+    class _Log:
+        def warning(self, msg, *args):
+            seen["warnings"].append(msg % args if args else msg)
+
+        def __getattr__(self, name):
+            return lambda *a, **k: None
+
+    monkeypatch.setattr("operations.api.log", _Log())
     worker["readiness"]["payload"] = dict(WORKER_READINESS)
     worker["readiness"]["payload"]["would_start"] = False
     worker["readiness"]["payload"]["refusals"] = [
@@ -197,10 +211,25 @@ def test_managed_start_refuses_a_red_worker_gate(
     assert "no strategy is at the paper/production stage" in resp.text
     assert worker["calls"]["starts"] == []
     assert singleton_spy["starts"] == []
+    assert any(MANAGED_ID in w and
+               "no strategy is at the paper/production stage" in w
+               for w in seen["warnings"]), seen["warnings"]
 
 
 def test_managed_start_is_503_when_the_worker_is_unreachable(
         api_client, managed, worker, singleton_spy, monkeypatch):
+    # Same logging check as the red-gate test: the 503 names the
+    # missing worker in the backend log, not just in the response.
+    seen = {"warnings": []}
+
+    class _Log:
+        def warning(self, msg, *args):
+            seen["warnings"].append(msg % args if args else msg)
+
+        def __getattr__(self, name):
+            return lambda *a, **k: None
+
+    monkeypatch.setattr("operations.api.log", _Log())
     monkeypatch.setattr("execution.worker_client.endpoint_for",
                         lambda account_id: None)
 
@@ -210,6 +239,8 @@ def test_managed_start_is_503_when_the_worker_is_unreachable(
     assert resp.status_code == 503, resp.text
     assert worker["calls"]["starts"] == []
     assert singleton_spy["starts"] == []
+    assert any(MANAGED_ID in w and "no worker recorded" in w
+               for w in seen["warnings"]), seen["warnings"]
 
 
 def test_managed_start_refusal_from_the_worker_is_409(

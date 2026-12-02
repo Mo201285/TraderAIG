@@ -49,9 +49,10 @@ The Host is the one process that owns those lifecycles:
   the file is absent, so the single-account deployment is unchanged.
   Recovery is bounded per account (3 attempts / 15 min), the
   desired state and the command channel are per
-  ``worker:<account_id>``, and the engine is supervised only for
-  the configured account -- the backend's engine is a singleton
-  bound to settings.mt5, so a second account gets worker
+  ``worker:<account_id>``, and the engine is supervised for the
+  configured account and for every managed account with an
+  explicit engine scope (a non-empty ``symbols`` list in its
+  entry); a listed account without a scope gets worker
   supervision (monitoring) and never an engine auto-restart.
 
 State is published to ``<log dir>/host_state.json`` and every decision
@@ -352,15 +353,23 @@ class HostSupervisor:
         """Accounts whose live engines this Host supervises (Option A).
 
         The configured account, plus every managed account that is
-        explicitly enabled -- from the managed list
-        (``competitions.json``, ``enabled=True``) and from
-        ``settings.mt5.managed_accounts`` (``enabled=True``). The list
-        is a supervision source, NOT activation: it says which
-        accounts have workers on this device. Activation is the
-        cloud-defined live authorization, checked by the launch gate
-        (``would_start``) -- a listed account without a grant is
-        supervised but never started, and no device-only flag gates
-        activation (bundle §9, cloud-defined services).
+        explicitly enabled -- from ``settings.mt5.managed_accounts``
+        (their scope derives from program/type, core/config.py)
+        and from the managed list (``competitions.json``), where
+        the entry must ALSO carry an explicit engine scope (a
+        non-empty ``symbols`` list). The scope is the account's
+        deployment record: without it the backend's engine build
+        refuses (fail-closed), so the Host never even asks for
+        it. A listed account without a scope -- a Forex-only
+        Wednesday account has none -- is supervised for
+        monitoring (its worker) and never gets an engine
+        auto-restart (CI #278). The list is a supervision
+        source, NOT activation: activation is the cloud-defined
+        live authorization, checked by the launch gate
+        (``would_start``) -- a scoped account without a grant
+        is supervised but never started, and no device-only
+        flag gates activation (bundle §9, cloud-defined
+        services).
         """
         accounts: List[Dict[str, Any]] = []
         configured = self._configured_account()
@@ -388,6 +397,8 @@ class HostSupervisor:
             account_id = str(entry.get("account_id") or "").strip()
             if not account_id or not entry.get("enabled", True):
                 continue
+            if not entry.get("symbols"):
+                continue
             if account_id in seen:
                 continue
             seen.add(account_id)
@@ -396,6 +407,7 @@ class HostSupervisor:
                 "login": str(entry.get("login") or "").strip(),
                 "server": str(entry.get("server") or "").strip(),
                 "status": str(entry.get("status") or "active"),
+                "symbols": list(entry.get("symbols") or []),
             })
         return accounts
 
@@ -440,8 +452,12 @@ class HostSupervisor:
         A single bad entry is skipped, not fatal: the rest of the
         list still supervises, and the error is recorded for the
         snapshot so the operator sees it instead of wondering why an
-        account never started.
+        account never started. The entry's ``symbols`` (the
+        account's explicit engine scope) is preserved, so the
+        engine supervision can gate on it.
         """
+        from operations.managed_accounts import symbols_from
+
         path = self._competitions_path()
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
@@ -481,6 +497,7 @@ class HostSupervisor:
                 "terminal_path": str(
                     entry.get("terminal_path") or "").strip(),
                 "enabled": bool(entry.get("enabled", True)),
+                "symbols": symbols_from(entry.get("symbols")),
             })
         return accounts
 
@@ -1479,13 +1496,13 @@ class HostSupervisor:
         """One supervision pass: commands, workers, then the backend.
 
         Workers first, one per supervised account, each on its own
-        terminal; then the backend; then the engine, but only for
-        the configured account -- the backend's engine is a
-        singleton bound to settings.mt5, so no other account gets an
-        engine auto-restart. A Forex-only account is supervised for
-        monitoring (its worker) and never gets a live engine start
-        from the Host: the launch gate is never green for it, because
-        no Forex strategy is promotion-cleared.
+        terminal; then the backend; then the engine, for the
+        configured account and every managed account with an
+        explicit engine scope (a non-empty ``symbols`` list in its
+        entry). A listed account without a scope -- a Forex-only
+        Wednesday account has none -- is supervised for monitoring
+        (its worker) and never gets a live engine start from the
+        Host: the Host never even asks for it (CI #278).
         """
         now = self._clock()
         events: List[Dict[str, Any]] = []

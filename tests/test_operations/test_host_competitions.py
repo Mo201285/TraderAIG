@@ -22,6 +22,12 @@ CONFIGURED = {"account_id": "aaaa1111-aaaa-1111-aaaa-111111111111",
 FOREX = {"account_id": "bbbb2222-bbbb-2222-bbbb-222222222222",
          "login": "1705779", "server": "FTTrading-Server",
          "status": "active"}
+MANAGED = {"account_id": "cccc3333-cccc-3333-cccc-333333333333",
+           "login": "1556265", "server": "FTTrading-Server",
+           "status": "active"}
+NOSCOPE = {"account_id": "dddd4444-dddd-4444-dddd-444444444444",
+           "login": "1848210", "server": "FTTrading-Server",
+           "status": "active"}
 HEALTHY_PROBE = {"connected": True, "account_matches": True,
                  "trade_allowed": True,
                  "identity": {"venue_login": "1394844",
@@ -31,11 +37,13 @@ HEALTHY_PROBE = {"connected": True, "account_matches": True,
 
 
 def _managed_entry(account, *, terminal_path="", enabled=True,
-                   competition_type="monthly", program="November Clash"):
+                   competition_type="monthly", program="November Clash",
+                   symbols=None):
     return {"account_id": account["account_id"],
             "login": account["login"], "server": account["server"],
             "program": program, "competition_type": competition_type,
-            "terminal_path": terminal_path, "enabled": enabled}
+            "terminal_path": terminal_path, "enabled": enabled,
+            "symbols": list(symbols or [])}
 
 
 class _Accounts:
@@ -318,6 +326,78 @@ def test_no_engine_supervision_when_the_configured_account_is_held(
     assert engine_starts == []
     assert [s for s in snapshot["services"]
             if s["kind"] == "live_engine"] == []
+
+
+def test_a_managed_account_with_an_engine_scope_gets_a_live_engine_start(
+        tmp_path):
+    """A December-style account (monthly, explicit symbols) is supervised.
+
+    The scope is the criterion, not the program: with ``symbols``
+    set, the managed engine joins the auto-restart loop alongside
+    the configured account's engine.
+    """
+    engine_starts = []
+    competitions = _write_managed(
+        tmp_path, [_managed_entry(CONFIGURED),
+                   _managed_entry(MANAGED, competition_type="monthly",
+                                  program="December Clash",
+                                  symbols=["BTCUSD"])])
+    host = _host(
+        tmp_path,
+        probe=_probe_for({CONFIGURED["account_id"],
+                          MANAGED["account_id"]}),
+        ensure=_Ensure(), sup_log=[],
+        competitions_file=competitions,
+        engine_probe=lambda: {"running": False, "would_start": True,
+                              "last_stop": {"caller": "host:crash"}},
+        engine_start=lambda account_id: engine_starts.append(account_id)
+        or True)
+
+    snapshot = host.run_once()
+
+    assert engine_starts == [CONFIGURED["account_id"],
+                             MANAGED["account_id"]]
+    engines = [s for s in snapshot["services"]
+               if s["kind"] == "live_engine"]
+    assert len(engines) == 2
+    assert {e["service"] for e in engines} == {
+        "engine", f"engine:{MANAGED['account_id']}"}
+
+
+def test_a_managed_account_without_an_engine_scope_gets_no_engine_start(
+        tmp_path):
+    """Scope, not program, decides: a monthly account without symbols
+    is monitored by its worker and never gets an engine auto-restart.
+
+    Regression pin for CI #278: the Forex-only Wednesday account
+    failed the same way, but the rule is the missing scope, so a
+    monthly account without one must be held back too.
+    """
+    engine_starts = []
+    competitions = _write_managed(
+        tmp_path, [_managed_entry(CONFIGURED),
+                   _managed_entry(NOSCOPE, competition_type="monthly",
+                                  program="December Clash")])
+    host = _host(
+        tmp_path,
+        probe=_probe_for({CONFIGURED["account_id"],
+                          NOSCOPE["account_id"]}),
+        ensure=_Ensure(), sup_log=[],
+        competitions_file=competitions,
+        engine_probe=lambda: {"running": False, "would_start": True,
+                              "last_stop": {"caller": "host:crash"}},
+        engine_start=lambda account_id: engine_starts.append(account_id)
+        or True)
+
+    snapshot = host.run_once()
+
+    assert engine_starts == [CONFIGURED["account_id"]], (
+        "only the configured account's engine restarts; a managed "
+        "account without an engine scope is monitoring-only")
+    engines = [s for s in snapshot["services"]
+               if s["kind"] == "live_engine"]
+    assert len(engines) == 1
+    assert engines[0]["service"] == "engine"
 
 
 # -- per-account terminals -------------------------------------------------

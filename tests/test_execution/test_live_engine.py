@@ -519,7 +519,21 @@ def _paper_trend_series():
     return candles
 
 
-def test_live_engine_paper_watch_fills_desk_without_orders():
+class _RaisingCloudFeed:
+    """Stand-in for CloudFeed: always fails so the plane falls back to MT5.
+
+    The live cloud feed serves real bars whenever the bridge env is set
+    (TRADERAIG_LIVE_STATE_TOKEN + TRADERAIG_LIVE_STATE_CLOUD_URL), which
+    would replace the tests' synthetic adapter series. Neutralizing it
+    here keeps these tests hermetic; the feed itself is covered by
+    tests/test_operations/test_cloud_feed.py.
+    """
+
+    def __call__(self, *args, **kwargs):
+        raise RuntimeError("cloud feed disabled for this test")
+
+
+def test_live_engine_paper_watch_fills_desk_without_orders(monkeypatch):
     from operations.live_engine import LiveEngine
     from core.market_plane import MarketPlane
     from learning.experience import ledger
@@ -530,6 +544,7 @@ def test_live_engine_paper_watch_fills_desk_without_orders():
     # The plane caches on a real clock, so a 180-cycle simulation gets its own
     # plane with the pull floor removed: each cycle is a fresh terminal read.
     plane = MarketPlane(min_pull_interval=0.0)
+    monkeypatch.setattr("operations.live_engine.CloudFeed", _RaisingCloudFeed)
     engine = LiveEngine(symbols=["XAUUSD"], timeframe="M15", adapter=adapter,
                         learn_every=2, paper=True, htf_timeframe=None,
                         poll_seconds=0.0, plane=plane)
@@ -564,7 +579,7 @@ def test_live_engine_live_mode_is_not_paper():
     assert "paper_stats" not in engine.status()
 
 
-def test_live_engine_cycle_reads_market_through_the_canonical_plane():
+def test_live_engine_cycle_reads_market_through_the_canonical_plane(monkeypatch):
     """One cycle = one shared plane read per symbol, with provenance.
 
     Before the plane, the engine called `fetch_candles` directly while the
@@ -582,6 +597,7 @@ def test_live_engine_cycle_reads_market_through_the_canonical_plane():
             high=4301.0 + i, low=4299.0 + i, close=4300.5 + i,
             volume=100.0, tick_volume=10) for i in range(80)])
     plane = MarketPlane(min_pull_interval=0.0)
+    monkeypatch.setattr("operations.live_engine.CloudFeed", _RaisingCloudFeed)
     engine = LiveEngine(symbols=["XAUUSD"], adapter=adapter, htf_timeframe=None,
                         use_school_board=False, plane=plane, poll_seconds=0.0)
 
@@ -598,7 +614,7 @@ def test_live_engine_cycle_reads_market_through_the_canonical_plane():
     assert len(read.candles) == 10
 
 
-def test_live_engine_cycle_does_not_pull_when_there_is_no_terminal():
+def test_live_engine_cycle_does_not_pull_when_there_is_no_terminal(monkeypatch):
     """A dead terminal must degrade to an honest gap, not an exception."""
     from core.market_plane import MarketPlane
     from operations.live_engine import LiveEngine
@@ -606,6 +622,7 @@ def test_live_engine_cycle_does_not_pull_when_there_is_no_terminal():
     adapter = FakeAdapter(FakePos())
     adapter.fetch_candles = MagicMock(side_effect=RuntimeError("no terminal"))
     plane = MarketPlane(min_pull_interval=0.0)
+    monkeypatch.setattr("operations.live_engine.CloudFeed", _RaisingCloudFeed)
     engine = LiveEngine(symbols=["XAUUSD"], adapter=adapter, htf_timeframe=None,
                         use_school_board=False, plane=plane, poll_seconds=0.0)
 

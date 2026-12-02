@@ -27,6 +27,7 @@ from governance.identity import RiskPolicy
 from learning.experience import ledger
 from operations.backtest import PaperExecutor
 from operations.macro_feed import macro_updater
+from operations.okx_feed import OKXFeed
 from operations.pairs_provider import provider_symbols
 from operations.position_manager import PositionManager
 from operations.twelvedata_feed import TwelveDataFeed
@@ -345,6 +346,11 @@ class LiveEngine:
         # feed raises (no key, API failure, budget spent) the pull falls
         # back to the MT5 feed above and the window honestly says so.
         self._plane.register_feed("twelvedata", TwelveDataFeed())
+        # OKX Demo is the third candle layer (crypto only, rank 90): it
+        # sits below MT5, so the plane only reaches it when Twelve Data
+        # and MT5 both fail. No strategy trades live on OKX bars until
+        # re-validated on them through governance.
+        self._plane.register_feed("cex", OKXFeed())
         self._pos_manager = PositionManager(
             adapter=self._adapter, paper=paper,
             ledger_path=str(settings.logging.directory / ledger_name),

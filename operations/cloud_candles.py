@@ -39,6 +39,7 @@ from operations.twelvedata_client import (
 )
 from operations.twelvedata_feed import (
     TIMEFRAME_TO_INTERVAL,
+    reject_future_batch,
     twelvedata_bar_time,
 )
 
@@ -278,6 +279,17 @@ class CloudCandleService:
         if not raw_bars:
             raise CloudCandlesError(
                 "Twelve Data returned no bars for %s" % sym, 503)
+        # Same batch-level future-bar guard as the device feed
+        # (operations.twelvedata_feed.reject_future_batch): a newest
+        # bar stamped ahead of the UTC wall clock cannot be real.
+        # Fail closed as a 503 so the device CloudFeed falls back
+        # to its own feeds; the batch is never cached. Checked
+        # here, on the raw bars, before any bar is converted or
+        # cached (cached bars were guarded on their first fetch).
+        try:
+            reject_future_batch(sym, interval, raw_bars, source="cloud candles")
+        except TwelveDataError as exc:
+            raise CloudCandlesError(str(exc), 503) from exc
         bars = [self._to_bar(sym, bar) for bar in reversed(raw_bars)]
         if self._cache_ttl > 0:
             self._cache[cache_key] = (

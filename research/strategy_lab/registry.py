@@ -209,6 +209,36 @@ class StrategyRegistry:
         self._save()
         return True
 
+    def step_down(self, strategy_id: str, reason: str) -> bool:
+        """Move exactly one stage down (never into QUARANTINED).
+
+        production -> paper -> validated -> candidate -> research. The
+        bottom (research) and the quarantine sink have no step down:
+        research is already the lowest stage, and a quarantined strategy
+        leaves only via reinstate() on a passing report. Unlike demote(),
+        which is the governed sink for a failing report, step_down() is
+        the governed way back for a strategy whose evidence no longer
+        supports its stage (e.g. a retest failure) without condemning it.
+        The reason is carried by the caller (ReviewLoop log, change-request
+        history); the registry history line records the new stage only,
+        matching promote#<stage>.
+        """
+        entry = self._entries.get(strategy_id)
+        if entry is None:
+            return False
+        prev = {
+            PromotionStage.PRODUCTION: PromotionStage.PAPER,
+            PromotionStage.PAPER: PromotionStage.VALIDATED,
+            PromotionStage.VALIDATED: PromotionStage.CANDIDATE,
+            PromotionStage.CANDIDATE: PromotionStage.RESEARCH,
+        }.get(entry.stage)
+        if prev is None:
+            return False
+        entry.stage = prev
+        entry.history.append(f"demote#{prev.value}")
+        self._save()
+        return True
+
     def reinstate(self, strategy_id: str,
                   validation: Optional[ValidationReport] = None) -> bool:
         """Restore a quarantined strategy to the stage it actually held.

@@ -9848,7 +9848,7 @@ def _lab_registry() -> "StrategyRegistry":
 def _lab_apply_guarded(kind: str, strategy_id: str, reason: str) -> Dict:
     """Share the M9.5 engine-safety guard with the research endpoints.
 
-    promote/quarantine/revalidate mutate the same durable registry state
+    promote/quarantine/demote/revalidate mutate the same durable registry state
     machine as /ops/review/apply, so they must run under the same ReviewLoop
     guard: a running engine defers the transition (retryable) instead of a
     mid-cycle registry mutation destabilizing the live loop.
@@ -11184,15 +11184,16 @@ def review_apply(payload: Dict) -> Dict:
     Mutations are deferred (409) while a LIVE/CEX engine is actively running
     the affected asset's loop, so the review loop never destabilizes live
     execution. Quarantine stays a governance act: it still goes through the
-    registry's demote() transition with an audit history line.
+    registry's demote() transition with an audit history line. Demote
+    steps one stage down through the registry's step_down() transition.
     """
     kind = payload.get("kind", "")
     strategy_id = payload.get("strategy_id", "")
     reason = payload.get("reason", "")
     _guard(Entitlement.CAN_MANAGE_RISK)
-    if kind not in ("promote", "quarantine"):
+    if kind not in ("promote", "quarantine", "demote"):
         raise HTTPException(status_code=400,
-                            detail="kind must be 'promote' or 'quarantine'")
+                            detail="kind must be 'promote', 'quarantine' or 'demote'")
 
     with _lab_lock:
         from operations.quality import ReviewLoop
@@ -11344,7 +11345,7 @@ def change_request_submit(payload: Dict) -> Dict:
     target = payload.get("target", "")
     reason = payload.get("reason", "")
     requested_by = actor or str(payload.get("requested_by", "") or "operator")
-    if kind not in ("promote", "quarantine", "config"):
+    if kind not in ("promote", "quarantine", "demote", "config"):
         raise HTTPException(status_code=400, detail="unknown change kind")
     try:
         cr = _cr_store().submit(kind=kind, target=target, reason=reason,
@@ -11363,7 +11364,8 @@ def change_request_submit(payload: Dict) -> Dict:
 
 @app.post("/governance/change-requests/{cr_id}/approve")
 def change_request_approve(cr_id: str, payload: Dict) -> Dict:
-    """Approve a pending change. Promote/quarantine are applied under the
+    """Approve a pending change. Promote/quarantine/demote are applied under
+    the
     engine-safety guard; a running engine defers the request (request stays
     pending, 409) instead of destabilizing live execution."""
     _guard(Entitlement.CAN_MANAGE_RISK)

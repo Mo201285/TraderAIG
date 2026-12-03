@@ -286,6 +286,12 @@ class ReviewLoop:
         before = entry.stage.value
         if kind == "quarantine":
             ok = self._registry.demote(strategy_id, reason=reason or "review_loop")
+        elif kind == "demote":
+            # One stage down (paper -> validated, ...): the governed way
+            # back for a strategy whose evidence no longer supports its
+            # stage, without condemning it to the quarantine sink.
+            ok = self._registry.step_down(strategy_id,
+                                          reason=reason or "review_loop")
         elif kind == "promote":
             ok = self._registry.promote(strategy_id, validation=entry.validation)
         elif kind == "reinstate":

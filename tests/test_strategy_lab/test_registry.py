@@ -368,3 +368,47 @@ def test_refresh_persists_through_reload(tmp_path):
     reg3 = StrategyRegistry(str(path))
     assert reg3.load() == 1
     assert reg3.get("xauusd:ob_mitigation:v2").instrument_type == "metal"
+
+
+# ---------------------------------------------------------------------------
+# step_down: one stage down, never into the quarantine sink
+# ---------------------------------------------------------------------------
+
+def test_step_down_moves_exactly_one_stage():
+    reg = StrategyRegistry()
+    reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
+                 initial=PromotionStage.PAPER, validation=_passing_report("s1"),
+                 instrument_type="commodity")
+    assert reg.step_down("s1", "retest_failed")
+    assert reg.get("s1").stage is PromotionStage.VALIDATED
+    assert reg.get("s1").history[-1] == "demote#validated"
+    assert reg.step_down("s1", "retest_failed")
+    assert reg.get("s1").stage is PromotionStage.CANDIDATE
+    assert reg.get("s1").history[-1] == "demote#candidate"
+
+
+def test_step_down_full_ladder_then_bottom_refuses():
+    reg = StrategyRegistry()
+    reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
+                 initial=PromotionStage.PRODUCTION,
+                 validation=_passing_report("s1"),
+                 instrument_type="commodity")
+    assert reg.step_down("s1", "r")  # production -> paper
+    assert reg.get("s1").stage is PromotionStage.PAPER
+    assert reg.step_down("s1", "r")  # paper -> validated
+    assert reg.step_down("s1", "r")  # validated -> candidate
+    assert reg.step_down("s1", "r")  # candidate -> research
+    assert reg.get("s1").stage is PromotionStage.RESEARCH
+    assert not reg.step_down("s1", "r")  # research is the bottom
+    assert reg.get("s1").stage is PromotionStage.RESEARCH
+
+
+def test_step_down_refuses_quarantined_and_unknown():
+    reg = StrategyRegistry()
+    reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD")
+    reg.promote("s1")
+    assert reg.demote("s1", "oos_ev_negative")
+    assert reg.get("s1").stage is PromotionStage.QUARANTINED
+    assert not reg.step_down("s1", "r")  # the sink has no step down
+    assert reg.get("s1").stage is PromotionStage.QUARANTINED
+    assert not reg.step_down("ghost", "r")

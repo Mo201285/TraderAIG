@@ -1,9 +1,10 @@
 """Change Governance — audited change-request tracker and approval loop.
 
 Closes the governance orphan: production-affecting changes (registry promote /
-quarantine, config edits) are captured as change requests, reviewed, and only
+quarantine / demote, config edits) are captured as change requests, reviewed,
+and only
 *applied* by an explicit approval — never as a side effect of a report or a
-queue read. Promotions/quarantines are applied through the same engine-safety
+queue read. Promotions/quarantines/demotions are applied through the same engine-safety
 guard and registry state-machine as ``/ops/review/apply`` (M9.5), so the loop
 can propose but the change board is the single gate that mutates.
 
@@ -17,7 +18,7 @@ import time
 from dataclasses import dataclass, field, asdict
 from typing import Any, Callable, Dict, List, Optional
 
-ALLOWED_KINDS = ("promote", "quarantine", "config")
+ALLOWED_KINDS = ("promote", "quarantine", "demote", "config")
 TRANSITIONS = ("approved", "denied", "cancelled")
 
 
@@ -85,10 +86,11 @@ class ChangeRequestStore:
                 registry: Any = None,
                 engine_guard: Optional[Callable[[str], bool]] = None,
                 audit: Optional[Callable[..., None]] = None) -> Dict:
-        """Decide a change. Promote/quarantine requests are *applied* through
+        """Decide a change. Promote/quarantine/demote requests are *applied*
+        through
         the guarded review loop; if live execution is at risk the request
         stays pinned. ``registry`` can be a real lab registry or any object
-        exposing ``get/promote/demote`` (tests pass fakes)."""
+        exposing ``get/promote/demote/step_down`` (tests pass fakes)."""
         cr = self._requests.get(cr_id)
         if cr is None:
             return {"ok": False, "reason": "unknown_request", "id": cr_id}
@@ -97,7 +99,7 @@ class ChangeRequestStore:
                     "status": cr.status}
 
         apply_result: Dict[str, Any] = {}
-        if cr.kind in ("promote", "quarantine") and registry is not None:
+        if cr.kind in ("promote", "quarantine", "demote") and registry is not None:
             from operations.quality import ReviewLoop
             loop = ReviewLoop(registry=registry, engine_guard=engine_guard)
             apply_result = loop.apply(

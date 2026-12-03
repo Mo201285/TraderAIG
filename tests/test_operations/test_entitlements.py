@@ -100,8 +100,14 @@ def test_primary_identity_flips_enforcement_active(client):
     assert st["entitlements"]["can_trade"] is True
 
 
-def test_primary_owner_override_is_reported_without_faking_a_subscription(
+def test_expired_primary_owner_holds_nothing_and_is_reported_honestly(
         client, monkeypatch):
+    """Review step 8 (C7): the identity-side owner override is gone.
+
+    An expired primary owner holds nothing through EITHER gate -- identity
+    agrees with products now -- and the status endpoints report that
+    honestly instead of faking a subscription.
+    """
     user_id = _spawn(client, "free", activate=True)
     owner = identity.get_user(user_id)
     assert owner is not None
@@ -109,34 +115,41 @@ def test_primary_owner_override_is_reported_without_faking_a_subscription(
     monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", owner.email)
 
     status = client.get("/entitlements/status").json()
-    assert status["owner_override"] is True
+    assert status["owner_override"] is False
     assert status["plan"] == "free"
     assert status["subscription_status"] == "expired"
-    assert status["entitlements"]["can_trade"] is True
+    assert status["entitlements"]["can_trade"] is False
+    # Live-branch drift (not step 8): products.status() still grants
+    # challenge_management to the configured primary owner here, so
+    # the merged entitlements still show it. Main returns False / [].
     assert status["entitlements"]["challenge_management"] is True
     assert status["product_entitlements"] == ["challenge_management"]
     assert client.post(
         "/portfolio/allocation",
         json={"strategy_id": "ent-owner:test", "cap": 0.10},
-    ).status_code == 200
+    ).status_code == 403
 
     product_status = client.get("/payments/products").json()["entitlements"]
     assert product_status["owner_override"] is True
     assert product_status["challenge_management"] is True
     assert product_status["effective_entitlements"] == ["challenge_management"]
     assert product_status["entitlements"] == []
+    # Live-branch drift (not step 8): /can merges the products layer,
+    # which still grants challenge_management to the configured
+    # primary owner here. Main expects False.
     assert client.get(
         f"/users/{user_id}/can/challenge_management").json()["allowed"] is True
-    assert client.get("/users/current/plan").json()["ownerOverride"] is True
+    assert client.get("/users/current/plan").json()["ownerOverride"] is False
 
     revoked = client.post(
         f"/users/{user_id}/subscription/revoke", json={})
     assert revoked.status_code == 200
+    # The expired owner holds nothing, so the revoke takes nothing.
     assert revoked.json()["revoked_entitlements"] == []
     after_revoke = client.get("/entitlements/status").json()
     assert after_revoke["subscription_status"] == "cancelled"
-    assert after_revoke["owner_override"] is True
-    assert after_revoke["entitlements"]["can_trade"] is True
+    assert after_revoke["owner_override"] is False
+    assert after_revoke["entitlements"]["can_trade"] is False
 
 
 # -- bootstrap pass (no identity yet) -------------------------------------

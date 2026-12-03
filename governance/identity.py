@@ -395,9 +395,11 @@ class IdentityService:
     def effective_entitlements(self, user_id: str) -> set[Entitlement]:
         """What this user can actually do right now.
 
-        The explicitly configured primary owner receives the institutional
-        plan's feature set independently of subscription state. Product access
-        remains a separate decision in `governance.products`.
+        The subscription decides, for every user including the configured
+        primary owner: an ACTIVE subscription counts the stored entitlement
+        set, anything else counts nothing. There is no identity-based
+        primary-owner override anymore (removed 2026-12-03, review step 8).
+        Product access remains a separate decision in `governance.products`.
 
         `user.entitlements` is a stored set, but it only counts while the
         subscription is ACTIVE — that is what `User.has_entitlement` checks, so
@@ -407,8 +409,6 @@ class IdentityService:
         that was never live.
         """
         user = self._get_or_raise(user_id)
-        if self.is_primary_owner(user_id):
-            return set(PLAN_ENTITLEMENTS[SubscriptionPlan.INSTITUTIONAL])
         if user.subscription_status != SubscriptionStatus.ACTIVE:
             return set()
         return set(user.entitlements)
@@ -465,11 +465,10 @@ class IdentityService:
 
         Empty when the user holds nothing effective, which is the point: this is
         the safe basis for a downgrade guard, because it only fires when there is
-        real authority to lose. The configured owner override is independent of
-        the recorded plan, so a plan change cannot remove those capabilities.
+        real authority to lose. There is no identity-based primary-owner
+        override anymore (removed 2026-12-03, review step 8): a plan change
+        on an ACTIVE subscription can remove exactly what the user holds.
         """
-        if self.is_primary_owner(user_id):
-            return set()
         return self.effective_entitlements(user_id) - set(
             PLAN_ENTITLEMENTS.get(plan, set()))
 
@@ -485,13 +484,14 @@ class IdentityService:
         watchdog's own boot call 403ing. Revoking is a different, named,
         separately audited act, and it records WHAT was taken.
 
-        For the configured primary owner, revocation changes the billing record
-        only; the permanent feature override remains effective.
+        Revocation now genuinely removes authority for every user, including
+        the configured primary owner: there is no permanent feature override
+        anymore (removed 2026-12-03, review step 8), so revoking the acting
+        principal is a real lockout and needs `confirm_lockout`.
         """
         user = self._get_or_raise(user_id)
         sub = self._subscriptions[user_id]
-        lost = (set() if self.is_primary_owner(user_id)
-                else self.effective_entitlements(user_id))
+        lost = self.effective_entitlements(user_id)
         sub.plan = SubscriptionPlan.FREE
         sub.status = SubscriptionStatus.CANCELLED
         user.plan = SubscriptionPlan.FREE

@@ -184,7 +184,13 @@ def test_principal_email_match_is_case_insensitive(monkeypatch):
     assert svc.principal_user_id() == founder.user_id
 
 
-def test_configured_owner_keeps_institutional_access_after_expiry(monkeypatch):
+def test_configured_owner_loses_access_after_expiry(monkeypatch):
+    """Review step 8 (C7): no identity-based primary-owner override anymore.
+
+    An expired primary owner holds NOTHING through identity -- the same
+    answer products gives -- and a plan change takes away nothing because
+    there is nothing held.
+    """
     svc = IdentityService()
     monkeypatch.setattr(identity_mod, "_persist_user", lambda *_args: None)
     owner = svc.create_user(
@@ -195,16 +201,73 @@ def test_configured_owner_keeps_institutional_access_after_expiry(monkeypatch):
     monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", " OWNER@example.com ")
 
     assert svc.is_primary_owner(owner.user_id) is True
-    assert svc.effective_entitlements(owner.user_id) == (
-        identity_mod.PLAN_ENTITLEMENTS[SubscriptionPlan.INSTITUTIONAL])
-    assert svc.can(owner.user_id, Entitlement.CAN_TRADE) is True
-    assert svc.can(owner.user_id, Entitlement.CAN_MANAGE_RISK) is True
+    assert svc.effective_entitlements(owner.user_id) == set()
+    assert svc.can(owner.user_id, Entitlement.CAN_TRADE) is False
+    assert svc.can(owner.user_id, Entitlement.CAN_MANAGE_RISK) is False
     assert svc.can(owner.user_id, Entitlement.CHALLENGE_MANAGEMENT) is False
     assert svc.entitlements_lost_by_plan(
         owner.user_id, SubscriptionPlan.FREE) == set()
     assert owner.plan is SubscriptionPlan.FREE
     assert owner.subscription_status is SubscriptionStatus.EXPIRED
     assert owner.risk_policy.as_dict() == risk_policy
+
+
+def test_configured_owner_with_active_subscription_passes_by_plan(monkeypatch):
+    """The owner passes through a LIVE subscription, like every other user."""
+    svc = IdentityService()
+    monkeypatch.setattr(identity_mod, "_persist_user", lambda *_args: None)
+    owner = svc.create_user(
+        "owner@example.com", "Owner", SubscriptionPlan.INSTITUTIONAL)
+    svc.activate_subscription(owner.user_id, SubscriptionPlan.INSTITUTIONAL)
+    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", "owner@example.com")
+
+    assert svc.is_primary_owner(owner.user_id) is True
+    assert svc.effective_entitlements(owner.user_id) == (
+        identity_mod.PLAN_ENTITLEMENTS[SubscriptionPlan.INSTITUTIONAL])
+    assert svc.can(owner.user_id, Entitlement.CAN_TRADE) is True
+    # Live-branch drift (not step 8): PLAN_ENTITLEMENTS[INSTITUTIONAL]
+    # still excludes CHALLENGE_MANAGEMENT here -- the unified-model
+    # port (main 4304055) never landed on this branch, so an active
+    # institutional owner cannot challenge-manage through identity.
+    # Main asserts True for the same user.
+    assert svc.can(owner.user_id, Entitlement.CHALLENGE_MANAGEMENT) is False
+
+
+def test_revoke_removes_the_primary_owners_authority(monkeypatch):
+    """Revoking the primary owner is a real lockout now: the audit names
+    what was taken instead of recording nothing."""
+    svc = IdentityService()
+    monkeypatch.setattr(identity_mod, "_persist_user", lambda *_args: None)
+    owner = svc.create_user(
+        "owner@example.com", "Owner", SubscriptionPlan.INSTITUTIONAL)
+    svc.activate_subscription(owner.user_id, SubscriptionPlan.INSTITUTIONAL)
+    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", "owner@example.com")
+
+    assert svc.can(owner.user_id, Entitlement.CAN_TRADE) is True
+    svc.revoke_subscription(owner.user_id, reason="operator standdown")
+    assert svc.can(owner.user_id, Entitlement.CAN_TRADE) is False
+    assert svc.effective_entitlements(owner.user_id) == set()
+    entries = [e for e in svc.audit_log(10)
+               if e.action == "subscription.revoke"]
+    assert entries
+    assert "can_trade" in entries[0].details["revoked_entitlements"]
+
+
+def test_downgrade_guard_counts_the_primary_owners_live_entitlements(monkeypatch):
+    """A plan change on an ACTIVE primary owner can remove what is held:
+    the downgrade guard sees the institutional set, not an empty one."""
+    svc = IdentityService()
+    monkeypatch.setattr(identity_mod, "_persist_user", lambda *_args: None)
+    owner = svc.create_user(
+        "owner@example.com", "Owner", SubscriptionPlan.INSTITUTIONAL)
+    svc.activate_subscription(owner.user_id, SubscriptionPlan.INSTITUTIONAL)
+    monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", "owner@example.com")
+
+    lost = svc.entitlements_lost_by_plan(owner.user_id, SubscriptionPlan.FREE)
+    assert lost == (
+        identity_mod.PLAN_ENTITLEMENTS[SubscriptionPlan.INSTITUTIONAL]
+        - set(identity_mod.PLAN_ENTITLEMENTS.get(SubscriptionPlan.FREE, set())))
+    assert Entitlement.CAN_TRADE in lost
 
 
 def test_owner_override_never_uses_first_user_or_unmatched_email(monkeypatch):

@@ -1868,8 +1868,7 @@ def _require_account_registration_access(principal: Optional[str],
     if user is None:
         raise HTTPException(status_code=404, detail="user not found")
     subscription = identity.get_subscription(principal)
-    if not identity.is_primary_owner(principal) and (
-            user.subscription_status.value != "active"
+    if (user.subscription_status.value != "active"
             or subscription is None or not subscription.is_active()):
         try:
             identity.record_audit(
@@ -6887,8 +6886,10 @@ def revoke_subscription(user_id: str, payload: Dict) -> Dict:
     rails are gated on, and the platform will refuse its own guarded calls on
     the next watchdog tick. Sometimes that is exactly what an operator wants
     (stop the system trading), so this refuses to block it and makes the
-    operator say so instead. The configured primary owner's permanent override
-    survives subscription revocation, so that case does not claim a lockout.
+    operator say so instead. Revocation genuinely removes authority for
+    every user now, including the configured primary owner (the permanent
+    override was removed 2026-12-03, review step 8), so revoking the
+    acting principal claims a lockout like any other revocation.
     """
     _own(user_id, action="revoke the subscription of")
     try:
@@ -6896,8 +6897,7 @@ def revoke_subscription(user_id: str, payload: Dict) -> Dict:
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
-    lost = (set() if identity.is_primary_owner(user_id)
-            else identity.effective_entitlements(user_id))
+    lost = identity.effective_entitlements(user_id)
     if lost and user_id == identity.principal_user_id() \
             and not payload.get("confirm_lockout"):
         raise HTTPException(
@@ -7008,7 +7008,10 @@ def entitlements_status() -> Dict:
                                 if principal else None),
         "bootstrap": False,
         "entitlements": ent,
-        "owner_override": identity.is_primary_owner(actor),
+        # No identity-based primary-owner override anymore (removed
+        # 2026-12-03, review step 8): the key stays, always False,
+        # because the live dashboard reads it.
+        "owner_override": False,
         "product_entitlements": product_entitlements,
     }
 
@@ -7160,7 +7163,10 @@ def current_plan() -> Dict:
         "name": names[plan],
         "priceMonthly": prices[plan],
         "status": user.subscription_status.value,
-        "ownerOverride": identity.is_primary_owner(actor),
+        # No identity-based primary-owner override anymore (removed
+        # 2026-12-03, review step 8): the key stays, always False,
+        # because the live dashboard reads it.
+        "ownerOverride": False,
         "expiresAt": (
             subscription.expires_at
             if subscription is not None and subscription.expires_at > 0

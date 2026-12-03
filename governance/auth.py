@@ -125,24 +125,35 @@ WEBHOOK_OPEN_EXCLUDES = frozenset({"/webhooks/deliveries"})
 # Only the four device-authenticated routes match -- GET
 # /live-state/snapshots/{account_id} is deliberately NOT here: the site reads
 # it with a session, and the route enforces ownership.
+# The routes are declared as importable constants (webhook precedent) so the
+# policy-coverage test can mirror the exemption without calling the policy
+# itself: a policy asserted only against itself is a comment, not a control.
+# GET /market/candles IS here: the cloud serves that route (bridge-token
+# only), unlike the device branch, which does not serve it and does not
+# exempt it.
+LIVE_STATE_DEVICE_ROUTES = frozenset({
+    ("POST", "/live-state/snapshots"),
+    ("GET", "/live-state/grant-requests/pending"),
+    ("GET", "/market/candles"),
+})
+# The resolve route carries a variable request id: POST
+# /live-state/grant-requests/<request_id>/resolve. None marks the variable
+# segment; every other segment must match literally.
+LIVE_STATE_DEVICE_RESOLVE = (
+    "POST", ("live-state", "grant-requests", None, "resolve"))
+
+
 def _live_state_device_route(method: str, path: str) -> bool:
     """Whether (method, path) is a device-authenticated bridge route."""
     clean = path.split("?")[0].rstrip("/") or "/"
+    if (method.upper(), clean) in LIVE_STATE_DEVICE_ROUTES:
+        return True
+    resolve_method, shape = LIVE_STATE_DEVICE_RESOLVE
     segments = clean.strip("/").split("/")
-    if method.upper() == "POST" and clean == "/live-state/snapshots":
-        return True
-    if (method.upper() == "GET"
-            and clean == "/live-state/grant-requests/pending"):
-        return True
-    if (method.upper() == "GET"
-            and clean == "/market/candles"):
-        return True
-    if (method.upper() == "POST" and len(segments) == 4
-            and segments[0] == "live-state"
-            and segments[1] == "grant-requests"
-            and segments[3] == "resolve"):
-        return True
-    return False
+    return (method.upper() == resolve_method
+            and len(segments) == len(shape)
+            and all(want is None or want == got
+                    for want, got in zip(shape, segments)))
 
 # The machine rails the 24/7 supervisor is allowed to drive with the service
 # token. The service token is a MACHINE credential for keeping the engine and the

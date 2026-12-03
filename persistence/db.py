@@ -410,3 +410,16 @@ def make_live_session() -> Session:
 def persistence_enabled() -> bool:
     """True when the persist-to-DB hook is on (default: on for live runs)."""
     return os.getenv("TRADERAIG_PERSIST", "1") not in ("0", "false", "no")
+
+
+def persistence_backend_name() -> str:
+    """Backend name of the live store, from the bound engine.
+
+    The label /system/health reports must name the store that is
+    actually live: PostgreSQL on the device (cut over 2026-12-01),
+    SQLite on the cloud. The bound engine's URL is the one signal both
+    deployments already share -- `_engine_url()` builds it from
+    POSTGRES_HOST -- so the name comes from the engine, never from a
+    deployment flag or a new env var.
+    """
+    return engine.url.get_backend_name()

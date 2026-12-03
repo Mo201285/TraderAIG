@@ -157,6 +157,25 @@ class TestTimeSeries(unittest.TestCase):
         self.assertIn("outputsize=3", url)
         self.assertIn("apikey=test-key", url)
 
+    def test_time_series_request_carries_timezone_utc(self):
+        # Every time_series call asks for true-UTC bar labels from the
+        # source: the default (exchange time) stamps forex bars ~11h
+        # ahead of UTC. Asserted on the query params via the fake
+        # transport, for an intraday interval and a daily one.
+        self.transport.payloads = [TIME_SERIES_PAYLOAD, TIME_SERIES_PAYLOAD]
+        self.client.time_series("EURUSD", "1min", 3)
+        self.assertIn("timezone=UTC", self.transport.calls[0])
+        self.client.time_series("EURUSD", "1day", 3)
+        self.assertIn("timezone=UTC", self.transport.calls[1])
+
+    def test_crypto_request_also_carries_timezone_utc(self):
+        # Crypto labels were already true UTC; the parameter is sent
+        # for every symbol alike and changes nothing for crypto.
+        self.client.time_series("BTCUSD", "1min", 3)
+        url = self.transport.calls[0]
+        self.assertIn("timezone=UTC", url)
+        self.assertIn("symbol=BTC%2FUSD", url)
+
     def test_rejects_bad_interval_and_outputsize(self):
         with self.assertRaises(ValueError):
             self.client.time_series("EURUSD", "0.99min", 3)

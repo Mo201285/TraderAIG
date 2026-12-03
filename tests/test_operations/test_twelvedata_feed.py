@@ -6,7 +6,7 @@ raises on any failure so the market plane can try the next registered feed
 and the window's source stays honest.
 """
 import unittest
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from core.contracts import Candle
 from core.market_plane import source_rank
@@ -103,6 +103,71 @@ class TestTwelveDataFeed(unittest.TestCase):
 
     def test_twelvedata_outranks_mt5(self):
         self.assertGreater(source_rank("twelvedata"), source_rank("mt5"))
+
+
+def _td_bar_at(moment, close="1.1000"):
+    return _td_bar(moment.strftime("%Y-%m-%d %H:%M:%S"), close)
+
+
+class TestFutureBarGuard(unittest.TestCase):
+    """The feed rejects a batch whose newest bar is stamped in the
+    future (>5 minutes ahead of the UTC wall clock) and accepts a
+    normal batch. The guard is batch-level: it looks at the newest
+    bar, never shifts a label, and fails closed (TwelveDataError) so
+    the plane falls back to the next registered feed.
+    """
+
+    def test_rejects_batch_with_newest_bar_in_the_future(self):
+        now = datetime.now(timezone.utc)
+        bars = [
+            _td_bar_at(now + timedelta(hours=1), "1.1005"),
+            _td_bar_at(now - timedelta(minutes=1), "1.1000"),
+        ]
+        feed = TwelveDataFeed(client=_FakeClient(bars=bars))
+        with self.assertRaises(TwelveDataError) as ctx:
+            feed("EURUSD", "M1", 300)
+        self.assertIn("future bar", str(ctx.exception))
+        # The call reached the client, so the credit is counted.
+        self.assertEqual(feed.credits_used_today, 1)
+
+    def test_rejects_batch_just_beyond_the_tolerance(self):
+        now = datetime.now(timezone.utc)
+        bars = [_td_bar_at(now + timedelta(seconds=360))]
+        feed = TwelveDataFeed(client=_FakeClient(bars=bars))
+        with self.assertRaises(TwelveDataError):
+            feed("EURUSD", "M1", 300)
+
+    def test_accepts_batch_within_the_tolerance(self):
+        now = datetime.now(timezone.utc)
+        bars = [
+            _td_bar_at(now - timedelta(seconds=60), "1.1005"),
+            _td_bar_at(now - timedelta(seconds=120), "1.1000"),
+        ]
+        feed = TwelveDataFeed(client=_FakeClient(bars=bars))
+        candles = feed("EURUSD", "M1", 300)
+        self.assertEqual(len(candles), 2)
+        self.assertEqual(candles[1].close, 1.1005)
+
+    def test_accepts_a_recent_bar_just_inside_the_tolerance(self):
+        now = datetime.now(timezone.utc)
+        bars = [_td_bar_at(now + timedelta(seconds=240))]
+        feed = TwelveDataFeed(client=_FakeClient(bars=bars))
+        candles = feed("EURUSD", "M1", 300)
+        self.assertEqual(len(candles), 1)
+
+    def test_crypto_path_unchanged(self):
+        # Crypto labels were already true UTC; the guard treats them
+        # exactly like forex bars and accepts a normal batch.
+        now = datetime.now(timezone.utc)
+        bars = [
+            _td_bar_at(now - timedelta(minutes=1), "52381.98"),
+            _td_bar_at(now - timedelta(minutes=2), "52380.00"),
+        ]
+        feed = TwelveDataFeed(client=_FakeClient(bars=bars))
+        candles = feed("BTCUSD", "M1", 300)
+        self.assertEqual(len(candles), 2)
+        self.assertEqual(candles[0].symbol, "BTCUSD")
+        self.assertEqual(candles[1].close, 52381.98)
 
 
 if __name__ == "__main__":

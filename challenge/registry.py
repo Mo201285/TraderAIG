@@ -46,9 +46,20 @@ def _parse_iso(value: Optional[str]) -> Optional[datetime]:
         return parsed
     except ValueError:
         try:
-            return datetime.fromisoformat(text + "T00:00:00")
+            moment = datetime.fromisoformat(text + "T00:00:00")
         except ValueError:
             return None
+    if moment.tzinfo is not None:
+        # A stored window may now carry its zone explicitly
+        # ("2026-12-01T12:00+00:00"). Every comparison in this
+        # module is against a naive wall clock
+        # (broker_local_now), so an aware value would raise
+        # TypeError instead of answering; normalize to naive
+        # UTC once, here, so the stored zone is honoured and
+        # the comparisons stay naive-vs-naive.
+        moment = moment.astimezone(timezone.utc).replace(
+            tzinfo=None)
+    return moment
 
 
 def broker_local_now(offset_hours: float) -> datetime:

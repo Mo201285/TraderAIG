@@ -57,7 +57,7 @@ response flags it "pending_terminal_capture".
 from __future__ import annotations
 
 import calendar
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -169,6 +169,13 @@ def _parse_iso(value: Any, field: str) -> datetime:
     except ValueError:
         raise ValueError(
             f"{field} must be an ISO date/time, got {raw!r}") from None
+    if moment.tzinfo is not None:
+        # As in challenge/registry.py: windows may carry their
+        # zone explicitly now; normalize to naive UTC so the
+        # until>from comparison and the month/day reads never
+        # mix aware and naive.
+        moment = moment.astimezone(timezone.utc).replace(
+            tzinfo=None)
     return moment
 
 

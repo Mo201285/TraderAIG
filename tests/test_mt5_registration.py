@@ -39,8 +39,13 @@ from fastapi.testclient import TestClient
 
 import operations.api as api_module
 from accounts.live_authorization import LiveAuthorizationError
-from accounts.mt5_registration import register_mt5_account
+from accounts.mt5_registration import (
+    policy_version_for,
+    program_for,
+    register_mt5_account,
+)
 from challenge.competition_policies import (
+    build_247_clash_policy,
     build_the5ers_policy,
     build_wednesday_clash_policy,
     wednesday_size_for_event,
@@ -51,8 +56,8 @@ from persistence.db import bind_test_session
 
 OPERATOR = "mt5-form-operator"
 PASSWORD = "s3cret-pw-NEVER-LOG"
-MONTHLY_FROM = "2026-12-01T10:00"
-MONTHLY_UNTIL = "2026-12-31T21:00"
+MONTHLY_FROM = "2026-12-01T12:00+00:00"
+MONTHLY_UNTIL = "2026-12-31T21:00+00:00"
 WEDNESDAY_FROM = "2026-12-02T14:00"
 WEDNESDAY_UNTIL = "2026-12-03T14:00"
 THE5ERS_LOGIN = "5550001"
@@ -483,6 +488,86 @@ def test_wednesday_dec9_dry_run(fakes, monkeypatch):
     assert not fakes["competitions"].exists()
 
 
+# -- service: 24/7 Clash -------------------------------------------------
+
+TWENTYFOUR_SEVEN_CYCLES = (
+    ("2026-12-07T02:01", "2026-12-14T02:01", "2026-12-07-v1"),
+    ("2026-12-14T02:01", "2026-12-21T02:01", "2026-12-14-v1"),
+    ("2026-12-21T02:01", "2026-12-28T02:01", "2026-12-21-v1"),
+    ("2026-12-28T02:01", "2027-01-04T02:01", "2026-12-28-v1"),
+)
+
+
+def test_247_program_is_a_fixed_name_for_every_window():
+    # The Dec 28 cycle spans two months, so no month name fits it:
+    # the program is fixed, never month-derived.
+    for start, until, _version in TWENTYFOUR_SEVEN_CYCLES:
+        assert program_for("24/7", start) == "24/7 Clash"
+        assert program_for("24/7", until) == "24/7 Clash"
+    assert program_for("monthly", "2026-12-01T12:00+00:00") == "December Clash"
+
+
+def test_247_policy_version_is_per_cycle_start_date():
+    for start, _until, version in TWENTYFOUR_SEVEN_CYCLES:
+        assert policy_version_for(start, "24/7") == version
+    # Four distinct versions: consecutive cycles never collide on
+    # the policy key (which carries no window).
+    versions = [policy_version_for(start, "24/7")
+                for start, _until, _v in TWENTYFOUR_SEVEN_CYCLES]
+    assert len(set(versions)) == 4
+    # The other types still use the month version.
+    assert policy_version_for("2026-12-07T02:01") == "2026-12-v1"
+    assert policy_version_for("2026-12-02T14:00", "wednesday") == "2026-12-v1"
+
+
+def test_247_consecutive_cycles_do_not_collide_on_the_policy_key():
+    # Registering cycle 1 then cycle 2 must register two distinct
+    # policies: the per-cycle version keeps their keys apart.
+    service = FakeChallenge(template=None)
+    keys = []
+    for start, until, version in TWENTYFOUR_SEVEN_CYCLES[:2]:
+        policy = build_247_clash_policy(
+            policy_version=version, effective_from=start,
+            effective_until=until)
+        keys.append(policy.key)
+        service.register_policy(policy)
+    assert len(set(keys)) == 2
+    assert keys[0] != keys[1]
+    assert "2026-12-07-v1" in keys[0]
+    assert "2026-12-14-v1" in keys[1]
+
+
+def test_247_dry_run_per_cycle(fakes, monkeypatch):
+    # A dry-run per cycle reports program, version, size, symbols
+    # and monitoring-only -- and writes nothing.
+    for start, until, version in TWENTYFOUR_SEVEN_CYCLES:
+        report = _register(
+            fakes, monkeypatch, competition_type="24/7",
+            effective_from=start, effective_until=until, dry_run=True)
+        assert report["dry_run"] is True
+        assert report["program"] == "24/7 Clash"
+        assert report["competition_type"] == "24/7"
+        assert report["policy_version"] == version
+        assert report["account_size"] == 100000.0
+        assert len(report["symbols"]) == 23
+        assert report["monitoring_only"] is True
+        assert report["would"]["register_policy"].endswith(
+            f":{version}:FTTrading-Server")
+        _assert_password_absent(report, fakes["audit"])
+    assert fakes["repo"].rows == {}
+    assert fakes["creds"].stored == {}
+    assert not fakes["competitions"].exists()
+
+
+def test_247_unlisted_cycle_refuses(fakes, monkeypatch):
+    with pytest.raises(ValueError, match="never defaulted"):
+        _register(fakes, monkeypatch, competition_type="24/7",
+                  effective_from="2026-12-05T02:01",
+                  effective_until="2026-12-12T02:01")
+    assert fakes["repo"].rows == {}
+    assert fakes["creds"].stored == {}
+
+
 # -- service: the5ers ----------------------------------------------------
 
 def test_the5ers_policy_builder():
@@ -841,3 +926,34 @@ def test_route_requires_challenge_gate(monkeypatch, route_client):
     assert res.status_code == 403
     assert "challenge_management" in res.text
     assert PASSWORD not in res.text
+
+
+def test_monthly_registration_stores_the_utc_window(fakes, monkeypatch):
+    """The December registration stores 12:00 UTC with the zone pinned.
+
+    The form now submits "2026-12-01T12:00+00:00"; the monthly builder
+    records window_utc_offset_hours=0.0, so the registry reads the
+    window on the UTC clock.
+    """
+    _probe_ok(monkeypatch)
+    report = _register(fakes, monkeypatch)
+    assert report["ok"] is True
+    assert report["policy_version"] == "2026-12-v1"
+    stored = next(iter(fakes["challenge"].policies.values()))
+    assert stored.effective_from == "2026-12-01T12:00+00:00"
+    assert stored.effective_until == "2026-12-31T21:00+00:00"
+    assert stored.window_utc_offset_hours == 0.0
+
+
+def test_monthly_registration_tolerates_a_mixed_zone_window(fakes, monkeypatch):
+    """An aware start with a naive end no longer raises TypeError.
+
+    Before the _parse_iso normalization, the until>from comparison
+    mixed aware and naive datetimes and raised instead of registering.
+    """
+    _probe_ok(monkeypatch)
+    report = _register(fakes, monkeypatch,
+                       effective_from="2026-12-01T12:00+00:00",
+                       effective_until="2026-12-31T21:00")
+    assert report["ok"] is True
+    assert report["policy_version"] == "2026-12-v1"

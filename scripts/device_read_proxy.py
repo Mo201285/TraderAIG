@@ -9,9 +9,19 @@ Request:
    "login": "1394844", "limit": 50,
    "before": "<closed_at ISO-8601>"|null, "venue": "mt5"}
 
-Run from C:\\projac\\TraderAIG (the DB is opened read-only via a relative
-file: URI). Intended to be invoked as the forced command of a dedicated
-restricted SSH key; see ~/workspace/phase3-read-proxy/DEVICE_SIDE.md.
+Run from C:\\projac\\TraderAIG (the SQLite DB is opened read-only via a
+relative file: URI). Intended to be invoked as the forced command of a
+dedicated restricted SSH key; see ~/workspace/phase3-read-proxy/DEVICE_SIDE.md.
+
+Data source: PostgreSQL FIRST, SQLite fallback. Account resolution and the
+round-trips / orders / truth queries read the production PostgreSQL database
+(cutover 2026-12-01; December accounts live only there). If PostgreSQL is
+unreachable, or the account is not found there, the proxy falls back to the
+pre-cutover SQLite file (.data/traderaig.db), which still holds the November
+accounts. The PostgreSQL connection is read-only at the server level
+(default_transaction_read_only=on): a write is refused by the server, so
+this proxy cannot modify any database. Test hook: setting
+DEVICE_READ_PROXY_FORCE_SQLITE=1 forces the SQLite path.
 """
 
 import io
@@ -34,6 +44,113 @@ ABSTAIN_MARKER = b"MT5 execution abstained"
 QUERIES = ("round-trips", "orders", "positions", "health", "truth")
 LOGIN_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 VENUE = "mt5"
+
+# PostgreSQL-first data source (cutover 2026-12-01). The SQLite file below
+# is the pre-cutover fallback only. Test hook: DEVICE_READ_PROXY_FORCE_SQLITE=1
+# forces the SQLite path.
+PG_CONNECT_TIMEOUT = 5
+FORCE_SQLITE_ENV = "DEVICE_READ_PROXY_FORCE_SQLITE"
+
+
+class _DbConn:
+    """sqlite3/psycopg adapter: one execute/fetch/close interface.
+
+    The proxy's SQL uses `?` placeholders throughout; PostgreSQL needs
+    `%s`. Every `?` in this file's SQL is a placeholder (no literal `?`
+    in any string), so a plain replace is exact. SQLite passes through
+    unchanged.
+    """
+
+    def __init__(self, raw, pg):
+        self._raw = raw
+        self._pg = pg
+
+    def execute(self, sql, params=()):
+        if self._pg:
+            sql = sql.replace("?", "%s")
+        return self._raw.execute(sql, params)
+
+    def close(self):
+        self._raw.close()
+
+
+def _load_pg_config():
+    """POSTGRES_* from the device .env (same parse as load_service_token).
+
+    Returns a dict, or None when POSTGRES_HOST is absent/empty (PG is then
+    unavailable and the caller falls back to SQLite). Values are never
+    logged or printed.
+    """
+    cfg = {}
+    try:
+        with open(os.path.join(BASE_DIR, ".env"), encoding="utf-8",
+                  errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                cfg[key.strip()] = value.strip().strip('"').strip("'")
+    except Exception as exc:
+        log_err("read-proxy: could not read .env for PG config: %s" % exc)
+        return None
+    host = cfg.get("POSTGRES_HOST") or ""
+    if not host:
+        return None
+    return {
+        "host": host,
+        "user": cfg.get("POSTGRES_USER") or "traderaig",
+        "password": cfg.get("POSTGRES_PASSWORD") or "",
+        "dbname": cfg.get("POSTGRES_DB") or "traderaig",
+        "port": int(cfg.get("POSTGRES_PORT") or "5432"),
+    }
+
+
+def _open_sqlite():
+    """The pre-cutover SQLite file, read-only, wrapped for the PG dialect."""
+    return _DbConn(sqlite3.connect(DB_URI, uri=True), pg=False)
+
+
+def _open_pg():
+    """Production PostgreSQL, read-only at the server level.
+
+    psycopg.connect takes no read_only keyword in 3.2.3 (it raises
+    ProgrammingError), and assigning Connection.read_only after connect
+    left SHOW default_transaction_read_only at off -- so the read-only
+    guarantee is set at connect time via libpq `options`, verified live:
+    SHOW reports on and a CREATE TEMP TABLE is refused with
+    ReadOnlySqlTransaction while SELECTs keep working.
+    """
+    import psycopg
+
+    cfg = _load_pg_config()
+    if cfg is None:
+        raise RuntimeError("no POSTGRES_HOST in .env")
+    raw = psycopg.connect(
+        host=cfg["host"], user=cfg["user"], password=cfg["password"],
+        dbname=cfg["dbname"], port=cfg["port"],
+        connect_timeout=PG_CONNECT_TIMEOUT,
+        options="-c default_transaction_read_only=on")
+    return _DbConn(raw, pg=True)
+
+
+def _open_db():
+    """Return (_DbConn, source) with source "pg" or "sqlite".
+
+    PostgreSQL first unless DEVICE_READ_PROXY_FORCE_SQLITE=1; any PG
+    failure (missing config, missing driver, connect error) falls back
+    to SQLite with the reason on stderr (exception type + message only;
+    psycopg never echoes the password, and no value is logged here).
+    """
+    if os.environ.get(FORCE_SQLITE_ENV) == "1":
+        log_err("read-proxy: %s=1, using SQLite" % FORCE_SQLITE_ENV)
+        return _open_sqlite(), "sqlite"
+    try:
+        return _open_pg(), "pg"
+    except Exception as exc:
+        log_err("read-proxy: PG unavailable (%s: %s), falling back to "
+                "SQLite" % (type(exc).__name__, exc))
+        return _open_sqlite(), "sqlite"
 
 
 def log_err(msg):
@@ -436,7 +553,7 @@ def main():
     venue = req["venue"]
     try:
         os.chdir(BASE_DIR)
-        con = sqlite3.connect(DB_URI, uri=True)
+        con, source = _open_db()
     except Exception as exc:
         log_err("read-proxy: DB open failed: %s" % traceback.format_exc())
         print(json.dumps({"ok": False, "error": "db_unavailable",
@@ -444,12 +561,24 @@ def main():
         return 0
     try:
         account_id = resolve_account(con, login, venue)
+        if account_id is None and source == "pg":
+            # The account may predate the PostgreSQL cutover: try the
+            # pre-cutover SQLite file before reporting it missing.
+            log_err("read-proxy: %s not found in PG, trying SQLite" % login)
+            try:
+                con.close()
+            except Exception:
+                pass
+            con, source = _open_sqlite(), "sqlite"
+            account_id = resolve_account(con, login, venue)
         if account_id is None:
             print(json.dumps({"ok": False, "error": "device_account_not_found",
-                              "login": login, "venue": venue}))
+                              "login": login, "venue": venue,
+                              "source": source}))
             return 0
         base = {"ok": True, "query": query, "login": login,
-                "account_id": account_id, "venue": venue, "as_of": now_iso()}
+                "account_id": account_id, "venue": venue, "as_of": now_iso(),
+                "source": source}
         if query == "round-trips":
             trips = fetch_trips(con, account_id, venue)
             totals = trip_totals(trips)

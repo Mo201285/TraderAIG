@@ -47,6 +47,7 @@ from accounts.mt5_registration import (
 from challenge.competition_policies import (
     build_247_clash_policy,
     build_the5ers_policy,
+    build_wednesday_clash_policy,
     wednesday_size_for_event,
 )
 from challenge.policy import ChallengePolicy, Restriction
@@ -384,8 +385,8 @@ def test_wednesday_happy_path_december_size(fakes, monkeypatch):
 def test_wednesday_unlisted_event_refuses(fakes, monkeypatch):
     with pytest.raises(ValueError, match="never defaulted"):
         _register(fakes, monkeypatch, competition_type="wednesday",
-                  effective_from="2026-12-09T14:00",
-                  effective_until="2026-12-10T14:00")
+                  effective_from="2026-12-16T14:00",
+                  effective_until="2026-12-17T14:00")
     assert fakes["repo"].rows == {}
     assert fakes["creds"].stored == {}
 
@@ -393,7 +394,62 @@ def test_wednesday_unlisted_event_refuses(fakes, monkeypatch):
 def test_wednesday_event_size_table():
     assert wednesday_size_for_event("2026-11-25T12:00") == 10000.0
     assert wednesday_size_for_event("2026-12-02T14:00") == 100000.0
-    assert wednesday_size_for_event("2026-12-09T14:00") is None
+    assert wednesday_size_for_event("2026-12-09T14:00") == 100000.0
+    assert wednesday_size_for_event("2026-12-16T14:00") is None
+
+
+def test_wednesday_policy_version_is_per_event_date():
+    # Dec 9 gets its own date-based version, following the 24/7
+    # precedent: Dec 2 and Dec 9 must never share the policy key.
+    # The two already-registered events keep their stored month
+    # version, so a re-run of either stays idempotent.
+    assert policy_version_for("2026-11-25T12:00", "wednesday") == "2026-11-v1"
+    assert policy_version_for("2026-12-02T14:00", "wednesday") == "2026-12-v1"
+    assert policy_version_for("2026-12-09T14:00", "wednesday") == "2026-12-09-v1"
+    assert policy_version_for("2026-12-16T14:00", "wednesday") == "2026-12-16-v1"
+    # Monthly and The5ers still use the month version.
+    assert policy_version_for("2026-12-09T14:00") == "2026-12-v1"
+    assert policy_version_for("2026-12-09T14:00", "the5ers") == "2026-12-v1"
+
+
+def test_wednesday_dec2_and_dec9_do_not_collide_on_the_policy_key():
+    # Registering Dec 2 then Dec 9 must register two distinct
+    # policies: the per-event version keeps their keys apart, so the
+    # Dec 9 account is never bound to the Dec 2 policy window.
+    service = FakeChallenge(template=None)
+    keys = []
+    for start, until in (("2026-12-02T14:00", "2026-12-03T14:00"),
+                         ("2026-12-09T14:00", "2026-12-10T14:00")):
+        policy = build_wednesday_clash_policy(
+            policy_version=policy_version_for(start, "wednesday"),
+            effective_from=start, effective_until=until)
+        keys.append(policy.key)
+        service.register_policy(policy)
+    assert len(set(keys)) == 2
+    assert keys[0] != keys[1]
+    assert "2026-12-v1" in keys[0]
+    assert "2026-12-09-v1" in keys[1]
+
+
+def test_wednesday_dec9_dry_run(fakes, monkeypatch):
+    # A Dec 9 dry-run reports its own version and size -- and writes
+    # nothing.
+    report = _register(
+        fakes, monkeypatch, competition_type="wednesday",
+        effective_from="2026-12-09T14:00",
+        effective_until="2026-12-10T14:00", dry_run=True)
+    assert report["dry_run"] is True
+    assert report["program"] == "Wednesday Clash"
+    assert report["policy_version"] == "2026-12-09-v1"
+    assert report["account_size"] == 100000.0
+    assert report["symbols"] == []
+    assert report["monitoring_only"] is True
+    assert report["would"]["register_policy"].endswith(
+        ":2026-12-09-v1:FTTrading-Server")
+    _assert_password_absent(report, fakes["audit"])
+    assert fakes["repo"].rows == {}
+    assert fakes["creds"].stored == {}
+    assert not fakes["competitions"].exists()
 
 
 # -- service: 24/7 Clash -------------------------------------------------

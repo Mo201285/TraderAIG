@@ -28,7 +28,7 @@ Four competition types, and the distinction is load-bearing:
   Rules the provider does not publish stay UNKNOWN (never
   defaulted); rules the provider establishes do not exist are
   NOT_APPLICABLE with the document cited. The starting balance
-  resolves from `WEDNESDAY_EVENT_SIZES` by event date -- the two
+  resolves from `WEDNESDAY_EVENT_SIZES` by event date -- the three
   published events are recorded there as sourced facts -- and an
   unlisted event still refuses rather than defaulting.
 * ``the5ers`` -- The5ers, the decided second live account: a funded
@@ -56,8 +56,10 @@ default: it resolves from the competition's own policy -- the
 monthly builder takes the November template's size, the Wednesday
 builder takes the size from the competition's published tournament
 card (the operator passes it at registration). Earlier Wednesdays
-were $10,000; the Dec 2 Wednesday Clash is $100,000. An explicit
-``--account-size`` always overrides the resolved size.
+were $10,000; the Dec 2 and Dec 9 Wednesday Clashes are $100,000
+(Dec 9 confirmed from the Hub 2026-12-03 -- see
+WEDNESDAY_EVENT_SIZES). An explicit ``--account-size`` always
+overrides the resolved size.
 
 The default competition type is ``monthly``: when no type is given,
 a registration is a monthly competition (Forex + indices + crypto
@@ -108,7 +110,7 @@ THE5ERS_START = "2026-12-02T14:00"
 
 #: Wednesday Clash starting balances, per published event. The size is
 #: dynamic per competition and is never defaulted: the operator used to
-#: pass it on every invocation, but the two published events are now
+#: pass it on every invocation, but the published events are now
 #: recorded here as sourced provider facts (same class as the 10%
 #: drawdown and the Forex-only rule in `build_wednesday_clash_policy`),
 #: so the website form -- which may never accept a size from the
@@ -117,9 +119,14 @@ THE5ERS_START = "2026-12-02T14:00"
 #: nobody published is a guess about a real balance.
 #: Source: the live For Traders Wednesday Clash tournament page,
 #: verified 2026-11-30 (Nov 25 event $10,000; Dec 2 event $100,000).
+#: The Dec 9 size ($100,000) was confirmed from the Tournaments Hub
+#: by the operator on 2026-12-03 (the provider's help article defers
+#: per-event sizes to the Hub; public search only shows the stale
+#: $10,000 figure).
 WEDNESDAY_EVENT_SIZES: Dict[str, float] = {
     "2026-11-25": 10000.0,
     "2026-12-02": 100000.0,
+    "2026-12-09": 100000.0,
 }
 
 
@@ -297,8 +304,10 @@ def build_wednesday_clash_policy(
     Start Nov 25, 12:00 -> End Nov 26, 12:00 (24h).
 
     The starting balance is per-competition, never a default: the
-    Nov 25 event was $10,000 and the Dec 2 event is $100,000. An
-    explicit size always wins; otherwise it resolves from
+    Nov 25 event was $10,000 and the Dec 2 event is $100,000. The
+    Dec 9 event is $100,000, confirmed from the Hub 2026-12-03 (see
+    WEDNESDAY_EVENT_SIZES).
+    An explicit size always wins; otherwise it resolves from
     `WEDNESDAY_EVENT_SIZES` by the event's start date. A size for an
     event nobody published refuses rather than defaulting.
 

@@ -112,21 +112,51 @@ def program_for(competition_type: str, effective_from: str) -> str:
     return f"{calendar.month_name[moment.month]} Clash"
 
 
+#: Wednesday events already registered under a month version, before
+#: the per-event version existed. Their stored rows keep
+#: "2026-11-v1" / "2026-12-v1", so a re-run of either event must
+#: compute the same version and hit "already registered" instead of
+#: minting a duplicate row with identical terms. No migration of the
+#: stored rows is needed: the version is computed only at
+#: registration (the single caller below) and resolution never looks
+#: a policy up by version -- the registry resolves on
+#: provider/program/server/size/window, and the version enters the
+#: policy key only as the uniqueness dimension. Every later
+#: Wednesday gets a date-based version, following the 24/7
+#: precedent, so Dec 2 and Dec 9 never share a key.
+WEDNESDAY_LEGACY_VERSIONS: Dict[str, str] = {
+    "2026-11-25": "2026-11-v1",
+    "2026-12-02": "2026-12-v1",
+}
+
+
 def policy_version_for(
         effective_from: str,
         competition_type: Optional[str] = None) -> str:
     """The policy version for a registration window.
 
-    Monthly / Wednesday / The5ers: "YYYY-MM-v1" from the start
-    month. 24/7 Clash: "YYYY-MM-DD-v1" from the full start date --
-    the policy key (challenge/policy.py:593) carries no window, so
-    a month version would collide across the four weekly cycles of
-    one month and the later cycles would be skipped as already
-    registered.
+    Monthly / The5ers: "YYYY-MM-v1" from the start month.
+    Wednesday: "YYYY-MM-DD-v1" from the full start date, except the
+    two already-registered events in `WEDNESDAY_LEGACY_VERSIONS`,
+    which keep their stored month version. 24/7 Clash:
+    "YYYY-MM-DD-v1" from the full start date -- the policy key
+    (challenge/policy.py:593) carries no window, so a month version
+    would collide across the four weekly cycles of one month and the
+    later cycles would be skipped as already registered. The same
+    collision applies to Wednesday: Dec 2 and Dec 9 would share
+    "2026-12-v1" and the Dec 9 account would be bound to the Dec 2
+    policy window.
     """
     moment = _parse_iso(effective_from, "effective_from")
     key = str(competition_type or "").strip().lower()
     if key == "24/7":
+        return (f"{moment.year:04d}-{moment.month:02d}-"
+                f"{moment.day:02d}-v1")
+    if key == "wednesday":
+        legacy = WEDNESDAY_LEGACY_VERSIONS.get(
+            moment.strftime("%Y-%m-%d"))
+        if legacy is not None:
+            return legacy
         return (f"{moment.year:04d}-{moment.month:02d}-"
                 f"{moment.day:02d}-v1")
     return f"{moment.year:04d}-{moment.month:02d}-v1"

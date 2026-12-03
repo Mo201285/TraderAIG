@@ -100,8 +100,14 @@ def test_primary_identity_flips_enforcement_active(client):
     assert st["entitlements"]["can_trade"] is True
 
 
-def test_primary_owner_override_is_reported_without_faking_a_subscription(
+def test_expired_primary_owner_holds_nothing_and_is_reported_honestly(
         client, monkeypatch):
+    """Review step 8 (C7): the identity-side owner override is gone.
+
+    An expired primary owner holds nothing through EITHER gate -- identity
+    agrees with products now -- and the status endpoints report that
+    honestly instead of faking a subscription.
+    """
     user_id = _spawn(client, "free", activate=True)
     owner = identity.get_user(user_id)
     assert owner is not None
@@ -109,21 +115,16 @@ def test_primary_owner_override_is_reported_without_faking_a_subscription(
     monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", owner.email)
 
     status = client.get("/entitlements/status").json()
-    assert status["owner_override"] is True
+    assert status["owner_override"] is False
     assert status["plan"] == "free"
     assert status["subscription_status"] == "expired"
-    assert status["entitlements"]["can_trade"] is True
-    assert status["entitlements"]["challenge_management"] is True
-    # Unified model (2026-12-01): the product service no longer reports the
-    # owner override -- the plan (free here) grants nothing and there is no
-    # product record. The `challenge_management` above still reads True
-    # because it comes from `identity.can()`, i.e. the identity-side owner
-    # override, which this change deliberately leaves in place.
+    assert status["entitlements"]["can_trade"] is False
+    assert status["entitlements"]["challenge_management"] is False
     assert status["product_entitlements"] == []
     assert client.post(
         "/portfolio/allocation",
         json={"strategy_id": "ent-owner:test", "cap": 0.10},
-    ).status_code == 200
+    ).status_code == 403
 
     product_status = client.get("/payments/products").json()["entitlements"]
     assert product_status["owner_override"] is False
@@ -131,17 +132,18 @@ def test_primary_owner_override_is_reported_without_faking_a_subscription(
     assert product_status["effective_entitlements"] == []
     assert product_status["entitlements"] == []
     assert client.get(
-        f"/users/{user_id}/can/challenge_management").json()["allowed"] is True
-    assert client.get("/users/current/plan").json()["ownerOverride"] is True
+        f"/users/{user_id}/can/challenge_management").json()["allowed"] is False
+    assert client.get("/users/current/plan").json()["ownerOverride"] is False
 
     revoked = client.post(
         f"/users/{user_id}/subscription/revoke", json={})
     assert revoked.status_code == 200
+    # The expired owner holds nothing, so the revoke takes nothing.
     assert revoked.json()["revoked_entitlements"] == []
     after_revoke = client.get("/entitlements/status").json()
     assert after_revoke["subscription_status"] == "cancelled"
-    assert after_revoke["owner_override"] is True
-    assert after_revoke["entitlements"]["can_trade"] is True
+    assert after_revoke["owner_override"] is False
+    assert after_revoke["entitlements"]["can_trade"] is False
 
 
 # -- bootstrap pass (no identity yet) -------------------------------------

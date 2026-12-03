@@ -82,11 +82,35 @@ class AccountRiskProfileService:
             raise AccountRiskProfileError("unknown_account", "unknown account", 404)
         return self.get(account_id)
 
-    def reset(self, account_id: str) -> Dict[str, Any]:
+    def reset(self, account_id: str, *,
+              confirm_drop_one_position_only: bool = False,
+              actor: str = "operator",
+              audit: Optional[Callable[..., None]] = None
+              ) -> Dict[str, Any]:
+        """Remove account overrides and resume inheriting the owner policy.
+
+        The one-position guard is the exception (decided 2026-12-03):
+        a reset preserves it unless the caller explicitly confirms
+        dropping it. A confirmed drop writes an audit entry naming
+        the actor and the account, because a silent reset wiped the
+        flag in Dec 2026.
+        """
         self._account(account_id)
-        if not self._repo.set_risk_policy(account_id, {}):
+        current = self._repo.get_risk_policy(account_id)
+        if current is None:
             raise AccountRiskProfileError("unknown_account", "unknown account", 404)
-        return self.get(account_id)
+        had_flag = bool(current.get("one_position_only"))
+        dropped = had_flag and confirm_drop_one_position_only
+        preserved = had_flag and not confirm_drop_one_position_only
+        new_override = {"one_position_only": True} if preserved else {}
+        if not self._repo.set_risk_policy(account_id, new_override):
+            raise AccountRiskProfileError("unknown_account", "unknown account", 404)
+        if dropped:
+            _audit_one_position_drop(actor, account_id, audit)
+        result = self.get(account_id)
+        result["one_position_only_dropped"] = dropped
+        result["one_position_only_preserved"] = preserved
+        return result
 
     def _account(self, account_id: str) -> Dict[str, Any]:
         account = self._repo.get(str(account_id or ""))
@@ -114,6 +138,28 @@ class AccountRiskProfileService:
                 "the account owner's risk policy is invalid")
         _validate_policy_shape(policy.as_dict())
         return policy
+
+
+def _audit_one_position_drop(actor: str, account_id: str,
+                             audit: Optional[Callable[..., None]]) -> None:
+    """Audit a confirmed drop of the one-position guard via a reset.
+
+    The injected audit wins in tests; otherwise the call goes to the
+    identity singleton (the same shape as accounts/mt5_registration.
+    _audit). Audit never breaks the reset itself.
+    """
+    action = "account.risk_policy.one_position_dropped"
+    details = {"via": "risk-policy reset", "confirmed": True}
+    if audit is not None:
+        audit(actor, action, "Account", account_id, details)
+        return
+    from governance.identity import identity
+
+    try:
+        identity.record_audit(actor, action, "Account", account_id,
+                              details, account_id=account_id)
+    except Exception:  # noqa: BLE001 - audit never breaks a reset
+        pass
 
 
 def _owner_policy_for(owner_user_id: str) -> Optional[RiskPolicy]:

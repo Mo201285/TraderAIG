@@ -1784,21 +1784,34 @@ def set_account_risk_policy(account_id: str, payload: Dict) -> Dict:
 
 
 @app.delete("/accounts/{account_id}/risk-policy")
-def reset_account_risk_policy(account_id: str) -> Dict:
-    """Remove account overrides and resume inheriting the owner's policy."""
+def reset_account_risk_policy(account_id: str,
+                              confirm_drop_one_position_only: bool = False
+                              ) -> Dict:
+    """Remove account overrides and resume inheriting the owner's policy.
+
+    The one-position guard survives the reset unless the caller
+    confirms dropping it explicitly (decided 2026-12-03); a
+    confirmed drop is audited naming the actor and the account.
+    """
     from accounts.risk_profiles import AccountRiskProfileError
     from accounts.risk_profiles import AccountRiskProfileService
 
     principal, access = _account_risk_policy_access(account_id)
     _guard(Entitlement.CAN_MANAGE_RISK, owner_user_id=principal)
     try:
-        profile = AccountRiskProfileService().reset(account_id)
+        profile = AccountRiskProfileService().reset(
+            account_id,
+            confirm_drop_one_position_only=confirm_drop_one_position_only,
+            actor=principal)
     except AccountRiskProfileError as exc:
         raise HTTPException(status_code=exc.status_code, detail={
             "code": exc.code, "message": str(exc)}) from exc
     identity.record_audit(
         principal, "account.risk_policy.reset", "Account", account_id,
-        {"policy": profile["policy"]}, account_id=account_id)
+        {"policy": profile["policy"],
+         "one_position_only_dropped": profile["one_position_only_dropped"],
+         "one_position_only_preserved": profile["one_position_only_preserved"]},
+        account_id=account_id)
     return {**profile,
             "isolation": {
                 "caller_authenticated": access["caller_authenticated"],

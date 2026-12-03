@@ -148,3 +148,47 @@ def test_public_account_summary_does_not_expose_policy_storage(
 
     assert response.status_code == 200
     assert "risk_policy_json" not in response.json()["account"]
+
+
+def test_reset_preserves_one_position_guard_without_confirmation(
+        client, account, acting_as_owner):
+    account_id = account["account_id"]
+    updated = client.put(
+        f"/accounts/{account_id}/risk-policy",
+        json={"one_position_only": True},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["policy"]["one_position_only"] is True
+
+    reset = client.delete(f"/accounts/{account_id}/risk-policy")
+    assert reset.status_code == 200
+    assert reset.json()["policy"]["one_position_only"] is True
+    assert reset.json()["override"] == {"one_position_only": True}
+    assert reset.json()["one_position_only_dropped"] is False
+    assert reset.json()["one_position_only_preserved"] is True
+    assert not [e for e in identity._audit
+               if e.action == "account.risk_policy.one_position_dropped"]
+
+
+def test_reset_with_confirmation_drops_guard_and_audits(
+        client, account, acting_as_owner):
+    account_id = account["account_id"]
+    client.put(
+        f"/accounts/{account_id}/risk-policy",
+        json={"one_position_only": True},
+    )
+
+    reset = client.delete(
+        f"/accounts/{account_id}/risk-policy"
+        "?confirm_drop_one_position_only=true")
+    assert reset.status_code == 200
+    assert reset.json()["policy"]["one_position_only"] is False
+    assert reset.json()["override"] == {}
+    assert reset.json()["one_position_only_dropped"] is True
+    dropped = [e for e in identity._audit
+               if e.action == "account.risk_policy.one_position_dropped"]
+    assert len(dropped) == 1
+    assert dropped[0].actor == OWNER
+    assert dropped[0].account_id == account_id
+    assert dropped[0].details == {"via": "risk-policy reset",
+                                  "confirmed": True}

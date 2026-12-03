@@ -330,8 +330,11 @@ def test_direct_registration_requires_an_unexpired_subscription(
     assert "active subscription" in response.json()["detail"]
 
 
-def test_primary_owner_can_register_without_an_active_subscription(
+def test_primary_owner_is_refused_registration_without_an_active_subscription(
         client, acting_user, monkeypatch):
+    """The identity-side owner override is gone (removed 2026-12-03,
+    review step 8): registration requires an active subscription for
+    everyone, including the configured primary owner."""
     import governance.identity as gov
 
     user = gov.identity.get_user(acting_user)
@@ -344,10 +347,8 @@ def test_primary_owner_can_register_without_an_active_subscription(
         "venue_server": "Direct-Route-Server",
     })
 
-    assert response.status_code == 200
-    assert response.json()["account"]["owner_user_id"] == acting_user
-    assert response.json()["verification"] == "unverified"
-    assert response.json()["arms_trading"] is False
+    assert response.status_code == 403
+    assert "active subscription" in response.json()["detail"]
 
 
 def test_direct_registration_requires_can_trade(client, acting_user):
@@ -398,8 +399,11 @@ def test_onboarding_approval_also_requires_an_active_subscription(
     assert "active subscription" in response.json()["detail"]
 
 
-def test_primary_owner_can_approve_without_an_active_subscription(
+def test_primary_owner_is_refused_approval_without_an_active_subscription(
         client, acting_user, verified_mt5, monkeypatch):
+    """The identity-side owner override is gone (removed 2026-12-03,
+    review step 8): approval requires an active subscription for
+    everyone, including the configured primary owner."""
     import governance.identity as gov
 
     scan = client.post("/accounts/onboarding/scan", json={
@@ -415,5 +419,5 @@ def test_primary_owner_can_approve_without_an_active_subscription(
     response = client.post("/accounts/onboarding/approve", json={
         "scan_id": scan.json()["scan_id"]})
 
-    assert response.status_code == 200
-    assert response.json()["account"]["owner_user_id"] == acting_user
+    assert response.status_code == 403
+    assert "active subscription" in response.json()["detail"]

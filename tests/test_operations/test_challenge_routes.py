@@ -232,13 +232,14 @@ def _session(user_id: str) -> dict:
 def _operator_without_challenge_access(client, monkeypatch) -> None:
     """A principal who passes the risk guard but holds no challenge service.
 
-    Unified model (2026-12-01): the institutional plan includes challenge
-    management, so the only principal that can manage risk without holding
-    the service is the primary owner on a non-institutional plan -- the
-    identity-side owner override still supplies `can_manage_risk`, while
-    `products.has()` answers from the plan (free here) and finds nothing.
-    The callers below need exactly that split, so the refusal they assert
-    can only come from the challenge gate.
+    The split is built by hand: no plan grants `can_manage_risk` without
+    the challenge service, so the test grants CAN_MANAGE_RISK directly to
+    the user's stored entitlement set after activating the free
+    subscription. The identity-side owner override used to supply it
+    (removed 2026-12-03, review step 8); the direct grant replaces it.
+    `products.has()` still answers from the plan (free here) and finds
+    nothing. The callers below need exactly that split, so the refusal
+    they assert can only come from the challenge gate.
     """
     from governance.identity import Entitlement, identity
     from governance.products import products
@@ -248,6 +249,10 @@ def _operator_without_challenge_access(client, monkeypatch) -> None:
     monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", email)
     client.post(f"/users/{uid}/subscription/activate",
                 json={"plan": "free"})
+    # Direct grant (no plan supplies CAN_MANAGE_RISK without the
+    # challenge service): the risk guard reads `identity.can`, which
+    # counts the stored set while the subscription is ACTIVE.
+    identity.get_user(uid).entitlements.add(Entitlement.CAN_MANAGE_RISK)
 
     assert identity.can(uid, Entitlement.CAN_MANAGE_RISK) is True
     assert products.has(uid, Entitlement.CHALLENGE_MANAGEMENT) is False
@@ -1147,13 +1152,16 @@ def test_buying_the_product_activates_it_and_costs_nothing_but_the_price(
 
     email = f"buyer{time.time_ns()}@x.co"
     uid = client.post("/users", json={"email": email}).json()["user_id"]
-    # The buyer is the primary owner on the free plan: the identity-side
-    # owner override passes the risk guard, while the challenge gate still
-    # refuses until the product is bought -- under the unified model an
-    # institutional buyer would already hold the service by plan, so the
-    # purchase path can only be exercised on a non-institutional plan.
+    # The buyer is the primary owner on the free plan, granted
+    # CAN_MANAGE_RISK directly so the risk guard passes: the identity-side
+    # owner override that used to supply it was removed 2026-12-03
+    # (review step 8). The challenge gate still refuses until the product
+    # is bought -- under the unified model an institutional buyer would
+    # already hold the service by plan, so the purchase path can only be
+    # exercised on a non-institutional plan.
     monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", email)
     client.post(f"/users/{uid}/subscription/activate", json={"plan": "free"})
+    identity.get_user(uid).entitlements.add(Entitlement.CAN_MANAGE_RISK)
     assert products.has(uid, Entitlement.CHALLENGE_MANAGEMENT) is False
 
     response = client.post("/payments/product",

@@ -20,6 +20,7 @@ client, cache hits included) and resets on the UTC day boundary.
 from __future__ import annotations
 
 import os
+import time
 from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional
 
@@ -60,6 +61,62 @@ def twelvedata_bar_time(value: str) -> float:
     if parsed is None:
         raise ValueError("unparseable Twelve Data bar time %r" % (value,))
     return parsed.replace(tzinfo=timezone.utc).timestamp()
+
+
+#: A batch whose newest bar is stamped more than this far ahead of the
+#: UTC wall clock cannot be real. Twelve Data labels intraday forex
+#: bars in exchange time by default; the client now requests
+#: timezone=UTC, so a future stamp means the provider labels are wrong
+#: (or the clock is off). Fail closed: the plane falls back to the next
+#: registered feed. Daily bars keep their date-only labels; the
+#: parameter is ignored for them, so this guard is the only check there.
+#: Shared with the cloud candle service (operations/cloud_candles.py).
+FUTURE_BAR_TOLERANCE_SECONDS = 300
+
+
+def reject_future_batch(
+    symbol: str, interval: str, bars: List[dict],
+    *, source: str = "twelvedata feed"
+) -> None:
+    """Fail closed when a batch's newest bar is stamped in the future.
+
+    Bar labels are interpreted as UTC (see ``twelvedata_bar_time``).
+    A newest bar more than ``FUTURE_BAR_TOLERANCE_SECONDS`` ahead of
+    the UTC wall clock cannot be real, so the whole batch is rejected
+    with a warning carrying the symbol, interval and rejected
+    timestamp -- never silently shifted or guessed.
+
+    Shared by the device feed (``TwelveDataFeed``) and the cloud
+    service (``CloudCandleService``): one rule, one tolerance, so a
+    future-stamped batch reaches neither the plane nor a cloud
+    consumer. ``source`` only labels the warning; the error
+    contract (``TwelveDataError``) is the same for both callers.
+    """
+    newest_time = None
+    newest_label = None
+    for bar in bars:
+        try:
+            bar_time = twelvedata_bar_time(bar.get("datetime"))
+        except ValueError as exc:
+            raise TwelveDataError(
+                "Twelve Data returned an unparseable bar time for %s: %s"
+                % (symbol, exc)
+            ) from exc
+        if newest_time is None or bar_time > newest_time:
+            newest_time = bar_time
+            newest_label = bar.get("datetime")
+    ahead = newest_time - time.time()
+    if ahead > FUTURE_BAR_TOLERANCE_SECONDS:
+        log.warning(
+            "%s: rejecting batch for %s %s: newest bar %r is "
+            "%.0f seconds ahead of UTC now",
+            source, symbol, interval, newest_label, ahead,
+        )
+        raise TwelveDataError(
+            "Twelve Data returned a future bar for %s %s: newest bar %r is "
+            "%.0f seconds ahead of UTC now; refusing the batch"
+            % (symbol, interval, newest_label, ahead)
+        )
 
 
 class TwelveDataFeed:
@@ -143,6 +200,7 @@ class TwelveDataFeed:
             raise TwelveDataError("Twelve Data returned no bars for %s" % sym)
         self._roll_day()
         self._credits_used += 1
+        reject_future_batch(sym, interval, bars)
         return [self._to_candle(sym, tf, bar) for bar in reversed(bars)]
 
     @staticmethod

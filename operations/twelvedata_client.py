@@ -18,7 +18,7 @@ written to a file by this module; request URLs (which carry the key as the
 API shape (verified live 2026-12-01 via the Muse-side connector)
 ---------------------------------------------------------------
 - Base ``https://api.twelvedata.com``; REST GET, JSON.
-- ``/time_series?symbol=EUR/USD&interval=1day&outputsize=30&apikey=KEY``
+- ``/time_series?symbol=EUR/USD&interval=1day&outputsize=30&timezone=UTC&apikey=KEY``
   returns ``{"meta": {...}, "values": [{datetime, open, high, low, close,
   volume}], "status": "ok"}``.
 - One endpoint per indicator, e.g. ``/rsi?symbol=EUR/USD&interval=1day&
@@ -254,6 +254,12 @@ class TwelveDataClient:
         must be one of ``INTERVALS``; ``outputsize`` is 1..5000. Returns
         the ``values`` list with the numeric fields parsed to float
         (``datetime`` stays a string).
+
+        Every request carries ``timezone=UTC`` so intraday bar labels
+        are true UTC from the source: Twelve Data defaults to exchange
+        time, which resolves to UTC+11 for forex and would stamp every
+        forex bar 11 hours ahead. The parameter is hard-coded, not an
+        .env setting; daily intervals ignore it (out of scope).
         """
         td_symbol = to_twelvedata_symbol(mt5_symbol)
         interval = _validate_interval(interval)
@@ -264,7 +270,14 @@ class TwelveDataClient:
             return cached
         payload = self._get(
             "time_series",
-            {"symbol": td_symbol, "interval": interval, "outputsize": outputsize},
+            {
+                "symbol": td_symbol,
+                "interval": interval,
+                "outputsize": outputsize,
+                # True-UTC bar labels from the source (see the
+                # docstring): never configurable, never shifted here.
+                "timezone": "UTC",
+            },
         )
         values = _values_list(payload, "time_series")
         bars = [_parse_bar(bar) for bar in values]

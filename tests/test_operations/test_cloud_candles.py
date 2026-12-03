@@ -6,7 +6,7 @@ owns the only cache (its client is built cache-less), so one cache miss
 is one Twelve Data call is one credit.
 """
 import unittest
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from unittest import mock
 
 from operations.cloud_candles import (
@@ -218,6 +218,69 @@ class TestCloudCandleService(unittest.TestCase):
             bars=[_td_bar("2026-12-01 10:00:00")]))
         result = service.candles("EURUSD", "M1", 300)
         self.assertEqual(result["candles"][0]["time"], expected)
+
+
+def _td_bar_at(moment, close="1.1000"):
+    return _td_bar(moment.strftime("%Y-%m-%d %H:%M:%S"), close)
+
+
+class TestFutureBarGuard(unittest.TestCase):
+    """The cloud service rejects a batch whose newest bar is
+    stamped in the future (>5 minutes ahead of the UTC wall clock)
+    and accepts a normal batch. Same rule as the device feed, via
+    the shared helper in operations.twelvedata_feed: the rejection
+    is a 503 CloudCandlesError so the device CloudFeed falls back
+    to its own feeds, and the rejected batch is never cached.
+    """
+
+    def test_rejects_batch_with_newest_bar_in_the_future(self):
+        now = datetime.now(timezone.utc)
+        client = _FakeClient(bars=[
+            _td_bar_at(now + timedelta(hours=1), "1.1005"),
+            _td_bar_at(now - timedelta(minutes=1), "1.1000"),
+        ])
+        service = _service(client)
+        with self.assertRaises(CloudCandlesError) as ctx:
+            service.candles("EURUSD", "M1", 300)
+        self.assertEqual(ctx.exception.http_status, 503)
+        self.assertIn("future bar", str(ctx.exception))
+        # The call reached the client, so the credit is counted.
+        self.assertEqual(service.credits_used_today, 1)
+        # The rejected batch was never cached: with good bars the
+        # next call succeeds and re-fetches.
+        client._bars = [
+            _td_bar_at(now - timedelta(minutes=1), "1.1005"),
+            _td_bar_at(now - timedelta(minutes=2), "1.1000"),
+        ]
+        result = service.candles("EURUSD", "M1", 300)
+        self.assertFalse(result["cached"])
+        self.assertEqual(len(result["candles"]), 2)
+        self.assertEqual(len(client.calls), 2)
+
+    def test_rejects_batch_just_beyond_the_tolerance(self):
+        now = datetime.now(timezone.utc)
+        service = _service(_FakeClient(bars=[
+            _td_bar_at(now + timedelta(seconds=360))]))
+        with self.assertRaises(CloudCandlesError) as ctx:
+            service.candles("EURUSD", "M1", 300)
+        self.assertEqual(ctx.exception.http_status, 503)
+
+    def test_accepts_batch_within_the_tolerance(self):
+        now = datetime.now(timezone.utc)
+        service = _service(_FakeClient(bars=[
+            _td_bar_at(now - timedelta(seconds=60), "1.1005"),
+            _td_bar_at(now - timedelta(seconds=120), "1.1000"),
+        ]))
+        result = service.candles("EURUSD", "M1", 300)
+        self.assertEqual(len(result["candles"]), 2)
+        self.assertEqual(result["candles"][1]["close"], 1.1005)
+
+    def test_accepts_a_recent_bar_just_inside_the_tolerance(self):
+        now = datetime.now(timezone.utc)
+        service = _service(_FakeClient(bars=[
+            _td_bar_at(now + timedelta(seconds=240))]))
+        result = service.candles("EURUSD", "M1", 300)
+        self.assertEqual(len(result["candles"]), 1)
 
 
 if __name__ == "__main__":

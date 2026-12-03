@@ -369,6 +369,42 @@ def test_monthly_happy_path(fakes, monkeypatch):
     assert "account.mt5.register.managed_list" in actions
 
 
+def test_registration_audit_reaches_singleton_without_injected_audit(
+        fakes, monkeypatch):
+    """C1: with no injected audit sink the service must write its
+    steps to the identity singleton -- the production path. The old
+    code called record_audit on the governance.identity MODULE, which
+    has no such attribute, so the swallowed AttributeError left zero
+    rows for every step while the injected-audit tests stayed green.
+    """
+    import governance.identity as gov
+
+    _probe_ok(monkeypatch)
+    idents = gov.identity
+    saved = idents._audit
+    idents._audit = []
+    # Service tests run against fakes: no database. The singleton's
+    # _persist_audit is stubbed so no row can touch a real DB; the
+    # in-memory list is what this test proves is written.
+    monkeypatch.setattr(idents, "_persist_audit", lambda entry: None)
+    try:
+        report = _register(fakes, monkeypatch, audit=None)
+    finally:
+        captured = list(idents._audit)
+        idents._audit = saved
+    assert report["ok"] is True
+    actions = [entry.action for entry in captured]
+    assert "account.mt5.register.policy" in actions
+    assert "account.register" in actions
+    assert "account.credentials.set" in actions
+    assert "account.challenge_binding.bind" in actions
+    assert "challenge.state.changed" in actions
+    assert "account.mt5.register.managed_list" in actions
+    assert all(entry.actor == OPERATOR for entry in captured)
+    _assert_password_absent(
+        report, [entry.details for entry in captured])
+
+
 def test_wednesday_happy_path_december_size(fakes, monkeypatch):
     _probe_ok(monkeypatch)
     report = _register(

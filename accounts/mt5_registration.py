@@ -350,10 +350,10 @@ def register_mt5_account(
         if audit is not None:
             audit(action, entity, entity_id, details)
             return
-        from governance import identity as identity_mod
+        from governance.identity import identity
 
         try:
-            identity_mod.record_audit(
+            identity.record_audit(
                 owner_user_id, action, entity, entity_id, details)
         except Exception:  # noqa: BLE001 - audit never breaks registration
             pass

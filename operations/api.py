@@ -727,6 +727,13 @@ def _health_full_for(request: Request) -> bool:
     return host in ("127.0.0.1", "::1")
 
 
+# Display names for the persistence backends /system/health can report.
+# The key is SQLAlchemy's backend name, from the bound engine's URL --
+# "postgresql" on the device, "sqlite" on the cloud -- never a
+# deployment name, so no deployment has to be named here to be right.
+_PERSISTENCE_LABELS = {"postgresql": "PostgreSQL", "sqlite": "SQLite"}
+
+
 @app.get("/system/health")
 def system_health(request: Request) -> Dict:
     """Aggregate system health across the UPDATE.md IIOS layers.
@@ -749,12 +756,21 @@ def system_health(request: Request) -> Dict:
     _comp("api", True, f"{settings.api.host}:{settings.api.port} (v1.0.0)")
 
     try:
-        from persistence.db import persistence_enabled
+        from persistence.db import (
+            persistence_backend_name, persistence_enabled)
         pers = persistence_enabled()
+        backend = persistence_backend_name()
     except Exception:
         pers = False
-    _comp("database", pers, "SQLite persistence active" if pers
-          else "memory-only (persistence layer off)")
+        backend = "sqlite"
+    # The label names the store that is actually live on THIS deployment:
+    # PostgreSQL on the device, SQLite on the cloud. The signal is the
+    # bound engine's URL backend, not a hardcoded string (the old label
+    # said SQLite everywhere, which was false on the device after the
+    # 2026-12-01 PostgreSQL cutover).
+    _comp("database", pers,
+          f"{_PERSISTENCE_LABELS.get(backend, backend)} persistence active"
+          if pers else "memory-only (persistence layer off)")
 
     # Market data reports the *real* feed state read from the canonical plane:
     # which sources are registered, which windows/quotes are fresh, and how old

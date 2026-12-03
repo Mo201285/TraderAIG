@@ -128,3 +128,55 @@ def test_one_position_only_rejects_a_non_boolean_override(risk_profiles):
         service.update(first, {"one_position_only": "yes"})
 
     assert error.value.code == "invalid_stored_policy"
+
+
+def test_reset_preserves_one_position_only_without_confirmation(
+        risk_profiles):
+    service, first, _, _ = risk_profiles
+    service.update(first, {"one_position_only": True,
+                          "max_risk_per_trade": 0.004})
+
+    reset = service.reset(first)
+
+    assert reset["override"] == {"one_position_only": True}
+    assert reset["policy"]["one_position_only"] is True
+    assert reset["policy"]["max_risk_per_trade"] == 0.008
+    assert reset["one_position_only_dropped"] is False
+    assert reset["one_position_only_preserved"] is True
+
+
+def test_reset_with_confirmation_drops_flag_and_audits(risk_profiles):
+    service, first, _, _ = risk_profiles
+    service.update(first, {"one_position_only": True})
+    seen = []
+
+    reset = service.reset(first, confirm_drop_one_position_only=True,
+                          actor="risk-owner",
+                          audit=lambda *args: seen.append(args))
+
+    assert reset["override"] == {}
+    assert reset["policy"]["one_position_only"] is False
+    assert reset["one_position_only_dropped"] is True
+    assert reset["one_position_only_preserved"] is False
+    assert len(seen) == 1
+    actor, action, entity, entity_id, details = seen[0]
+    assert actor == "risk-owner"
+    assert action == "account.risk_policy.one_position_dropped"
+    assert entity == "Account"
+    assert entity_id == first
+    assert details == {"via": "risk-policy reset", "confirmed": True}
+
+
+def test_reset_with_confirmation_but_no_flag_writes_no_drop_audit(
+        risk_profiles):
+    service, first, _, _ = risk_profiles
+    seen = []
+
+    reset = service.reset(first, confirm_drop_one_position_only=True,
+                          actor="risk-owner",
+                          audit=lambda *args: seen.append(args))
+
+    assert reset["override"] == {}
+    assert reset["one_position_only_dropped"] is False
+    assert reset["one_position_only_preserved"] is False
+    assert seen == []

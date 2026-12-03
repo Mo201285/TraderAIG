@@ -292,14 +292,15 @@ def test_monthly_policy_carries_the_template_forward():
 
     policy = build_monthly_policy(
         service, program="December Clash", policy_version="2026-12-v1",
-        account_size=100000.0, effective_from="2026-12-01T10:00",
-        effective_until="2026-12-31T21:00")
+        account_size=100000.0, effective_from="2026-12-01T12:00+00:00",
+        effective_until="2026-12-31T21:00+00:00")
 
     assert policy.program == "December Clash"
     assert policy.policy_version == "2026-12-v1"
     assert policy.account_size == 100000.0
-    assert policy.effective_from == "2026-12-01T10:00"
-    assert policy.effective_until == "2026-12-31T21:00"
+    assert policy.effective_from == "2026-12-01T12:00+00:00"
+    assert policy.effective_until == "2026-12-31T21:00+00:00"
+    assert policy.window_utc_offset_hours == 0.0
     # Every rule value is carried over unchanged.
     assert policy.drawdown_type == DrawdownType.TRAILING
     assert policy.max_drawdown.resolved() == 0.10
@@ -318,8 +319,8 @@ def test_monthly_policy_fails_closed_without_a_template():
         build_monthly_policy(
             service, program="December Clash",
             policy_version="2026-12-v1", account_size=100000.0,
-            effective_from="2026-12-01T10:00",
-            effective_until="2026-12-31T21:00")
+            effective_from="2026-12-01T12:00+00:00",
+            effective_until="2026-12-31T21:00+00:00")
 
     assert "never invented from defaults" in str(exc.value)
 
@@ -330,8 +331,8 @@ def test_build_policy_dispatches_on_competition_type():
     monthly = build_policy(
         service, competition_type="monthly", program="December Clash",
         policy_version="2026-12-v1", account_size=100000.0,
-        effective_from="2026-12-01T10:00",
-        effective_until="2026-12-31T21:00")
+        effective_from="2026-12-01T12:00+00:00",
+        effective_until="2026-12-31T21:00+00:00")
     assert monthly.program == "December Clash"
     assert monthly.instruments.allowed_symbols == _expected_monthly_symbols()
 
@@ -373,8 +374,8 @@ def test_monthly_symbols_come_from_the_provider_not_the_template():
 
     policy = build_monthly_policy(
         service, program="December Clash", policy_version="2026-12-v1",
-        account_size=100000.0, effective_from="2026-12-01T10:00",
-        effective_until="2026-12-31T21:00")
+        account_size=100000.0, effective_from="2026-12-01T12:00+00:00",
+        effective_until="2026-12-31T21:00+00:00")
 
     assert policy.instruments.allowed_symbols == _expected_monthly_symbols()
     assert policy.instruments.allowed_symbols != ["BTCUSD", "XAUUSD"]
@@ -392,8 +393,8 @@ def test_monthly_symbol_set_is_stable_across_months():
 
     december = build_monthly_policy(
         service, program="December Clash", policy_version="2026-12-v1",
-        account_size=100000.0, effective_from="2026-12-01T10:00",
-        effective_until="2026-12-31T21:00")
+        account_size=100000.0, effective_from="2026-12-01T12:00+00:00",
+        effective_until="2026-12-31T21:00+00:00")
     january = build_monthly_policy(
         service, program="January Clash", policy_version="2027-01-v1",
         account_size=100000.0, effective_from="2027-01-01T10:00",
@@ -416,8 +417,8 @@ def test_monthly_policy_refuses_an_empty_provider_set(monkeypatch):
     with pytest.raises(ValueError) as exc:
         build_monthly_policy(
             service, program="December Clash", policy_version="2026-12-v1",
-            account_size=100000.0, effective_from="2026-12-01T10:00",
-            effective_until="2026-12-31T21:00")
+            account_size=100000.0, effective_from="2026-12-01T12:00+00:00",
+            effective_until="2026-12-31T21:00+00:00")
     assert "empty allow-list" in str(exc.value)
 
 
@@ -455,8 +456,8 @@ def _args(**overrides):
         "program": "December Clash", "login": "1705779",
         "server": "FTTrading-Server", "provider": "For Traders",
         "account_size": 100000.0, "competition_type": "monthly",
-        "effective_from": "2026-12-01T10:00",
-        "effective_until": "2026-12-31T21:00",
+        "effective_from": "2026-12-01T12:00+00:00",
+        "effective_until": "2026-12-31T21:00+00:00",
         "policy_version": "2026-12-v1", "terminal_path": "",
         "owner": "op-1", "competitions_file": None, "apply": True,
     }
@@ -600,8 +601,8 @@ def test_monthly_policy_size_resolves_from_the_template():
 
     policy = build_monthly_policy(
         service, program="December Clash", policy_version="2026-12-v1",
-        account_size=None, effective_from="2026-12-01T10:00",
-        effective_until="2026-12-31T21:00")
+        account_size=None, effective_from="2026-12-01T12:00+00:00",
+        effective_until="2026-12-31T21:00+00:00")
 
     assert policy.account_size == 100000.0  # the v4 template's size
 
@@ -612,8 +613,8 @@ def test_monthly_policy_explicit_size_overrides_the_template():
 
     policy = build_monthly_policy(
         service, program="December Clash", policy_version="2026-12-v1",
-        account_size=50000.0, effective_from="2026-12-01T10:00",
-        effective_until="2026-12-31T21:00")
+        account_size=50000.0, effective_from="2026-12-01T12:00+00:00",
+        effective_until="2026-12-31T21:00+00:00")
 
     assert policy.account_size == 50000.0
 
@@ -672,8 +673,8 @@ def test_build_policy_wednesday_resolves_size_from_the_event_table():
     monthly = build_policy(
         service, competition_type="monthly", program="December Clash",
         policy_version="2026-12-v1", account_size=None,
-        effective_from="2026-12-01T10:00",
-        effective_until="2026-12-31T21:00")
+        effective_from="2026-12-01T12:00+00:00",
+        effective_until="2026-12-31T21:00+00:00")
     assert monthly.account_size == 100000.0
 
 
@@ -739,3 +740,24 @@ def test_registration_wednesday_resolves_size_from_the_event_table(
                  creds=creds)
     assert "never defaulted" in str(exc.value)
     assert not competitions_file.exists()
+
+
+def test_monthly_policy_window_is_pinned_to_utc():
+    """The monthly window is UTC, whatever the caller passes.
+
+    The December start was recorded as "2026-12-01T10:00" -- naive and
+    2h early -- because nothing stated the zone. The builder now pins
+    window_utc_offset_hours=0.0, so the registry reads the window on
+    the UTC clock even when the submitted string carries no suffix.
+    """
+    service = _service_with_template()
+
+    policy = build_monthly_policy(
+        service, program="December Clash", policy_version="2026-12-v1",
+        account_size=100000.0, effective_from="2026-12-01T12:00",
+        effective_until="2026-12-31T21:00")
+
+    assert policy.window_utc_offset_hours == 0.0
+    assert policy.window_utc_offset_source
+    assert "UTC" in policy.effective_window_source
+

@@ -56,8 +56,8 @@ from persistence.db import bind_test_session
 
 OPERATOR = "mt5-form-operator"
 PASSWORD = "s3cret-pw-NEVER-LOG"
-MONTHLY_FROM = "2026-12-01T10:00"
-MONTHLY_UNTIL = "2026-12-31T21:00"
+MONTHLY_FROM = "2026-12-01T12:00+00:00"
+MONTHLY_UNTIL = "2026-12-31T21:00+00:00"
 WEDNESDAY_FROM = "2026-12-02T14:00"
 WEDNESDAY_UNTIL = "2026-12-03T14:00"
 THE5ERS_LOGIN = "5550001"
@@ -504,7 +504,7 @@ def test_247_program_is_a_fixed_name_for_every_window():
     for start, until, _version in TWENTYFOUR_SEVEN_CYCLES:
         assert program_for("24/7", start) == "24/7 Clash"
         assert program_for("24/7", until) == "24/7 Clash"
-    assert program_for("monthly", "2026-12-01T10:00") == "December Clash"
+    assert program_for("monthly", "2026-12-01T12:00+00:00") == "December Clash"
 
 
 def test_247_policy_version_is_per_cycle_start_date():
@@ -926,3 +926,35 @@ def test_route_requires_challenge_gate(monkeypatch, route_client):
     assert res.status_code == 403
     assert "challenge_management" in res.text
     assert PASSWORD not in res.text
+
+
+def test_monthly_registration_stores_the_utc_window(fakes, monkeypatch):
+    """The December registration stores 12:00 UTC with the zone pinned.
+
+    The form now submits "2026-12-01T12:00+00:00"; the monthly builder
+    records window_utc_offset_hours=0.0, so the registry reads the
+    window on the UTC clock.
+    """
+    _probe_ok(monkeypatch)
+    report = _register(fakes, monkeypatch)
+    assert report["ok"] is True
+    assert report["policy_version"] == "2026-12-v1"
+    stored = next(iter(fakes["challenge"].policies.values()))
+    assert stored.effective_from == "2026-12-01T12:00+00:00"
+    assert stored.effective_until == "2026-12-31T21:00+00:00"
+    assert stored.window_utc_offset_hours == 0.0
+
+
+def test_monthly_registration_tolerates_a_mixed_zone_window(fakes, monkeypatch):
+    """An aware start with a naive end no longer raises TypeError.
+
+    Before the _parse_iso normalization, the until>from comparison
+    mixed aware and naive datetimes and raised instead of registering.
+    """
+    _probe_ok(monkeypatch)
+    report = _register(fakes, monkeypatch,
+                       effective_from="2026-12-01T12:00+00:00",
+                       effective_until="2026-12-31T21:00")
+    assert report["ok"] is True
+    assert report["policy_version"] == "2026-12-v1"
+

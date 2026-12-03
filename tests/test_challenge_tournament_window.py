@@ -588,3 +588,57 @@ def test_the_window_endpoint_is_quiet_for_an_ordinary_account(monkeypatch):
         assert body["opens_at"] is None
     finally:
         live_state.account = AccountState(**held)
+
+
+# -- December Clash window: UTC, explicit zone (review step 5, C5) --------
+
+DECEMBER_FROM = "2026-12-01T12:00+00:00"
+DECEMBER_UNTIL = "2026-12-31T21:00+00:00"
+
+
+def _december_policy(**over):
+    base = dict(effective_from=DECEMBER_FROM, effective_until=DECEMBER_UNTIL,
+                window_utc_offset_hours=0.0, policy_version="2026-12-v1",
+                program="December Clash")
+    base.update(over)
+    return _policy(**base)
+
+
+def test_december_window_opens_at_the_published_utc_start():
+    """Dec 1 14:00 EET is 12:00 UTC: closed a minute before, open at it."""
+    reg = PolicyRegistry()
+    reg.register(_december_policy())
+
+    assert reg.resolve(PROVIDER, "December Clash",
+                       on="2026-12-01T11:59:59+00:00", server=SERVER) is None
+    assert reg.resolve(PROVIDER, "December Clash",
+                       on="2026-12-01T12:00:00+00:00",
+                       server=SERVER) is not None
+
+
+def test_december_window_closes_at_the_published_utc_end():
+    """Dec 31 23:00 EET is 21:00 UTC, and the end is exclusive."""
+    reg = PolicyRegistry()
+    reg.register(_december_policy())
+
+    assert reg.resolve(PROVIDER, "December Clash",
+                       on="2026-12-31T20:59:59+00:00",
+                       server=SERVER) is not None
+    assert reg.resolve(PROVIDER, "December Clash",
+                       on="2026-12-31T21:00:00+00:00", server=SERVER) is None
+
+
+def test_parse_iso_normalizes_an_explicit_zone_to_naive_utc():
+    """An aware stored window must never crash a naive comparison.
+
+    The registry compares windows against naive wall clocks, so a
+    "+00:00" (or any) zone is folded to naive UTC once, at parse time.
+    """
+    from challenge.registry import _parse_iso
+
+    assert _parse_iso("2026-12-01T12:00+00:00") == datetime(2026, 12, 1, 12, 0)
+    assert _parse_iso("2026-12-01T14:00+02:00") == datetime(2026, 12, 1, 12, 0)
+    assert _parse_iso("2026-12-01T12:00Z") == datetime(2026, 12, 1, 12, 0)
+    assert _parse_iso("2026-12-01T12:00") == datetime(2026, 12, 1, 12, 0)
+    assert _parse_iso("2026-12-01T12:00+00:00").tzinfo is None
+

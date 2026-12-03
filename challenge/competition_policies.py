@@ -604,8 +604,13 @@ def build_monthly_policy(service: Any, *, program: str,
         effective_from=effective_from,
         effective_until=effective_until,
         effective_window_source=(
-            f"the {program} tournament window, as published by the "
-            "provider"),
+            f"the {program} tournament window in UTC, as published "
+            "by the provider"),
+        window_utc_offset_hours=0.0,
+        window_utc_offset_source=(
+            "monthly competition windows are UTC: the provider "
+            "publishes the window in EET and this builder stores "
+            "the UTC instant"),
         instruments=InstrumentPolicy(
             allowed_symbols=symbols,
             denied_symbols=[],

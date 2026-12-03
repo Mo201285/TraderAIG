@@ -36,8 +36,8 @@ USAGE
     python -m scripts.register_competition \
         --program "December Clash" --login 1705779 \
         --competition-type monthly --account-size 100000 \
-        --effective-from 2026-12-01T10:00 \
-        --effective-until 2026-12-31T21:00 \
+        --effective-from 2026-12-01T12:00+00:00 \
+        --effective-until 2026-12-31T21:00+00:00 \
         --policy-version 2026-12-v1 < password.txt
 
     # Apply: register everything, then append the account to

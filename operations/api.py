@@ -1718,21 +1718,19 @@ def _account_risk_policy_access(account_id: str) -> tuple[str, Dict]:
     return principal, access
 
 
-def _managed_start_principal(account_id: str, managed: Dict) -> str:
-    """The principal a managed-account engine start runs as: the account's
-    recorded owner.
+def _managed_owner_access(account_id: str, managed: Dict) -> tuple[str, Dict]:
+    """The principal and isolation access for a managed account's owner.
 
-    The Host supervises managed accounts for every owner, but the backend
-    process runs as the primary owner, so the route's ownership gate would
-    refuse any managed account that is not the primary owner's -- even
-    though the grant downstream (require_for_start, by the account's own
-    identity) is the check that decides whether this account may trade.
-    For a managed account the principal is therefore the row's recorded
-    owner, verified through the same isolation check the gate uses: an
-    unowned row, an unknown account, or an unreadable registry is refused
-    here, exactly as the gate refuses it. This admits the Host acting for
-    the owner; it does not admit starting without a grant, which
-    require_for_start still enforces downstream.
+    The same admission as _managed_start_principal, but returning the
+    isolation access dict as well: the live-authorization routes report
+    it in their `isolation` block, and it must be populated honestly
+    for the managed path too. The access dict is the isolation check
+    run for the row's recorded owner -- the same check the gate runs
+    for the acting principal -- so `caller_authenticated` and
+    `ownership_verified` describe the recorded owner's verified
+    ownership (with `caller_authenticated` mirroring the enforcement
+    policy, as own_record_access documents), not the HTTP caller's
+    session.
     """
     from accounts import isolation
 
@@ -1751,7 +1749,46 @@ def _managed_start_principal(account_id: str, managed: Dict) -> str:
             "detail": access["detail"],
             "caller_authenticated": access["caller_authenticated"],
         })
-    return owner
+    return owner, access
+
+
+def _managed_start_principal(account_id: str, managed: Dict) -> str:
+    """The principal a managed-account engine start runs as: the account's
+    recorded owner.
+
+    The Host supervises managed accounts for every owner, but the backend
+    process runs as the primary owner, so the route's ownership gate would
+    refuse any managed account that is not the primary owner's -- even
+    though the grant downstream (require_for_start, by the account's own
+    identity) is the check that decides whether this account may trade.
+    For a managed account the principal is therefore the row's recorded
+    owner, verified through the same isolation check the gate uses: an
+    unowned row, an unknown account, or an unreadable registry is refused
+    here, exactly as the gate refuses it. This admits the Host acting for
+    the owner; it does not admit starting without a grant, which
+    require_for_start still enforces downstream.
+    """
+    return _managed_owner_access(account_id, managed)[0]
+
+
+def _live_authorization_access(account_id: str) -> tuple[str, Dict]:
+    """The principal and isolation access for a live-authorization route.
+
+    For a managed account the principal is the row's recorded owner,
+    resolved BEFORE the ownership gate: the gate runs as the backend
+    process's primary owner, so it would refuse any managed account
+    that is not the primary owner's -- even though the grant, the
+    revoke and the request are all recorded against the account's own
+    owner downstream. For any other account the pre-existing gate runs
+    unchanged, so a second owner's non-managed account is still
+    refused 403 not_owner.
+    """
+    from operations.live_engine import managed_account_row
+
+    managed = managed_account_row(account_id)
+    if managed is not None:
+        return _managed_owner_access(account_id, managed)
+    return _account_risk_policy_access(account_id)
 
 
 @app.get("/accounts/{account_id}/risk-policy")
@@ -2215,7 +2252,7 @@ def get_account_live_authorization(account_id: str) -> Dict:
         LiveAuthorizationError,
     )
 
-    principal, access = _account_risk_policy_access(account_id)
+    principal, access = _live_authorization_access(account_id)
     try:
         result = AccountLiveAuthorizationService().status(
             account_id, owner_user_id=principal)
@@ -2236,7 +2273,7 @@ def grant_account_live_authorization(account_id: str, payload: Dict) -> Dict:
         LiveAuthorizationError,
     )
 
-    principal, access = _account_risk_policy_access(account_id)
+    principal, access = _live_authorization_access(account_id)
     _guard(Entitlement.CAN_TRADE, owner_user_id=principal)
     if (payload or {}).get("consent") is not True:
         raise HTTPException(
@@ -2268,7 +2305,7 @@ def revoke_account_live_authorization(account_id: str) -> Dict:
         LiveAuthorizationError,
     )
 
-    principal, access = _account_risk_policy_access(account_id)
+    principal, access = _live_authorization_access(account_id)
     try:
         result = AccountLiveAuthorizationService().revoke(
             account_id, owner_user_id=principal)
@@ -2308,7 +2345,7 @@ def create_live_authorization_request(account_id: str, payload: Dict) -> Dict:
     from persistence.repositories import LiveGrantRequestRepository
     from persistence.repositories_accounts import AccountRegistryRepository
 
-    principal, access = _account_risk_policy_access(account_id)
+    principal, access = _live_authorization_access(account_id)
     _guard(Entitlement.CAN_TRADE, owner_user_id=principal)
     kind = str((payload or {}).get("kind") or "grant").strip().lower()
     if kind not in ("grant", "revoke"):
@@ -2358,7 +2395,7 @@ def list_live_authorization_requests(account_id: str) -> Dict:
     from persistence.db import make_live_session, persistence_enabled
     from persistence.repositories import LiveGrantRequestRepository
 
-    principal, access = _account_risk_policy_access(account_id)
+    principal, access = _live_authorization_access(account_id)
     if not persistence_enabled():
         raise HTTPException(
             status_code=503, detail="persistence is unavailable")

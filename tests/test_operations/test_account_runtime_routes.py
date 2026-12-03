@@ -1,14 +1,19 @@
-"""The per-account engine runtime routes (Phase F, F5c).
+"""The per-account engine runtime routes (Phase F, F5c), Host-only since
+review step 9 (C8).
 
-`GET /accounts/{id}/runtime`, `POST /accounts/{id}/runtime/start` and
-`POST /accounts/{id}/runtime/stop`, asserted over the real app: the read reports
-the durable runtime honestly (a null pid is "no engine", not "stopped"), start
-refuses when a live worker is already recorded or no launcher is configured, stop
-reports the pid it forgot, and an unknown account is a 404 on all three.
+`GET /accounts/{id}/runtime` reports the durable runtime honestly (a null
+pid is "no engine", not "stopped"). `POST /accounts/{id}/runtime/start`
+and `POST /accounts/{id}/runtime/stop` refuse every call with 409
+`host_only`: only the Host starts or stops workers, from its own
+supervision of competitions.json and desired state. The refusal happens
+after the ownership checks (an unknown account is still a 404, another
+user's account still a 403) and before any supervisor call, and records
+no audit.
 
-The failure these guard: a runtime route that reports a worker that was never
-started, double-starts an account (two engines trading one login), or hides an
-unknown account behind an empty box that reads as "stopped".
+The failure these guard: a runtime route that reports a worker that was
+never started, double-starts an account (two engines trading one login),
+or hides an unknown account behind an empty box that reads as "stopped"
+-- and, since step 9, any site path that starts a worker outside the Host.
 """
 
 import sys
@@ -159,27 +164,28 @@ def test_runtime_of_unknown_account_is_404(client, registry, supervisor,
     assert r.status_code == 404
 
 
-def test_start_records_the_pid_and_reports_the_plan(
+def test_start_is_refused_host_only(
         client, registry, supervisor, acting_as_operator):
+    """Review step 9 (C8): only the Host starts workers. The route refuses
+    with 409 `host_only` after the ownership checks and never calls the
+    supervisor -- no process is launched and no audit is recorded."""
     acct = _register_mt5(client).json()["account"]
     _enroll(client, acct["account_id"])
     r = client.post(f"/accounts/{acct['account_id']}/runtime/start", json={})
-    assert r.status_code == 200
-    body = r.json()
-    assert body["pid"] == 4242
-    assert body["port"]
-    assert body["started"] is True
-    assert len(supervisor["spawned"]) == 1
+    assert r.status_code == 409
+    assert r.json()["reason"] == "host_only"
+    assert supervisor["spawned"] == []
 
 
-def test_start_refuses_without_credentials(client, registry, supervisor,
-                                           acting_as_operator):
+def test_start_is_refused_host_only_without_credentials(
+        client, registry, supervisor, acting_as_operator):
+    """The refusal happens before any supervisor call, so missing
+    credentials are not even consulted."""
     acct = _register_mt5(client).json()["account"]
     r = client.post(f"/accounts/{acct['account_id']}/runtime/start", json={})
     assert r.status_code == 409
-    assert "credentials" in r.json()["detail"]
+    assert r.json()["reason"] == "host_only"
     assert supervisor["spawned"] == []
-
 
 def test_start_on_unknown_account_is_404(client, registry, supervisor,
                                          acting_as_operator):
@@ -187,17 +193,17 @@ def test_start_on_unknown_account_is_404(client, registry, supervisor,
     assert r.status_code == 404
 
 
-def test_stop_reports_the_forgotten_pid(client, registry, supervisor,
-                                        acting_as_operator):
+def test_stop_is_refused_host_only(
+        client, registry, supervisor, acting_as_operator):
+    """Review step 9 (C8): only the Host stops workers. The route refuses
+    with 409 `host_only` and never calls the supervisor."""
     acct = _register_mt5(client).json()["account"]
     _enroll(client, acct["account_id"])
-    client.post(f"/accounts/{acct['account_id']}/runtime/start", json={})
     r = client.post(f"/accounts/{acct['account_id']}/runtime/stop", json={})
-    assert r.status_code == 200
-    assert r.json()["forgot_pid"] == 4242
+    assert r.status_code == 409
+    assert r.json()["reason"] == "host_only"
     after = client.get(f"/accounts/{acct['account_id']}/runtime").json()
     assert after["pid"] is None
-
 
 def test_stop_of_unknown_account_is_404(client, registry, supervisor,
                                         acting_as_operator):
@@ -205,19 +211,20 @@ def test_stop_of_unknown_account_is_404(client, registry, supervisor,
     assert r.status_code == 404
 
 
-def test_stop_without_a_started_engine_reports_no_pid(
+def test_stop_is_refused_host_only_without_a_started_engine(
         client, registry, supervisor, acting_as_operator):
-    """A registered account with no engine has a connection, so stop succeeds
-    and forgets nothing -- `forgot_pid` null says exactly that."""
+    """No engine, no desk check, no supervisor call -- the stop route
+    refuses with 409 `host_only` for any registered account."""
     acct = _register_mt5(client).json()["account"]
     r = client.post(f"/accounts/{acct['account_id']}/runtime/stop", json={})
-    assert r.status_code == 200
-    assert r.json()["forgot_pid"] is None
-    assert r.json()["stopped"] is True
+    assert r.status_code == 409
+    assert r.json()["reason"] == "host_only"
 
 
-def test_worker_stop_is_refused_while_decision_desk_is_running(
+def test_worker_stop_is_refused_host_only_while_decision_desk_is_running(
         client, registry, supervisor, acting_as_operator, monkeypatch):
+    """The Host-only refusal comes before the decision-desk check: a
+    running desk no longer produces its own refusal reason."""
     acct = _register_mt5(client).json()["account"]
 
     class _Desk:
@@ -229,8 +236,7 @@ def test_worker_stop_is_refused_while_decision_desk_is_running(
     response = client.post(
         f"/accounts/{acct['account_id']}/runtime/stop", json={})
     assert response.status_code == 409
-    assert response.json()["reason"] == "account_decision_desk_running"
-
+    assert response.json()["reason"] == "host_only"
 
 def test_account_delete_is_refused_while_worker_is_alive(
         client, registry, supervisor, acting_as_operator):
@@ -303,9 +309,10 @@ def test_account_delete_clears_credentials_and_operational_connection(
     assert connections == []
 
 
-def test_start_refuses_when_no_launcher_is_configured(
+def test_start_is_refused_host_only_without_a_launcher(
         client, registry, temp_vault, acting_as_operator, monkeypatch):
-    """No spawn configured is a refusal, never a recorded 'starting' runtime."""
+    """No launcher is configured -- and the route refuses before it could
+    matter. The refusal is `host_only`, not the old 'no process launcher'."""
     import accounts.supervisor as sup
     monkeypatch.setattr("operations.api._account_supervisor",
                         lambda: sup.AccountSupervisor(spawn=None))
@@ -313,12 +320,14 @@ def test_start_refuses_when_no_launcher_is_configured(
     _enroll(client, acct["account_id"])
     r = client.post(f"/accounts/{acct['account_id']}/runtime/start", json={})
     assert r.status_code == 409
-    assert "no process launcher" in r.json()["detail"]
+    assert r.json()["reason"] == "host_only"
 
 
-def test_default_runtime_route_uses_the_configured_launcher(
+def test_default_runtime_route_refuses_without_spawning(
         client, registry, temp_vault, acting_as_operator, monkeypatch):
-    """The API factory must wire the standard launcher, without spawning here."""
+    """The API factory still wires the standard launcher (see
+    test_default_runtime_route_passes_the_worker_terminal_override), but
+    the start route refuses before calling it: nothing is spawned."""
     import accounts.supervisor as sup
 
     spawned = []
@@ -332,11 +341,9 @@ def test_default_runtime_route_uses_the_configured_launcher(
     response = client.post(f"/accounts/{acct['account_id']}/runtime/start",
                            json={})
 
-    assert response.status_code == 200
-    assert response.json()["started"] is True
-    assert response.json()["pid"] == 4242
-    assert len(spawned) == 1
-
+    assert response.status_code == 409
+    assert response.json()["reason"] == "host_only"
+    assert spawned == []
 
 def test_default_runtime_route_passes_the_worker_terminal_override(
         monkeypatch):
@@ -368,17 +375,19 @@ def test_account_mutations_attribute_the_authenticated_principal(
         client, registry, supervisor, acting_as_operator):
     """Owner-scoped account writes must name the operator in the audit ledger.
 
-    These four handlers resolve `principal` for ownership, but used to write the
+    These handlers resolve `principal` for ownership, but used to write the
     literal `"api"` as the audit actor. A durable audit entry that cannot name
     the decision-maker is not an audit trail; it only says which process handled
     the request.
+
+    Review step 9 (C8): the runtime start/stop routes refuse with 409
+    `host_only` and record NO audit for the refusal, so they are no longer
+    in the expected set -- only the credential set and the delete remain.
     """
     import governance.identity as gov
 
     expected = {
         "account.credentials.set",
-        "account.runtime.start",
-        "account.runtime.stop",
         "account.delete",
     }
     acct = _register_mt5(client).json()["account"]
@@ -386,9 +395,9 @@ def test_account_mutations_attribute_the_authenticated_principal(
 
     assert _enroll(client, account_id).status_code == 200
     assert client.post(f"/accounts/{account_id}/runtime/start",
-                       json={}).status_code == 200
+                       json={}).status_code == 409
     assert client.post(f"/accounts/{account_id}/runtime/stop",
-                       json={}).status_code == 200
+                       json={}).status_code == 409
     assert client.delete(f"/accounts/{account_id}").status_code == 200
 
     actors = {

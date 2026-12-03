@@ -2799,16 +2799,15 @@ def account_runtime(account_id: str) -> Dict:
 
 @app.post("/accounts/{account_id}/runtime/start")
 def account_runtime_start(account_id: str, payload: Dict | None = None) -> Dict:
-    """Plan, launch and record one account's engine (machine rail).
+    """Refuse: worker lifecycle is Host-only (review step 9, C8).
 
-    Refuses loudly (409) when a live process is already recorded -- starting a
-    second worker on the same logins is two engines trading one account, not
-    idempotent. Refuses (409) when no launcher is configured: recording a
-    "starting" runtime with no process is the exact lie the supervisor exists to
-    prevent. An unknown account is a 404. Never a trade authority.
+    Only the Host starts workers, from its own supervision of
+    competitions.json and desired state. This route no longer launches
+    anything: it refuses every start with 409 `host_only` after the
+    usual ownership checks, records no audit for the refusal, and never
+    calls the supervisor. An unknown account is a 404. Never a trade
+    authority.
     """
-    from accounts.supervisor import SupervisorError
-
     _guard(Entitlement.MULTI_ACCOUNT)
     from accounts import isolation
 
@@ -2826,36 +2825,25 @@ def account_runtime_start(account_id: str, payload: Dict | None = None) -> Dict:
                                      "detail": access["detail"],
                                      "caller_authenticated":
                                          access["caller_authenticated"]})
-    payload = payload or {}
-    instance = str(payload.get("instance") or "")
-    try:
-        result = _account_supervisor().start(account_id, instance=instance)
-    except SupervisorError as exc:
-        return JSONResponse(status_code=409, content={
-            "ok": False, "account_id": account_id,
-            "reason": "supervisor_refused", "detail": str(exc)})
-    except Exception as exc:  # noqa: BLE001
-        return JSONResponse(status_code=503, content={
-            "ok": False, "reason": "store_unavailable",
-            "detail": "the engine could not be started", "error": str(exc)})
-    identity.record_audit(principal or "api", "account.runtime.start",
-                          "Account", account_id,
-                          {"pid": result.get("pid"), "port": result.get("port")})
-    return {"ok": True, **result}
+    return JSONResponse(status_code=409, content={
+        "ok": False, "account_id": account_id,
+        "reason": "host_only",
+        "detail": "worker lifecycle is Host-only; only the Host starts "
+                  "workers, from its own supervision",
+    })
 
 
 @app.post("/accounts/{account_id}/runtime/stop")
 def account_runtime_stop(account_id: str, payload: Dict | None = None) -> Dict:
-    """Request a verified worker shutdown and clear its runtime record.
+    """Refuse: worker lifecycle is Host-only (review step 9, C8).
 
-    The supervisor probes the worker identity, requests shutdown using the
-    account-scoped bearer, waits for process exit, and only then clears the
-    durable runtime. A running decision desk must be stopped first. If the
-    worker cannot be verified or does not exit, the runtime record is retained.
-    Never a trade authority.
+    Only the Host stops workers, from its own supervision of
+    competitions.json and desired state. This route no longer stops
+    anything: it refuses every stop with 409 `host_only` after the
+    usual ownership checks, records no audit for the refusal, and never
+    calls the supervisor or the decision-desk manager. An unknown
+    account is a 404. Never a trade authority.
     """
-    from accounts.supervisor import SupervisorError
-
     _guard(Entitlement.MULTI_ACCOUNT)
     from accounts import isolation
 
@@ -2873,41 +2861,12 @@ def account_runtime_stop(account_id: str, payload: Dict | None = None) -> Dict:
                                      "detail": access["detail"],
                                      "caller_authenticated":
                                          access["caller_authenticated"]})
-    try:
-        desk = _account_decision_desk_manager().status(account_id)
-    except Exception as exc:  # noqa: BLE001 - stopping fails closed
-        return JSONResponse(status_code=503, content={
-            "ok": False, "account_id": account_id,
-            "reason": "account_desk_status_unavailable",
-            "detail": "the account decision desk could not be verified",
-            "error": str(exc),
-        })
-    if desk.get("running") is True:
-        return JSONResponse(status_code=409, content={
-            "ok": False, "account_id": account_id,
-            "reason": "account_decision_desk_running",
-            "detail": "stop the account decision desk before its worker",
-        })
-    payload = payload or {}
-    reason = str(payload.get("reason") or "")
-    try:
-        result = _account_supervisor().stop(account_id, reason=reason)
-    except SupervisorError as exc:
-        return JSONResponse(status_code=409, content={
-            "ok": False, "account_id": account_id,
-            "reason": "supervisor_refused", "detail": str(exc)})
-    except Exception as exc:  # noqa: BLE001
-        return JSONResponse(status_code=503, content={
-            "ok": False, "reason": "store_unavailable",
-            "detail": "the engine could not be stopped", "error": str(exc)})
-    identity.record_audit(principal or "api", "account.runtime.stop",
-                          "Account", account_id,
-                          {"forgot_pid": result.get("forgot_pid"),
-                           "shutdown_requested":
-                               result.get("shutdown_requested"),
-                           "process_alive_after":
-                               result.get("process_alive_after")})
-    return {"ok": True, **result}
+    return JSONResponse(status_code=409, content={
+        "ok": False, "account_id": account_id,
+        "reason": "host_only",
+        "detail": "worker lifecycle is Host-only; only the Host stops "
+                  "workers, from its own supervision",
+    })
 
 
 def _account_decision_desk_manager():

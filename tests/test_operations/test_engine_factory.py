@@ -132,10 +132,17 @@ def test_factory_scopes_the_market_plane_feed_per_account():
     _build(DEC_1556265)
     _build(DEC_1848210)
 
+    # The engine wires its whole live feed set into its own scope -- cloud
+    # first, then Twelve Data, then the terminal, then the OKX demo layer --
+    # so the scoped plane carries all four sources, not just the terminal.
+    # What this pins is the scoping: each account's feeds live under its
+    # own scope, and the shared scope gains nothing.
     assert market_plane.feeds(
-        account_scope=DEC_1556265["account_id"]) == ["mt5"]
+        account_scope=DEC_1556265["account_id"]) == [
+            "cex", "cloud", "mt5", "twelvedata"]
     assert market_plane.feeds(
-        account_scope=DEC_1848210["account_id"]) == ["mt5"]
+        account_scope=DEC_1848210["account_id"]) == [
+            "cex", "cloud", "mt5", "twelvedata"]
     assert market_plane.feeds() == shared_before
 
 

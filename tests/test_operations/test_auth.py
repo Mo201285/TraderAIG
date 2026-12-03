@@ -997,6 +997,8 @@ def test_every_route_is_covered_by_the_policy(client):
     open read path passed this suite for so long.
     """
     from governance.auth import (
+        LIVE_STATE_DEVICE_RESOLVE,
+        LIVE_STATE_DEVICE_ROUTES,
         OPEN_PATHS,
         PUBLIC_REDIRECT_PATHS,
         WEBHOOK_OPEN_EXCLUDES,
@@ -1027,6 +1029,10 @@ def test_every_route_is_covered_by_the_policy(client):
 
         The ForTraders redirect is public only for GET; its path must not exempt
         any future mutating method added to the same route.
+
+        The device bridge routes are exempt the same way: the device has no
+        session and authenticates with its own token, so the exemption is
+        mirrored from the declared constants, not from the policy function.
         """
         clean = path.rstrip("/")
         if method.upper() == "GET" and clean in public_redirect_paths:
@@ -1036,6 +1042,15 @@ def test_every_route_is_covered_by_the_policy(client):
         if clean == WEBHOOK_PREFIX or (
                 clean.startswith(WEBHOOK_PREFIX + "/")
                 and clean not in WEBHOOK_OPEN_EXCLUDES):
+            return True
+        if (method.upper(), clean) in LIVE_STATE_DEVICE_ROUTES:
+            return True
+        resolve_method, shape = LIVE_STATE_DEVICE_RESOLVE
+        segments = clean.strip("/").split("/")
+        if (method.upper() == resolve_method
+                and len(segments) == len(shape)
+                and all(want is None or want == got
+                        for want, got in zip(shape, segments))):
             return True
         return auth_svc.is_reference(path) and _multi_tenant()
 

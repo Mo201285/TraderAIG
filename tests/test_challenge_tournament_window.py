@@ -536,6 +536,47 @@ def test_an_open_tournament_reaches_the_normal_challenge_evaluation(bound):
 
 # -- what the operator can see -----------------------------------------
 
+def _own_connected_account(monkeypatch, login):
+    """Give the Phase 4 connected-account guard the row it needs.
+
+    /challenge/window answers about THE connected account, so the guard
+    refuses a login with no registry row (404) or one owned by another
+    tenant (403). These two tests are about the window logic, not the
+    guard -- the guard has its own suite in
+    tests/test_operations/test_tenant_isolation_phase4.py -- so the test
+    supplies the one row the guard needs: the connected login, owned by
+    the acting principal. The guard itself still runs, against the real
+    ownership check; only the store is canned, the way the Phase 4 suite
+    cans it (both seams: the lazy import in operations.api and the name
+    accounts.isolation bound at import time).
+    """
+    import operations.api as api
+
+    principal = "window-test-operator"
+
+    class _FakeRegistry:
+        def list_all(self):
+            return [{"account_id": "window-test-account",
+                     "owner_user_id": principal,
+                     "venue_login": str(login),
+                     "venue_server": SERVER}]
+
+        def get(self, account_id):
+            if str(account_id) == "window-test-account":
+                return {"account_id": "window-test-account",
+                        "owner_user_id": principal,
+                        "venue_login": str(login),
+                        "venue_server": SERVER}
+            return None
+
+    fake = lambda: _FakeRegistry()  # noqa: E731
+    monkeypatch.setattr(
+        "persistence.repositories_accounts.AccountRegistryRepository", fake)
+    monkeypatch.setattr(
+        "accounts.isolation.AccountRegistryRepository", fake)
+    monkeypatch.setattr(api, "current_caller", lambda: principal)
+
+
 def test_the_window_endpoint_reports_the_closed_window_with_its_reason(monkeypatch, bound):
     """An operator has to be able to tell "ended" from "never registered".
 
@@ -553,6 +594,7 @@ def test_the_window_endpoint_reports_the_closed_window_with_its_reason(monkeypat
     held = dict(live_state.account.__dict__)
     live_state.account = AccountState(login=4242, broker="", server=SERVER,
                                       balance=100_000.0, equity=100_000.0)
+    _own_connected_account(monkeypatch, 4242)
     try:
         body = TestClient(app).get("/challenge/window").json()
 
@@ -579,6 +621,7 @@ def test_the_window_endpoint_is_quiet_for_an_ordinary_account(monkeypatch):
     held = dict(live_state.account.__dict__)
     live_state.account = AccountState(login=999, broker="", server=SERVER,
                                       balance=10_000.0, equity=10_000.0)
+    _own_connected_account(monkeypatch, 999)
     try:
         body = TestClient(app).get("/challenge/window").json()
 

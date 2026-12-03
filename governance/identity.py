@@ -134,8 +134,11 @@ class RiskPolicy:
     # One-position rule (The5ers gate 3): at most one open position at a
     # time. Default off -- existing accounts keep their max_open_positions
     # behaviour. Enabled per account through the account risk-policy
-    # override; on is stricter than off, so an override can only switch
-    # it on, never off (see accounts/risk_profiles.py).
+    # override; the effective flag can never drop below the owner's
+    # setting (see _validate_tightening in accounts/risk_profiles.py).
+    # A reset drops the override flag only with an explicit confirmation
+    # plus an audit entry (decided 2026-12-03); without it a reset
+    # preserves the flag -- a silent reset wiped it in Dec 2026.
     one_position_only: bool = False
     drawdown_mode: str = "governed"           # DrawdownMode value
     drawdown_lab_cap_r: float = 3.0

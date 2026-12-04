@@ -72,6 +72,28 @@ def _replace_with_retry(src: str, dst: str, attempts: int = 20,
     raise last_error
 
 
+def _read_json_with_retry(path: str, attempts: int = 20,
+                          delay: float = 0.05) -> list:
+    """Read and parse a JSON file, retrying transient Windows opens.
+
+    On Windows, opening a file mid-rename (another process's
+    os.replace) fails with PermissionError; the hold lasts
+    microseconds, so a short retry makes the read robust. After the
+    bound it still raises loudly, exactly as a plain open did.
+    Only PermissionError is retried -- a missing file, a torn JSON
+    document, or any other failure raises at once.
+    """
+    last_error = None
+    for _ in range(attempts):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                return json.load(fh)
+        except PermissionError as exc:
+            last_error = exc
+            time.sleep(delay)
+    raise last_error
+
+
 def _atomic_write_json(path: str, payload: list) -> None:
     """Write JSON atomically: temp file in the same directory, flush +
     fsync, then os.replace() onto the target.
@@ -381,8 +403,7 @@ class StrategyRegistry:
         self.path = path or self.path
         if not self.path or not os.path.exists(self.path):
             return 0
-        with open(self.path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
+        data = _read_json_with_retry(self.path)
         for d in data:
             entry = StrategyRegistryEntry(
                 strategy_id=d["strategy_id"],

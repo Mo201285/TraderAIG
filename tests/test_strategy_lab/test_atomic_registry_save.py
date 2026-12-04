@@ -198,14 +198,13 @@ def test_parallel_writers_never_tear_a_read(tmp_path):
             if time.time() > deadline:
                 raise AssertionError("parallel writers timed out")
             try:
-                json.loads(target.read_text(encoding="utf-8"))
+                # Read through the production load(): its bounded
+                # PermissionError retry is the path under test -- a
+                # transient open failure must not escape, and if the
+                # retry is ever exhausted the test must fail loudly.
+                StrategyRegistry(str(target)).load()
                 reads += 1
             except FileNotFoundError:
-                pass
-            except PermissionError:
-                # Windows: opening a file mid-rename can fail
-                # transiently. The file still always parses once the
-                # open succeeds -- that is the property under test.
                 pass
             time.sleep(0.001)
     finally:
@@ -214,7 +213,9 @@ def test_parallel_writers_never_tear_a_read(tmp_path):
                 p.kill()
     assert all(p.wait() == 0 for p in procs)
     assert reads > 0, "reader never got a successful read"
-    final = json.loads(target.read_text(encoding="utf-8"))
+    final_reg = StrategyRegistry(str(target))
+    final_reg.load()
+    final = [e.as_dict() for e in final_reg._entries.values()]
     # Last-writer-wins with load-at-start: each worker's save holds the
     # seeds plus whatever it had loaded plus its own 25, so the final
     # count depends on the interleaving (65..140). What is fixed: the

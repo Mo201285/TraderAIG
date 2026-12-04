@@ -1,4 +1,4 @@
-"""TraderAIG device read proxy (read-only).
+"""TraderAIG device read proxy (read-only, plus one credential probe).
 
 Reads ONE JSON request from stdin and prints EXACTLY ONE JSON object to
 stdout, then exits 0. Never writes to the DB, never starts/stops anything,
@@ -8,6 +8,16 @@ Request:
   {"query": "round-trips"|"orders"|"positions"|"health"|"truth",
    "login": "1394844", "limit": 50,
    "before": "<closed_at ISO-8601>"|null, "venue": "mt5"}
+  {"query": "verify", "login": "1394844",
+   "password": "<mt5 password>", "server": "FTTrading-Server"}
+
+The "verify" query is the cloud MT5 credential probe: it runs
+scripts/mt5_account_probe.py in a throwaway process (same shape as
+accounts.onboarding.MT5Probe), which logs in, reads the account
+snapshot and exits. It places no orders, writes nothing, and needs no
+device account row -- cloud-only accounts verify the same way. The
+password travels only in the probe subprocess stdin; it is never
+logged, never returned, and never appears in any error message.
 
 Run from C:\\projac\\TraderAIG (the SQLite DB is opened read-only via a
 relative file: URI). Intended to be invoked as the forced command of a
@@ -29,6 +39,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import traceback
 from datetime import datetime, timezone
@@ -41,7 +52,7 @@ LOG_PATH = r"C:\projac\TraderAIG\logs\backend.err.log"
 LOG_TAIL_BYTES = 8_000_000
 ABSTAIN_MARKER = b"MT5 execution abstained"
 
-QUERIES = ("round-trips", "orders", "positions", "health", "truth")
+QUERIES = ("round-trips", "orders", "positions", "health", "truth", "verify")
 LOGIN_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 VENUE = "mt5"
 
@@ -50,6 +61,14 @@ VENUE = "mt5"
 # forces the SQLite path.
 PG_CONNECT_TIMEOUT = 5
 FORCE_SQLITE_ENV = "DEVICE_READ_PROXY_FORCE_SQLITE"
+
+# MT5 credential probe (query "verify"): same throwaway-process shape as
+# accounts.onboarding.MT5Probe. Test hooks: DEVICE_READ_PROXY_PROBE_SCRIPT
+# overrides the probe script path; DEVICE_READ_PROXY_PROBE_TIMEOUT
+# overrides the probe timeout in seconds.
+VERIFY_PROBE_TIMEOUT_SECONDS = 25.0
+PROBE_SCRIPT_ENV = "DEVICE_READ_PROXY_PROBE_SCRIPT"
+PROBE_TIMEOUT_ENV = "DEVICE_READ_PROXY_PROBE_TIMEOUT"
 
 
 class _DbConn:
@@ -251,6 +270,17 @@ def validate_request(raw):
     if venue != VENUE:
         return None, {"ok": False, "error": "bad_request",
                       "detail": "venue must be 'mt5' (only venue with device data)"}
+    if query == "verify":
+        server = req.get("server")
+        if not isinstance(server, str) or not server.strip():
+            return None, {"ok": False, "error": "bad_request",
+                          "detail": "server must be a non-empty string"}
+        password = req.get("password")
+        if not isinstance(password, str):
+            return None, {"ok": False, "error": "bad_request",
+                          "detail": "password must be a string"}
+        return {"query": query, "login": login, "venue": venue,
+                "server": server.strip(), "password": password}, None
     limit = req.get("limit", 50)
     if isinstance(limit, bool) or not isinstance(limit, int):
         return None, {"ok": False, "error": "bad_request",
@@ -538,6 +568,66 @@ def do_truth(con, account_id, venue):
     }
 
 
+def _last_json_object(text):
+    """Last JSON object in text, or None (the probe prints exactly one)."""
+    if not isinstance(text, str):
+        return None
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            parsed = json.loads(line)
+        except ValueError:
+            continue
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def _probe_timeout_seconds():
+    """Probe timeout, overridable for tests only."""
+    try:
+        return float(os.environ.get(PROBE_TIMEOUT_ENV, "")
+                     or VERIFY_PROBE_TIMEOUT_SECONDS)
+    except ValueError:
+        return VERIFY_PROBE_TIMEOUT_SECONDS
+
+
+def _probe_script_path():
+    """mt5_account_probe.py, overridable for tests only."""
+    override = os.environ.get(PROBE_SCRIPT_ENV, "")
+    if override:
+        return override
+    return os.path.join(BASE_DIR, "scripts", "mt5_account_probe.py")
+
+
+def do_verify(req):
+    """Run the MT5 login probe in a throwaway process.
+
+    Returns the proxy envelope: ok:true with the probe verdict nested
+    under "probe" when the probe ran and answered, ok:false with a
+    probe_* error code when it did not run. The password travels only
+    in the probe subprocess stdin; it is never logged, never returned,
+    and never appears in any error message here.
+    """
+    payload = {"login": req["login"], "password": req["password"],
+               "server": req["server"]}
+    try:
+        proc = subprocess.run(
+            [sys.executable, _probe_script_path()],
+            input=json.dumps(payload), text=True, capture_output=True,
+            timeout=_probe_timeout_seconds(), check=False)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "probe_timeout"}
+    except OSError:
+        return {"ok": False, "error": "probe_failed"}
+    parsed = _last_json_object(proc.stdout)
+    if not isinstance(parsed, dict):
+        return {"ok": False, "error": "probe_no_result"}
+    return {"ok": True, "query": "verify", "login": req["login"],
+            "as_of": now_iso(), "probe": parsed}
+
+
 def main():
     try:
         raw = sys.stdin.read()
@@ -551,6 +641,11 @@ def main():
     query = req["query"]
     login = req["login"]
     venue = req["venue"]
+    if query == "verify":
+        # No DB, no account row: the probe logs into the venue directly,
+        # so cloud-only accounts verify the same way as enrolled ones.
+        print(json.dumps(do_verify(req)))
+        return 0
     try:
         os.chdir(BASE_DIR)
         con, source = _open_db()

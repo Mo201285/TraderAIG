@@ -37,17 +37,23 @@ def _terminal_fingerprint(login: str, server: str, environment: str) -> str:
 
 def verify_mt5_credentials(account: Dict[str, Any],
                            credentials: Dict[str, Any], *,
-                           require_environment: bool = False) -> Dict[str, Any]:
-    """Verify that credentials resolve to the exact registered MT5 identity."""
+                           require_environment: bool = False,
+                           probe: Optional[Any] = None) -> Dict[str, Any]:
+    """Verify that credentials resolve to the exact registered MT5 identity.
+
+    `probe` is an injectable verifier with the MT5Probe.verify interface
+    (the cloud credential route passes a RemoteMT5Probe when the remote
+    gate is on); None keeps the local probe, as today.
+    """
     from accounts.onboarding import MT5Probe
 
-    probe = MT5Probe().verify(
+    probe_result = (probe or MT5Probe()).verify(
         venue="mt5",
         credentials=credentials,
         server=str(account.get("venue_server") or ""),
     )
-    if not probe.ok:
-        reason = str(probe.reason or "")
+    if not probe_result.ok:
+        reason = str(probe_result.reason or "")
         if reason == "mt5_probe_disabled":
             # Distinct from a probe fault: verification is switched off by
             # configuration on this deployment. Callers that may store
@@ -61,8 +67,19 @@ def verify_mt5_credentials(account: Dict[str, Any],
                 "be independently verified",
                 503,
             )
+        if reason == "mt5_probe_unavailable":
+            # The remote (device) probe could not run: a transport
+            # failure, not a rejection. Callers that may store
+            # unverified branch on this code; callers that must verify
+            # treat it as the failure it is for them.
+            raise LiveAuthorizationError(
+                "mt5_remote_probe_unavailable",
+                "the device MT5 probe could not be reached, so the "
+                "credentials cannot be independently verified",
+                503,
+            )
         unavailable = (
-            probe.probe_available is False
+            probe_result.probe_available is False
             or reason.startswith("mt5_probe_")
         )
         raise LiveAuthorizationError(
@@ -75,8 +92,8 @@ def verify_mt5_credentials(account: Dict[str, Any],
 
     expected_login = str(account.get("venue_login") or "").strip()
     expected_server = str(account.get("venue_server") or "").strip()
-    actual_login = str(probe.login or "").strip()
-    actual_server = str(probe.server or "").strip()
+    actual_login = str(probe_result.login or "").strip()
+    actual_server = str(probe_result.server or "").strip()
     if actual_login != expected_login or \
             actual_server.casefold() != expected_server.casefold():
         raise LiveAuthorizationError(
@@ -85,7 +102,7 @@ def verify_mt5_credentials(account: Dict[str, Any],
             409,
         )
 
-    environment = _environment(probe.trade_mode)
+    environment = _environment(probe_result.trade_mode)
     if require_environment and environment is None:
         raise LiveAuthorizationError(
             "mt5_environment_unknown",

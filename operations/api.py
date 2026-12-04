@@ -2245,17 +2245,27 @@ def set_account_credentials(account_id: str, payload: Dict) -> Dict:
         )
 
         verified = True
+        verification: Optional[str] = None
         try:
-            verify_mt5_credentials(account, credential_values)
+            verify_mt5_credentials(account, credential_values,
+                                 probe=_mt5_credential_probe())
         except LiveAuthorizationError as exc:
-            if exc.code != "mt5_identity_probe_disabled":
+            if exc.code == "mt5_identity_probe_disabled":
+                # The probe is switched off by configuration: store the
+                # credentials unverified (the onboarding scan's degraded
+                # mode, applied to enrolment) instead of refusing with a
+                # 503 that reads as a server fault and deadlocks setup.
+                verified = False
+                verification = "stored_unverified_probe_disabled"
+            elif exc.code == "mt5_remote_probe_unavailable":
+                # The device probe could not run (device unreachable):
+                # same degraded mode, with its own reason -- never
+                # deadlock account setup on a device outage.
+                verified = False
+                verification = "probe_unreachable"
+            else:
                 raise HTTPException(status_code=exc.status_code, detail={
                     "code": exc.code, "message": str(exc)}) from exc
-            # The probe is switched off by configuration: store the
-            # credentials unverified (the onboarding scan's degraded mode,
-            # applied to enrolment) instead of refusing with a 503 that
-            # reads as a server fault and deadlocks account setup.
-            verified = False
     try:
         result = service.set_credentials(venue, account_id, credential_values)
     except ValueError as exc:
@@ -2263,18 +2273,28 @@ def set_account_credentials(account_id: str, payload: Dict) -> Dict:
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
 
+    if venue == "mt5" and verified is not None:
+        # Durable outcome of this store, so GET /credentials can show
+        # it afterwards (the PUT response alone is transient). CEX has
+        # no probe concept, so nothing is recorded for it.
+        AccountRegistryRepository().set_credential_verification(
+            account_id, verified=verified,
+            verification=verification or "",
+            verified_at=datetime.now(timezone.utc).isoformat().replace(
+                "+00:00", "Z"))
     identity.record_audit(principal or "api", "account.credentials.set",
                           "Account", account_id,
                           {"venue": venue, "fields": result["fields"],
-                           "verified": verified})
+                           "verified": verified,
+                           "verification": verification})
     response = {"ok": True, "account_id": account_id, "venue": venue,
                 "set": True, "fields": result["fields"],
                 "status": service.status(venue, account_id),
                 "verified": verified,
                 "is_authorisation": False,
                 "trade_authority": "risk/governor.py"}
-    if verified is False:
-        response["verification"] = "stored_unverified_probe_disabled"
+    if verification is not None:
+        response["verification"] = verification
     return response
 
 
@@ -2307,8 +2327,14 @@ def get_account_credential_status(account_id: str) -> Dict:
 
     account = AccountRegistryRepository().get(account_id) or {}
     venue = str(account.get("venue") or "").strip().lower()
+    status = CredentialService().status(venue, account_id)
+    stored = AccountRegistryRepository().get_credential_verification(
+        account_id) or {}
+    status["verified"] = stored.get("verified")
+    status["verification"] = stored.get("verification") or None
+    status["verified_at"] = stored.get("verified_at") or None
     return {"ok": True, "account_id": account_id,
-            "credentials": CredentialService().status(venue, account_id)}
+            "credentials": status}
 
 
 @app.get("/accounts/{account_id}/live-authorization")
@@ -13024,7 +13050,8 @@ def _device_account_row(account_id: str) -> Dict:
 
 
 def _device_probe(query: str, login: str, limit: Optional[int] = None,
-                  before: Optional[str] = None) -> Dict:
+                  before: Optional[str] = None,
+                  extra: Optional[Dict[str, Any]] = None) -> Dict:
     """Run the device probe over SSH; return its parsed JSON object.
 
     Raises _DeviceUnreachable for any transport/device failure (SSH error,
@@ -13039,6 +13066,8 @@ def _device_probe(query: str, login: str, limit: Optional[int] = None,
         request["limit"] = limit
     if before is not None:
         request["before"] = before
+    if extra:
+        request.update(extra)
     cmd = ["ssh", "-i", _DEVICE_SSH_KEY,
            "-o", "IdentitiesOnly=yes",
            "-o", "BatchMode=yes",
@@ -13083,6 +13112,37 @@ def _device_probe(query: str, login: str, limit: Optional[int] = None,
                     query, login, error)
         raise _DeviceUnreachable("probe error: %s" % (error or "unknown"))
     return payload
+
+
+def _device_verify_transport(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Send one verify request to the device read proxy over SSH.
+
+    The password travels only inside the SSH stdin payload; it is never
+    logged (the proxy never logs a request body, and _device_probe logs
+    only the query/login on failure).
+    """
+    return _device_probe("verify", str(payload.get("login") or ""),
+                         extra={"password": str(payload.get("password") or ""),
+                                "server": str(payload.get("server") or "")})
+
+
+def _mt5_credential_probe():
+    """The verifier for the credential store route, or None for local.
+
+    Remote (device) probe when TRADERAIG_MT5_PROBE_REMOTE=1 and the local
+    probe is off; None otherwise, so verify_mt5_credentials uses the
+    local MT5Probe exactly as today (enabled or disabled).
+    """
+    from accounts.onboarding import RemoteMT5Probe
+
+    def _env_on(name: str) -> bool:
+        return str(os.getenv(name, "0")).strip().lower() in (
+            "1", "true", "yes", "on")
+
+    if (_env_on("TRADERAIG_MT5_PROBE_REMOTE")
+            and not _env_on("TRADERAIG_MT5_PROBE")):
+        return RemoteMT5Probe(transport=_device_verify_transport)
+    return None
 
 
 def _device_cache_store(account_id: str, query: str, payload: Dict) -> None:

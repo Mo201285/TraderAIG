@@ -31,6 +31,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from sqlalchemy import (
+    Boolean,
     Float,
     Index,
     Integer,
@@ -115,6 +116,32 @@ class AccountRecord(Base):
             name="uq_account_venue_identity",
         ),
     )
+
+
+class CredentialVerificationRecord(Base):
+    """Outcome of the last MT5 credential verification for one account.
+
+    One row per account, keyed by `account_id` -- the verification
+    outcome of the last credential store, so the dashboard can show
+    whether the stored credentials were ever verified against a
+    terminal instead of only whether the fields are set. `verified`
+    is True only when a probe (local or remote) accepted the
+    credentials; `verification` names the degraded reason when it
+    did not (stored_unverified_probe_disabled / probe_unreachable),
+    and is "" when verified. `verified_at` is the UTC ISO time of
+    that store. No foreign key, per this module rule; the repository
+    deletes the row with the account.
+    """
+
+    __tablename__ = "credential_verifications"
+
+    account_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    verified: Mapped[bool] = mapped_column(Boolean, default=False,
+                                            nullable=False)
+    verification: Mapped[str] = mapped_column(String(64), default="",
+                                              nullable=False)
+    verified_at: Mapped[str] = mapped_column(String(64), default="")
+    updated_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
 
 
 class AccountIdentityRecord(Base):

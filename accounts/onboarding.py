@@ -50,7 +50,7 @@ import sys
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from accounts.registry import CredentialService
 from challenge.programs import find_binding
@@ -313,6 +313,86 @@ class MT5Probe:
 
         account = parsed.get("account") or {}
         terminal = parsed.get("terminal") or {}
+        mode = _as_int(account.get("trade_mode"))
+        return ProbeResult(
+            ok=True, venue="mt5",
+            login=str(account.get("login") or ""),
+            server=str(account.get("server") or ""),
+            provider=str(terminal.get("company") or account.get("company") or ""),
+            display_name=str(account.get("name") or ""),
+            currency=str(account.get("currency") or ""),
+            trade_mode=mode,
+            trade_allowed=_as_bool(account.get("trade_allowed")),
+            permissions={
+                "read": "verified",
+                "trade": ("allowed_by_broker" if account.get("trade_allowed")
+                          else "blocked_by_broker"
+                          if account.get("trade_allowed") is False else "unknown"),
+                "withdraw": "unknown",
+            },
+            balances_present=account.get("balance") is not None,
+            evidence=[f"probe:mt5:trade_mode={mode}",
+                      f"terminal:{(terminal.get('company') or '')}"],
+        )
+
+
+class RemoteMT5Probe:
+    """Verify MT5 credentials through the device read proxy over SSH.
+
+    The cloud has no MT5 terminal, so the local probe can never run
+    there. This probe sends {login, password, server} to the device
+    over the existing restricted SSH channel (query "verify" on the
+    read proxy), which runs the same probe script in a throwaway
+    process and returns its verdict nested under "probe". The
+    transport is injected so tests never touch SSH: it takes the
+    payload dict and returns the proxy parsed JSON envelope. A
+    transport failure is probe_available=False with reason
+    "mt5_probe_unavailable" -- the probe could not run, which callers
+    must not confuse with a rejection.
+    """
+
+    def __init__(self, *, transport: Callable[[Dict[str, Any]],
+                                             Dict[str, Any]]) -> None:
+        self.transport = transport
+
+    def verify(self, *, venue: str, credentials: Mapping[str, Any],
+               requested_kind: str = "", server: str = "") -> ProbeResult:
+        payload = {
+            "login": str((credentials or {}).get("login") or ""),
+            "password": str((credentials or {}).get("password") or ""),
+            "server": str((credentials or {}).get("server") or server or ""),
+        }
+        try:
+            result = self.transport(payload)
+        except Exception:  # noqa: BLE001 - any transport failure is "unavailable"
+            return ProbeResult(
+                ok=False, venue="mt5", probe_available=False,
+                reason="mt5_probe_unavailable",
+                detail="the device probe did not answer",
+                evidence=["probe:unavailable"])
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            # Proxy-level failure (probe_timeout / probe_failed /
+            # probe_no_result / bad_request): the probe did not run.
+            return ProbeResult(
+                ok=False, venue="mt5", probe_available=False,
+                reason="mt5_probe_unavailable",
+                detail="the device probe could not run",
+                evidence=["probe:unavailable"])
+        probe = result.get("probe")
+        if not isinstance(probe, dict):
+            return ProbeResult(
+                ok=False, venue="mt5", probe_available=False,
+                reason="mt5_probe_unavailable",
+                detail="the device probe returned no verdict",
+                evidence=["probe:unavailable"])
+        if not probe.get("ok"):
+            return ProbeResult(
+                ok=False, venue="mt5",
+                reason=str(probe.get("error_code") or "mt5_credentials_rejected"),
+                detail=str(probe.get("error") or "MT5 rejected the credentials"),
+                evidence=["probe:rejected"])
+        account = probe.get("account") or {}
+        terminal = probe.get("terminal") or {}
         mode = _as_int(account.get("trade_mode"))
         return ProbeResult(
             ok=True, venue="mt5",

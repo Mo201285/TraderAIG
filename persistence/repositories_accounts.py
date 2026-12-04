@@ -43,6 +43,7 @@ from sqlalchemy.orm import Session
 from persistence.db import make_live_session
 from persistence.models_accounts import (
     AccountConnectionRecord,
+    CredentialVerificationRecord,
     AccountIdentityRecord,
     AccountRecord,
     EvidencePartnerRecord,
@@ -382,6 +383,47 @@ class AccountRegistryRepository:
             session.commit()
         return True
 
+    def get_credential_verification(
+            self, account_id: str) -> Optional[Dict[str, Any]]:
+        with self._db() as session:
+            row = session.get(CredentialVerificationRecord,
+                            str(account_id or ""))
+            if row is None:
+                return None
+            return {
+                "account_id": row.account_id,
+                "verified": bool(row.verified),
+                "verification": row.verification or "",
+                "verified_at": row.verified_at or "",
+            }
+
+    def set_credential_verification(
+            self, account_id: str, *, verified: bool,
+            verification: str = "", verified_at: str = "") -> bool:
+        """Record the outcome of the last credential store.
+
+        Returns False when the account row is unknown, so a
+        verification can never be recorded for an account that
+        does not exist.
+        """
+        if not isinstance(verified, bool):
+            raise ValueError("credential verification must carry a boolean")
+        with self._db() as session:
+            if session.get(AccountRecord, str(account_id or "")) is None:
+                return False
+            row = session.get(CredentialVerificationRecord,
+                            str(account_id or ""))
+            if row is None:
+                row = CredentialVerificationRecord(
+                    account_id=str(account_id or ""))
+                session.add(row)
+            row.verified = verified
+            row.verification = str(verification or "")
+            row.verified_at = str(verified_at or "")
+            row.updated_at = datetime.now(timezone.utc).isoformat()
+            session.commit()
+        return True
+
     def delete(self, account_id: str) -> bool:
         """Forget an account's registration.
 
@@ -410,6 +452,10 @@ class AccountRegistryRepository:
                         AccountStrategyBindingRecord.account_id == row.account_id)
                     ).scalars().all():
                 session.delete(binding)
+            verification = session.get(CredentialVerificationRecord,
+                                     row.account_id)
+            if verification is not None:
+                session.delete(verification)
             session.delete(row)
             session.commit()
             return True

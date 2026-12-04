@@ -88,11 +88,23 @@ def _patch_registry(monkeypatch, rows):
     accounts.isolation bound the same name at ITS import time -- patching
     only the module attribute leaves the ownership check reading the real
     (order-dependent) test store. Patch both.
+
+    Import both seam modules BEFORE patching either one: monkeypatch
+    resolves a string target by importing the module, so patching
+    accounts.isolation by string would import it for the first time
+    while the repo module is already faked -- the isolation module
+    would then bind the FAKE as its module-global, monkeypatch would
+    record the fake as the seam's "original", and teardown would
+    restore the fake to the isolation seam, leaking it into every
+    later test (resolve_account() 404s "unknown account"). Patching
+    via the module objects keeps both originals real.
     """
+    import accounts.isolation as isolation_mod
+    import persistence.repositories_accounts as repo_mod
+
     fake = lambda: _FakeRegistry(rows)  # noqa: E731
-    monkeypatch.setattr(
-        "persistence.repositories_accounts.AccountRegistryRepository", fake)
-    monkeypatch.setattr("accounts.isolation.AccountRegistryRepository", fake)
+    monkeypatch.setattr(repo_mod, "AccountRegistryRepository", fake)
+    monkeypatch.setattr(isolation_mod, "AccountRegistryRepository", fake)
 
 
 def _seed_audit(principal, peer):

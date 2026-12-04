@@ -550,6 +550,19 @@ def _own_connected_account(monkeypatch, login):
     cans it (both seams: the lazy import in operations.api and the name
     accounts.isolation bound at import time).
     """
+    # Import both seams BEFORE faking either one. `accounts.isolation`
+    # binds `AccountRegistryRepository` at import time
+    # (`accounts/isolation.py:31`), reading it from
+    # `persistence.repositories_accounts`. If that import first happens
+    # while the repository seam is already faked -- which is what the
+    # string-target `monkeypatch.setattr` does when it resolves the
+    # second seam -- the isolation module binds the FAKE as its
+    # "original", and monkeypatch then faithfully restores the fake at
+    # teardown, so every later `resolve_account()` answers None for a
+    # real account and the routes file 404s. Importing here first binds
+    # the real class, so both setattrs record and restore it.
+    import accounts.isolation as isolation_mod
+    import persistence.repositories_accounts as repo_mod
     import operations.api as api
 
     principal = "window-test-operator"
@@ -570,10 +583,8 @@ def _own_connected_account(monkeypatch, login):
             return None
 
     fake = lambda: _FakeRegistry()  # noqa: E731
-    monkeypatch.setattr(
-        "persistence.repositories_accounts.AccountRegistryRepository", fake)
-    monkeypatch.setattr(
-        "accounts.isolation.AccountRegistryRepository", fake)
+    monkeypatch.setattr(repo_mod, "AccountRegistryRepository", fake)
+    monkeypatch.setattr(isolation_mod, "AccountRegistryRepository", fake)
     monkeypatch.setattr(api, "current_caller", lambda: principal)
 
 

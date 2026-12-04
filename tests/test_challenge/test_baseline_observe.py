@@ -44,13 +44,32 @@ def _account(equity, balance=None):
 
 @pytest.fixture(autouse=True)
 def _reset_canonical_state():
+    """Each observe test starts from clean canonical state, and the
+    process-wide state is put back exactly as it was found afterwards.
+
+    The canonical state is process-wide, so nulling it in teardown
+    without restoring leaks account=None into every later file in the
+    process (CI #325: the tournament-window tests crash on
+    live_state.account being None before their cleanup runs, which
+    strands their seeded policy and fails the routes file too). The
+    saved objects are restored by reference: during a test the account
+    is replaced (run_sync_cycle) or left None, so an attribute-wise
+    restore onto the current object would write old values onto the
+    wrong object -- or silently do nothing on None.
+    """
+    prev_account = _state.account
+    prev_risk = _state.risk
+    prev_market = dict(_state.market)
     _state.account = None
     _state.risk = _state.risk.__class__()
     _state.market.clear()
-    yield
-    _state.account = None
-    _state.risk = _state.risk.__class__()
-    _state.market.clear()
+    try:
+        yield
+    finally:
+        _state.account = prev_account
+        _state.risk = prev_risk
+        _state.market.clear()
+        _state.market.update(prev_market)
 
 
 @pytest.fixture

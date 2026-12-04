@@ -12993,6 +12993,10 @@ try:
 except ValueError:
     _DEVICE_SSH_TIMEOUT = 30
 
+# A 503 never serves an arbitrarily old payload: entries older than this
+# are dropped (lazy eviction) instead of rendered. 15 minutes bridges a
+# brief device outage without letting a day-old cache render as live data.
+_DEVICE_LAST_KNOWN_TTL_SECONDS = 900
 _DEVICE_LAST_KNOWN: Dict[str, Dict] = {}
 _DEVICE_LAST_KNOWN_LOCK = threading.Lock()
 
@@ -13083,17 +13087,32 @@ def _device_probe(query: str, login: str, limit: Optional[int] = None,
 
 def _device_cache_store(account_id: str, query: str, payload: Dict) -> None:
     with _DEVICE_LAST_KNOWN_LOCK:
-        _DEVICE_LAST_KNOWN["%s:%s" % (account_id, query)] = payload
+        _DEVICE_LAST_KNOWN["%s:%s" % (account_id, query)] = {
+            "at": time.time(), "payload": payload}
 
 
 def _device_unreachable_response(account_id: str, login: str,
                                  query: str) -> JSONResponse:
+    key = "%s:%s" % (account_id, query)
+    last_known = None
+    last_known_age_seconds = None
     with _DEVICE_LAST_KNOWN_LOCK:
-        last_known = _DEVICE_LAST_KNOWN.get("%s:%s" % (account_id, query))
+        entry = _DEVICE_LAST_KNOWN.get(key)
+        if isinstance(entry, dict):
+            age = time.time() - float(entry.get("at") or 0.0)
+            if age <= _DEVICE_LAST_KNOWN_TTL_SECONDS:
+                last_known = entry.get("payload")
+                last_known_age_seconds = max(0, int(age))
+            else:
+                del _DEVICE_LAST_KNOWN[key]
+                log.warning("device read proxy: dropping stale last-known "
+                            "cache entry (account=%s query=%s age=%.0fs)",
+                            account_id, query, age)
     return JSONResponse(status_code=503, content={
         "ok": False, "error": "device_unreachable",
         "account_id": account_id, "account_login": login,
-        "last_known": last_known})
+        "last_known": last_known,
+        "last_known_age_seconds": last_known_age_seconds})
 
 
 def _device_query(account: Dict, query: str, limit: Optional[int] = None,

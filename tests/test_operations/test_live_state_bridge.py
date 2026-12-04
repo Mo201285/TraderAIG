@@ -413,7 +413,8 @@ def test_poller_grants_through_the_service_and_reports_back():
 
     assert outcomes == [{
         "request_id": "lgr-1", "account_id": "acct-1",
-        "device_account_id": "acct-1", "kind": "grant",
+        "device_account_id": "acct-1", "login": "123456",
+        "kind": "grant",
         "status": "granted", "reason": "granted for demo environment",
         "reported": True}]
     assert client.resolved == [{

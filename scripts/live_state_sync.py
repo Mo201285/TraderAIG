@@ -47,6 +47,8 @@ from operations.live_state import (  # noqa: E402
     LiveStateError,
     build_snapshot,
     process_pending_grant_requests,
+    record_poll_outcome,
+    record_push_outcome,
 )
 
 
@@ -135,12 +137,22 @@ def _cmd_push(args: argparse.Namespace) -> int:
         snapshot = build_snapshot(args.account_id)
     except Exception as exc:  # noqa: BLE001 - unknown account, no snapshot
         print(f"snapshot failed: {exc}", file=sys.stderr)
+        record_push_outcome(account_id=args.account_id, outcome="failed",
+                            error=str(exc))
         return 1
     try:
         result = client.push_snapshot(snapshot)
     except LiveStateError as exc:
         print(f"push failed: {exc}", file=sys.stderr)
+        record_push_outcome(
+            account_id=args.account_id,
+            login=str(snapshot.get("venue_login") or ""),
+            outcome="failed", error=str(exc))
         return 1
+    record_push_outcome(
+        account_id=args.account_id,
+        login=str(snapshot.get("venue_login") or ""),
+        outcome="ok", received_at=result.get("received_at"))
     print(f"pushed snapshot for {args.account_id} "
           f"(received_at={result.get('received_at')})")
     return 0
@@ -160,14 +172,24 @@ def _cmd_push_all(_args: argparse.Namespace) -> int:
             snapshot = build_snapshot(account_id)
         except Exception as exc:  # noqa: BLE001 - unknown account, no snapshot
             print(f"snapshot failed for {account_id}: {exc}", file=sys.stderr)
+            record_push_outcome(account_id=account_id, outcome="failed",
+                                error=str(exc))
             failures += 1
             continue
         try:
             result = client.push_snapshot(snapshot)
         except LiveStateError as exc:
             print(f"push failed for {account_id}: {exc}", file=sys.stderr)
+            record_push_outcome(
+                account_id=account_id,
+                login=str(snapshot.get("venue_login") or ""),
+                outcome="failed", error=str(exc))
             failures += 1
             continue
+        record_push_outcome(
+            account_id=account_id,
+            login=str(snapshot.get("venue_login") or ""),
+            outcome="ok", received_at=result.get("received_at"))
         print(f"pushed snapshot for {account_id} "
               f"(received_at={result.get('received_at')})")
     return 1 if failures else 0
@@ -187,6 +209,13 @@ def _cmd_poll_grants(_args: argparse.Namespace) -> int:
               f"account={outcome['account_id']} status={outcome['status']} "
               f"reported={outcome['reported']}"
               + (f" reason={outcome['reason']}" if outcome["reason"] else ""))
+        record_poll_outcome(
+            request_id=str(outcome.get("request_id") or ""),
+            login=str(outcome.get("login") or ""),
+            kind=str(outcome.get("kind") or ""),
+            outcome=str(outcome.get("status") or ""),
+            reason=str(outcome.get("reason") or ""),
+            reported=bool(outcome.get("reported")))
     return 0
 
 

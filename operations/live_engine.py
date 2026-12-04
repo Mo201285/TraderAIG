@@ -1242,16 +1242,49 @@ def resolve_live_engine(account_id: str) -> "LiveEngine":
 register_engine(live_engine)
 
 
+def has_live_worker_engine(account_id: str) -> bool:
+    """True when a worker runtime is recorded for this account.
+
+    The recorded runtime (AccountSupervisor) is the only authority:
+    a known connection with a port or a pid means the account's
+    engine lives in a worker, so the backend must proxy to it and
+    never grade the in-process singleton. A recorded-but-broken
+    worker still counts: the proxied call reports it as an
+    unreachable red gate (the existing managed behaviour), which
+    is fail-closed; grading the singleton instead would report a
+    different engine's state. No recorded runtime means no proxy,
+    and an unreadable runtime is no evidence of a worker, so the
+    singleton fallback stays (the same convention as the registry
+    lookup in managed_account_row below).
+    """
+    account_id = str(account_id or "").strip()
+    if not account_id:
+        return False
+    try:
+        from accounts.supervisor import AccountSupervisor
+
+        view = AccountSupervisor().runtime(account_id)
+    except Exception:  # noqa: BLE001 - unreadable runtime is no worker
+        return False
+    if not isinstance(view, dict) or not view.get("known_connection"):
+        return False
+    return view.get("port") is not None or view.get("pid") is not None
+
+
 def managed_account_row(account_id: str) -> Optional[Dict[str, Any]]:
     """The registry row for a known managed account, or None.
 
-    "Managed" means the account is registered AND is not the
-    configured account (its login/server differ from settings.mt5).
-    The configured account is never managed: its engine is the
-    singleton, resolved locally. An unknown id is not managed either,
-    so the pre-existing singleton fallback (which the route tests rely
-    on) is preserved. An unreadable registry is not managed: the
-    caller falls back to the local engine rather than guessing.
+    "Managed" means the account is registered AND (is not the
+    configured account, or has a live worker engine). A configured
+    account WITH a worker is managed too: its engine lives in the
+    worker, not in this process, so grading the singleton would
+    report a stopped engine that can never start. A configured
+    account WITHOUT a worker keeps the singleton fallback (e.g.
+    1394844: configured, no worker, stopped). An unknown id is not
+    managed either, so the pre-existing singleton fallback (which
+    the route tests rely on) is preserved. An unreadable registry
+    is not managed: the caller falls back to the local engine
+    rather than guessing.
     """
     account_id = str(account_id or "").strip()
     if not account_id:
@@ -1274,7 +1307,11 @@ def managed_account_row(account_id: str) -> Optional[Dict[str, Any]]:
     cfg_login = str(getattr(_settings.mt5, "login", 0) or "").strip()
     cfg_server = str(getattr(_settings.mt5, "server", "") or "").strip()
     if login == cfg_login and server.casefold() == cfg_server.casefold():
-        return None
+        # The configured account is managed too when it has a live
+        # worker engine (see has_live_worker_engine above); without
+        # one the singleton fallback stays.
+        if not has_live_worker_engine(account_id):
+            return None
     return row
 
 
@@ -1444,12 +1481,15 @@ def live_engine_readiness(account_id: Optional[str] = None, *,
     route's assembly, so the site and the API can never disagree about
     what "ready" means.
 
-    A managed account with no locally registered engine is proxied to
-    its worker (``_worker_engine_readiness``): the backend cannot
-    measure a gate for a terminal it does not hold. An unknown id
-    keeps the pre-existing singleton fallback.
+    A managed account is proxied to its worker
+    (``_worker_engine_readiness``): the backend cannot measure a gate
+    for a terminal it does not hold. The managed check comes first
+    on purpose: the singleton is registered under the configured
+    account's id, so a locally registered engine must never shadow
+    a worker-hosted one. An unknown id keeps the pre-existing
+    singleton fallback.
     """
-    if account_id and get_engine(account_id) is None:
+    if account_id:
         managed = managed_account_row(account_id)
         if managed is not None:
             return _worker_engine_readiness(account_id, managed)

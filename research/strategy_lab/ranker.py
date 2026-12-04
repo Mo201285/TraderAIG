@@ -277,6 +277,61 @@ def rank_candidates(model, model_id: str, version: str,
     return sorted(verdicts, key=lambda v: v.probability, reverse=True)
 
 
+def active_approved_model(registry):
+    """The model allowed to rank the queue, or None.
+
+    A model ranks only when it is the ACTIVE (production) model AND its
+    OOS metrics were accepted. ``active_model()`` already returns the
+    production entry only; the extra check is the acceptance -- a
+    production model whose retrained OOS no longer clears the bars
+    ranks nothing. Anything else (no production model, or an
+    unaccepted one) leaves the queue exactly as it is today.
+    """
+    entry = registry.active_model()
+    if entry is None:
+        return None
+    validation = getattr(entry, "validation", None)
+    if validation is None or not getattr(validation, "passed", False):
+        return None
+    return entry
+
+
+def rank_lab_queue(entries: Sequence[Dict], live_assets: Optional[Dict],
+                   *, model=None, model_entry=None,
+                   oos_metrics: Optional[Dict] = None) -> Dict:
+    """Rank the lab queue by the ACTIVE APPROVED model only.
+
+    Returns ``{"ranked_by": "model"|"none", "reason": str,
+    "order": [strategy_id, ...], "verdicts": [RankerVerdict, ...]}``.
+    With no approved active model -- no model, no entry, no OOS metrics,
+    or OOS metrics that were not accepted -- the order is the input
+    order and ``ranked_by`` is ``"none"``: the queue stays exactly as
+    today. The caller (scripts/train_ranker.py --rank-queue) is the
+    only production path that calls this; nothing else in the lab
+    reorders the queue.
+    """
+    order = [str(e.get("strategy_id", "")) for e in entries]
+    if model is None or model_entry is None or not oos_metrics:
+        return {"ranked_by": "none",
+                "reason": "no active approved model",
+                "order": order, "verdicts": []}
+    if not acceptance_check(oos_metrics):
+        return {"ranked_by": "none",
+                "reason": "active model's OOS metrics were not accepted",
+                "order": order, "verdicts": []}
+    rows = [{"candidate_id": str(e.get("strategy_id", "")),
+             "features": extract_candidate_features(e, live_assets),
+             "label": False} for e in entries]
+    verdicts = rank_candidates(
+        model, model_entry.model_id, model_entry.version,
+        model_entry.training_snapshot_hash, rows, oos_metrics,
+        bar_source=getattr(model_entry, "bar_source", "mt5") or "mt5")
+    return {"ranked_by": "model",
+            "reason": f"ranked by {model_entry.key}",
+            "order": [v.candidate_id for v in verdicts],
+            "verdicts": verdicts}
+
+
 def _auc(labels: Sequence[bool], scores: Sequence[float]) -> float:
     """Rank accuracy (Mann-Whitney): P(a random pass scores above a random
     fail). Pure python -- the evaluation must not depend on the training
@@ -298,14 +353,15 @@ def _auc(labels: Sequence[bool], scores: Sequence[float]) -> float:
 def evaluate_oos(model, test_rows: Sequence[Dict]) -> Dict:
     """Out-of-sample metrics on the time-ordered test window.
 
-    ``test_rows`` carry the LATER label (passed the 7 gates in the Dec 3
-    retest window) and features computed from data BEFORE that window.
-    Acceptance (bundle §3.6): AUC clearly better than random AND
+    ``test_rows`` carry the LATER label (passed the 7 gates in the
+    merged retest window) and features computed from data BEFORE that
+    window. Acceptance (bundle §3.6): AUC clearly better than random AND
     calibration error within ±0.15. Calibration error here is
     |mean predicted probability - observed pass rate| on the test window.
-    With a 4-row window the numbers are coarse by construction and the
-    report says so -- a coarse pass is still a pass only if both bars
-    clear; otherwise the model stays in research.
+    The numbers are reported with the window size every run -- a coarse
+    window is still a coarse window, and the report says so -- a pass is
+    still a pass only if both bars clear; otherwise the model stays in
+    research.
     """
     if not test_rows:
         raise ValueError("refusing OOS evaluation: empty test window")

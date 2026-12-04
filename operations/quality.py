@@ -48,6 +48,19 @@ def default_engine_guard(asset: str) -> bool:
     return False
 
 
+def _model_engine_guard(asset: str) -> bool:
+    """Asset-less guard for a model registry (charter road step 3).
+
+    A model ranks the queue for every asset, so it has no single asset
+    (``entry.asset == ""``) and the asset-scoped default guard can never
+    fire for it -- ``""`` is never in the engine's symbols. The model
+    guard answers the any-engine question instead. Imported lazily so
+    this module never pulls the model registry at import time.
+    """
+    from research.strategy_lab.model_registry import model_engine_guard
+    return model_engine_guard()
+
+
 # ---------------------------------------------------------------------------
 # M9.4 monitors
 # ---------------------------------------------------------------------------
@@ -211,7 +224,14 @@ class ReviewLoop:
     def __init__(self, registry: Any,
                  engine_guard: Optional[Callable[[str], bool]] = None) -> None:
         self._registry = registry
-        self._engine_guard = engine_guard or default_engine_guard
+        if engine_guard is None and hasattr(registry, "active_model"):
+            # A model registry (not a strategy registry): its entries
+            # have asset == "", so the asset-scoped default guard can
+            # never fire for them. The any-engine model guard answers
+            # instead. An explicitly injected guard always wins.
+            self._engine_guard = _model_engine_guard
+        else:
+            self._engine_guard = engine_guard or default_engine_guard
         self._log: List[Dict] = []
 
     # -- read-only queue ----------------------------------------------------

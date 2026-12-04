@@ -194,3 +194,75 @@ def test_ranking_never_touches_the_strategy_registry(tmp_path):
     rank_candidates(model, "candidate-ranker", "2026-12-04-v1",
                     "aabbcc" * 8, _rows(4), {"accepted": True, "auc": 0.75})
     assert path.read_bytes() == before
+
+
+# ---------------------------------------------------------------------------
+# Charter road step 3 (d): the lab queue ranks by the ACTIVE APPROVED
+# model only; with no approved model it stays exactly as today.
+# ---------------------------------------------------------------------------
+
+def _approved_production_model():
+    from research.strategy_lab.model_registry import (
+        MODEL_ID, ModelRegistry)
+    reg = ModelRegistry()
+    reg.register(MODEL_ID, "2026-12-04-v1", "aabbcc" * 8,
+                 oos_metrics={"accepted": True, "auc": 0.9,
+                              "calibration_error": 0.02})
+    key = f"{MODEL_ID}@2026-12-04-v1"
+    for _ in range(4):
+        assert reg.promote(key) is True
+    return reg, reg.get(key)
+
+
+def test_active_approved_model_returns_production_only():
+    from research.strategy_lab.model_registry import (
+        MODEL_ID, ModelRegistry)
+    reg = ModelRegistry()
+    assert ranker_mod.active_approved_model(reg) is None
+    reg.register(MODEL_ID, "2026-12-04-v1", "aabbcc" * 8,
+                 oos_metrics={"accepted": True, "auc": 0.9})
+    # Research stage: accepted OOS, but not production -- ranks nothing.
+    assert ranker_mod.active_approved_model(reg) is None
+    _reg, entry = _approved_production_model()
+    assert ranker_mod.active_approved_model(_reg) is entry
+    # Production but unaccepted (mutated in memory -- promotion itself
+    # would never produce this state): ranks nothing.
+    entry.oos_metrics = {"accepted": False, "auc": 0.4}
+    assert ranker_mod.active_approved_model(_reg) is None
+
+
+def test_rank_lab_queue_without_model_keeps_input_order():
+    entries = [_entry(strategy_id=f"c{i}") for i in range(6)]
+    result = ranker_mod.rank_lab_queue(entries, {})
+    assert result["ranked_by"] == "none"
+    assert result["reason"] == "no active approved model"
+    assert result["order"] == [f"c{i}" for i in range(6)]
+    assert result["verdicts"] == []
+
+
+def test_rank_lab_queue_with_unaccepted_oos_keeps_input_order():
+    model = train_ranker(_rows(12))
+    _reg, entry = _approved_production_model()
+    entries = [_entry(strategy_id=f"c{i}") for i in range(6)]
+    result = ranker_mod.rank_lab_queue(
+        entries, {}, model=model, model_entry=entry,
+        oos_metrics={"accepted": False, "auc": 0.4})
+    assert result["ranked_by"] == "none"
+    assert result["order"] == [f"c{i}" for i in range(6)]
+    assert result["verdicts"] == []
+
+
+def test_rank_lab_queue_ranks_with_approved_model():
+    model = train_ranker(_rows(12))
+    _reg, entry = _approved_production_model()
+    entries = [_entry(strategy_id=f"c{i}") for i in range(6)]
+    oos = {"accepted": True, "auc": 0.75, "calibration_error": 0.05}
+    result = ranker_mod.rank_lab_queue(
+        entries, {}, model=model, model_entry=entry, oos_metrics=oos)
+    assert result["ranked_by"] == "model"
+    assert result["reason"] == f"ranked by {entry.key}"
+    assert len(result["verdicts"]) == 6
+    probs = [v.probability for v in result["verdicts"]]
+    assert probs == sorted(probs, reverse=True)
+    assert result["order"] == [v.candidate_id
+                               for v in result["verdicts"]]

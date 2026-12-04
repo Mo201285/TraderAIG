@@ -60,11 +60,24 @@ DEFAULT_DATA_DIR = REPO_ROOT / "research" / "strategy_lab" / "data"
 DEFAULT_REGISTRY_PATH = DEFAULT_DATA_DIR / "model_registry.json"
 DEFAULT_SNAPSHOT_DIR = DEFAULT_DATA_DIR / "snapshots"
 
-# The time-ordered test window (bundle §3.6): the Dec 3 retest verdicts,
-# stored as the retest summary. Only strategies with a retest verdict are
-# test rows; their features come from the registry entry (the Nov 30
-# validation, before the retest window). Honest limit, recorded in the
-# report: the window holds 4 strategies, so the OOS numbers are coarse.
+#: Live-extract cutoff, 2026-12-01 00:00 UTC (epoch seconds). The test
+#: window starts at the validation end (2026-12-01 00:39, MT5-stamped),
+#: so live aggregates must only include executions recorded BEFORE the
+#: test window: the 30 November trips are all closed before this cutoff,
+#: and nothing at or after it may leak into a feature. The cutoff is
+#: recorded in the snapshot manifest so the claim is checkable
+#: (charter road step 3, fix (a)).
+LIVE_CUTOFF_EPOCH = 1796083200.0
+LIVE_CUTOFF_ISO = "2026-12-01T00:00:00Z"
+
+# The time-ordered test window (bundle §3.6): the merged retest
+# verdicts (scripts/merge_retest_verdicts.py), stored as the retest
+# summary. Only strategies with a retest verdict are test rows; their
+# features come from the registry entry (the Nov 30 validation, before
+# the retest window). The window is whatever the latest merged cycle
+# qualifies -- the Dec 4 merge holds 57 in-registry test rows, up from
+# the Dec 3 cycle's 4; the OOS numbers are reported with the window
+# size every run, and a small window is still a small window.
 RETEST_FILENAME = "retest_mt5_dec3.json"
 
 
@@ -109,7 +122,44 @@ def _read_retest_verdicts(data_dir: Path) -> dict:
     return {}, ""
 
 
-def _live_extract_pg(env_path: str | None = None) -> dict:
+def _veto_strategy_id(raw) -> str:
+    """The strategy a veto belongs to, from its checks' details.
+
+    ``risk_vetoes.candidate_id`` holds a decision UUID, not a strategy
+    id, so the veto feature cannot join on it. The only stored link is
+    inside ``checks_json``: the ``strategy_gate`` check's detail carries
+    ``strategy_id`` when the gate knew the strategy. A veto with no
+    strategy_id in any check detail is unattributable -- counted, never
+    invented. ``checks_json`` arrives as a parsed list (JSONB) or a
+    JSON string (TEXT), and a detail may carry the key with a None
+    value, which is also unattributable. A strategy_id found on a check
+    other than ``strategy_gate`` is accepted as a fallback (the probe
+    found the key on exactly one check per veto).
+    """
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+    except (ValueError, TypeError):
+        return ""
+    items = data if isinstance(data, list) else [data]
+    fallback = ""
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        detail = item.get("detail") or {}
+        if not isinstance(detail, dict) or "strategy_id" not in detail:
+            continue
+        value = detail.get("strategy_id")
+        if isinstance(value, str) and value.strip():
+            if str(item.get("name") or "") == "strategy_gate":
+                return value.strip()
+            if not fallback:
+                fallback = value.strip()
+    return fallback
+
+
+def _live_extract_pg(env_path: str | None = None,
+                     cutoff: float = LIVE_CUTOFF_EPOCH,
+                     engine=None, registry_ids=None) -> dict:
     """Read-only live aggregates from PostgreSQL (experiences, vetoes,
     closed round trips per asset). SELECT only; never writes. Requires the
     device .env to be loaded BEFORE importing persistence.db.
@@ -121,38 +171,52 @@ def _live_extract_pg(env_path: str | None = None) -> dict:
     .env when it exists, then the live checkout .env. The engine must
     resolve to PostgreSQL or the extract refuses -- a silent SQLite
     fallback would freeze wrong data and call it live.
+
+    ``cutoff`` (epoch seconds) is the live-extract date cutoff: only
+    executions recorded BEFORE it enter the snapshot, so no feature is
+    computed from the test window itself (fix (a)). ``engine`` and
+    ``registry_ids`` are injection points for tests; production always
+    resolves the real engine and the registry's strategy ids, and the
+    veto attribution is classified against them (fix (b)).
     """
-    import dotenv
-    candidates = []
-    if env_path:
-        candidates.append(Path(env_path))
-    candidates.append(REPO_ROOT / ".env")
-    candidates.append(Path(r"C:\projac\TraderAIG\.env"))
-    env_used = None
-    for candidate in candidates:
-        if candidate.exists():
-            dotenv.load_dotenv(candidate)
-            env_used = str(candidate)
-            break
-    if env_used is None:
-        raise ValueError(
-            "refusing the live extract: no .env found (looked for "
-            "--env-path, the worktree .env, and the live checkout .env)")
-    from persistence.db import engine
+    if engine is None:
+        import dotenv
+        candidates = []
+        if env_path:
+            candidates.append(Path(env_path))
+        candidates.append(REPO_ROOT / ".env")
+        candidates.append(Path(r"C:\projac\TraderAIG\.env"))
+        env_used = None
+        for candidate in candidates:
+            if candidate.exists():
+                dotenv.load_dotenv(candidate)
+                env_used = str(candidate)
+                break
+        if env_used is None:
+            raise ValueError(
+                "refusing the live extract: no .env found (looked for "
+                "--env-path, the worktree .env, and the live checkout .env)")
+        from persistence.db import engine
+    else:
+        env_used = "injected engine (test)"
     if engine.url.get_backend_name() != "postgresql":
         raise ValueError(
             "refusing the live extract: the engine resolved to "
             f"{engine.url.get_backend_name()}, not postgresql -- refusing "
             "a silent SQLite fallback")
     from sqlalchemy import text
-    live = {"trips_by_asset": {}, "vetoes_by_candidate": {},
-            "experiences_by_candidate": {}, "env_used": env_used}
+    live = {"trips_by_asset": {}, "vetoes_by_strategy": {},
+            "veto_attribution": {"attributed": 0, "unattributed": 0,
+                                 "unknown_strategy": 0},
+            "experiences_by_candidate": {}, "env_used": env_used,
+            "live_cutoff_epoch": cutoff, "live_cutoff_iso": LIVE_CUTOFF_ISO}
     with engine.begin() as conn:
         trips = conn.execute(text(
             "SELECT symbol, COUNT(*), "
             "AVG(CASE WHEN net_pnl > 0 THEN 1.0 ELSE 0.0 END), "
             "AVG(net_pnl) FROM round_trips "
-            "WHERE status = 'closed' GROUP BY symbol")).fetchall()
+            "WHERE status = 'closed' AND closed_at < :cutoff "
+            "GROUP BY symbol"), {"cutoff": cutoff}).fetchall()
         for symbol, n, win_rate, ev in trips:
             live["trips_by_asset"][symbol] = {
                 "trips": int(n),
@@ -160,14 +224,23 @@ def _live_extract_pg(env_path: str | None = None) -> dict:
                 "ev": round(float(ev or 0.0), 4),
             }
         vetoes = conn.execute(text(
-            "SELECT candidate_id, COUNT(*) FROM risk_vetoes "
-            "GROUP BY candidate_id")).fetchall()
-        for candidate_id, n in vetoes:
-            live["vetoes_by_candidate"][candidate_id] = int(n)
+            "SELECT recorded_at, checks_json FROM risk_vetoes "
+            "WHERE recorded_at < :cutoff"), {"cutoff": cutoff}).fetchall()
+        for _recorded_at, raw in vetoes:
+            strategy_id = _veto_strategy_id(raw)
+            if not strategy_id:
+                live["veto_attribution"]["unattributed"] += 1
+                continue
+            if registry_ids is not None and strategy_id not in registry_ids:
+                live["veto_attribution"]["unknown_strategy"] += 1
+                continue
+            live["veto_attribution"]["attributed"] += 1
+            live["vetoes_by_strategy"][strategy_id] = (
+                live["vetoes_by_strategy"].get(strategy_id, 0) + 1)
         experiences = conn.execute(text(
             "SELECT candidate_id, COUNT(*) FROM experiences "
-            "WHERE candidate_id IS NOT NULL "
-            "GROUP BY candidate_id")).fetchall()
+            "WHERE candidate_id IS NOT NULL AND timestamp < :cutoff "
+            "GROUP BY candidate_id"), {"cutoff": cutoff}).fetchall()
         for candidate_id, n in experiences:
             live["experiences_by_candidate"][candidate_id] = int(n)
     return live
@@ -189,7 +262,7 @@ def build_snapshot(data_dir: Path, retest_path: str | None,
         retest, retest_source = _read_retest_verdicts(data_dir)
     if not retest:
         raise ValueError(
-            "refusing to train: no Dec 3 retest verdicts found (looked in "
+            "refusing to train: no retest verdicts found (looked in "
             f"{data_dir / RETEST_FILENAME}; pass --retest to point at the "
             "retest summary); a ranker with no OOS window cannot be "
             "evaluated")
@@ -199,7 +272,9 @@ def build_snapshot(data_dir: Path, retest_path: str | None,
         run = json.loads(results_path.read_text(encoding="utf-8"))
         run_meta = {"run_id": run.get("run_id"), "ran_at": run.get("ran_at"),
                     "source": run.get("source"), "count": run.get("count")}
-    live = _live_extract_pg(env_path) if include_pg else {}
+    live = _live_extract_pg(env_path, registry_ids={
+        e.get("strategy_id") for e in entries
+        if e.get("strategy_id")}) if include_pg else {}
     snapshot = {
         "built_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "registry_entries": entries,
@@ -219,8 +294,12 @@ def build_snapshot(data_dir: Path, retest_path: str | None,
 
 def _live_assets_for_snapshot(snapshot: dict) -> dict:
     """Per-asset live aggregates for feature extraction, from the frozen
-    snapshot only. Vetoes are counted per candidate and summed per asset
-    through the registry entries' strategy ids."""
+    snapshot only. Vetoes are counted per strategy (from the
+    ``strategy_gate`` check detail -- see _veto_strategy_id) and summed
+    per asset through the registry entries' strategy ids. Vetoes with no
+    strategy id, or a strategy id outside the registry, stay out of the
+    per-asset totals and are accounted in the snapshot's
+    ``live.veto_attribution`` instead of silently dropped."""
     live = snapshot.get("live") or {}
     assets: dict = {}
     for symbol, agg in (live.get("trips_by_asset") or {}).items():
@@ -228,11 +307,11 @@ def _live_assets_for_snapshot(snapshot: dict) -> dict:
                           "win_rate": agg.get("win_rate", 0.0),
                           "ev": agg.get("ev", 0.0),
                           "vetoes": 0}
-    vetoes = live.get("vetoes_by_candidate") or {}
+    vetoes = live.get("vetoes_by_strategy") or {}
     entries = {e.get("strategy_id"): e
                for e in snapshot.get("registry_entries") or []}
-    for candidate_id, count in vetoes.items():
-        entry = entries.get(candidate_id)
+    for strategy_id, count in vetoes.items():
+        entry = entries.get(strategy_id)
         if entry is None:
             continue
         asset = str(entry.get("asset") or "").strip().upper()
@@ -245,7 +324,8 @@ def _live_assets_for_snapshot(snapshot: dict) -> dict:
 
 
 def build_rows(snapshot: dict):
-    """Train rows (registry history) and OOS test rows (Dec 3 retest)."""
+    """Train rows (registry history) and OOS test rows (merged retest
+    window)."""
     live_assets = _live_assets_for_snapshot(snapshot)
     entries = snapshot["registry_entries"]
     train_rows = []
@@ -274,6 +354,36 @@ def build_rows(snapshot: dict):
     return train_rows, test_rows
 
 
+def retrain_from_snapshot(snapshot: dict):
+    """Deterministic retrain from a frozen snapshot: same snapshot +
+    same code + random_state=7 reproduces the model. The registry
+    stores metadata, never a pickled model, so this is the only
+    persistence story: a model IS its snapshot hash plus this function.
+    Returns ``(model, oos_metrics, train_rows, test_rows)``."""
+    train_rows, test_rows = build_rows(snapshot)
+    model = ranker_mod.train_ranker(train_rows)
+    oos_metrics = ranker_mod.evaluate_oos(model, test_rows)
+    return model, oos_metrics, train_rows, test_rows
+
+
+def find_snapshot(snapshot_dir: Path, snapshot_hash: str) -> dict:
+    """Load a snapshot by hash from the snapshot dir (fail-closed).
+
+    Snapshot files are named ``<date>_<hash8>.json``; the full hash
+    inside must match, or the file is not the snapshot the model was
+    trained on and ranking from it is refused.
+    """
+    for path in sorted(Path(snapshot_dir).glob(
+            f"*_{snapshot_hash[:8]}.json")):
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if raw.get("snapshot_hash") == snapshot_hash:
+            return raw
+    raise ValueError(
+        f"refusing to rank: no snapshot {snapshot_hash} in "
+        f"{snapshot_dir} -- a model without its training snapshot "
+        "cannot be retrained, so it ranks nothing")
+
+
 def _next_version(registry: ModelRegistry, model_id: str) -> str:
     today = datetime.date.today().isoformat()
     n = 1
@@ -287,7 +397,9 @@ def main(argv=None) -> int:
         description="Train the candidate-ranker (offline weekly batch).")
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
     parser.add_argument("--retest", type=str, default=None,
-                        help="path to the Dec 3 retest verdicts JSON")
+                        help="path to the retest verdicts JSON (a merged "
+                             "cycle file from "
+                             "scripts/merge_retest_verdicts.py)")
     parser.add_argument("--snapshot-dir", type=Path,
                         default=DEFAULT_SNAPSHOT_DIR)
     parser.add_argument("--model-registry", type=Path,
@@ -302,7 +414,15 @@ def main(argv=None) -> int:
     parser.add_argument("--apply", action="store_true",
                         help="register the trained model (RESEARCH stage) "
                              "in the model registry; without it, dry-run")
+    parser.add_argument("--rank-queue", action="store_true",
+                        help="rank the candidate-stage queue with the "
+                             "ACTIVE APPROVED model (retrained from its "
+                             "snapshot); with no approved model print the "
+                             "unranked queue and exit 0")
     args = parser.parse_args(argv)
+
+    if args.rank_queue:
+        return _rank_queue(args)
 
     snapshot = build_snapshot(args.data_dir, args.retest, args.pg,
                               args.env_path)
@@ -322,10 +442,16 @@ def main(argv=None) -> int:
     print(f"train rows: {len(train_rows)} "
           f"({sum(1 for r in train_rows if r['label'])} passed, "
           f"{sum(1 for r in train_rows if not r['label'])} failed)")
-    print(f"test rows (Dec 3 retest window): {len(test_rows)} "
+    print(f"test rows (retest window): {len(test_rows)} "
           f"({sum(1 for r in test_rows if r['label'])} passed, "
           f"{sum(1 for r in test_rows if not r['label'])} failed)")
     print(f"live data included: {snapshot['live_included']}")
+    if snapshot["live_included"]:
+        print("live cutoff: "
+              f"{snapshot['live'].get('live_cutoff_iso')} "
+              f"(epoch {snapshot['live'].get('live_cutoff_epoch')}); "
+              "veto attribution: "
+              f"{snapshot['live'].get('veto_attribution')}")
 
     model = ranker_mod.train_ranker(train_rows)
     import sklearn
@@ -347,6 +473,19 @@ def main(argv=None) -> int:
         print("dry-run: nothing registered.")
         return 0
 
+    # Engine guard (charter road step 3, fix (c)): --apply is the only
+    # production path that writes to the model registry, and it must
+    # never register while a live engine runs. Registration is RESEARCH
+    # stage and ranks nothing, but the guard is the choke point: a model
+    # registered during live trading could be promoted later without
+    # anyone noticing the live state it was trained under.
+    from research.strategy_lab.model_registry import model_engine_guard
+    if model_engine_guard():
+        print("refusing --apply: a live engine is running "
+              "(model_engine_guard); registration deferred -- rerun with "
+              "the engines stopped.")
+        return 1
+
     registry = ModelRegistry(str(args.model_registry))
     registry.load()
     version = _next_version(registry, MODEL_ID)
@@ -361,6 +500,52 @@ def main(argv=None) -> int:
     )
     print(f"registered model {entry.key} at stage "
           f"{entry.stage.value} in {args.model_registry}")
+    return 0
+
+
+def _rank_queue(args) -> int:
+    """Rank the candidate-stage queue with the ACTIVE APPROVED model.
+
+    The queue is the data-dir registry's candidate-stage entries, in
+    registry order; the live features come from the model's training
+    snapshot (frozen at training time -- the model only ever sees the
+    live aggregates it was trained and evaluated on). With no approved
+    active model the queue is printed unchanged (ranked_by "none") and
+    the run exits 0 -- fail-closed, no behaviour change without an
+    approved model. With one, the model is retrained from its own
+    snapshot and the retrained OOS must still be accepted, or ranking
+    is refused.
+    """
+    from research.strategy_lab.model_registry import ModelRegistry
+    registry = ModelRegistry(str(args.model_registry))
+    registry.load()
+    entry = ranker_mod.active_approved_model(registry)
+    entries, _trailing = _read_registry_entries(args.data_dir)
+    candidates = [e for e in entries if e.get("stage") == "candidate"]
+    if entry is None:
+        print("no active approved model; queue unchanged (input order).")
+        for e in candidates:
+            print(f"  {e.get('strategy_id', '')}")
+        return 0
+    snapshot = find_snapshot(args.snapshot_dir,
+                             entry.training_snapshot_hash)
+    model, oos_metrics, _train_rows, _test_rows = retrain_from_snapshot(
+        snapshot)
+    if not ranker_mod.acceptance_check(oos_metrics):
+        print(f"refusing to rank: the retrained model {entry.key} no "
+              f"longer clears the OOS bars {oos_metrics}; it ranks "
+              "nothing until it is re-evaluated.")
+        return 1
+    live_assets = _live_assets_for_snapshot(snapshot)
+    result = ranker_mod.rank_lab_queue(
+        candidates, live_assets, model=model, model_entry=entry,
+        oos_metrics=oos_metrics)
+    print(f"ranked by {entry.key} (snapshot "
+          f"{entry.training_snapshot_hash[:8]}, "
+          f"OOS AUC {oos_metrics['auc']}, calibration "
+          f"{oos_metrics['calibration_error']})")
+    for verdict in result["verdicts"]:
+        print(f"  {verdict.candidate_id}: p={verdict.probability:.4f}")
     return 0
 
 

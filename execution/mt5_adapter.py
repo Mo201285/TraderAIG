@@ -17,6 +17,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional
 
+from challenge.portfolio_risk import UNMEASURABLE_REASON_NO_TICK
 from core.config import settings
 from core.contracts import (
     Candle,
@@ -141,6 +142,19 @@ class MT5Adapter:
         # FX/metals book for BTCUSDT every cycle). Remembered so the fact is
         # stated once instead of once per pass.
         self._unoffered_symbols: set = set()
+        # Symbols whose last published quote carried no tick economics.
+        # Remembered so the fact is warned once per symbol instead of once
+        # per pass (same shape as _unoffered_symbols above); a healthy
+        # tick clears the entry so a later hollow publish warns again.
+        self._no_tick_warned: set = set()
+        # Throttle for the challenge-baseline observation in
+        # run_sync_cycle: the durable peak is sampled at the same cadence
+        # as the adapter's other durable work (60s), not on every 5s
+        # watch tick, so a 24/7 host does not merge the same row twelve
+        # times a minute. Tests may set the interval to 0 to observe
+        # every call.
+        self._last_baseline_observe_at: float = 0.0
+        self._baseline_observe_min_interval_s: float = 60.0
         # Login of the account this session is attached to. Stamped onto every
         # deal we ingest so the truth plane can tell this account's fills from
         # rows written by a different account or terminal session.
@@ -406,6 +420,8 @@ class MT5Adapter:
         if tick is None or si is None:
             return None
 
+        tick_size = float(getattr(si, "trade_tick_size", 0.0) or 0.0)
+        tick_value = float(getattr(si, "trade_tick_value", 0.0) or 0.0)
         mk = MarketState(
             symbol=symbol,
             bid=tick.bid,
@@ -413,13 +429,39 @@ class MT5Adapter:
             spread=(tick.ask - tick.bid),
             last_price=tick.last if tick.last > 0 else (tick.bid + tick.ask) / 2,
             last_tick_time=tick.time,
-            tick_size=float(getattr(si, "trade_tick_size", 0.0) or 0.0),
-            tick_value=float(getattr(si, "trade_tick_value", 0.0) or 0.0),
+            tick_size=tick_size,
+            tick_value=tick_value,
+            # A quote with no tick economics is published MARKED, never as
+            # healthy: tick_size/tick_value are contract facts, so zero
+            # means this terminal does not know the symbol's contract, and
+            # a reader that trusted the quote would size risk from numbers
+            # that do not exist. The price fields stay (the SL guard can
+            # still enforce its spread term from them), and the downstream
+            # book_risk path already refuses such a book as `no_tick` --
+            # the marker names the cause at the source instead of only at
+            # the symptom. Refusing to publish instead would leave the
+            # previous (stale) quote in place, which is worse: stale data
+            # presented as current. The startup path is unchanged: no tick
+            # at all still returns None above.
+            unmeasurable_reason=(UNMEASURABLE_REASON_NO_TICK
+                                 if tick_size <= 0 or tick_value <= 0
+                                 else None),
             contract_size=float(getattr(si, "trade_contract_size", 0.0) or 0.0),
             volume_min=float(getattr(si, "volume_min", 0.0) or 0.0),
             volume_step=float(getattr(si, "volume_step", 0.0) or 0.0),
             volume_max=float(getattr(si, "volume_max", 0.0) or 0.0),
         )
+        if mk.unmeasurable_reason is not None:
+            self._sync_stats["market_syncs_no_tick"] = (
+                self._sync_stats.get("market_syncs_no_tick", 0) + 1)
+            if symbol not in self._no_tick_warned:
+                self._no_tick_warned.add(symbol)
+                log.warning(
+                    f"{symbol} published without tick economics "
+                    f"(tick_size={tick_size}, tick_value={tick_value}); "
+                    "risk for this symbol is unmeasurable (no_tick)")
+        elif symbol in self._no_tick_warned:
+            self._no_tick_warned.discard(symbol)
         # The plane is the single writer for market data: publishing mirrors the
         # SAME object into canonical state, so risk/execution/schools keep
         # reading one instance while the plane keeps bars+quote+provenance.
@@ -1226,7 +1268,16 @@ class MT5Adapter:
         account -> symbols -> market -> positions -> history -> experience."""
         if not self._lazy_connect_if_possible():
             return {"connected": False, "last_error": self._last_error}
-        self.sync_account()
+        account = self.sync_account()
+        if account is not None:
+            # The polling path observes: one venue reading folds into the
+            # durable challenge baseline (peak/day/trading-days). The
+            # governor deliberately does NOT observe -- a veto must not
+            # move the reference points the next veto is measured against
+            # -- so this reconciliation pass is the only live writer.
+            # Best effort: a failed observation must never break the sync
+            # cycle (see _observe_challenge_baseline).
+            self._observe_challenge_baseline(account)
         if symbols is None:
             symbols = self.sync_symbols()
         if symbols:
@@ -1235,6 +1286,79 @@ class MT5Adapter:
         self.sync_history()
         self._durable_sync_best_effort()
         return self._sync_stats
+
+    def _observe_challenge_baseline(self, account: AccountState,
+                                    *, now: Optional[float] = None) -> None:
+        """Fold this sync's account reading into the durable baseline.
+
+        One observation per sync cycle at most, throttled to
+        `_baseline_observe_min_interval_s` (60s by default): the peak,
+        the day's start and the trading-day count advance from venue
+        facts, so the challenge verdict's trailing drawdown stops
+        measuring from `start_equity` (a static rule wearing the
+        trailing name) once a real peak exists. The governor's own
+        in-memory peak (`state.risk.peak_equity`) is untouched by this
+        -- it already advances on every sync_account.
+
+        Day boundary: a REGISTERED broker offset (a provider term) rolls
+        the day on the broker's midnight; with none registered the day
+        rolls on the UTC day window the trading tables use, passed as an
+        explicit `day_epoch` -- never as a 0.0 offset, so the stored
+        epoch never claims to be a broker day nobody registered, and
+        never from a live-measured offset, which is a verdict-path input
+        that can flap across a DST change or a reconnect. A persisted
+        day must come from a registered term or the system's UTC window.
+
+        Never raises: a zero reading, an unresolvable policy, a missing
+        store, or a failed write all skip silently (debug-logged), so a
+        broken observation path degrades to the old behaviour -- the
+        baseline simply does not advance -- instead of taking the sync
+        cycle down with it. `now` is an injection point for tests.
+        """
+        try:
+            login = int(getattr(account, "login", 0) or 0)
+        except (TypeError, ValueError):
+            return
+        if login <= 0:
+            return
+        equity = float(getattr(account, "equity", 0.0) or 0.0)
+        balance = float(getattr(account, "balance", 0.0) or 0.0)
+        if equity <= 0 and balance <= 0:
+            # A terminal reporting nothing (or a dead attach) must not
+            # fold a zero into the low-water marks: a 0 peak/low would
+            # make every later drawdown read as a breach from nothing.
+            return
+        stamp = float(now if now is not None else time.time())
+        if stamp - float(self._last_baseline_observe_at or 0.0) < \
+                float(self._baseline_observe_min_interval_s):
+            return
+        try:
+            from challenge.live import live_policy
+            from challenge.service import challenge_service as svc
+        except Exception:  # noqa: BLE001 - observation is best-effort
+            return
+        kwargs: Dict[str, Any] = {}
+        try:
+            policy = live_policy()
+            offset = getattr(policy, "server_utc_offset_hours", None)
+        except Exception:  # noqa: BLE001 - no registered offset: UTC day
+            offset = None
+        if offset is not None:
+            kwargs["server_utc_offset_hours"] = float(offset)
+        else:
+            kwargs["day_epoch"] = int(stamp // 86400)
+        try:
+            svc.observe(str(login), equity=equity, balance=balance,
+                        margin=float(getattr(account, "margin", 0.0) or 0.0),
+                        # Positions sync later in this same cycle, so no
+                        # open-risk figure exists yet at this point; the
+                        # baseline stores it but nothing reads it back --
+                        # evaluate() passes the current reading's own value.
+                        open_risk=0.0, **kwargs)
+        except Exception:  # noqa: BLE001 - observation never breaks sync
+            log.debug("challenge baseline observation failed", exc_info=True)
+            return
+        self._last_baseline_observe_at = stamp
 
     def _durable_sync_best_effort(self) -> None:
         """Persist canonical in-memory state and derive round trips/cycles.

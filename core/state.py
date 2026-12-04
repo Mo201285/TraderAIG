@@ -190,6 +190,19 @@ class MarketState:
     last_tick_time: float = 0.0
     tick_size: float = 0.0
     tick_value: float = 0.0
+    # Why this quote's tick economics cannot be measured, or None when
+    # they can. Set ONLY by the publisher (MT5Adapter.sync_market);
+    # readers that need tick economics must still check the numbers --
+    # the marker names the cause, it does not replace the check. The
+    # value reuses the portfolio_risk vocabulary
+    # (challenge.portfolio_risk.UNMEASURABLE_REASON_NO_TICK == "no_tick"):
+    # tick_size/tick_value are contract facts, so zero means the
+    # terminal does not know the symbol's contract, not that the
+    # economics are genuinely zero. A quote published with this set is
+    # a hollow quote: its price fields may still be usable (the SL
+    # guard can enforce its spread term from them), but no risk figure
+    # may be sized from it.
+    unmeasurable_reason: Optional[str] = None
     contract_size: float = 0.0
     volume_min: float = 0.0
     volume_step: float = 0.0

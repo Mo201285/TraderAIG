@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
+import time
 from typing import Dict, List, Optional
 
 from .contracts import (
@@ -26,6 +28,85 @@ _NON_BINDABLE_TOKENIZED_STAGES = {
     PromotionStage.PAPER,
     PromotionStage.PRODUCTION,
 }
+
+
+def _fsync_directory(directory: str) -> None:
+    """Best-effort fsync of a directory entry; never raises.
+
+    On Windows a directory cannot be opened for fsync, so this is a
+    no-op there (the OSError is swallowed). The rename below is
+    already atomic without it; the directory fsync only hardens the
+    entry against an OS crash on platforms that support it.
+    """
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _replace_with_retry(src: str, dst: str, attempts: int = 20,
+                        delay: float = 0.05) -> None:
+    """os.replace with a bounded retry on Windows sharing violations.
+
+    On Windows a replace fails with PermissionError while another
+    process holds the destination open (a reader mid-load). The hold
+    lasts microseconds, so a short retry makes the write robust; after
+    the bound it still raises loudly, exactly as a failed write did.
+    Only PermissionError is retried -- any other failure raises at
+    once, and the caller still unlinks the temp file.
+    """
+    last_error = None
+    for _ in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            last_error = exc
+            time.sleep(delay)
+    raise last_error
+
+
+def _atomic_write_json(path: str, payload: list) -> None:
+    """Write JSON atomically: temp file in the same directory, flush +
+    fsync, then os.replace() onto the target.
+
+    A crash (or an exception) mid-write leaves the previous file
+    intact and parseable -- the torn write only ever touches the temp
+    file, which is removed on failure. A write failure still raises
+    loudly, exactly as the old direct write did; nothing is swallowed
+    except the directory fsync, which is best-effort by design.
+
+    This guarantees the file always parses.
+
+    Mirrors the same helper in model_registry.py -- the two
+    registries deliberately share no imports. It does NOT serialize
+    concurrent updates: two processes saving different states can
+    still lose one update (last-writer-wins). A lock is a separate
+    decision.
+    """
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp-", suffix=".json",
+                                    dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, ensure_ascii=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _replace_with_retry(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    _fsync_directory(directory)
 
 
 class StrategyRegistry:
@@ -323,10 +404,8 @@ class StrategyRegistry:
     def _save(self) -> None:
         if not self.path:
             return
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        with open(self.path, "w", encoding="utf-8") as fh:
-            json.dump([e.as_dict() for e in self._entries.values()],
-                      fh, indent=2, ensure_ascii=False)
+        _atomic_write_json(
+            self.path, [e.as_dict() for e in self._entries.values()])
 
     def load(self, path: Optional[str] = None) -> int:
         self.path = path or self.path

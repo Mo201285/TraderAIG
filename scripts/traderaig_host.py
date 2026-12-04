@@ -101,7 +101,8 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     from operations.host import (
-        HostSupervisor, acquire_host_lock, read_published_state,
+        HostSupervisor, acquire_host_lock, detect_previous_host,
+        read_published_state,
     )
 
     if args.command == "status":
@@ -112,7 +113,12 @@ def main(argv=None) -> int:
         _print_snapshot(snapshot)
         return 0
 
-    host = HostSupervisor()
+    # The previous Host's death is visible only if it is read BEFORE
+    # acquire_host_lock() overwrites the lock file (operations/host.py:
+    # detect_previous_host); the record is handed to the supervisor,
+    # which announces it on its first cycle.
+    previous_host = detect_previous_host()
+    host = HostSupervisor(previous_host=previous_host)
     if args.command == "once":
         _print_snapshot(host.run_once())
         return 0

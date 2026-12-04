@@ -958,3 +958,91 @@ def test_sync_close_falls_back_to_price_estimate_without_deals(
     closed = state.get_position("9102")
     assert closed is not None
     assert closed.realized_pnl == pytest.approx(0.5)
+
+
+def _tickless_info(monkeypatch, adapter, *, tick_size=0.0, tick_value=0.0):
+    """Fake terminal whose symbol_info carries no tick economics."""
+    _live_creds(monkeypatch)
+    fake = _make_fake_mt5()
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    fake.symbol_info_tick = lambda sym: SimpleNamespace(
+        bid=2000.0, ask=2000.5, last=2000.2, time=1700)
+    fake.symbol_info = lambda sym: SimpleNamespace(
+        trade_tick_size=tick_size, trade_tick_value=tick_value,
+        trade_contract_size=100.0, volume_min=0.01, volume_step=0.01,
+        volume_max=10.0, trade_mode=4)
+    adapter._initialized = True
+    return fake
+
+
+def test_sync_market_marks_tickless_quote_no_tick(monkeypatch, adapter):
+    """A quote with no tick economics is published MARKED, never healthy."""
+    _tickless_info(monkeypatch, adapter)
+
+    mk = adapter.sync_market("XAUUSD")
+    assert mk is not None
+    assert mk.unmeasurable_reason == "no_tick"
+    # The price fields still publish: the SL guard can enforce its
+    # spread term from them, and the plane/state share the same object.
+    assert mk.bid == 2000.0 and mk.ask == 2000.5 and mk.spread == 0.5
+    assert market_plane.quote("XAUUSD") is mk
+    assert state.get_market("XAUUSD") is mk
+    assert adapter._sync_stats.get("market_syncs_no_tick") == 1
+    state.market.pop("XAUUSD", None)
+
+
+def test_sync_market_marks_zero_tick_value_alone(monkeypatch, adapter):
+    """Tick size present but tick value zero is still no tick economics."""
+    _tickless_info(monkeypatch, adapter, tick_size=0.01, tick_value=0.0)
+
+    mk = adapter.sync_market("XAUUSD")
+    assert mk is not None
+    assert mk.unmeasurable_reason == "no_tick"
+    state.market.pop("XAUUSD", None)
+
+
+def test_sync_market_healthy_quote_carries_no_marker(monkeypatch, adapter):
+    """A normal ticked quote publishes unchanged, with no marker."""
+    _tickless_info(monkeypatch, adapter, tick_size=0.01, tick_value=1.0)
+
+    mk = adapter.sync_market("XAUUSD")
+    assert mk is not None
+    assert mk.unmeasurable_reason is None
+    assert adapter._sync_stats.get("market_syncs_no_tick", 0) == 0
+    state.market.pop("XAUUSD", None)
+
+
+def test_sync_market_warns_once_per_symbol_on_no_tick(monkeypatch, adapter):
+    """The hollow-quote warning fires on transition, not once per pass."""
+    import logging
+
+    fake = _tickless_info(monkeypatch, adapter)
+    lines = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record):
+            lines.append((record.levelno, record.getMessage()))
+
+    handler = _Capture()
+    adapter_logger = adapter_mod.log._logger
+    adapter_logger.addHandler(handler)
+    try:
+        adapter.sync_market("XAUUSD")  # first hollow publish: warns
+        adapter.sync_market("XAUUSD")  # still hollow: silent
+        fake.symbol_info = lambda sym: SimpleNamespace(
+            trade_tick_size=0.01, trade_tick_value=1.0,
+            trade_contract_size=100.0, volume_min=0.01, volume_step=0.01,
+            volume_max=10.0, trade_mode=4)
+        adapter.sync_market("XAUUSD")  # healthy again: clears, no warning
+        fake.symbol_info = lambda sym: SimpleNamespace(
+            trade_tick_size=0.0, trade_tick_value=0.0,
+            trade_contract_size=100.0, volume_min=0.01, volume_step=0.01,
+            volume_max=10.0, trade_mode=4)
+        adapter.sync_market("XAUUSD")  # hollow again: warns again
+    finally:
+        adapter_logger.removeHandler(handler)
+        state.market.pop("XAUUSD", None)
+
+    warnings = [m for lvl, m in lines
+                if lvl == logging.WARNING and "no_tick" in m]
+    assert len(warnings) == 2

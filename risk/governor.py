@@ -337,7 +337,10 @@ class RiskGovernor:
         return {"name": "sl_distance", "passed": ok,
                 "detail": {"sl_distance": sl_distance, "floor": floor,
                            "spread": mk.spread if mk else None,
-                           "tick_size": mk.tick_size if mk else None}}
+                           "tick_size": mk.tick_size if mk else None,
+                           "unmeasurable_reason": (
+                               getattr(mk, "unmeasurable_reason", None)
+                               if mk else None)}}
 
     def _check_open_positions(self, limit: Dict, reasons: List[str]) -> Dict:
         open_pos = len(self._state.open_positions())

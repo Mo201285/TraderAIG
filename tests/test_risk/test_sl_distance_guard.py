@@ -126,3 +126,35 @@ def test_malformed_env_falls_back_to_defaults(monkeypatch):
     d = g.veto_reason(_candidate(entry=60177.8, stop_loss=60177.75))
     assert d.kind == RiskDecisionKind.VETOED
     assert _sl_check(d)["detail"]["floor"] == pytest.approx(25.8)
+
+
+def test_sl_detail_carries_no_tick_reason(monkeypatch):
+    """A tick-less market is named in the SL-distance check detail."""
+    monkeypatch.setenv("TRADERAIG_MIN_SL_DISTANCE_SPREADS", "2.0")
+    monkeypatch.setenv("TRADERAIG_MIN_SL_DISTANCE_TICKS", "10")
+    s = CanonicalState()
+    s.set_account(AccountState(login=1, balance=100000.0, equity=100000.0))
+    s.upsert_market(MarketState(symbol="BTCUSD", bid=60367.0, ask=60379.9,
+                                spread=12.9, last_price=60373.45,
+                                last_tick_time=1.0, tick_size=0.0,
+                                tick_value=0.0, unmeasurable_reason="no_tick",
+                                volume_min=0.01, volume_step=0.01,
+                                volume_max=100.0))
+    g = RiskGovernor(state_ref=s)
+    # Distance 0.05 is below the spread floor (2 x 12.9 = 25.8): vetoed,
+    # and the detail names the hollow market.
+    d = g.veto_reason(_candidate(entry=60177.8, stop_loss=60177.75))
+    assert d.kind == RiskDecisionKind.VETOED
+    check = _sl_check(d)
+    assert check["detail"]["unmeasurable_reason"] == "no_tick"
+    assert check["detail"]["floor"] == pytest.approx(25.8)
+
+
+def test_sl_detail_reason_none_on_healthy_market(monkeypatch):
+    """A healthy market carries no reason in the SL-distance detail."""
+    monkeypatch.setenv("TRADERAIG_MIN_SL_DISTANCE_SPREADS", "2.0")
+    monkeypatch.setenv("TRADERAIG_MIN_SL_DISTANCE_TICKS", "10")
+    g = _governor(spread=12.9, tick_size=0.1)
+    d = g.veto_reason(_candidate(entry=60177.8, stop_loss=60177.75))
+    check = _sl_check(d)
+    assert check["detail"]["unmeasurable_reason"] is None

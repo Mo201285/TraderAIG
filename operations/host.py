@@ -286,7 +286,8 @@ class HostSupervisor:
                  sleep: Optional[Callable[[float], None]] = None,
                  clock: Optional[Callable[[], float]] = None,
                  state_dir: Optional[Path] = None,
-                 competitions_file: Optional[Path] = None) -> None:
+                 competitions_file: Optional[Path] = None,
+                 previous_host: Optional[Dict[str, Any]] = None) -> None:
         if interval is None:
             try:
                 interval = float(os.getenv(
@@ -322,6 +323,27 @@ class HostSupervisor:
         self._state_dir = Path(state_dir) if state_dir else _log_dir()
         self._competitions_file = (Path(competitions_file)
                                    if competitions_file else None)
+        # The previous Host's death, when this Host is a restart. The
+        # entry point hands the record in (it reads it BEFORE
+        # acquire_host_lock() overwrites the lock file); when it is not
+        # handed one, detect it here at construction -- which is only
+        # correct while construction precedes the lock claim, as it
+        # does in scripts/traderaig_host.py main(). Best-effort: a
+        # failed detection is a first start as far as this Host knows.
+        # (The module-level singleton below constructs before
+        # detect_previous_host is defined; its detection quietly
+        # yields None, which is fine -- it never supervises.)
+        if previous_host is not None:
+            self._previous_host = (dict(previous_host) if isinstance(
+                previous_host, dict) else None)
+        else:
+            try:
+                self._previous_host = detect_previous_host(
+                    self._state_dir, now=self._clock())
+            except Exception:  # noqa: BLE001 - never break construction
+                self._previous_host = None
+        self._restart_announced = False
+        self._host_started_at: Optional[float] = None
         self._supervisors: Dict[str, Any] = {}
         self._managed_load_error = ""
         self._desired: Dict[str, bool] = self._load_desired()
@@ -1052,6 +1074,13 @@ class HostSupervisor:
                     f"started pid={started_pid}; not attached yet")
         except Exception as exc:  # noqa: BLE001 - a failed start is evidence
             state["action"] = f"start failed: {exc}"
+            probe_detail = (probe or {}).get("detail") or ""
+            if probe_detail:
+                # The probe is what said "not healthy" while the durable
+                # row still named a live pid; without it the start error
+                # ("already has a running engine") reads as a duplicate
+                # instead of a probe/start race.
+                state["action"] += f" (probe: {probe_detail})"
             events.append(self._event("start_failed", service,
                                       state["action"]))
         state["recovery_attempts"] = self._budget.attempts(key, now)
@@ -1534,7 +1563,17 @@ class HostSupervisor:
         """
         now = self._clock()
         events: List[Dict[str, Any]] = []
+        if self._host_started_at is None:
+            self._host_started_at = now
         self._poll_commands(events)
+        if self._previous_host is not None and not self._restart_announced:
+            # First cycle of this Host's life only: the predecessor's
+            # death is announced once, up front, so a restart is visible
+            # in the state even when nothing else happens this cycle.
+            self._restart_announced = True
+            events.insert(0, self._event(
+                "host_restart_detected", "",
+                _restart_detail(self._previous_host)))
         services: List[Dict[str, Any]] = []
         accounts = self._accounts_to_supervise()
         for account in accounts:
@@ -1562,6 +1601,15 @@ class HostSupervisor:
         self._cycles += 1
         snapshot = {
             "generated_at": now, "cycle": self._cycles,
+            "host": {
+                "pid": os.getpid(),
+                "started_at": self._host_started_at,
+                "previous_pid": (self._previous_host or {}).get("pid"),
+                "previous_last_cycle": (self._previous_host or {}).get(
+                    "last_cycle"),
+                "previous_last_seen": (self._previous_host or {}).get(
+                    "last_seen"),
+            },
             "interpreter": sys.executable,
             "interpreter_is_venv": os.path.normcase(sys.prefix)
             != os.path.normcase(getattr(sys, "base_prefix", sys.prefix)),
@@ -1617,6 +1665,71 @@ def read_published_state(state_dir: Optional[Path] = None) -> Dict[str, Any]:
 
 
 LOCK_FILENAME = ".traderaig_host.lock"
+
+
+def detect_previous_host(
+        state_dir: Optional[Path] = None, *,
+        pid_alive: Optional[Callable[[int], bool]] = None,
+        now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    """The previous Host's last published record, or None.
+
+    Read BEFORE acquire_host_lock() overwrites the lock file: the lock
+    names the previous Host's pid and host_state.json its last cycle,
+    and both are gone once the new Host claims the lock. A dead
+    predecessor is a restart worth recording; a live one is not --
+    this Host is not starting at all then -- and a first start has no
+    predecessor. Best-effort and read-only: never raises, never writes.
+    Returns {"pid", "last_cycle", "last_seen", "gap_seconds"} with None
+    for any field the files do not carry.
+    """
+    try:
+        directory = Path(state_dir) if state_dir else _log_dir()
+        try:
+            pid = int((directory / LOCK_FILENAME).read_text(
+                encoding="utf-8").strip())
+        except (OSError, ValueError):
+            return None
+        if not pid or pid == os.getpid():
+            return None
+        alive = (pid_alive(pid) if pid_alive is not None
+                 else _pid_alive(pid))
+        if alive:
+            return None
+        state = read_published_state(directory)
+        last_cycle = state.get("cycle")
+        try:
+            last_cycle = (int(last_cycle) if last_cycle is not None
+                          else None)
+        except (TypeError, ValueError):
+            last_cycle = None
+        last_seen = state.get("generated_at")
+        try:
+            last_seen = (float(last_seen) if last_seen is not None
+                         else None)
+        except (TypeError, ValueError):
+            last_seen = None
+        current = float(now) if now is not None else time.time()
+        gap = (current - last_seen) if last_seen is not None else None
+        return {"pid": pid, "last_cycle": last_cycle,
+                "last_seen": last_seen, "gap_seconds": gap}
+    except Exception:  # noqa: BLE001 - detection must never break startup
+        return None
+
+
+def _restart_detail(record: Dict[str, Any]) -> str:
+    """One line naming the dead predecessor: pid, last cycle,
+    last-seen timestamp, and the gap in seconds."""
+    pid = record.get("pid")
+    cycle = record.get("last_cycle")
+    last_seen = record.get("last_seen")
+    gap = record.get("gap_seconds")
+    cycle_text = f"cycle {cycle}" if cycle is not None else "cycle unknown"
+    seen_text = (f"last seen at {last_seen}" if last_seen is not None
+                 else "last seen unknown")
+    gap_text = (f"gap {gap:.1f}s" if isinstance(gap, (int, float))
+                else "gap unknown")
+    return (f"previous Host pid {pid} died; {cycle_text}, {seen_text} "
+            f"({gap_text})")
 
 # Substrings that identify a Host process in a command line. The Host is
 # always started as the traderaig_host.py script (the scheduled-task

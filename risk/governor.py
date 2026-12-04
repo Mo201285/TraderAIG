@@ -808,14 +808,23 @@ class RiskGovernor:
                                "note": "flat book, full room available"}}
         book = book_risk(positions, self._state.get_market)
         if book["unmeasurable"]:
+            unmeasurable_reasons = book.get("unmeasurable_reasons", {})
+            suffix_parts = [
+                f"{entry.get('position_id', symbol)} ({entry.get('reason', '')})"
+                for symbol in sorted(unmeasurable_reasons)
+                for entry in unmeasurable_reasons[symbol]
+            ]
+            suffix = ("; unmeasurable: " + ", ".join(suffix_parts)
+                      if suffix_parts else "")
             reasons.append(
                 f"open risk not measurable for {', '.join(book['unmeasurable'])}; "
                 f"cannot verify the {self._total_risk_cap_fraction():.0%} "
-                "total-risk cap")
+                f"total-risk cap{suffix}")
             return {"name": "total_risk_cap", "passed": False,
                     "detail": {"active": True, "cap_fraction":
                                self._total_risk_cap_fraction(),
                                "unmeasurable": book["unmeasurable"],
+                               "unmeasurable_reasons": unmeasurable_reasons,
                                "held_risk_by_symbol": book["risk_by_symbol"],
                                "note": "refused: the book's total is unknown"}}
         proposed = self._candidate_risk(candidate)

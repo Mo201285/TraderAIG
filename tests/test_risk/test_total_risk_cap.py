@@ -8,6 +8,7 @@ over-sizes the first live trade.
 """
 
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,15 @@ from challenge.portfolio_risk import (
     portfolio_risk_room,
     total_open_risk,
 )
+
+# Resolved via getattr (not imported) so this module still collects on the
+# pre-fix code: the reason test then FAILS (None is not callable) instead
+# of failing collection, which is what the fail-before proof needs. The
+# production import in the fix is a normal direct import; this indirection
+# exists only in the tests.
+from challenge import portfolio_risk as _portfolio_risk_mod
+unmeasurable_reason = getattr(
+    _portfolio_risk_mod, "unmeasurable_reason", None)
 from core.contracts import TradeDirection
 from core.state import AccountState, CanonicalState, MarketState, PositionState
 from decision.candidate import TradeCandidate
@@ -544,3 +554,109 @@ def test_used_margin_above_the_budget_refuses_rather_than_going_negative(monkeyp
     over = size_for_candidate("XAUUSD", risk_budget=1e9, risk_per_lot=1.0,
                               equity=100_000.0, used_margin=999_999.0)
     assert over["size"] == 0.0
+
+
+# -- Breakeven stops are measurable ---------------------------------------
+#
+# Dec 3, 1848210: seven live refusals of "open risk not measurable" while the
+# measurable part of the book (63.18) was known. The cause was breakeven
+# stops -- positions whose stop equals their entry, so the SL distance is
+# zero. The old code returned None for a zero distance, which marked the whole
+# symbol unmeasurable and refused the book for its safest positions.
+
+
+def test_a_stop_at_the_entry_measures_zero_not_unknown():
+    breakeven = position("BTCUSD", 1.0, 0.0)
+    assert breakeven.sl == breakeven.entry_price
+    assert account_currency_risk(breakeven, market("BTCUSD")) == 0.0
+
+
+def test_a_breakeven_stop_keeps_its_symbol_measurable():
+    breakeven = position("BTCUSD", 1.0, 0.0)
+    book = book_risk([breakeven], lambda s: market(s))
+    assert book["risk_by_symbol"] == {"BTCUSD": pytest.approx(0.0)}
+    assert book["unmeasurable"] == []
+    assert book["unmeasurable_reasons"] == {}
+    assert book["total"] == pytest.approx(0.0)
+
+
+def test_a_missing_stop_is_still_unmeasurable_not_zero():
+    p = position("XAUUSD", 0.5, 10.0)
+    p.sl = None
+    assert account_currency_risk(p, market("XAUUSD")) is None
+    book = book_risk([p], lambda s: market(s))
+    assert book["unmeasurable"] == ["XAUUSD"]
+    assert book["unmeasurable_reasons"] == {
+        "XAUUSD": [{"position_id": "p-XAUUSD", "reason": "no_stop"}]}
+
+
+def test_missing_tick_economics_is_still_unmeasurable():
+    p = position("BTCUSD", 1.0, 100.0)
+    no_ticks = replace(market("BTCUSD"), tick_size=0.0, tick_value=0.0)
+    assert account_currency_risk(p, no_ticks) is None
+    book = book_risk([p], lambda s: no_ticks)
+    assert book["unmeasurable"] == ["BTCUSD"]
+    assert book["unmeasurable_reasons"] == {
+        "BTCUSD": [{"position_id": "p-BTCUSD", "reason": "no_tick"}]}
+
+
+def test_a_missing_market_is_named_no_market():
+    p = position("BTCUSD", 1.0, 100.0)
+    assert account_currency_risk(p, None) is None
+    book = book_risk([p], lambda s: None)
+    assert book["unmeasurable"] == ["BTCUSD"]
+    assert book["unmeasurable_reasons"] == {
+        "BTCUSD": [{"position_id": "p-BTCUSD", "reason": "no_market"}]}
+
+
+def test_the_reason_names_the_cause():
+    assert unmeasurable_reason(position("XAUUSD", 0.5, 10.0), None) == "no_market"
+    stopless = position("XAUUSD", 0.5, 10.0)
+    stopless.sl = None
+    assert unmeasurable_reason(stopless, market("XAUUSD")) == "no_stop"
+    no_ticks = replace(market("BTCUSD"), tick_size=0.0, tick_value=0.0)
+    assert unmeasurable_reason(position("BTCUSD", 1.0, 100.0),
+                               no_ticks) == "no_tick"
+    assert unmeasurable_reason(position("BTCUSD", 1.0, 0.0),
+                               market("BTCUSD")) == "zero_distance_stop"
+    assert unmeasurable_reason(position("BTCUSD", 1.0, 100.0),
+                               market("BTCUSD")) is None
+
+
+def test_governor_refusal_detail_names_the_unmeasurable_position(managed):
+    """The mixed book: one stopless position, one measurable one.
+
+    The refusal must name WHICH position could not be measured and WHY, so
+    the next review can tell a missing stop from a missing market without
+    reading the risk module -- the Dec 3 diagnosis had to join vetoes to
+    position snapshots to learn this.
+    """
+    stopless = position("XAUUSD", 0.5, 10.0)
+    stopless.sl = None
+    good = position("EURUSD", 0.02, 0.0050)  # $10
+    g, _ = managed(positions=[stopless, good], symbols=("EURUSD", "XAUUSD"))
+    reasons: list = []
+    check = g._check_total_risk_cap(make_candidate(), reasons)
+    assert check["passed"] is False
+    assert check["detail"]["unmeasurable"] == ["XAUUSD"]
+    assert check["detail"]["unmeasurable_reasons"] == {
+        "XAUUSD": [{"position_id": "p-XAUUSD", "reason": "no_stop"}]}
+    assert "p-XAUUSD (no_stop)" in reasons[0]
+
+
+def test_a_breakeven_stop_no_longer_blocks_the_book(managed):
+    """The Dec 3 book, replayed: measurable + breakeven positions pass.
+
+    1848210 held four breakeven-stopped BTCUSD positions and one measurable
+    one (63.18); the old code refused the whole book. The breakeven stops
+    now measure 0.0 and the gate sees the true total.
+    """
+    measurable = position("BTCUSD", 1.0, 100.0)  # $100
+    measurable.position_id = "p-BTCUSD-measurable"
+    breakeven = position("BTCUSD", 1.0, 0.0)
+    breakeven.position_id = "p-BTCUSD-breakeven"
+    g, _ = managed(positions=[measurable, breakeven], symbols=("BTCUSD",))
+    new = make_candidate("BTCUSD", size=0.02, stop_distance=100.0)
+    check = g._check_total_risk_cap(new, [])
+    assert check["passed"] is True
+    assert check["detail"]["held_total"] == pytest.approx(100.0)

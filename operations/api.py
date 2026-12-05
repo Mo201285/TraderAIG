@@ -1983,7 +1983,8 @@ def register_mt5_account_route(payload: Dict) -> Dict:
                             if effective_from is not None else None),
             effective_until=(str(effective_until)
                              if effective_until is not None else None),
-            owner_user_id=principal)
+            owner_user_id=principal,
+            probe=_mt5_credential_probe())
     except LiveAuthorizationError as exc:
         raise HTTPException(status_code=exc.status_code, detail={
             "code": exc.code, "message": str(exc)}) from exc

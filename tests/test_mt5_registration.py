@@ -138,6 +138,7 @@ class FakeRepo:
     def __init__(self) -> None:
         self.rows: dict = {}
         self.risk: dict = {}
+        self.verifications: dict = {}
 
     def register(self, *, venue, venue_login, venue_server="",
                  owner_user_id, display_name="", venue_currency="USD",
@@ -195,6 +196,20 @@ class FakeRepo:
                 self.rows[(row["venue"], row["venue_login"], server)] = row
                 return True
         return False
+
+    def set_credential_verification(self, account_id, *, verified,
+                                    verification="", verified_at="") -> bool:
+        if self.get(account_id) is None:
+            return False
+        self.verifications[account_id] = {
+            "account_id": account_id, "verified": bool(verified),
+            "verification": str(verification or ""),
+            "verified_at": str(verified_at or "")}
+        return True
+
+    def get_credential_verification(self, account_id):
+        row = self.verifications.get(account_id)
+        return dict(row) if row is not None else None
 
     def get_risk_policy(self, account_id):
         for row in self.rows.values():
@@ -715,6 +730,126 @@ def test_probe_disabled_stores_unverified(fakes, monkeypatch):
     assert fakes["creds"].stored[report["account_id"]]["login"] == "7770001"
 
 
+def test_probe_seam_defaults_to_local_and_passes_through(
+        fakes, monkeypatch):
+    """The probe seam defaults to None (local probe) and is passed on."""
+    seen = {}
+
+    def _verify(account, credentials, **kwargs):
+        seen.update(kwargs)
+        return {"venue_login": credentials["login"],
+                "venue_server": credentials["server"],
+                "account_environment": "contest"}
+
+    monkeypatch.setattr(
+        "accounts.live_authorization.verify_mt5_credentials", _verify)
+    report = _register(fakes, monkeypatch)
+    assert seen["probe"] is None
+    assert report["verification"] == "verified"
+    stored = fakes["repo"].get_credential_verification(
+        report["account_id"])
+    assert stored["verified"] is True
+    assert stored["verification"] == ""
+    assert stored["verified_at"]
+
+    sentinel = object()
+    report = _register(fakes, monkeypatch, probe=sentinel)
+    assert seen["probe"] is sentinel
+
+
+def _remote_ok_envelope(login="7770001", server="FTTrading-Server"):
+    return {"ok": True, "query": "verify", "login": login,
+            "as_of": "2026-12-04T00:00:00Z",
+            "probe": {"ok": True,
+                      "account": {"login": login, "server": server,
+                                  "trade_mode": 1, "trade_allowed": True,
+                                  "name": "T", "company": "FTTrading",
+                                  "currency": "USD", "balance": 100000.0,
+                                  "equity": 100000.0, "margin_free": 100000.0,
+                                  "leverage": 100, "trade_expert": False},
+                      "terminal": {"company": "MetaQuotes", "name": "",
+                                   "path": "", "connected": True,
+                                   "trade_allowed": True}}}
+
+
+def test_remote_probe_success_persists_verified(fakes, monkeypatch):
+    """Remote success: verified, persisted, and the row shows it."""
+    from accounts.onboarding import RemoteMT5Probe
+
+    probe = RemoteMT5Probe(
+        transport=lambda payload: _remote_ok_envelope())
+    report = _register(fakes, monkeypatch, probe=probe)
+    assert report["ok"] is True
+    assert report["verification"] == "verified"
+    assert report["credentials"]["complete"] is True
+    stored = fakes["repo"].get_credential_verification(
+        report["account_id"])
+    assert stored["verified"] is True
+    assert stored["verification"] == ""
+    assert stored["verified_at"]
+    _assert_password_absent(
+        {"row": stored}, fakes["audit"])
+
+
+def test_remote_probe_unreachable_persists_probe_unreachable(
+        fakes, monkeypatch):
+    """Device unreachable: store unverified with probe_unreachable."""
+    from accounts.onboarding import RemoteMT5Probe
+
+    def _down(payload):
+        raise RuntimeError("ssh timeout")
+
+    probe = RemoteMT5Probe(transport=_down)
+    report = _register(fakes, monkeypatch, probe=probe)
+    assert report["ok"] is True
+    assert report["verification"] == "probe_unreachable"
+    assert report["credentials"]["complete"] is True
+    assert fakes["creds"].stored[report["account_id"]]["login"] == "7770001"
+    stored = fakes["repo"].get_credential_verification(
+        report["account_id"])
+    assert stored["verified"] is False
+    assert stored["verification"] == "probe_unreachable"
+    assert stored["verified_at"]
+
+
+def test_remote_probe_rejection_still_fails_closed(fakes, monkeypatch):
+    """A remote probe that ran and rejected refuses the store."""
+    from accounts.onboarding import RemoteMT5Probe
+
+    probe = RemoteMT5Probe(
+        transport=lambda payload: {"ok": True, "probe": {
+            "ok": False, "error_code": "mt5_initialize_failed",
+            "error": "[6] Invalid login"}})
+    with pytest.raises(LiveAuthorizationError) as excinfo:
+        _register(fakes, monkeypatch, probe=probe)
+    assert excinfo.value.status_code == 409
+    assert fakes["creds"].stored == {}
+    assert fakes["repo"].verifications == {}
+
+
+def test_probe_disabled_persists_unverified(fakes, monkeypatch):
+    """Probe off: the degraded store is persisted, not just answered."""
+    _probe_raises(monkeypatch, "mt5_identity_probe_disabled", 503)
+    report = _register(fakes, monkeypatch)
+    assert report["verification"] == "stored_unverified_probe_disabled"
+    stored = fakes["repo"].get_credential_verification(
+        report["account_id"])
+    assert stored["verified"] is False
+    assert stored["verification"] == "stored_unverified_probe_disabled"
+    assert stored["verified_at"]
+
+
+def test_server_pending_persists_no_verification_row(fakes, monkeypatch):
+    """No server, no credentials, no verification row to persist."""
+    report = _register(
+        fakes, monkeypatch, login=THE5ERS_LOGIN,
+        competition_type="the5ers", effective_from="2026-12-02T14:00",
+        effective_until=None, onboarding=FakeOnboarding([]))
+    assert report["verification"] == "stored_unverified_server_pending"
+    assert fakes["repo"].get_credential_verification(
+        report["account_id"]) is None
+
+
 def test_dry_run_writes_nothing(fakes, monkeypatch):
     _probe_ok(monkeypatch)
     report = _register(fakes, monkeypatch, dry_run=True)
@@ -832,6 +967,79 @@ def test_route_happy_path(monkeypatch, route_client):
     assert seen["login"] == "7770001"
     assert seen["owner_user_id"] == OPERATOR
     assert seen["competition_type"] == "monthly"
+
+
+def test_route_passes_credential_probe_through(
+        monkeypatch, route_client):
+    """The route hands the service the probe the flag selects."""
+
+    _challenge_product(monkeypatch, True)
+    client, _session = route_client
+    sentinel = object()
+    seen = {}
+
+    def _fake(**kwargs):
+        seen.update(kwargs)
+        return _canned_report()
+
+    monkeypatch.setattr(
+        "accounts.mt5_registration.register_mt5_account", _fake)
+    monkeypatch.setattr(
+        "operations.api._mt5_credential_probe", lambda: sentinel)
+    res = client.post("/accounts/mt5/register", json={
+        "login": "7770001", "password": PASSWORD,
+        "competition_type": "monthly",
+        "effective_from": MONTHLY_FROM, "effective_until": MONTHLY_UNTIL})
+    assert res.status_code == 200, res.text
+    assert seen["probe"] is sentinel
+
+
+def test_route_probe_is_none_when_remote_flag_off(
+        monkeypatch, route_client):
+    """Flag off: the route passes None, so registration uses the local
+    probe exactly as today (no remote call, no new behaviour)."""
+    _challenge_product(monkeypatch, True)
+    client, _session = route_client
+    monkeypatch.delenv("TRADERAIG_MT5_PROBE_REMOTE", raising=False)
+    seen = {}
+
+    def _fake(**kwargs):
+        seen.update(kwargs)
+        return _canned_report()
+
+    monkeypatch.setattr(
+        "accounts.mt5_registration.register_mt5_account", _fake)
+    res = client.post("/accounts/mt5/register", json={
+        "login": "7770001", "password": PASSWORD,
+        "competition_type": "monthly",
+        "effective_from": MONTHLY_FROM, "effective_until": MONTHLY_UNTIL})
+    assert res.status_code == 200, res.text
+    assert seen["probe"] is None
+
+
+def test_route_probe_is_remote_when_remote_flag_on(
+        monkeypatch, route_client):
+    """Flag on (+ local off): the route passes a RemoteMT5Probe."""
+    from accounts.onboarding import RemoteMT5Probe
+
+    _challenge_product(monkeypatch, True)
+    client, _session = route_client
+    monkeypatch.setenv("TRADERAIG_MT5_PROBE_REMOTE", "1")
+    monkeypatch.delenv("TRADERAIG_MT5_PROBE", raising=False)
+    seen = {}
+
+    def _fake(**kwargs):
+        seen.update(kwargs)
+        return _canned_report()
+
+    monkeypatch.setattr(
+        "accounts.mt5_registration.register_mt5_account", _fake)
+    res = client.post("/accounts/mt5/register", json={
+        "login": "7770001", "password": PASSWORD,
+        "competition_type": "monthly",
+        "effective_from": MONTHLY_FROM, "effective_until": MONTHLY_UNTIL})
+    assert res.status_code == 200, res.text
+    assert isinstance(seen["probe"], RemoteMT5Probe)
 
 
 def test_route_rejects_caller_supplied_overrides(monkeypatch, route_client):

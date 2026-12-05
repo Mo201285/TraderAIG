@@ -229,15 +229,19 @@ def register_mt5_account(
     creds: Any = None, risk_profiles: Any = None, onboarding: Any = None,
     competitions_file: Optional[Path] = None,
     audit: Optional[Callable[..., None]] = None,
+    probe: Any = None,
     dry_run: bool = False) -> Dict[str, Any]:
     """Perform one orchestrated MT5 registration. Returns the report.
 
     The password is held only long enough to hand it to the vault; it
     never appears in the returned report, in an audit row, or in an
     error. ``challenge`` / ``registry`` / ``creds`` / ``risk_profiles``
-    / ``onboarding`` are seams for the tests: the production path
-    constructs the real services when they are omitted. With
-    ``dry_run`` nothing is written; the report says what would happen.
+    / ``onboarding`` / ``probe`` are seams for the tests: the
+    production path constructs the real services when they are
+    omitted (``probe`` defaults to the local MT5 probe; the
+    register route passes the remote probe when
+    TRADERAIG_MT5_PROBE_REMOTE is on). With ``dry_run`` nothing
+    is written; the report says what would happen.
     """
     from accounts.live_authorization import (
         LiveAuthorizationError,
@@ -426,35 +430,62 @@ def register_mt5_account(
     #    requires one -- so the credentials wait for the re-submission
     #    once the server resolves.
     verified: Optional[bool] = None
+    verification: Optional[str] = None
     if server:
         credential_values = {"login": login, "password": password,
                              "server": server}
         verified = True
         try:
-            verify_mt5_credentials(account, credential_values)
+            verify_mt5_credentials(account, credential_values,
+                                 probe=probe)
         except LiveAuthorizationError as exc:
-            if exc.code != "mt5_identity_probe_disabled":
+            if exc.code == "mt5_identity_probe_disabled":
+                # The probe is switched off by configuration: store
+                # the credentials unverified (the onboarding scan's
+                # degraded mode, applied to enrolment) instead of
+                # refusing with a 503 that reads as a server fault
+                # and deadlocks setup.
+                verified = False
+                verification = "stored_unverified_probe_disabled"
+            elif exc.code == "mt5_remote_probe_unavailable":
+                # The device probe could not run (device
+                # unreachable): same degraded mode, with its own
+                # reason -- never deadlock account setup on a
+                # device outage.
+                verified = False
+                verification = "probe_unreachable"
+            else:
                 raise
-            # The probe is switched off by configuration: store the
-            # credentials unverified (the onboarding scan's degraded
-            # mode, applied to enrolment) instead of refusing with a
-            # 503 that reads as a server fault and deadlocks setup.
-            verified = False
         cred_result = creds.set_credentials(
             VENUE, account_id, credential_values)
         report["credentials"] = {**cred_result, "stored": True}
-        report["verification"] = (
+        report["verification"] = verification or (
             "verified" if verified else "stored_unverified_probe_disabled")
+        if verified is not None:
+            # Durable outcome of this store, so GET /credentials
+            # can show it afterwards -- the same shape the
+            # credential route persists. Persistence never breaks
+            # registration: the report already carries the outcome.
+            try:
+                repo.set_credential_verification(
+                    account_id, verified=verified,
+                    verification=verification or "",
+                    verified_at=datetime.now(timezone.utc).isoformat().replace(
+                        "+00:00", "Z"))
+            except Exception:  # noqa: BLE001 - persistence never breaks registration
+                pass
     else:
+        verification = "stored_unverified_server_pending"
         report["credentials"] = {
             "venue": VENUE, "account_id": account_id, "fields": [],
             "complete": False, "stored": False,
             "reason": "server_pending_hub_credentials"}
-        report["verification"] = "stored_unverified_server_pending"
+        report["verification"] = verification
     _audit("account.credentials.set", "Account", account_id,
            {"venue": VENUE,
             "fields": list(report["credentials"].get("fields") or []),
             "verified": verified,
+            "verification": verification,
             "stored": bool(report["credentials"].get("stored"))})
 
     # 4. Program binding (source is required: a binding is a claim).

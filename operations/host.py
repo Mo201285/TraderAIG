@@ -1398,13 +1398,16 @@ class HostSupervisor:
         accounts = self._accounts_to_supervise()
         results: List[str] = []
 
-        def _stop_workers() -> Optional[str]:
+        def _stop_workers() -> Optional[Tuple[str, str]]:
             for acct in accounts:
                 outcome, detail = self._do_worker("stop", cmd, acct, events)
                 results.append(
                     f"worker:{acct['account_id'][:8]} stop: {detail}")
-                if outcome == "refused":
-                    return "; ".join(results)
+                if outcome in ("refused", "failed"):
+                    # A failed stop is not a green light: the worker is
+                    # still attached, and starting over it would only
+                    # re-adopt the old one and report "ok".
+                    return outcome, "; ".join(results)
             return None
 
         def _start_workers() -> Optional[str]:
@@ -1421,9 +1424,10 @@ class HostSupervisor:
             results.append(f"backend stop: {detail}")
             if outcome == "refused":
                 return "refused", "; ".join(results)
-            refused = _stop_workers()
-            if refused is not None:
-                return "refused", refused
+            stopped = _stop_workers()
+            if stopped is not None:
+                outcome, detail = stopped
+                return outcome, detail
             failed = _start_workers()
             if failed is not None:
                 return "failed", failed
@@ -1450,9 +1454,10 @@ class HostSupervisor:
             return "refused", "; ".join(results)
         if outcome != "ok":
             return "failed", "; ".join(results)
-        refused = _stop_workers()
-        if refused is not None:
-            return "refused", refused
+        stopped = _stop_workers()
+        if stopped is not None:
+            outcome, detail = stopped
+            return outcome, detail
         return "ok", "; ".join(results)
 
     def _stop_worker_now(self, account: Dict[str, Any],
@@ -1490,7 +1495,21 @@ class HostSupervisor:
         self._set_desired(key, True)
         self._budget.reset(key)
         self._escalated_announced.discard(key)
-        _outcome, _detail = self._stop_worker_now(account, events)
+        outcome, detail = self._stop_worker_now(account, events)
+        if outcome != "ok":
+            # The stop did not take effect. Re-probe once: a worker
+            # that died after the probe loop gave up is gone and the
+            # restart can proceed, but a worker still attached must
+            # never be reported as restarted -- _ensure_worker would
+            # only re-adopt it and return "ok" (2026-12-04: pid 5888
+            # kept running pre-step-4 code after an "ok" restart).
+            probe = self._probe_worker(account)
+            if probe and probe.get("connected"):
+                return ("failed",
+                        f"worker restart failed at stop: {detail}; "
+                        f"worker still attached: "
+                        f"identity={probe.get('identity')}; "
+                        f"{probe.get('detail', '')}")
         state = self._ensure_worker(account, self._clock(), events)
         if state.get("healthy"):
             return "ok", f"worker restarted: {state.get('detail', '')}"

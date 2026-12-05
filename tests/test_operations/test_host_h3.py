@@ -445,3 +445,149 @@ def test_restart_backend_failure_reports_the_kill_diagnostics(
     result = _results(tmp_path, "cmd-1")
     assert result["outcome"] == "failed"
     assert "taskkill pid=4321" in result["detail"]
+
+# -- a failed worker stop must never report "ok" -------------------------
+
+
+class _StuckWorld(_World):
+    """A worker whose shutdown never takes effect: stop() leaves it
+    attached, so the Host's stop probe loop times out with the session
+    still up (the 2026-12-04 shape: pid 5888 kept running after an
+    "ok" restart)."""
+
+    def supervisor(self):
+        world = self
+
+        class _Supervisor:
+            def start(self, account_id):
+                world.calls.append("worker_start")
+                world.attached = True
+                return {"pid": 777, "account_id": account_id}
+
+            def stop(self, account_id, reason=""):
+                world.calls.append("worker_stop")
+                # Deliberately no detach: the shutdown never lands.
+                return {"stopped": True}
+
+        return _Supervisor()
+
+
+class _SlowShutdownWorld(_World):
+    """A worker that dies just after the stop probe loop gives up:
+    attached through the loop's 15 probes, gone on the next one."""
+
+    def __init__(self):
+        super().__init__()
+        self._stop_probe_count = None
+
+    def probe(self, *args, **kwargs):
+        if self._stop_probe_count is not None:
+            self._stop_probe_count += 1
+            if self._stop_probe_count > 15:
+                self.attached = False
+                self._stop_probe_count = None
+                return None
+        return dict(HEALTHY_PROBE) if self.attached else None
+
+    def supervisor(self):
+        world = self
+
+        class _Supervisor:
+            def start(self, account_id):
+                world.calls.append("worker_start")
+                world.attached = True
+                return {"pid": 777, "account_id": account_id}
+
+            def stop(self, account_id, reason=""):
+                world.calls.append("worker_stop")
+                world._stop_probe_count = 0
+                # Deliberately no detach here: the shutdown lands late.
+                return {"stopped": True}
+
+        return _Supervisor()
+
+
+def test_restart_worker_reports_failure_when_the_stop_does_not_take_effect(
+        tmp_path):
+    world = _StuckWorld()
+    host = _host(tmp_path, world)
+    host.run_once()  # baseline: intake offset established, all healthy
+
+    _write_command(tmp_path, action="restart")
+    host.run_once()
+
+    assert world.calls == ["worker_stop"], "no new worker was started"
+    result = _results(tmp_path, "cmd-1")
+    assert result["outcome"] == "failed"
+    assert "still attached" in result["detail"]
+    assert "identity" in result["detail"]
+    assert world.attached is True, "the old worker is still running"
+
+    host.run_once()
+    assert world.calls == ["worker_stop"], (
+        "a failed restart must not spin up a twin next cycle")
+
+
+def test_stop_worker_reports_failure_when_the_stop_does_not_take_effect(
+        tmp_path):
+    world = _StuckWorld()
+    host = _host(tmp_path, world)
+    host.run_once()
+
+    _write_command(tmp_path)
+    host.run_once()
+
+    assert world.calls == ["worker_stop"]
+    result = _results(tmp_path, "cmd-1")
+    assert result["outcome"] == "failed"
+    assert "still attached" in result["detail"]
+
+
+def test_restart_worker_recovers_when_the_worker_dies_after_the_stop_window(
+        tmp_path):
+    world = _SlowShutdownWorld()
+    host = _host(tmp_path, world)
+    host.run_once()
+
+    _write_command(tmp_path, action="restart")
+    snapshot = host.run_once()
+
+    assert world.calls == ["worker_stop", "worker_start"]
+    assert _results(tmp_path, "cmd-1")["outcome"] == "ok"
+    worker = next(s for s in snapshot["services"]
+                  if s["account_id"] == "account-id")
+    assert worker["healthy"] is True
+
+
+def test_restart_all_reports_failure_when_a_worker_stop_fails(tmp_path):
+    world = _StuckWorld()
+    host = _host(tmp_path, world,
+                 engine_probe=lambda: None,
+                 backend_kill=lambda: world.calls.append("backend_kill")
+                 or True)
+    host.run_once()
+
+    _write_command(tmp_path, service="all", action="restart")
+    host.run_once()
+
+    assert world.calls == ["backend_kill", "worker_stop"]
+    result = _results(tmp_path, "cmd-1")
+    assert result["outcome"] == "failed"
+    assert "still attached" in result["detail"]
+
+
+def test_stop_all_reports_failure_when_a_worker_stop_fails(tmp_path):
+    world = _StuckWorld()
+    host = _host(tmp_path, world,
+                 engine_probe=lambda: None,
+                 backend_kill=lambda: world.calls.append("backend_kill")
+                 or True)
+    host.run_once()
+
+    _write_command(tmp_path, service="all")
+    host.run_once()
+
+    assert world.calls == ["backend_kill", "worker_stop"]
+    result = _results(tmp_path, "cmd-1")
+    assert result["outcome"] == "failed"
+    assert "still attached" in result["detail"]

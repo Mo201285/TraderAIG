@@ -100,17 +100,45 @@ def _resolve_drawdown_policy(out_dir: Path) -> DrawdownPolicy:
     return governance_drawdown_policy()
 
 
+#: Stages an automated generation run must never touch. A validated, paper
+#: or production entry is governed: only ReviewLoop moves it, and only an
+#: explicit governed reinstate brings a quarantined entry back.
+_GENERATION_PROTECTED_STAGES = (
+    PromotionStage.VALIDATED,
+    PromotionStage.PAPER,
+    PromotionStage.PRODUCTION,
+    PromotionStage.QUARANTINED,
+)
+
+
 def _sync_registry_entry(registry: StrategyRegistry, sid: str,
                          variant_hash: str, family: StrategyFamily,
-                         asset: str, report: ValidationReport) -> None:
+                         asset: str, report: ValidationReport,
+                         generation_guard: bool = False) -> None:
     """Register/refresh a strategy's entry from the current run's evidence.
 
     Always attaches the latest validation so the registry never carries a
     stale (earlier-run) report. Passing evidence may advance research and
     candidate entries to validated; paper and production transitions remain
     explicit operator actions.
+
+    With ``generation_guard`` (the automated generation loop only), the
+    run may write research/candidate stages and nothing else:
+
+    * a governed entry (validated / paper / production / quarantined)
+      is left completely untouched -- in particular a failing report
+      can never quarantine a live paper strategy from an automated run;
+    * a candidate entry gets its evidence refreshed but never advances
+      past CANDIDATE -- VALIDATED and above are ReviewLoop's alone;
+    * a research entry may advance to CANDIDATE on a passing report,
+      which is the generation semantic itself (a passing new strategy
+      is a candidate by definition), not a governed promotion.
     """
-    if registry.get(sid) is None:
+    existing = registry.get(sid)
+    if (generation_guard and existing is not None
+            and existing.stage in _GENERATION_PROTECTED_STAGES):
+        return
+    if existing is None:
         registry.register(sid, variant_hash, family, asset)
     else:
         # Pre-existing rows were registered before the classifier
@@ -123,9 +151,13 @@ def _sync_registry_entry(registry: StrategyRegistry, sid: str,
         registry.refresh_instrument_type(sid)
     registry.attach_validation(sid, report)
     entry = registry.get(sid)
-    if report.passed and entry and entry.stage in (
-            PromotionStage.RESEARCH, PromotionStage.CANDIDATE):
-        registry.promote(sid, report)
+    if report.passed and entry:
+        if generation_guard:
+            if entry.stage is PromotionStage.RESEARCH:
+                registry.promote(sid, report)
+        elif entry.stage in (
+                PromotionStage.RESEARCH, PromotionStage.CANDIDATE):
+            registry.promote(sid, report)
 
 
 # ---------------------------------------------------------------------------
@@ -382,8 +414,15 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
             cost_r: float = 0.0, output_dir: Optional[Path] = None,
             progress_cb=None, start_pos: int = 0,
             assets: Optional[Sequence[str]] = None,
-            interval: str = "1min") -> Dict:
-    """Full pipeline across the selected assets (default: ASSETS)."""
+            interval: str = "1min",
+            generation_guard: bool = False) -> Dict:
+    """Full pipeline across the selected assets (default: ASSETS).
+
+    With ``generation_guard`` the run is an automated generation cycle:
+    registry writes stop at CANDIDATE, governed entries are untouched,
+    and the live-ledger feed fold is skipped (it writes performance
+    metadata onto entries, which a generation cycle must not do).
+    """
     if start_pos < 0:
         raise ValueError("start_pos must be non-negative")
     t0 = time.time()
@@ -443,7 +482,8 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
             report = lab.evaluate(sid, sym, obs_list, drawdown=drawdown_policy)
             all_reports.append(report)
             _sync_registry_entry(registry, sid, variant.variant_hash,
-                                 variant.family, sym, report)
+                                 variant.family, sym, report,
+                                 generation_guard=generation_guard)
 
         # Export observations to jsonl (fresh per run; append is a crash hazard)
         obs_path = out_dir / f"observations_{asset}.jsonl"
@@ -465,14 +505,18 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
 
     # L3 (appendix B): fold real executed performance into the corpus so the
     # next scan sees live evidence alongside the simulation report.
+    # Skipped under the generation guard: the fold writes performance
+    # metadata onto registry entries (including governed ones), which an
+    # automated generation cycle must not do.
     live_feed_result = {}
-    try:
-        from learning.experience import ledger as _ledger
-        from research.strategy_lab.live_feed import feed_registry_from_ledger
-        _ledger.load_from_db()
-        live_feed_result = feed_registry_from_ledger(registry, _ledger.all())
-    except Exception:  # noqa: BLE001
-        live_feed_result = {}
+    if not generation_guard:
+        try:
+            from learning.experience import ledger as _ledger
+            from research.strategy_lab.live_feed import feed_registry_from_ledger
+            _ledger.load_from_db()
+            live_feed_result = feed_registry_from_ledger(registry, _ledger.all())
+        except Exception:  # noqa: BLE001
+            live_feed_result = {}
 
     # L4 (appendix B): intake proposals are written by the operator console;
     # surface them in the lab summary so that write has a reader.
@@ -583,6 +627,11 @@ def main(argv=None) -> int:
     ap.add_argument("--assets", type=str, default=None,
                     help="comma-separated asset subset (default: all of ASSETS); "
                     "lets one pair run bounded, e.g. --assets eurusd")
+    ap.add_argument("--generation-guard", action="store_true",
+                    help="automated generation mode: registry writes stop at "
+                    "CANDIDATE, governed entries (validated/paper/production/"
+                    "quarantined) are never touched, and the live-ledger "
+                    "feed fold is skipped")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args(argv)
 
@@ -596,6 +645,7 @@ def main(argv=None) -> int:
         progress_cb=log, start_pos=args.start_pos,
         assets=(args.assets.split(",") if args.assets else None),
         interval=args.interval,
+        generation_guard=args.generation_guard,
     )
     print_summary(summary)
     return 0

@@ -1,0 +1,44 @@
+# TEMPORARY PROBE (branch experiment/os-kill-probe only -- revert after):
+# does os.kill(pid, 0) deliver a Ctrl-C on the GitHub-hosted Windows runner?
+# Runs #335/#336/#337: the same KeyboardInterrupt hits
+# test_lock_removes_stale_lock six times, at whatever statement runs after
+# the _pid_alive probe. Each step is a separate process and carries
+# `if: always()` so all four run even if an earlier one dies.
+
+name: probe-os-kill
+
+on:
+  push:
+    branches: [experiment/os-kill-probe]
+
+jobs:
+  probe:
+    name: os.kill delivery probe (windows)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: pip install --quiet --disable-pip-version-check -r requirements.txt
+
+      - name: Probe os.kill(999999, 0)
+        if: always()
+        run: python probe_os_kill.py 999999
+
+      - name: Probe os.kill(1000000, 0)
+        if: always()
+        run: python probe_os_kill.py 1000000
+
+      - name: Probe os.kill(live pid, 0)
+        if: always()
+        run: python probe_os_kill.py live
+
+      - name: Run only the lock test
+        if: always()
+        run: python -m pytest -q -p no:cacheprovider --full-trace "tests/test_strategy_lab/test_lab_autogen.py::test_lock_removes_stale_lock"

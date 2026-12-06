@@ -25,6 +25,13 @@ from execution.mt5_adapter import MT5Adapter
 
 log = get_logger("position_manager")
 
+# Management-relevant attribution keys only: the board meta can carry
+# arbitrary school evidence, but only these drive the manager's rules.
+# Persisting the allowlist (never the whole meta) keeps the attribution
+# file small, JSON-safe and auditable.
+_MANAGEMENT_META_KEYS = ("time_stop_seconds", "ladder", "school_id",
+                         "pattern", "strategy_id")
+
 
 class PositionManager:
     """Deterministic position lifecycle manager."""
@@ -38,9 +45,18 @@ class PositionManager:
         self._paper = paper
         self._ledger_path = ledger_path
         self._managed: Dict[str, Dict[str, Any]] = {}
+        # Durable attribution, keyed by venue position id, in a sibling
+        # file next to the management ledger. The board's in-memory map
+        # is wiped on every worker restart; without this file a position
+        # opened before the restart loses its time-stop and ladder even
+        # once the attribution key itself is correct.
+        self._attribution_path = (
+            f"{ledger_path}.attribution.json" if ledger_path else None)
+        self._attrib_persisted: Dict[str, Dict[str, Any]] = {}
         self._dirty = False
         if ledger_path:
             self._managed = self._load_ledger()
+            self._attrib_persisted = self._load_attribution()
 
     # -- Public entry point ------------------------------------------------
     def tick(self, candle_by_sym: Dict[str, Any],
@@ -55,7 +71,7 @@ class PositionManager:
             if pos.symbol not in candle_by_sym:
                 continue
             candle = candle_by_sym[pos.symbol]
-            meta = attribution.attribution_for(pos.position_id) if attribution else {}
+            meta = self._resolve_meta(pos, attribution)
             state_ = self._managed.setdefault(pos.position_id, {})
 
             # Remember the volume we first observed so a partial close can be
@@ -123,12 +139,49 @@ class PositionManager:
         except (OSError, ValueError):
             return {}
 
+    def _load_attribution(self) -> Dict[str, Dict[str, Any]]:
+        try:
+            with open(self._attribution_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _commit_attribution(self) -> None:
+        """Persist attribution beside the ledger (same atomic pattern)."""
+        if not self._attribution_path:
+            return
+        try:
+            tmp = f"{self._attribution_path}.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(self._attrib_persisted, fh)
+            os.replace(tmp, self._attribution_path)
+        except OSError as exc:
+            log.warning(f"Could not persist attribution ledger: {exc}")
+
+    def _resolve_meta(self, pos: PositionState, attribution: Any) -> Dict:
+        """Management meta for a position: live board first, durable
+        file second. A non-empty board answer is stored durably on the
+        spot so the next restart still finds it."""
+        board_meta = (attribution.attribution_for(pos.position_id)
+                      if attribution else {})
+        if board_meta:
+            keep = {k: board_meta[k] for k in _MANAGEMENT_META_KEYS
+                    if k in board_meta}
+            if keep and self._attrib_persisted.get(pos.position_id) != keep:
+                self._attrib_persisted[pos.position_id] = keep
+                self._dirty = True
+            return board_meta
+        return dict(self._attrib_persisted.get(pos.position_id, {}))
+
     def _commit(self) -> None:
         """Persist management state when it changed; drop closed positions."""
         if not self._dirty or not self._ledger_path:
             return
         open_ids = {p.position_id for p in self._state.open_positions()}
         self._managed = {k: v for k, v in self._managed.items() if k in open_ids}
+        self._attrib_persisted = {
+            k: v for k, v in self._attrib_persisted.items() if k in open_ids}
         try:
             tmp = f"{self._ledger_path}.tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
@@ -137,6 +190,7 @@ class PositionManager:
             self._dirty = False
         except OSError as exc:
             log.warning(f"Could not persist manager ledger: {exc}")
+        self._commit_attribution()
 
     # -- Breakeven lock ----------------------------------------------------
     def _modify_position(self, position_id: str, **kwargs) -> bool:
@@ -238,4 +292,5 @@ class PositionManager:
     # -- Reset (for tests) -------------------------------------------------
     def reset(self) -> None:
         self._managed.clear()
+        self._attrib_persisted.clear()
         self._dirty = False

@@ -30,7 +30,7 @@ from operations.macro_feed import macro_updater
 from operations.cloud_feed import CloudFeed
 from operations.okx_feed import OKXFeed
 from operations.pairs_provider import provider_symbols
-from operations.position_manager import PositionManager
+from operations.position_manager import PositionManager, _MANAGEMENT_META_KEYS
 from operations.twelvedata_feed import TwelveDataFeed
 from schools.board import school_board
 
@@ -383,6 +383,10 @@ class LiveEngine:
             state_ref=self._state)
         self._build_loops(self._symbols)
         self._last_bar_time: Dict[str, float] = {}
+        # Venue position ids whose attribution backfill is settled
+        # (resolved, already attributed, or definitively absent).
+        # Lookup failures are NOT added: they are retried next cycle.
+        self._attribution_backfill_attempted: set = set()
         self._htf_last_fetch: Dict[str, float] = {}
         self._macro_last_refresh: float = 0.0
         self._stop = threading.Event()
@@ -543,6 +547,87 @@ class LiveEngine:
         log.info(f"LiveEngine connected (session={self._adapter.status().get('session_login')})")
         return True
 
+    # -- Attribution backfill -------------------------------------------
+    def _backfill_attribution(self, ledger=None, order_lookup=None) -> Dict[str, int]:
+        """Restore management meta for open positions that have none.
+
+        Pre-restart positions lost their board attribution with the
+        worker (the board is in-memory) and their fills were recorded
+        under a random UUID ticket, so the board never knew them. The
+        decision ledger still holds the fill's meta under the order's
+        candidate id; the order row is found by the venue ticket (the
+        position id). Best-effort and never raises: a position whose
+        fill left no record (a manual terminal trade) is marked
+        attempted and left alone; a lookup failure is retried on the
+        next cycle."""
+        board = self._school_board
+        if board is None:
+            return {"resolved": 0, "skipped": 0}
+        attempted = self._attribution_backfill_attempted
+        ledger = ledger if ledger is not None else self._ledger
+        lookup = (order_lookup if order_lookup is not None
+                  else self._order_by_venue_ref)
+        pending = []
+        for pos in self._state.open_positions():
+            pid = str(pos.position_id)
+            if pid in attempted:
+                continue
+            try:
+                if board.attribution_for(pid):
+                    attempted.add(pid)
+                    continue
+            except Exception:  # noqa: BLE001 - board read is best-effort
+                pass
+            pending.append(pid)
+        if not pending:
+            return {"resolved": 0, "skipped": len(attempted)}
+        try:
+            ledger.load_from_db()
+        except Exception:  # noqa: BLE001 - ledger read is best-effort
+            pass
+        resolved = 0
+        for pid in pending:
+            try:
+                order = lookup(self._account_id, pid)
+            except Exception as exc:  # noqa: BLE001 - retried next cycle
+                log.warning(f"Attribution backfill: order lookup failed "
+                            f"for {pid}: {exc}")
+                continue
+            if not order or not order.get("candidate_id"):
+                attempted.add(pid)
+                continue
+            try:
+                records = ledger.by_candidate(str(order["candidate_id"]))
+            except Exception:  # noqa: BLE001 - retried next cycle
+                continue
+            meta = None
+            for rec in records:
+                md = getattr(rec, "metadata", None) or {}
+                keep = {k: md[k] for k in _MANAGEMENT_META_KEYS if k in md}
+                if keep.get("time_stop_seconds") or keep.get("ladder"):
+                    meta = keep
+            if not meta:
+                attempted.add(pid)
+                continue
+            try:
+                board.attribute_ticket(pid, dict(meta))
+            except Exception as exc:  # noqa: BLE001 - retried next cycle
+                log.warning(f"Attribution backfill: attribute failed "
+                            f"for {pid}: {exc}")
+                continue
+            attempted.add(pid)
+            resolved += 1
+            log.info(f"Attribution backfill: restored meta for {pid} "
+                     f"(keys={sorted(meta)})")
+        return {"resolved": resolved, "skipped": len(pending) - resolved}
+
+    @staticmethod
+    def _order_by_venue_ref(account_id, position_id):
+        """Default order lookup for the backfill (TradeOrderRepository)."""
+        from persistence.repositories_trades import TradeOrderRepository
+        return TradeOrderRepository().get_order_by_venue_ref(
+            account_id, position_id)
+
     # -- One cycle ------------------------------------------------------
     def cycle(self) -> int:
         """Pull live data once and run the decision pipeline per symbol."""
@@ -620,6 +705,14 @@ class LiveEngine:
         self._cycles += 1
         if not self._require_worker:
             self._executor.sync_remote_accounts()
+        # Pre-restart positions lost their board attribution with the
+        # worker; restore it from the decision ledger before the
+        # manager ticks, so time-stop/TP2 see them again. Best-effort:
+        # never breaks a cycle.
+        try:
+            self._backfill_attribution()
+        except Exception as exc:  # noqa: BLE001 - backfill never breaks a cycle
+            log.warning(f"LiveEngine attribution backfill failed: {exc}")
         self._pos_manager.tick(latest, attribution=self._school_board)
         if self._use_school_board and self._cycles % self._learn_every == 0:
             self._school_board.learn_from_ledger(self._ledger.all())

@@ -164,6 +164,12 @@ class MT5Adapter:
         # have no candidate attached, so this bridge stamps provenance onto
         # the real mt5:* experience records (E1 appendix B).
         self._strategy_by_position: Dict[int, str] = {}
+        # Broker server clock minus UTC, in seconds (cached, refreshed
+        # at most hourly). MT5 position timestamps are server-local;
+        # canonical state keeps UTC epochs. See
+        # _server_utc_offset_seconds().
+        self._server_offset_s: float = 0.0
+        self._server_offset_measured_at: float = 0.0
         # Hard local gates (mirror of institutional defaults, never loosened).
         # Wired with the live registry-stage resolver so a quarantine that
         # lands mid-cycle vetoes locally too (G3 appendix B).
@@ -500,6 +506,28 @@ class MT5Adapter:
     # ------------------------------------------------------------------
     # Positions & orders
     # ------------------------------------------------------------------
+    def _server_utc_offset_seconds(self) -> float:
+        """Broker server clock minus UTC, in seconds (cached, hourly)."""
+        # MT5 position timestamps (`p.time`) are server-local; canonical
+        # state keeps UTC epochs (the field default is `time.time()`).
+        # Without the correction every server-time timestamp reads ~1h
+        # late on this broker, which is exactly how the position
+        # manager's time-stop was delayed by an hour on top of the
+        # attribution miss. Unmeasurable -> 0.0 (the old behaviour)
+        # and never raises.
+        now = time.time()
+        if now - self._server_offset_measured_at < 3600.0:
+            return self._server_offset_s
+        self._server_offset_measured_at = now
+        try:
+            from challenge.live import measured_server_utc_offset_hours
+            measured = measured_server_utc_offset_hours()
+        except Exception:  # noqa: BLE001 - measurement is best-effort
+            measured = None
+        self._server_offset_s = (float(measured) * 3600.0
+                                 if measured is not None else 0.0)
+        return self._server_offset_s
+
     def sync_positions(self) -> List[PositionState]:
         """Mirror broker positions into canonical store."""
         mt5 = _mt5()
@@ -525,7 +553,9 @@ class MT5Adapter:
                 current_price=p.price_current,
                 sl=p.sl if p.sl > 0 else None,
                 tp=p.tp if p.tp > 0 else None,
-                open_time=p.time,
+                # Server-local epoch -> UTC: the broker clock runs
+                # UTC+1 here; canonical open_time is a UTC epoch.
+                open_time=p.time - self._server_utc_offset_seconds(),
                 unrealized_pnl=p.profit,
                 realized_pnl=existing.realized_pnl if existing else 0.0,
                 swap=float(p.swap or 0.0),
@@ -1716,7 +1746,12 @@ class LiveMT5Executor:
             source="execution.mt5",
             payload={"position": pos.as_dict()},
         ))
-        ticket = OrderTicket(str(uuid.uuid4()), order.order_id,
+        # The filled ticket IS the venue position id: the pipeline
+        # attributes the fill's management meta (time-stop, ladder)
+        # under ticket.ticket, and the position manager looks it up
+        # by position id. A random UUID here meant the meta was never
+        # found again (time-stop/TP2 dead).
+        ticket = OrderTicket(str(pos.position_id), order.order_id,
                              ExecutionStatus.FILLED,
                              note=f"filled at {pos.entry_price} (ticket={pos.position_id})")
         self._tickets[order.order_id] = ticket
@@ -1821,8 +1856,10 @@ class LiveMT5Executor:
                      "account_id": endpoint.account_id,
                      "duplicate": bool(result.get("duplicate"))},
         ))
+        # See the local fill path above: the ticket is the venue
+        # position id so attribution survives to the manager.
         ticket = OrderTicket(
-            str(uuid.uuid4()), order.order_id, ExecutionStatus.FILLED,
+            str(pos.position_id), order.order_id, ExecutionStatus.FILLED,
             note=(f"filled at {pos.entry_price} (ticket={pos.position_id}, "
                   f"worker={endpoint.account_id})"))
         self._tickets[order.order_id] = ticket

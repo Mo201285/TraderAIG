@@ -370,6 +370,39 @@ def test_positions_sync_and_reconcile(monkeypatch, adapter):
     assert closed.unrealized_pnl == 0.0
 
 
+def test_positions_sync_converts_server_open_time_to_utc(
+        monkeypatch, adapter):
+    """Broker timestamps are server-local (UTC+1 here); canonical
+    open_time is a UTC epoch, or the time-stop fires an hour late."""
+    _live_creds(monkeypatch)
+    fake = _make_fake_mt5()
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    fake.positions_get = lambda: [SimpleNamespace(
+        ticket=9003, symbol="XAUUSD", type=0, volume=0.1,
+        price_open=2000.0, price_current=2005.0, sl=1990.0, tp=2020.0,
+        time=4600, profit=50.0, swap=-1.2)]
+    monkeypatch.setattr(adapter, "_server_utc_offset_seconds",
+                        lambda: 3600.0)
+    adapter.sync_positions()
+    assert state.get_position("9003").open_time == 1000.0
+
+
+def test_positions_sync_keeps_open_time_when_offset_unmeasurable(
+        monkeypatch, adapter):
+    """Unmeasurable server offset -> 0.0: the old behaviour, unchanged."""
+    _live_creds(monkeypatch)
+    fake = _make_fake_mt5()
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    fake.positions_get = lambda: [SimpleNamespace(
+        ticket=9004, symbol="XAUUSD", type=0, volume=0.1,
+        price_open=2000.0, price_current=2005.0, sl=1990.0, tp=2020.0,
+        time=4600, profit=50.0, swap=-1.2)]
+    monkeypatch.setattr(adapter, "_server_utc_offset_seconds",
+                        lambda: 0.0)
+    adapter.sync_positions()
+    assert state.get_position("9004").open_time == 4600.0
+
+
 def test_positions_sync_preserves_canonical_rows_when_terminal_read_fails(
         monkeypatch, adapter):
     _live_creds(monkeypatch)

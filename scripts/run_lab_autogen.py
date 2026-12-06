@@ -220,6 +220,23 @@ def validate_data_dir(data_dir: Path) -> int:
 def _pid_alive(pid: int) -> bool:
     if not pid:
         return False
+    pid = int(pid)
+    if os.name == "nt":
+        # Windows has no signal-0: os.kill(pid, 0) is CTRL_C_EVENT (== 0),
+        # so GenerateConsoleCtrlEvent() sends a Ctrl-C to the console --
+        # the CI KeyboardInterrupt at test_lock_removes_stale_lock.
+        # Same tasklist probe as accounts/supervisor.py and
+        # operations/host.py (exact-field match, host.py shape).
+        try:
+            out = subprocess.run(
+                ["tasklist", "/FI", "PID eq %d" % pid, "/NH"],
+                capture_output=True, text=True, timeout=5).stdout or ""
+        except Exception:
+            return False
+        return any(
+            part == str(pid)
+            for line in out.splitlines()
+            for part in line.split())
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -234,8 +251,8 @@ def _pid_alive(pid: int) -> bool:
 def acquire_lock(data_dir: Path) -> Path:
     """Single-runner lock: refuse if another cycle is alive.
 
-    A lock whose pid is dead is stale: it is removed and the removal is
-    printed, so a crashed cycle never blocks the next one silently.
+    A lock whose pid is dead is stale: it is removed, so a crashed cycle
+    never blocks the next one silently.
     """
     lock_path = Path(data_dir) / ".autogen.lock"
     if lock_path.exists():

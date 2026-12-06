@@ -133,31 +133,38 @@ def _sync_registry_entry(registry: StrategyRegistry, sid: str,
     * a research entry may advance to CANDIDATE on a passing report,
       which is the generation semantic itself (a passing new strategy
       is a candidate by definition), not a governed promotion.
+
+    All mutations batch into a single registry write per call (see
+    StrategyRegistry.batch_saves); the per-asset loop in run_all
+    batches further to one write per asset.
     """
-    existing = registry.get(sid)
-    if (generation_guard and existing is not None
-            and existing.stage in _GENERATION_PROTECTED_STAGES):
-        return
-    if existing is None:
-        registry.register(sid, variant_hash, family, asset)
-    else:
-        # Pre-existing rows were registered before the classifier
-        # existed (or before it could read their asset), so their
-        # stored type can still be "unknown" even though the
-        # classifier reads the symbol fine today. Re-derive it on
-        # every run so a classifiable strategy never sits barred
-        # from paper/production on a stale label. Typed rows are
-        # untouched; the change is a label only, never a stage.
-        registry.refresh_instrument_type(sid)
-    registry.attach_validation(sid, report)
-    entry = registry.get(sid)
-    if report.passed and entry:
-        if generation_guard:
-            if entry.stage is PromotionStage.RESEARCH:
+    # One write per variant: register + attach_validation + promote
+    # used to cost up to three full registry rewrites each.
+    with registry.batch_saves():
+        existing = registry.get(sid)
+        if (generation_guard and existing is not None
+                and existing.stage in _GENERATION_PROTECTED_STAGES):
+            return
+        if existing is None:
+            registry.register(sid, variant_hash, family, asset)
+        else:
+            # Pre-existing rows were registered before the classifier
+            # existed (or before it could read their asset), so their
+            # stored type can still be "unknown" even though the
+            # classifier reads the symbol fine today. Re-derive it on
+            # every run so a classifiable strategy never sits barred
+            # from paper/production on a stale label. Typed rows are
+            # untouched; the change is a label only, never a stage.
+            registry.refresh_instrument_type(sid)
+        registry.attach_validation(sid, report)
+        entry = registry.get(sid)
+        if report.passed and entry:
+            if generation_guard:
+                if entry.stage is PromotionStage.RESEARCH:
+                    registry.promote(sid, report)
+            elif entry.stage in (
+                    PromotionStage.RESEARCH, PromotionStage.CANDIDATE):
                 registry.promote(sid, report)
-        elif entry.stage in (
-                PromotionStage.RESEARCH, PromotionStage.CANDIDATE):
-            registry.promote(sid, report)
 
 
 # ---------------------------------------------------------------------------
@@ -474,16 +481,20 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
         for obs in out["observations"]:
             obs_by_strat.setdefault(obs.strategy_id, []).append(obs)
 
-        for sid, obs_list in obs_by_strat.items():
-            variant = next((v for v in matrix_variants(MATRIX_FAMILIES.keys(), sym)
-                            if v.definition.strategy_id == sid), None)
-            if variant is None:
-                continue
-            report = lab.evaluate(sid, sym, obs_list, drawdown=drawdown_policy)
-            all_reports.append(report)
-            _sync_registry_entry(registry, sid, variant.variant_hash,
-                                 variant.family, sym, report,
-                                 generation_guard=generation_guard)
+        # One write per asset: the per-variant syncs batch inside this
+        # block (see StrategyRegistry.batch_saves), so an asset with 24
+        # variants costs one registry rewrite instead of ~72.
+        with registry.batch_saves():
+            for sid, obs_list in obs_by_strat.items():
+                variant = next((v for v in matrix_variants(MATRIX_FAMILIES.keys(), sym)
+                                if v.definition.strategy_id == sid), None)
+                if variant is None:
+                    continue
+                report = lab.evaluate(sid, sym, obs_list, drawdown=drawdown_policy)
+                all_reports.append(report)
+                _sync_registry_entry(registry, sid, variant.variant_hash,
+                                     variant.family, sym, report,
+                                     generation_guard=generation_guard)
 
         # Export observations to jsonl (fresh per run; append is a crash hazard)
         obs_path = out_dir / f"observations_{asset}.jsonl"

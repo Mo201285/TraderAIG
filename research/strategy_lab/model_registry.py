@@ -84,18 +84,35 @@ def _fsync_directory(directory: str) -> None:
         os.close(fd)
 
 
-def _replace_with_retry(src: str, dst: str, attempts: int = 20,
-                        delay: float = 0.05) -> None:
+#: Bounded retry policy for the Windows sharing-violation helpers below:
+#: 12 attempts, first delay 0.1s, doubling to a 2.0s cap -- up to ~17s
+#: of total waiting. Cycle 1 of the lab auto-generation run (2026-12-06)
+#: proved the old 20 x 50ms = 1s bound too short: a sharing violation
+#: held the destination for over a second (a scanner locking the
+#: freshly rewritten ~1MB registry, most likely) and all 20 attempts
+#: failed. The bound stays finite and the failure still raises loudly.
+_RETRY_ATTEMPTS = 12
+_RETRY_INITIAL_DELAY = 0.1
+_RETRY_BACKOFF = 2.0
+_RETRY_MAX_DELAY = 2.0
+
+
+def _replace_with_retry(src: str, dst: str, attempts: int = _RETRY_ATTEMPTS,
+                        initial_delay: float = _RETRY_INITIAL_DELAY,
+                        backoff: float = _RETRY_BACKOFF,
+                        max_delay: float = _RETRY_MAX_DELAY) -> None:
     """os.replace with a bounded retry on Windows sharing violations.
 
     On Windows a replace fails with PermissionError while another
-    process holds the destination open (a reader mid-load). The hold
-    lasts microseconds, so a short retry makes the write robust; after
-    the bound it still raises loudly, exactly as a failed write did.
-    Only PermissionError is retried -- any other failure raises at
+    process holds the destination open (a reader mid-load, or a
+    scanner locking a freshly rewritten file). The hold can last
+    seconds, so the retry backs off exponentially up to ~17s total;
+    after the bound it still raises loudly, exactly as a failed write
+    did. Only PermissionError is retried -- any other failure raises at
     once, and the caller still unlinks the temp file.
     """
     last_error = None
+    delay = initial_delay
     for _ in range(attempts):
         try:
             os.replace(src, dst)
@@ -103,21 +120,26 @@ def _replace_with_retry(src: str, dst: str, attempts: int = 20,
         except PermissionError as exc:
             last_error = exc
             time.sleep(delay)
+            delay = min(delay * backoff, max_delay)
     raise last_error
 
 
-def _read_json_with_retry(path: str, attempts: int = 20,
-                          delay: float = 0.05) -> list:
+def _read_json_with_retry(path: str, attempts: int = _RETRY_ATTEMPTS,
+                          initial_delay: float = _RETRY_INITIAL_DELAY,
+                          backoff: float = _RETRY_BACKOFF,
+                          max_delay: float = _RETRY_MAX_DELAY) -> list:
     """Read and parse a JSON file, retrying transient Windows opens.
 
     On Windows, opening a file mid-rename (another process's
-    os.replace) fails with PermissionError; the hold lasts
-    microseconds, so a short retry makes the read robust. After the
-    bound it still raises loudly, exactly as a plain open did.
-    Only PermissionError is retried -- a missing file, a torn JSON
-    document, or any other failure raises at once.
+    os.replace) fails with PermissionError, and a scanner can hold a
+    freshly rewritten file for seconds. The retry backs off
+    exponentially up to ~17s total; after the bound it still raises
+    loudly, exactly as a plain open did. Only PermissionError is
+    retried -- a missing file, a torn JSON document, or any other
+    failure raises at once.
     """
     last_error = None
+    delay = initial_delay
     for _ in range(attempts):
         try:
             with open(path, "r", encoding="utf-8") as fh:
@@ -125,6 +147,7 @@ def _read_json_with_retry(path: str, attempts: int = 20,
         except PermissionError as exc:
             last_error = exc
             time.sleep(delay)
+            delay = min(delay * backoff, max_delay)
     raise last_error
 
 

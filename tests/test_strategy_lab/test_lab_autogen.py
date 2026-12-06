@@ -340,6 +340,56 @@ def test_fetch_worker_candles_short_count_tries_next_port(monkeypatch):
     assert len(calls) == 2
 
 
+def test_fetch_worker_candles_retries_a_warming_port_once(monkeypatch):
+    """2026-12-06 thread-starvation fix: a warming 503 is retried
+    once on the same port after the advertised delay, so a cold cache
+    costs seconds, not a cycle."""
+    import io
+    import urllib.error
+
+    calls = []
+    sleeps = []
+
+    def warming_error(url):
+        body = json.dumps({"ok": False, "warming": True,
+                           "retry_after_s": 5}).encode("utf-8")
+        return urllib.error.HTTPError(url, 503, "Service Unavailable",
+                                      {}, io.BytesIO(body))
+
+    def fake_urlopen(url, timeout=None):
+        calls.append(url)
+        if ":8101/" in url and len(
+                [c for c in calls if ":8101/" in c]) == 1:
+            raise warming_error(url)
+        return _fake_response({"candles": [{"time": 1.0}] * 3})
+
+    monkeypatch.setattr(autogen.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(autogen.time, "sleep", lambda s: sleeps.append(s))
+    assert len(autogen.fetch_worker_candles("ETHUSD", 3)) == 3
+    assert len(calls) == 2 and ":8101/" in calls[0] and ":8101/" in calls[1]
+    assert sleeps == [5.0]
+
+
+def test_fetch_worker_candles_warming_on_both_ports_raises(monkeypatch):
+    """A worker that stays warming is a feed failure: one retry per
+    port, then the usual all-ports failure."""
+    import io
+    import urllib.error
+
+    sleeps = []
+
+    def fake_urlopen(url, timeout=None):
+        body = json.dumps({"ok": False, "warming": True}).encode("utf-8")
+        raise urllib.error.HTTPError(url, 503, "Service Unavailable",
+                                     {}, io.BytesIO(body))
+
+    monkeypatch.setattr(autogen.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(autogen.time, "sleep", lambda s: sleeps.append(s))
+    with pytest.raises(RuntimeError, match="failed on all ports"):
+        autogen.fetch_worker_candles("ETHUSD", 3)
+    assert sleeps == [10.0, 10.0]
+
+
 def test_write_bars_csv_roundtrip(tmp_path):
     path = tmp_path / "bars" / "btcusd.csv"
     bars = [{"time": 1000.0, "open": 1.0, "high": 1.1, "low": 0.9,

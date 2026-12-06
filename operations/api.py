@@ -421,6 +421,44 @@ async def _enforce_session(request: Request, call_next):
         return await call_next(request)
 
 
+#: Slow-request threshold for the timing middleware (ms). Above this,
+#: a request is logged as a warning so the next thread-pool stall
+#: names its culprit instead of needing a log-archaeology pass
+#: (2026-12-06: the backend's /market/data + /market/feeds timed out
+#: 4x while the pool drained behind slow synchronous worker probes).
+SLOW_REQUEST_MS = 2000.0
+
+
+@app.middleware("http")
+async def _log_request_timing(request: Request, call_next):
+    """Log method, path, status and duration for every request.
+
+    INFO for every request; WARNING above SLOW_REQUEST_MS. The
+    middleware never reads the body and never changes the response;
+    an exception from the handler is still timed, logged and
+    re-raised. Registered after the session middleware, so it runs
+    outermost and measures the full request including auth.
+    """
+    started = time.perf_counter()
+    try:
+        response = await call_next(request)
+    except Exception:
+        duration_ms = (time.perf_counter() - started) * 1000.0
+        log.warning("request %s %s raised after %.1f ms",
+                    request.method, request.url.path, duration_ms)
+        raise
+    duration_ms = (time.perf_counter() - started) * 1000.0
+    if duration_ms > SLOW_REQUEST_MS:
+        log.warning("slow request %s %s -> %s %.1f ms",
+                    request.method, request.url.path,
+                    response.status_code, duration_ms)
+    else:
+        log.info("request %s %s -> %s %.1f ms",
+                 request.method, request.url.path,
+                 response.status_code, duration_ms)
+    return response
+
+
 @contextlib.contextmanager
 def _caller_bound(request: Request):
     """Bind the authenticated caller for exactly the duration of one request.

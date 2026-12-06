@@ -75,6 +75,16 @@ from accounts import worker_lifecycle  # noqa: E402 - observability sidecar only
 ACCOUNT_ID_ENV = "TRADERAIG_ACCOUNT_ID"
 ACCOUNT_PORT_ENV = "TRADERAIG_ACCOUNT_PORT"
 
+#: How long a cached venue window may serve before a background refresh
+# is triggered (serve-stale-while-revalidate). The lab autogen -- the
+# only production caller of /worker/candles -- accepts a last bar up to
+# 2h old (crypto) or 7d old (forex/metal), so 5 minutes is far inside
+# its freshness bound while keeping terminal round-trips rare.
+VENUE_CANDLE_TTL_S = 300.0
+
+#: Delay a warming caller is asked to wait before retrying /candles.
+VENUE_CANDLE_WARMING_RETRY_AFTER_S = 5
+
 
 def apply_account_env(account_id: str) -> Dict[str, str]:
     """Populate MT5_* from the account's vault credentials when they are unset.
@@ -227,6 +237,22 @@ class WorkerState:
         # startup: a build failure must not kill the worker, whose
         # primary job is serving the terminal.
         self._engine: Any = None
+        # Venue candle cache (2026-12-06 backend-thread-starvation
+        # fix): /worker/candles serves the terminal's own bars from
+        # here, never from a live MT5 fetch on the request thread. A
+        # 60 s MT5 IPC stall used to wedge the request thread -- and,
+        # through the backend's WorkerClient probe, a uvicorn thread
+        # -- for the full stall. The cache is venue-only, fed by
+        # adapter.fetch_candles in a background thread; it is NOT the
+        # engine's market plane (whose BTCUSD window is cloud-owned,
+        # so serving it here would silently feed cloud bars into the
+        # retest's venue leg, and which holds no M1 bars and no bars
+        # for symbols outside the engine's scope).
+        # key (symbol, timeframe) -> {"rows", "fetched_at",
+        # "requested", "limited"}.
+        self._venue_candles: Dict[Any, Dict[str, Any]] = {}
+        self._venue_candle_lock = threading.Lock()
+        self._venue_candle_refreshing = set()
 
     def attach(self, adapter: Any) -> bool:
         """Record the adapter and connect it. False on an attach failure."""
@@ -441,11 +467,21 @@ class WorkerState:
 
     def candles(self, symbol: str, timeframe: str = "M15",
                 count: int = 300) -> Dict[str, Any]:
-        """This account's own candle window, for a caller that is not attached.
+        """This account's own candle window, served from the venue cache.
 
-        The worker fetches from its terminal; it does not interpret, cache or
-        decide. An empty window is reported as such, with the adapter's last
-        error when it has one, rather than fabricated bars.
+        The worker fetches from its terminal in a background thread; it
+        does not interpret or decide. An empty window is reported as
+        such, with the adapter's last error when it has one, rather
+        than fabricated bars.
+
+        Cache contract (2026-12-06 thread-starvation fix): the request
+        thread NEVER calls the terminal. A cold key returns 503
+        ``warming`` and triggers one background refresh; a warm key
+        serves the cached bars with ``served_from: "mt5-cache"``,
+        ``cache_age_s`` and ``stale`` markers. A key whose terminal
+        genuinely holds fewer bars than requested is reported as
+        ``only N bars available`` (no retry loop: history only grows,
+        and the next TTL refresh re-measures it).
         """
         if self._adapter is None:
             return {"ok": False, "error": "no terminal attached"}
@@ -459,22 +495,117 @@ class WorkerState:
         if not 1 <= count <= 5000:
             return {"ok": False, "status": 400,
                     "error": "count must be between 1 and 5000"}
+        now = time.time()
+        key = self._venue_candle_key(symbol, timeframe)
+        with self._venue_candle_lock:
+            entry = self._venue_candles.get(key)
+        if entry is not None:
+            rows = list(entry.get("rows") or [])
+            fetched_at = float(entry.get("fetched_at") or 0.0)
+            age = max(0.0, now - fetched_at)
+            stale = age >= VENUE_CANDLE_TTL_S
+            if len(rows) >= count:
+                if stale:
+                    self._trigger_candle_refresh(
+                        symbol, timeframe,
+                        max(count, int(entry.get("requested") or count)))
+                return {
+                    "ok": True,
+                    "account_id": self.account_id,
+                    "symbol": symbol,
+                    "timeframe": str(rows[0].timeframe or timeframe),
+                    "candles": [asdict(c) for c in rows[-count:]],
+                    "served_from": "mt5-cache",
+                    "fetched_at": fetched_at,
+                    "cache_age_s": round(age, 1),
+                    "stale": stale,
+                }
+            if entry.get("limited"):
+                return {"ok": False, "status": 503,
+                        "error": (f"only {len(rows)} bars available for "
+                                  f"{symbol} {timeframe}"),
+                        "available": len(rows),
+                        "served_from": "mt5-cache"}
+        self._trigger_candle_refresh(
+            symbol, timeframe,
+            max(count, int((entry or {}).get("requested") or count)))
+        return {"ok": False, "status": 503,
+                "error": f"candles warming for {symbol} {timeframe}",
+                "warming": True,
+                "retry_after_s": VENUE_CANDLE_WARMING_RETRY_AFTER_S,
+                "served_from": "mt5-cache"}
+
+    @staticmethod
+    def _venue_candle_key(symbol: str, timeframe: str):
+        return (str(symbol).strip().upper(), str(timeframe).strip())
+
+    def refresh_candles(self, symbol: str, timeframe: str,
+                        count: int) -> bool:
+        """Fetch one venue window into the cache (background thread).
+
+        Synchronous by design: the background refresh calls this, and
+        so do tests that need a warm cache without racing a thread. A
+        failed fetch keeps the previous entry (serve stale, never
+        poison the cache with an empty window); True means rows were
+        stored. The fetch count is the largest count ever requested
+        for the key, so a window only ever grows.
+        """
+        adapter = self._adapter
+        if adapter is None:
+            return False
+        symbol = str(symbol or "").strip().upper()
+        timeframe = str(timeframe or "M15").strip()
         try:
-            rows = self._adapter.fetch_candles(symbol, timeframe, count)
-        except Exception as exc:  # noqa: BLE001 - reported, not swallowed
+            count = int(count)
+        except (TypeError, ValueError):
+            return False
+        try:
+            rows = adapter.fetch_candles(symbol, timeframe, count)
+        except Exception as exc:  # noqa: BLE001 - a dead feed is not a crash
             self.last_error = str(exc)
-            return {"ok": False, "error": str(exc)}
+            return False
+        rows = list(rows or [])
         if not rows:
-            return {"ok": False,
-                    "error": getattr(self._adapter, "_last_error", None)
-                    or f"no candles for {symbol} {timeframe}"}
-        return {
-            "ok": True,
-            "account_id": self.account_id,
-            "symbol": symbol,
-            "timeframe": str(rows[0].timeframe or timeframe),
-            "candles": [asdict(c) for c in rows],
-        }
+            self.last_error = getattr(adapter, "_last_error", None) or \
+                f"no candles for {symbol} {timeframe}"
+            return False
+        key = self._venue_candle_key(symbol, timeframe)
+        with self._venue_candle_lock:
+            entry = self._venue_candles.get(key) or {}
+            entry.update({
+                "rows": rows,
+                "fetched_at": time.time(),
+                "requested": max(count, int(entry.get("requested") or 0)),
+                "limited": len(rows) < count,
+            })
+            self._venue_candles[key] = entry
+        self.last_error = None
+        return True
+
+    def _trigger_candle_refresh(self, symbol: str, timeframe: str,
+                                count: int) -> None:
+        """Start one background refresh for a key, unless one runs.
+
+        Single-flight per key: concurrent requests for a cold key
+        share one fetch instead of hammering the terminal. The thread
+        is a daemon, so it can never block worker shutdown; a stalled
+        MT5 IPC call strands only this thread, never a request thread.
+        """
+        key = self._venue_candle_key(symbol, timeframe)
+        with self._venue_candle_lock:
+            if key in self._venue_candle_refreshing:
+                return
+            self._venue_candle_refreshing.add(key)
+
+        def _run() -> None:
+            try:
+                self.refresh_candles(symbol, timeframe, count)
+            finally:
+                with self._venue_candle_lock:
+                    self._venue_candle_refreshing.discard(key)
+
+        threading.Thread(target=_run, name="worker-candle-refresh",
+                         daemon=True).start()
 
     def quotes(self, symbols: list) -> Dict[str, Any]:
         """Current ticks for this account's terminal, one row per symbol.

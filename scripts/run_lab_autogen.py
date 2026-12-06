@@ -76,6 +76,14 @@ CRYPTO_MAX_AGE_S = 2 * 3600
 FOREX_MAX_AGE_S = 7 * 86400
 WORKER_PORTS: Tuple[int, ...] = (8101, 8100)
 FETCH_TIMEOUT_S = 60
+#: A worker whose candle cache is still warming answers 503
+#: ``warming: true`` instead of a live MT5 fetch (2026-12-06
+#: thread-starvation fix). One retry after a short delay lets the
+#: background refresh land, so the first cycle after a deploy still
+#: evaluates instead of skipping every asset once. The delay is
+#: capped here: a worker that stays warming is a feed failure, not
+#: a reason to wait out the cycle.
+WARMING_RETRY_DELAY_S = 10.0
 LAB_TIMEOUT_S = 600
 ARCHIVE_KEEP_CYCLES = 8
 REGISTRY_WARN_ENTRIES = 500
@@ -141,6 +149,22 @@ def _http_get_json(url: str, timeout: int) -> Dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _warming_retry_after(exc: urllib.error.HTTPError) -> Optional[float]:
+    """Delay before retrying a warming 503, or None when it is not one."""
+    try:
+        payload = json.loads(exc.read().decode("utf-8"))
+    except Exception:  # noqa: BLE001 - not a warming body
+        return None
+    if not isinstance(payload, dict) or payload.get("warming") is not True:
+        return None
+    try:
+        delay = float(payload.get("retry_after_s")
+                      or WARMING_RETRY_DELAY_S)
+    except (TypeError, ValueError):
+        delay = WARMING_RETRY_DELAY_S
+    return min(max(delay, 0.0), WARMING_RETRY_DELAY_S)
+
+
 def fetch_worker_candles(symbol: str, count: int,
                          ports: Sequence[int] = WORKER_PORTS,
                          timeout: int = FETCH_TIMEOUT_S) -> List[Dict]:
@@ -148,26 +172,36 @@ def fetch_worker_candles(symbol: str, count: int,
 
     Tries the worker ports in order (:8101, then :8100). Any failure --
     unreachable, bad payload, short count -- tries the next port; all
-    ports failing raises ``RuntimeError``. Never invents bars.
+    ports failing raises ``RuntimeError``. Never invents bars. A
+    warming 503 is retried once per port after a short delay, so a
+    cold cache costs seconds, not a cycle.
     """
     last_error: Optional[Exception] = None
     for port in ports:
         url = ("http://127.0.0.1:%d/candles?symbol=%s&timeframe=M1&count=%d"
                % (port, symbol, count))
-        try:
-            data = _http_get_json(url, timeout)
-            candles = data["candles"]
-        except (urllib.error.URLError, urllib.error.HTTPError,
-                TimeoutError, ValueError, KeyError,
-                json.JSONDecodeError) as exc:
-            last_error = exc
-            continue
-        if len(candles) != count:
-            last_error = RuntimeError(
-                "%s: worker :%d returned %d bars, expected %d"
-                % (symbol, port, len(candles), count))
-            continue
-        return candles
+        for attempt in (1, 2):
+            try:
+                data = _http_get_json(url, timeout)
+                candles = data["candles"]
+            except urllib.error.HTTPError as exc:
+                delay = (_warming_retry_after(exc) if attempt == 1
+                         else None)
+                if delay is not None:
+                    time.sleep(delay)
+                    continue
+                last_error = exc
+                break
+            except (urllib.error.URLError, TimeoutError, ValueError,
+                    KeyError, json.JSONDecodeError) as exc:
+                last_error = exc
+                break
+            if len(candles) != count:
+                last_error = RuntimeError(
+                    "%s: worker :%d returned %d bars, expected %d"
+                    % (symbol, port, len(candles), count))
+                break
+            return candles
     raise RuntimeError(
         "%s: worker /candles failed on all ports %s: %s"
         % (symbol, list(ports), last_error))

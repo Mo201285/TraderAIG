@@ -19,12 +19,13 @@ re-route it.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional
-from urllib.parse import urlencode
+from typing import Any, Callable, Dict, Optional, Tuple
+from urllib.parse import urlencode, urlparse
 
 from accounts.worker_auth import worker_token
 
@@ -32,6 +33,21 @@ from accounts.worker_auth import worker_token
 #: included because the child is up before its first heartbeat; a dead pid is
 #: not, and `disconnected`/`failed` never are.
 ROUTABLE_STATUSES = frozenset({"starting", "connected", "degraded"})
+
+#: Connect timeout for the worker rail (loopback): a healthy local
+#: worker accepts in milliseconds. Past 2 s the process is wedged or
+#: the port is black-holed, and burning the whole read budget on the
+#: connect would leave the backend thread occupied for nothing
+#: (2026-12-06: slow synchronous probes drained uvicorn's thread
+#: pool behind MT5 IPC stalls of up to 60 s).
+WORKER_CONNECT_TIMEOUT_S = 2.0
+
+#: Hard ceiling on any single worker read. The per-call floors below
+#: (history/engine_status 60 s, order/start 30 s) are the documented
+#: evidence-based values -- the slowest observed warm engine reads are
+#: ~42 s, so the 60 s floor stays -- and the ceiling exists so no
+#: future floor can occupy a backend thread past a minute.
+WORKER_MAX_READ_TIMEOUT_S = 60.0
 
 
 class WorkerError(RuntimeError):
@@ -109,10 +125,15 @@ class WorkerClient:
     """A thin JSON client. No retries: order idempotency lives in the worker."""
 
     def __init__(self, endpoint: WorkerEndpoint, *, timeout: float = 5.0,
+                 connect_timeout: float = WORKER_CONNECT_TIMEOUT_S,
                  opener: Optional[Callable[..., Any]] = None) -> None:
         self.endpoint = endpoint
         self.timeout = float(timeout)
-        self._opener = opener or urllib.request.urlopen
+        self.connect_timeout = float(connect_timeout)
+        # An injected opener is a test transport (single-timeout
+        # contract: timeout=read_timeout). None means the default
+        # transport, which splits connect and read timeouts.
+        self._opener = opener
 
     def _request(self, method: str, path: str,
                  body: Optional[Dict[str, Any]] = None, *,
@@ -126,14 +147,30 @@ class WorkerClient:
             headers["Authorization"] = f"Bearer {self.endpoint.token}"
         req = urllib.request.Request(self.endpoint.url + path, data=data,
                                      headers=headers, method=method)
+        # The read timeout is the per-call budget (floors included),
+        # capped so no call can occupy a backend thread past a minute.
+        read_timeout = self.timeout if timeout is None else timeout
+        read_timeout = min(float(read_timeout), WORKER_MAX_READ_TIMEOUT_S)
         try:
-            request_timeout = self.timeout if timeout is None else timeout
-            with self._opener(req, timeout=request_timeout) as resp:
-                raw = resp.read()
+            status, raw = self._exchange(req, read_timeout=read_timeout)
         except urllib.error.HTTPError as exc:
+            # Injected-opener path: urllib raises for 4xx/5xx. Normalize
+            # to the same (status, body) pair the default transport
+            # returns, so the mapping below is the single error path.
+            try:
+                raw = exc.read() or b""
+            except Exception:  # noqa: BLE001
+                raw = b""
+            status = int(exc.code)
+        except (urllib.error.URLError, OSError,
+                http.client.HTTPException) as exc:
+            raise WorkerError(
+                f"worker {self.endpoint.account_id} unreachable at "
+                f"{self.endpoint.url}: {exc}") from None
+        if status >= 400:
             detail = ""
             try:
-                detail = exc.read().decode("utf-8", "replace")
+                detail = raw.decode("utf-8", "replace")
             except Exception:  # noqa: BLE001
                 pass
             parsed = None
@@ -147,21 +184,52 @@ class WorkerClient:
             # to REJECTED. A 4xx is this caller's defect (bad frame, bad token)
             # and must raise: silently turning an auth failure into "rejected"
             # would hide a misconfigured rail.
-            if exc.code >= 500 and isinstance(parsed, dict) and "ok" in parsed:
+            if status >= 500 and isinstance(parsed, dict) and "ok" in parsed:
                 return parsed
             raise WorkerError(
-                f"worker {self.endpoint.account_id} returned HTTP {exc.code}"
+                f"worker {self.endpoint.account_id} returned HTTP {status}"
                 + (f": {parsed}" if parsed else ""),
-                status=exc.code, body=parsed) from None
-        except (urllib.error.URLError, OSError) as exc:
-            raise WorkerError(
-                f"worker {self.endpoint.account_id} unreachable at "
-                f"{self.endpoint.url}: {exc}") from None
+                status=status, body=parsed) from None
         try:
             return json.loads(raw or b"{}")
         except ValueError:
             raise WorkerError(
                 f"worker {self.endpoint.account_id} returned non-JSON") from None
+
+    def _exchange(self, req: urllib.request.Request, *,
+                  read_timeout: float) -> Tuple[int, bytes]:
+        """One HTTP exchange: (status, raw body).
+
+        The default transport splits the timeouts: the TCP connect
+        uses ``connect_timeout`` (fail fast on a wedged worker) and
+        the response read uses ``read_timeout``. An injected ``opener``
+        keeps the old single-timeout contract (``timeout=read_timeout``)
+        so transport fakes in tests keep working.
+        """
+        if self._opener is not None:
+            with self._opener(req, timeout=read_timeout) as resp:
+                return int(getattr(resp, "status", 200)), resp.read()
+        parsed = urlparse(req.full_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        conn_cls = (http.client.HTTPSConnection
+                    if parsed.scheme == "https"
+                    else http.client.HTTPConnection)
+        conn = conn_cls(host, port, timeout=self.connect_timeout)
+        try:
+            conn.request(req.get_method(), path, body=req.data,
+                         headers=dict(req.header_items()))
+            # The connect above ran under connect_timeout; the read gets
+            # the (longer) read budget from here on.
+            if conn.sock is not None:
+                conn.sock.settimeout(read_timeout)
+            resp = conn.getresponse()
+            return int(resp.status), resp.read()
+        finally:
+            conn.close()
 
     def health(self) -> Dict[str, Any]:
         return self._request("GET", "/worker/health")

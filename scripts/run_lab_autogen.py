@@ -248,8 +248,6 @@ def acquire_lock(data_dir: Path) -> Path:
             raise RuntimeError(
                 "another generation cycle is running (pid %d); refusing"
                 % pid)
-        print("stale autogen lock (pid %d dead); removing" % pid,
-              flush=True)
         lock_path.unlink()
     payload = {"pid": os.getpid(),
                "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ",

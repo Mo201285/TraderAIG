@@ -43,7 +43,9 @@ def test_committed_file_classifies_the_live_pairs():
     pairs = pp.load_pairs()
     assert pairs["forex"] == ["EURUSD", "GBPUSD", "USDJPY", "USDCAD",
                               "AUDUSD", "NZDUSD", "USDCHF", "USDCNH",
-                              "USDSEK"]
+                              "USDSEK", "EURGBP", "EURJPY", "GBPJPY",
+                              "AUDJPY", "CADJPY", "CHFJPY", "EURAUD",
+                              "GBPAUD"]
     assert pairs["crypto"] == ["BTCUSD", "ETHUSD", "XRPUSD", "SOLUSD",
                               "BNBUSD"]
     assert pairs["metal"] == ["XAUUSD"]
@@ -57,9 +59,10 @@ def test_committed_file_classifies_the_live_pairs():
 def test_provider_symbols_is_the_flat_universe_in_file_order():
     assert pp.provider_symbols() == [
         "EURUSD", "GBPUSD", "USDJPY", "USDCAD", "AUDUSD", "NZDUSD",
-        "USDCHF", "USDCNH", "USDSEK", "BTCUSD", "ETHUSD", "XRPUSD",
-        "SOLUSD", "BNBUSD", "XAUUSD", "US30", "US100", "US500",
-        "GER30", "UK100", "AUS200", "EU50", "FRA40"]
+        "USDCHF", "USDCNH", "USDSEK", "EURGBP", "EURJPY", "GBPJPY",
+        "AUDJPY", "CADJPY", "CHFJPY", "EURAUD", "GBPAUD", "BTCUSD",
+        "ETHUSD", "XRPUSD", "SOLUSD", "BNBUSD", "XAUUSD", "US30",
+        "US100", "US500", "GER30", "UK100", "AUS200", "EU50", "FRA40"]
 
 
 def test_pairs_by_class():
@@ -127,11 +130,11 @@ def test_a_cleared_symbol_outside_the_provider_stays_inactive(
         registry, monkeypatch):
     _no_policy(monkeypatch)
     _write(registry, [
-        _entry("gbpjpy:strategy:v1", "paper", "GBPJPY", "fx"),
+        _entry("usdtry:strategy:v1", "paper", "USDTRY", "fx"),
         _entry("btcusd:strategy:v1", "paper", "BTCUSD"),
     ])
-    # GBPJPY is cleared but not in the provider: only BTCUSD activates.
-    assert le.derive_active_symbols(["BTCUSD", "GBPJPY"]) == ["BTCUSD"]
+    # USDTRY is cleared but not in the provider: only BTCUSD activates.
+    assert le.derive_active_symbols(["BTCUSD", "USDTRY"]) == ["BTCUSD"]
 
 
 def test_configured_can_only_narrow_the_provider(registry, monkeypatch):

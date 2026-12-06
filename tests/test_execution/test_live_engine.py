@@ -19,6 +19,7 @@ from core.pipeline import TradingLoop
 from decision.candidate import TradeCandidate
 from execution.engine import ExecutionStatus
 from execution.mt5_adapter import LiveMT5Executor
+import execution.worker_client as worker_client_mod
 from governance.identity import RiskPolicy
 from risk.governor import RiskDecision, RiskDecisionKind
 
@@ -127,6 +128,48 @@ def test_live_executor_fills_and_syncs():
     assert adapter.synced >= 1
     order = state.get_order(ticket.order_id)
     assert order is not None and order.status.name == "FILLED"
+
+
+def test_live_executor_filled_ticket_is_the_venue_position_id():
+    """The filled ticket is the MT5 position id, so the pipeline's
+    attribution lands under the key the manager looks up."""
+    adapter = FakeAdapter(FakePos())
+    ex = LiveMT5Executor(adapter)
+
+    ticket = ex.execute(make_candidate(), approved_decision())
+
+    assert ticket.status == ExecutionStatus.FILLED
+    assert ticket.ticket == "mt5-pos-77"
+
+
+def test_live_executor_worker_fill_ticket_is_the_venue_position_id(
+        monkeypatch):
+    """Worker fill: the same ticket rule as the local path."""
+
+    class FakeWorkerClient:
+        def __init__(self, endpoint):
+            self.endpoint = endpoint
+
+        def place_order(self, frame):
+            return {"ok": True, "position": {
+                "position_id": "61496576", "symbol": "BTCUSD",
+                "direction": "long", "volume": 0.13,
+                "entry_price": 45000.0, "current_price": 45000.0,
+                "sl": 44000.0, "tp": 47000.0}}
+
+    class FakeEndpoint:
+        account_id = "acct-worker"
+
+    adapter = FakeAdapter(FakePos())
+    ex = LiveMT5Executor(adapter)
+    monkeypatch.setattr(ex, "_resolve_worker", lambda: FakeEndpoint())
+    monkeypatch.setattr(worker_client_mod, "WorkerClient",
+                        FakeWorkerClient)
+
+    ticket = ex.execute(make_candidate(), approved_decision())
+
+    assert ticket.status == ExecutionStatus.FILLED
+    assert ticket.ticket == "61496576"
 
 
 def test_live_executor_rejects_on_broker_refusal():

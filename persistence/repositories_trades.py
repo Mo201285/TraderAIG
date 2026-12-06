@@ -208,6 +208,25 @@ class TradeOrderRepository(_ScopedRepository):
                 )).scalars().first()
         return self._row_to_dict(row) if row is not None else None
 
+    def get_order_by_venue_ref(self, account_id: str,
+                               venue_order_ref: str) -> Optional[Dict[str, Any]]:
+        """Scoped read by the venue ticket (the broker's position id).
+
+        The broker ticket is the only identifier a position carries that
+        survives a restart: the canonical position's `order_id` is
+        rebuilt from the broker row on every sync, so the order link has
+        to go through the venue ref instead."""
+        ref = _venue_ref(venue_order_ref)
+        if ref is None:
+            return None
+        with self._db() as session:
+            row = session.execute(
+                select(TradeOrderRecord).where(
+                    TradeOrderRecord.account_id == str(account_id or ""),
+                    TradeOrderRecord.venue_order_ref == ref,
+                )).scalars().first()
+        return self._row_to_dict(row) if row is not None else None
+
     def list_orders(self, account_id: str, *, status: str = "",
                     limit: int = 200) -> List[Dict[str, Any]]:
         with self._db() as session:

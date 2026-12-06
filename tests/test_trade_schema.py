@@ -124,6 +124,23 @@ def test_a_real_zero_survives_the_round_trip(orders):
     assert orders.get_order(ACCOUNT, "o1")["requested_qty"] == 0.0
 
 
+def test_order_found_by_venue_ref_not_order_id(orders):
+    """The venue ticket is the lookup key that survives a restart:
+    the canonical position's order_id is rebuilt from the broker row,
+    so the order link has to go through the venue ref instead."""
+    orders.save_order(dict(
+        order_id="o-venue-1", account_id=ACCOUNT, venue="mt5", symbol="BTCUSD",
+        side="buy", order_type="market", status="filled",
+        venue_order_ref="61496576", candidate_id="cand-venue-1"))
+    found = orders.get_order_by_venue_ref(ACCOUNT, "61496576")
+    assert found is not None
+    assert found["order_id"] == "o-venue-1"
+    assert found["candidate_id"] == "cand-venue-1"
+    assert orders.get_order_by_venue_ref(OTHER, "61496576") is None
+    assert orders.get_order_by_venue_ref(ACCOUNT, "no-such-ticket") is None
+    assert orders.get_order_by_venue_ref(ACCOUNT, "") is None
+
+
 def test_breakeven_round_trip_is_breakeven_not_missing(round_trips):
     saved = round_trips.save_round_trip(dict(
         round_trip_id="rt1", account_id=ACCOUNT, venue="mt5", symbol="EURUSD",

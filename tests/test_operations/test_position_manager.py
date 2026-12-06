@@ -12,8 +12,8 @@ from core.state import state
 from operations.position_manager import PositionManager
 
 
-def _candle(open_, high, low, close):
-    return Candle(symbol="XAUUSD", timeframe="M15", time=1.0,
+def _candle(open_, high, low, close, time_=1.0):
+    return Candle(symbol="XAUUSD", timeframe="M15", time=time_,
                   open=open_, high=high, low=low, close=close,
                   volume=100.0, tick_volume=100.0)
 
@@ -30,6 +30,7 @@ class _FakeAdapter:
     def __init__(self):
         self.modify_calls = []
         self.partial_calls = []
+        self.close_calls = []
         self.modify_ok = True
         self.partial_ok = True
 
@@ -41,22 +42,30 @@ class _FakeAdapter:
         self.partial_calls.append((position_id, volume))
         return self.partial_ok
 
+    def close_position(self, position_id, price, volume=None):
+        self.close_calls.append((position_id, price, volume))
+        return True
+
 
 class _FakeAttribution:
-    def __init__(self, ladder=None):
+    def __init__(self, ladder=None, meta=None):
         self.ladder = ladder or []
+        self.meta = meta
 
     def attribution_for(self, ticket):
+        if self.meta is not None:
+            return dict(self.meta)
         return {"ladder": self.ladder}
 
 
 def _pos(position_id, direction=TradeDirection.LONG, entry=100.0,
-         sl=99.0, tp=103.0, volume=0.2):
+         sl=99.0, tp=103.0, volume=0.2, open_time=None):
     from core.state import PositionState
+    kwargs = {} if open_time is None else {"open_time": open_time}
     state.add_position(PositionState(
         position_id=position_id, symbol="XAUUSD", direction=direction,
         volume=volume, entry_price=entry, current_price=entry,
-        sl=sl, tp=tp))
+        sl=sl, tp=tp, **kwargs))
 
 
 def test_manager_moves_stop_to_breakeven_live():
@@ -258,3 +267,90 @@ def test_live_manager_ladder_partial_survives_incomplete_adapter_contract():
     assert state.get_position("p1").volume == 0.2
     assert mgr._managed["p1"]["be_done"] is True
     assert mgr._managed["p1"]["tp2_done"] is True
+
+
+def test_time_stop_fires_at_deadline_with_utc_open_time(tmp_path):
+    """Time-stop closes at open_time + time_stop_seconds, and not one
+    second before. The open_time here is already UTC (the adapter
+    normalises it); the manager just compares two UTC epochs."""
+    _fresh_state()
+    ledger = str(tmp_path / "position_manager.json")
+    adapter = _FakeAdapter()
+    mgr = PositionManager(adapter=adapter, paper=False, ledger_path=ledger)
+    _pos("pos-ts", entry=100.0, sl=99.0, tp=103.0, volume=0.2,
+         open_time=1000.0)
+    attribution = _FakeAttribution(meta={"time_stop_seconds": 5400})
+    mgr.tick({"XAUUSD": _candle(100.2, 100.6, 100.1, 100.5, time_=6399.0)},
+             attribution=attribution)
+    assert adapter.close_calls == []
+    mgr.tick({"XAUUSD": _candle(100.2, 100.6, 100.1, 100.5, time_=6400.0)},
+             attribution=attribution)
+    assert adapter.close_calls == [("pos-ts", 100.5, None)]
+    assert mgr._managed["pos-ts"]["time_stopped"] is True
+
+
+def test_attribution_survives_restart_via_persisted_file(tmp_path):
+    """Board meta persisted on tick 1; a fresh manager with an empty
+    board still fires the time-stop from the file."""
+    _fresh_state()
+    ledger = str(tmp_path / "position_manager.json")
+    adapter1 = _FakeAdapter()
+    mgr1 = PositionManager(adapter=adapter1, paper=False, ledger_path=ledger)
+    _pos("pos-restart", entry=100.0, sl=99.0, tp=103.0, volume=0.2,
+         open_time=1000.0)
+    mgr1.tick({"XAUUSD": _candle(100.2, 100.6, 100.1, 100.5, time_=2000.0)},
+              attribution=_FakeAttribution(meta={"time_stop_seconds": 5400}))
+    assert adapter1.close_calls == []
+    assert (tmp_path / "position_manager.json.attribution.json").exists()
+    # Simulated restart: fresh manager, empty board.
+    adapter2 = _FakeAdapter()
+    mgr2 = PositionManager(adapter=adapter2, paper=False, ledger_path=ledger)
+    mgr2.tick({"XAUUSD": _candle(100.2, 100.6, 100.1, 100.5, time_=6400.0)},
+              attribution=_FakeAttribution(meta={}))
+    assert adapter2.close_calls == [("pos-restart", 100.5, None)]
+
+
+def test_tp2_fires_from_persisted_ladder_after_restart(tmp_path):
+    """Same restart shape for the ladder: TP2 closes the partial from
+    the persisted file when the board is empty. TP2 is the SECOND ladder
+    level (ladder[1]); a one-level ladder never fires."""
+    _fresh_state()
+    ledger = str(tmp_path / "position_manager.json")
+    ladder = [{"price": 101.0, "source": "liquidity_pool"},
+              {"price": 103.0, "source": "swing_high"}]
+    adapter1 = _FakeAdapter()
+    mgr1 = PositionManager(adapter=adapter1, paper=False, ledger_path=ledger)
+    _pos("pos-tp2", entry=100.0, sl=99.0, tp=103.0, volume=0.2,
+         open_time=1000.0)
+    mgr1.tick({"XAUUSD": _candle(100.4, 100.6, 100.3, 100.5, time_=2000.0)},
+              attribution=_FakeAttribution(ladder))
+    assert adapter1.partial_calls == []
+    adapter2 = _FakeAdapter()
+    mgr2 = PositionManager(adapter=adapter2, paper=False, ledger_path=ledger)
+    mgr2.tick({"XAUUSD": _candle(102.9, 103.2, 100.0, 100.5, time_=3000.0)},
+              attribution=_FakeAttribution(meta={}))
+    assert adapter2.partial_calls == [("pos-tp2", 0.1)]
+    assert adapter2.modify_calls == [("pos-tp2", 101.0, None)]
+
+
+def test_board_meta_wins_over_persisted(tmp_path):
+    """When the board answers, its meta drives the rules and refreshes
+    the persisted file; stale persisted meta never overrides it."""
+    _fresh_state()
+    ledger = str(tmp_path / "position_manager.json")
+    adapter1 = _FakeAdapter()
+    mgr1 = PositionManager(adapter=adapter1, paper=False, ledger_path=ledger)
+    _pos("pos-board", entry=100.0, sl=99.0, tp=103.0, volume=0.2,
+         open_time=1000.0)
+    mgr1.tick({"XAUUSD": _candle(100.2, 100.6, 100.1, 100.5, time_=2000.0)},
+              attribution=_FakeAttribution(meta={"time_stop_seconds": 5400}))
+    # Restart; the board now says a LONGER stop: at 6400 the old 5400s
+    # stop would fire, the board's 7200s stop must not.
+    adapter2 = _FakeAdapter()
+    mgr2 = PositionManager(adapter=adapter2, paper=False, ledger_path=ledger)
+    mgr2.tick({"XAUUSD": _candle(100.2, 100.6, 100.1, 100.5, time_=6400.0)},
+              attribution=_FakeAttribution(meta={"time_stop_seconds": 7200}))
+    assert adapter2.close_calls == []
+    mgr2.tick({"XAUUSD": _candle(100.2, 100.6, 100.1, 100.5, time_=8200.0)},
+              attribution=_FakeAttribution(meta={"time_stop_seconds": 7200}))
+    assert adapter2.close_calls == [("pos-board", 100.5, None)]

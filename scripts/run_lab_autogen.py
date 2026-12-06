@@ -50,15 +50,18 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 # The loop's asset set, in lab order (metal -> crypto -> forex), from
-# operations/pairs.yaml v2: the 14 crypto+Forex pairs the user authorized
+# operations/pairs.yaml v2: the 13 crypto+Forex pairs the user authorized
 # plus XAUUSD (bundle recommendation: existing lab coverage, best Dec-4
 # retest passes). Indices are NOT in the set: not asked, and they classify
 # as instrument_type "unknown", so they could never leave research.
+# USDCNH was removed 2026-12-07: the venue terminals do not offer
+# the symbol (adapter: "this terminal does not offer the symbol"),
+# so the feed can never produce its bars; it skipped every cycle.
 LOOP_ASSETS: Tuple[str, ...] = (
     "xauusd",
     "btcusd", "ethusd", "xrpusd", "solusd", "bnbusd",
     "eurusd", "gbpusd", "usdjpy", "usdcad", "audusd", "nzdusd",
-    "usdchf", "usdcnh", "usdsek",
+    "usdchf", "usdsek",
 )
 CRYPTO_ASSETS = frozenset(
     ("btcusd", "ethusd", "xrpusd", "solusd", "bnbusd"))
@@ -87,8 +90,8 @@ WARMING_RETRY_DELAY_S = 10.0
 LAB_TIMEOUT_S = 600
 ARCHIVE_KEEP_CYCLES = 8
 REGISTRY_WARN_ENTRIES = 500
-# Structural bound: the grid is 40 variants/asset, so 15 assets can hold
-# at most 600 distinct strategy_ids. The loop warns at 500 and never
+# Structural bound: the grid is 40 variants/asset, so 14 assets can hold
+# at most 560 distinct strategy_ids. The loop warns at 500 and never
 # deletes a registry entry; retention past the bound is a governance call.
 REGISTRY_BOUND_ENTRIES = 600
 

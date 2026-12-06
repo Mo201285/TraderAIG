@@ -552,8 +552,9 @@ def test_seed_dry_run_registry_stages(tmp_path):
     assert reg.get(seeded["research"]).stage is PromotionStage.RESEARCH
 
 
-def test_loop_asset_set_is_fifteen_crypto_forex_plus_metal():
-    assert len(autogen.LOOP_ASSETS) == 15
+def test_loop_asset_set_is_fourteen_crypto_forex_plus_metal():
+    assert len(autogen.LOOP_ASSETS) == 14
     assert autogen.LOOP_ASSETS[0] == "xauusd"
     assert "us30" not in autogen.LOOP_ASSETS
     assert "ethusd" in autogen.LOOP_ASSETS
+    assert "usdcnh" not in autogen.LOOP_ASSETS  # venue does not offer it

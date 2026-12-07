@@ -38,6 +38,15 @@ FOREX_INSTRUMENT_TYPE = "forex"
 METAL_INSTRUMENT_TYPE = "metal"
 
 
+# Venue of a strategy-lab entry: the execution leg it was evaluated on.
+# A venue is a property of the entry from birth; the engine and the
+# promotion path filter on it so a CEX strategy can never reach an MT5
+# account and vice versa.
+VENUE_MT5 = "mt5"
+VENUE_CEX = "cex"
+VENUE_UNKNOWN = "unknown"
+
+
 # ISO 4217 alphabetic currency codes. The classifier below is structural: a
 # six-letter symbol made of two of these codes is a forex pair. This is the
 # standard vocabulary, not a per-pair list -- any forex pair classifies, not
@@ -73,9 +82,14 @@ def classify_instrument_type(asset: str) -> str:
       (``EURUSD``, ``USDJPY``, ... -- any pair, not just the majors);
     * a six-letter symbol whose base is not a currency code but whose
       quote is one (``BTCUSD``, ``ETHUSD``) is crypto;
+    * a seven-letter symbol ending in USDT (``BTCUSDT``, ``ETHUSDT``)
+      is crypto on the CEX leg -- the base is not an ISO code and the
+      quote is the USDT stablecoin;
     * anything else is ``unknown`` -- fail-closed. Seven-letter symbols
-      (``DOGEUSD``), indices (``US30``, ``SPX500``) and tokenized equity
-      (``AAPL``) stay unknown until a later expansion classifies them.
+      that do not end in USDT (``DOGEUSD``), longer USDT symbols
+      (``DOGEUSDT``, 8 letters), indices (``US30``, ``SPX500``) and
+      tokenized equity (``AAPL``) stay unknown until a later expansion
+      classifies them.
     """
     sym = str(asset or "").strip().upper()
     if not sym:
@@ -88,7 +102,30 @@ def classify_instrument_type(asset: str) -> str:
             return FOREX_INSTRUMENT_TYPE
         if base not in _ISO_4217_CURRENCIES and quote in _ISO_4217_CURRENCIES:
             return CRYPTO_INSTRUMENT_TYPE
+    # Seven-letter USDT pairs are the CEX leg's crypto: the base is not
+    # an ISO code and the quote is the USDT stablecoin (not itself an
+    # ISO code). Longer USDT symbols stay unknown until a later
+    # expansion classifies them.
+    if (len(sym) == 7 and sym.endswith("USDT")
+            and sym[:3] not in _ISO_4217_CURRENCIES):
+        return CRYPTO_INSTRUMENT_TYPE
     return UNKNOWN_INSTRUMENT_TYPE
+
+
+def classify_venue(asset: str) -> str:
+    """Derive a lab entry's venue from its asset symbol.
+
+    USDT suffix <=> the CEX leg; anything else is the MT5 leg. A venue
+    is a function of the asset in this system (MT5 assets never end in
+    USDT; CEX assets always do), so this is both the default for new
+    entries and the safety net for legacy rows stored before the
+    ``venue`` field existed.
+    """
+    sym = str(asset or "").strip().upper()
+    if sym.endswith("USDT"):
+        return VENUE_CEX
+    return VENUE_MT5
+
 
 class OosSplit(str, enum.Enum):
     IN_SAMPLE = "is"
@@ -354,6 +391,7 @@ class StrategyRegistryEntry:
     history: List[str] = field(default_factory=list)
     live_performance: Optional[Dict] = field(default_factory=dict)
     instrument_type: str = "unknown"
+    venue: str = "mt5"
 
     def as_dict(self) -> dict:
         return {
@@ -362,6 +400,7 @@ class StrategyRegistryEntry:
             "family": self.family.value,
             "asset": self.asset,
             "instrument_type": self.instrument_type,
+            "venue": self.venue,
             "stage": self.stage.value,
             "validation": None if self.validation is None
             else self.validation.as_dict(),

@@ -461,14 +461,15 @@ def _fake_fetch_factory(now):
 
 
 def _fake_lab_factory():
-    def lab(repo_root, venv_python, csv_path, asset, data_dir):
+    def lab(repo_root, venv_python, csv_path, asset, data_dir,
+              venue="mt5"):
         reg = StrategyRegistry(str(Path(data_dir) / "registry.json"))
         reg.load()
         sid = "%s:autogen_fake:v1" % asset.lower()
         if reg.get(sid) is None:
             reg.register(sid, "h",
                          StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL,
-                         asset.upper())
+                         asset.upper(), venue=venue)
         (Path(data_dir) / "results.json").write_text(
             json.dumps({"asset": asset}), encoding="utf-8")
         return {"returncode": 0, "tail": ""}
@@ -560,3 +561,220 @@ def test_loop_asset_set_is_twenty_two_crypto_forex_plus_metal():
     assert "usdcnh" not in autogen.LOOP_ASSETS  # venue does not offer it
     assert {"eurgbp", "eurjpy", "gbpjpy", "audjpy", "cadjpy", "chfjpy",
             "euraud", "gbpaud"} <= set(autogen.LOOP_ASSETS)
+
+
+# ------------------------------------------------------------ CEX leg (§15)
+
+def _fake_cex_fetch_factory(now):
+    """CEX-clock bars: last bar at true UTC (no MT5 +3600 s stamp)."""
+    def fetch(symbol, count):
+        last = now
+        return [{"time": float(last - (count - 1 - i) * 60), "open": 1.0,
+                 "high": 1.0, "low": 1.0, "close": 1.0}
+                for i in range(count)]
+    return fetch
+
+
+def _okx_history_fake(monkeypatch, *, newest_ms, total=3000, inclusive=True):
+    """Fake OKXVenue._request serving M1 history-candles, newest first.
+
+    Returns (all_timestamps_ms, calls): ``inclusive`` models the real
+    API returning the cursor bar again on the next page, which the
+    fetcher must dedupe.
+    """
+    from execution.cex.venues import OKXVenue
+
+    all_ts = [newest_ms - i * 60000 for i in range(total)]
+    calls = []
+
+    def fake_request(self, method, url, **kwargs):
+        calls.append(url)
+        assert "history-candles" in url
+        after = None
+        if "after=" in url:
+            after = int(url.split("after=")[1].split("&")[0])
+        if after is None:
+            window = all_ts[:300]
+        elif inclusive:
+            window = [t for t in all_ts if t <= after][:300]
+        else:
+            window = [t for t in all_ts if t < after][:300]
+        rows = [[str(t), "50000", "50000", "50000", "50000", "1.5"]
+                for t in window]
+        return {"code": "0", "msg": "", "data": rows}
+
+    monkeypatch.setattr(OKXVenue, "_request", fake_request)
+    return all_ts, calls
+
+
+def test_fetch_okx_candles_pages_ten_to_3000(monkeypatch):
+    newest_ms = 1767000000000
+    _all_ts, calls = _okx_history_fake(monkeypatch, newest_ms=newest_ms,
+                                       total=3000, inclusive=True)
+    bars = autogen.fetch_okx_candles("btcusdt", 3000)
+    assert len(bars) == 3000
+    times = [b["time"] for b in bars]
+    assert times == sorted(times) and len(set(times)) == 3000
+    assert times[0] == (newest_ms - 2999 * 60000) / 1000
+    assert times[-1] == newest_ms / 1000
+    assert all(set(b) == {"time", "open", "high", "low", "close",
+                          "volume", "tick_volume"} for b in bars)
+    assert len(calls) == 11  # 10 full pages + 1 tail page (inclusive cursor)
+
+
+def test_fetch_okx_candles_exclusive_cursor_pages_ten(monkeypatch):
+    newest_ms = 1767000000000
+    _all_ts, calls = _okx_history_fake(monkeypatch, newest_ms=newest_ms,
+                                       total=3000, inclusive=False)
+    bars = autogen.fetch_okx_candles("btcusdt", 3000)
+    assert len(bars) == 3000
+    assert len(calls) == 10
+
+
+def test_fetch_okx_candles_short_window_raises(monkeypatch):
+    from execution.cex.venues import OKXVenue
+
+    rows = [[str(1767000000000 - i * 60000), "1", "1", "1", "1", "1"]
+            for i in range(100)]
+    monkeypatch.setattr(
+        OKXVenue, "_request",
+        lambda self, method, url, **kwargs: {"code": "0", "msg": "",
+                                             "data": rows})
+    with pytest.raises(RuntimeError, match="OKX returned 100 bars"):
+        autogen.fetch_okx_candles("btcusdt", 3000)
+
+
+def test_fetch_okx_candles_nonzero_code_raises(monkeypatch):
+    from execution.cex.venues import OKXVenue
+
+    monkeypatch.setattr(
+        OKXVenue, "_request",
+        lambda self, method, url, **kwargs: {"code": "50114",
+                                             "msg": "Invalid", "data": []})
+    with pytest.raises(RuntimeError, match="OKX returned 0 bars"):
+        autogen.fetch_okx_candles("btcusdt", 3000)
+
+
+def test_fetch_okx_candles_unknown_asset_raises():
+    with pytest.raises(RuntimeError, match="not a CEX asset"):
+        autogen.fetch_okx_candles("eurusd", 10)
+
+
+def test_bar_window_cex_offset_zero_accepts_fresh_okx_bar():
+    now = 1_767_000_000.0
+    info = autogen.check_bar_window(_bars(3000, now), "btcusdt", 3000,
+                                    now=now, clock_offset_s=0)
+    assert info["count"] == 3000 and info["age_s"] == 0.0
+
+
+def test_bar_window_cex_offset_zero_refuses_future_bar():
+    now = 1_767_000_000.0
+    last = now + autogen.FUTURE_TOLERANCE_S + 60
+    with pytest.raises(ValueError, match="ahead of the stamped clock"):
+        autogen.check_bar_window(_bars(3000, last), "btcusdt", 3000,
+                                 now=now, clock_offset_s=0)
+    # The same bar is fine on the MT5 stamped clock (the offset matters).
+    info = autogen.check_bar_window(_bars(3000, last), "btcusdt", 3000,
+                                    now=now)
+    assert info["count"] == 3000
+
+
+def test_bar_window_btcusdt_counts_as_crypto_for_max_age():
+    now = 1_767_000_000.0
+    last = now - 3 * 3600  # 3h old: past the 2h crypto window, inside 7d forex
+    with pytest.raises(ValueError, match="feed is stale"):
+        autogen.check_bar_window(_bars(3000, last), "btcusdt", 3000,
+                                 now=now, clock_offset_s=0)
+
+
+def test_run_cycle_cex_asset_tags_venue_and_passes_it_to_lab(tmp_path):
+    now = 1_767_000_000.0
+    _seed_registry(tmp_path)
+    seen = {}
+
+    def lab_spy(repo_root, venv_python, csv_path, asset, data_dir, venue="mt5"):
+        seen["venue"] = venue
+        inner = _fake_lab_factory()
+        return inner(repo_root, venv_python, csv_path, asset, data_dir,
+                     venue=venue)
+
+    code, summary = autogen.run_cycle(
+        tmp_path, REPO_ROOT, Path("python.exe"),
+        assets=["btcusdt"], count=3, dry_run=True, now=now,
+        fetch_fn=_fake_cex_fetch_factory(now), lab_fn=lab_spy)
+    assert code == 0
+    assert summary["assets"]["btcusdt"]["status"] == "evaluated"
+    assert summary["assets"]["btcusdt"]["venue"] == "cex"
+    assert seen["venue"] == "cex"
+    reg = StrategyRegistry(str(tmp_path / "registry.json"))
+    reg.load()
+    assert reg.get("btcusdt:autogen_fake:v1").venue == "cex"
+
+
+def test_run_cycle_cex_uses_true_utc_clock(tmp_path):
+    # A bar 30 min ahead of true UTC is a future bar on the CEX clock
+    # (offset 0) but fine on the MT5 stamped clock (+3600 s). If the
+    # cycle wrongly applied STAMP_OFFSET to a CEX asset, this would
+    # evaluate instead of skipping.
+    now = 1_767_000_000.0
+    _seed_registry(tmp_path)
+
+    def fetch(symbol, count):
+        last = now + 1800
+        return [{"time": float(last - (count - 1 - i) * 60), "open": 1.0,
+                 "high": 1.0, "low": 1.0, "close": 1.0}
+                for i in range(count)]
+
+    code, summary = autogen.run_cycle(
+        tmp_path, REPO_ROOT, Path("python.exe"),
+        assets=["btcusdt"], count=3, dry_run=True, now=now,
+        fetch_fn=fetch, lab_fn=_fake_lab_factory())
+    assert code == 2
+    assert summary["assets"]["btcusdt"]["status"] == "skipped"
+    assert summary["assets"]["btcusdt"]["venue"] == "cex"
+
+
+def test_run_cycle_rejects_venue_mismatch(tmp_path):
+    _seed_registry(tmp_path)
+    with pytest.raises(ValueError, match="do not belong to venue"):
+        autogen.run_cycle(tmp_path, REPO_ROOT, Path("python.exe"),
+                          assets=["btcusdt"], count=3, venue="mt5")
+    with pytest.raises(ValueError, match="do not belong to venue"):
+        autogen.run_cycle(tmp_path, REPO_ROOT, Path("python.exe"),
+                          assets=["btcusd"], count=3, venue="cex")
+
+
+def test_run_all_venue_cex_registers_cex_entries(tmp_path):
+    _synthetic_csv(tmp_path / "btcusdt.csv")
+    summary = run_all(source="csv", count=3000,
+                      csv_path=tmp_path / "btcusdt.csv",
+                      output_dir=tmp_path, assets=["btcusdt"],
+                      generation_guard=True, venue="cex")
+    assert summary["assets"]["btcusdt"]["bar_count"] == 3000
+    reg = StrategyRegistry(tmp_path / "registry.json")
+    reg.load()
+    entries = reg.list()
+    assert entries
+    assert all(e.venue == "cex" for e in entries)
+    assert all(e.asset == "BTCUSDT" for e in entries)
+
+
+def test_sync_registry_entry_venue_mismatch_raises():
+    reg = StrategyRegistry()
+    with pytest.raises(ValueError, match="belongs to venue"):
+        _sync_registry_entry(reg, "btcusdt:ict_liquidity_sweep_reversal:v0",
+                             "h", StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL,
+                             "BTCUSDT", _report("btcusdt:ict_liquidity_sweep_reversal:v0", True),
+                             generation_guard=True, venue="mt5")
+    assert reg.get("btcusdt:ict_liquidity_sweep_reversal:v0") is None
+
+
+def test_sync_registry_entry_cex_registers_with_venue():
+    reg = StrategyRegistry()
+    _sync_registry_entry(reg, "btcusdt:ict_liquidity_sweep_reversal:v0",
+                         "h", StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL,
+                         "BTCUSDT", _report("btcusdt:ict_liquidity_sweep_reversal:v0", True),
+                         generation_guard=True, venue="cex")
+    entry = reg.get("btcusdt:ict_liquidity_sweep_reversal:v0")
+    assert entry.venue == "cex"
+    assert entry.stage is PromotionStage.CANDIDATE

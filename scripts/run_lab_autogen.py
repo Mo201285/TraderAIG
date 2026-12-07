@@ -64,6 +64,17 @@ LOOP_ASSETS: Tuple[str, ...] = (
     "usdchf", "usdsek", "eurgbp", "eurjpy", "gbpjpy", "audjpy",
     "cadjpy", "chfjpy", "euraud", "gbpaud",
 )
+
+# CEX leg (lab-universe expansion §15): OKX public klines for the
+# USDT pairs that will trade on OKX accounts. MT5 terminals never
+# see these symbols, so this is a SEPARATE set from LOOP_ASSETS,
+# not an extension of it. The lab pages history-candles per asset;
+# no keys are needed (public endpoint).
+CEX_ASSETS: Dict[str, str] = {
+    "btcusdt": "BTC-USDT",
+    "ethusdt": "ETH-USDT",
+}
+
 CRYPTO_ASSETS = frozenset(
     ("btcusd", "ethusd", "xrpusd", "solusd", "bnbusd"))
 
@@ -107,14 +118,18 @@ def stamped_now(now: Optional[float] = None) -> float:
 
 def check_bar_window(candles: List[Dict], asset: str,
                      expected_count: int,
-                     now: Optional[float] = None) -> Dict:
+                     now: Optional[float] = None,
+                     clock_offset_s: int = STAMP_OFFSET) -> Dict:
     """Fail-closed feed-health gate for one asset's bar window.
 
     Requires the exact bar count, strictly increasing bar times, no bar
     from the future (beyond the 300 s tolerance), and a last bar no older
     than the market's closure window (2h crypto, 7d Forex/metal). Returns
-    ``{"count", "first", "last", "age_s"}``. Raises ``ValueError`` with
-    the reason on any failure -- the caller skips the asset loudly.
+    ``{"count", "first", "last", "age_s"}``. ``clock_offset_s`` is
+    the bar-stamp offset vs true UTC: MT5 bars run +3600 s
+    (STAMP_OFFSET, the default); OKX bars are true UTC, so the CEX
+    leg passes 0. Raises ``ValueError`` with the reason on any
+    failure -- the caller skips the asset loudly.
     """
     if len(candles) != expected_count:
         raise ValueError(
@@ -131,13 +146,14 @@ def check_bar_window(candles: List[Dict], asset: str,
     if any(b <= a for a, b in zip(times, times[1:])):
         raise ValueError("%s: bar times are not strictly increasing"
                          % asset.upper())
-    ref = stamped_now(now)
+    ref = (time.time() if now is None else now) + clock_offset_s
     last = times[-1]
     if last > ref + FUTURE_TOLERANCE_S:
         raise ValueError(
             "%s: newest bar %.0f is %.0fs ahead of the stamped clock"
             % (asset.upper(), last, last - ref))
     max_age = (CRYPTO_MAX_AGE_S if asset.lower() in CRYPTO_ASSETS
+               or asset.lower() in CEX_ASSETS
                else FOREX_MAX_AGE_S)
     age = ref - last
     if age > max_age:
@@ -209,6 +225,67 @@ def fetch_worker_candles(symbol: str, count: int,
     raise RuntimeError(
         "%s: worker /candles failed on all ports %s: %s"
         % (symbol, list(ports), last_error))
+
+OKX_PAGE_SIZE = 300
+OKX_PAGE_PACING_S = 0.15
+
+
+def fetch_okx_candles(symbol: str, count: int) -> List[Dict]:
+    """Fetch M1 bars for one CEX asset from OKX public history-candles.
+
+    ``symbol`` is the lab asset (``btcusdt``); the OKX instrument id
+    comes from CEX_ASSETS. Pages ``after`` = the oldest timestamp
+    seen so far -- OKX's ``after`` walks BACKWARD in time -- until
+    ``count`` bars are collected, with 150 ms between pages. The
+    venue returns newest first per page; the result is de-duplicated
+    by timestamp and sorted oldest first, in the worker-dict shape
+    the lab expects (``time`` in seconds, OHLCV + tick_volume).
+    Raises ``RuntimeError`` on a short window or a non-``"0"`` API
+    code -- the caller skips the asset loudly. No keys: the endpoint
+    is public.
+    """
+    from execution.cex.venues import OKXVenue
+
+    asset = str(symbol).strip().lower()
+    inst_id = CEX_ASSETS.get(asset)
+    if inst_id is None:
+        raise RuntimeError(
+            "%s: not a CEX asset (no OKX instrument id)" % asset.upper())
+    want = int(count)
+    if want <= 0:
+        raise RuntimeError("%s: bad bar count %d" % (asset.upper(), want))
+    venue = OKXVenue(mode=OKXVenue.TESTNET)
+    bars: List[Dict] = []
+    seen = set()
+    before_ms: Optional[int] = None
+    while len(bars) < want:
+        page = venue.fetch_history_candles(
+            inst_id, "M1", OKX_PAGE_SIZE, before_ms=before_ms)
+        if not page:
+            break
+        for bar in page:
+            # _mk_candles returns Candle objects; normalize to the
+            # worker-dict shape the lab (and write_bars_csv) expects.
+            row = {"time": float(bar.time), "open": float(bar.open),
+                   "high": float(bar.high), "low": float(bar.low),
+                   "close": float(bar.close),
+                   "volume": float(bar.volume),
+                   "tick_volume": float(bar.tick_volume)}
+            ts = row["time"]
+            if ts in seen:
+                continue
+            seen.add(ts)
+            bars.append(row)
+        before_ms = int(min(float(bar.time) for bar in page) * 1000)
+        if len(page) < OKX_PAGE_SIZE:
+            break
+        time.sleep(OKX_PAGE_PACING_S)
+    bars.sort(key=lambda b: float(b["time"]))
+    if len(bars) != want:
+        raise RuntimeError(
+            "%s: OKX returned %d bars, expected %d"
+            % (asset.upper(), len(bars), want))
+    return bars
 
 
 def write_bars_csv(path: Path, candles: List[Dict]) -> Path:
@@ -319,7 +396,8 @@ def release_lock(lock_path: Path) -> None:
 
 def run_lab_subprocess(repo_root: Path, venv_python: Path, csv_path: Path,
                        asset: str, data_dir: Path,
-                       timeout: int = LAB_TIMEOUT_S) -> Dict:
+                       timeout: int = LAB_TIMEOUT_S,
+                       venue: str = "mt5") -> Dict:
     """Run one asset through the lab with the generation guard on.
 
     Returns ``{"returncode", "tail"}``; a timeout is returncode 124.
@@ -330,7 +408,7 @@ def run_lab_subprocess(repo_root: Path, venv_python: Path, csv_path: Path,
            str(Path(repo_root) / "scripts" / "strategy_lab_run.py"),
            "--source", "csv", "--csv-path", str(csv_path),
            "--assets", asset.lower(), "--output-dir", str(data_dir),
-           "--generation-guard", "--quiet"]
+           "--generation-guard", "--quiet", "--venue", venue]
     try:
         proc = subprocess.run(cmd, cwd=str(repo_root), capture_output=True,
                               text=True, timeout=timeout)
@@ -399,7 +477,8 @@ def run_cycle(data_dir: Path, repo_root: Path, venv_python: Path,
               count: int = BAR_COUNT, dry_run: bool = False,
               now: Optional[float] = None,
               fetch_fn: Optional[Callable] = None,
-              lab_fn: Optional[Callable] = None) -> Tuple[int, Dict]:
+              lab_fn: Optional[Callable] = None,
+              venue: Optional[str] = None) -> Tuple[int, Dict]:
     """Run one generation cycle. Returns ``(exit_code, summary)``.
 
     Raises ``RuntimeError``/``ValueError`` for loop-level failures (lock
@@ -410,10 +489,20 @@ def run_cycle(data_dir: Path, repo_root: Path, venv_python: Path,
     selected = [str(a).strip().lower()
                 for a in (assets if assets is not None else LOOP_ASSETS)]
     selected = [a for a in selected if a]
-    bad = [a for a in selected if a not in LOOP_ASSETS]
+    allowed = set(LOOP_ASSETS) | set(CEX_ASSETS)
+    bad = [a for a in selected if a not in allowed]
     if bad:
         raise ValueError(
             "assets outside the auto-generation set: %s" % bad)
+    if venue is not None:
+        venue = str(venue).strip().lower()
+        if venue not in ("mt5", "cex"):
+            raise ValueError("unknown venue: %s" % venue)
+        wrong = [a for a in selected
+                 if ("cex" if a in CEX_ASSETS else "mt5") != venue]
+        if wrong:
+            raise ValueError(
+                "assets %s do not belong to venue %s" % (wrong, venue))
     if not selected:
         raise ValueError("no assets selected for the generation cycle")
     cycle_id = time.strftime("%Y%m%d-%H%M%S",
@@ -439,13 +528,22 @@ def run_cycle(data_dir: Path, repo_root: Path, venv_python: Path,
         lab = lab_fn or run_lab_subprocess
         for asset in selected:
             symbol = asset.upper()
+            asset_venue = (venue if venue is not None else
+                         ("cex" if asset in CEX_ASSETS else "mt5"))
             t_asset = time.time()
             try:
-                candles = fetch(symbol, count)
-                info = check_bar_window(candles, asset, count, now=now)
+                if asset_venue == "cex" and fetch_fn is None:
+                    candles = fetch_okx_candles(symbol, count)
+                else:
+                    candles = fetch(symbol, count)
+                info = check_bar_window(
+                    candles, asset, count, now=now,
+                    clock_offset_s=(0 if asset_venue == "cex"
+                                    else STAMP_OFFSET))
             except Exception as exc:  # noqa: BLE001 - per-asset skip
                 per_asset[asset] = {"status": "skipped",
-                                    "reason": str(exc)}
+                                    "reason": str(exc),
+                                    "venue": asset_venue}
                 print("%s: SKIPPED (%s)" % (symbol, exc), flush=True)
                 continue
             csv_path = write_bars_csv(bars_dir / ("%s.csv" % asset),
@@ -454,17 +552,19 @@ def run_cycle(data_dir: Path, repo_root: Path, venv_python: Path,
             lab_started = time.time()
             try:
                 result = lab(repo_root, venv_python, csv_path, asset,
-                             data_dir)
+                             data_dir, venue=asset_venue)
             except Exception as exc:  # noqa: BLE001 - per-asset failure
                 per_asset[asset] = {"status": "failed",
                                     "reason": str(exc),
-                                    "bars": info}
+                                    "bars": info,
+                                    "venue": asset_venue}
                 print("%s: LAB FAILED (%s)" % (symbol, exc), flush=True)
                 continue
             if result.get("returncode") != 0:
                 per_asset[asset] = {"status": "failed",
                                     "reason": result.get("tail", ""),
-                                    "bars": info}
+                                    "bars": info,
+                                    "venue": asset_venue}
                 print("%s: LAB FAILED (rc=%s)"
                       % (symbol, result.get("returncode")), flush=True)
                 continue
@@ -479,6 +579,7 @@ def run_cycle(data_dir: Path, repo_root: Path, venv_python: Path,
                 and a == symbol)
             per_asset[asset] = {"status": "evaluated", "bars": info,
                                 "new_registered": new,
+                                "venue": asset_venue,
                                 "promoted_to_candidate": promoted,
                                 "archived": archived,
                                 "elapsed_s": round(time.time() - t_asset, 1)}
@@ -560,6 +661,11 @@ def main(argv=None) -> int:
     ap.add_argument("--assets", type=str, default=None,
                     help="comma-separated asset subset of the loop set "
                     "(default: all %d)" % len(LOOP_ASSETS))
+    ap.add_argument("--venue", type=str, default=None,
+                    choices=["mt5", "cex"],
+                    help="venue leg to run (default: derived from "
+                    "--assets; a venue that mismatches an asset is "
+                    "refused)")
     ap.add_argument("--count", type=int, default=BAR_COUNT,
                     help="M1 bars per asset (default %d)" % BAR_COUNT)
     ap.add_argument("--dry-run", action="store_true",
@@ -588,7 +694,8 @@ def main(argv=None) -> int:
         code, summary = run_cycle(
             data_dir, args.repo_root, args.venv_python,
             assets=(args.assets.split(",") if args.assets else None),
-            count=args.count, dry_run=args.dry_run)
+            count=args.count, dry_run=args.dry_run,
+            venue=args.venue)
     except (RuntimeError, ValueError) as exc:
         print("lab-autogen: refusing: %s" % exc, flush=True)
         return 1

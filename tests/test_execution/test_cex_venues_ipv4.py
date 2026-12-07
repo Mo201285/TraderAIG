@@ -190,3 +190,67 @@ def test_request_curl_cloudflare_1010_hints(monkeypatch):
                                "GET", {"OK-ACCESS-KEY": "k"}, None)
     assert out["error"].startswith("HTTP 403:")
     assert "Cloudflare" in out["error"]
+
+
+# ------------------------------------------------- fetch_history_candles (CEX leg)
+
+def _okx_history_payload(rows):
+    return {"code": "0", "msg": "", "data": rows}
+
+
+def _okx_row(ts_ms, price="50000"):
+    return [str(ts_ms), price, price, price, price, "1.5"]
+
+
+def test_okx_fetch_history_candles_sends_before_as_after(monkeypatch):
+    venue = OKXVenue(mode="paper")
+    seen = {}
+
+    def fake_request(method, url, **kwargs):
+        seen["url"] = url
+        return _okx_history_payload([_okx_row(1700000000000)])
+
+    monkeypatch.setattr(venue, "_request", fake_request)
+    out = venue.fetch_history_candles("BTC-USDT", "M1", 300,
+                                      before_ms=1700000060000)
+    assert "history-candles" in seen["url"]
+    assert "instId=BTC-USDT" in seen["url"]
+    assert "after=1700000060000" in seen["url"]
+    assert len(out) == 1
+
+
+def test_okx_fetch_history_candles_flips_newest_first_and_ms_to_s(monkeypatch):
+    venue = OKXVenue(mode="paper")
+    rows = [_okx_row(1700000000000 + i * 60000, str(50000 + i))
+            for i in range(2, -1, -1)]
+    monkeypatch.setattr(
+        venue, "_request",
+        lambda method, url, **kwargs: _okx_history_payload(rows))
+    out = venue.fetch_history_candles("BTC-USDT", "M1", 300)
+    assert [c.time for c in out] == [1700000000.0, 1700000060.0,
+                                     1700000120.0]
+    assert [c.close for c in out] == [50000.0, 50001.0, 50002.0]
+
+
+def test_okx_fetch_history_candles_clamps_count(monkeypatch):
+    venue = OKXVenue(mode="paper")
+    seen = {}
+
+    def fake_request(method, url, **kwargs):
+        seen["url"] = url
+        return _okx_history_payload([])
+
+    monkeypatch.setattr(venue, "_request", fake_request)
+    assert venue.fetch_history_candles("BTC-USDT", "M1", 500) == []
+    assert "limit=300" in seen["url"]
+    assert venue.fetch_history_candles("BTC-USDT", "M1", 0) == []
+    assert "limit=1" in seen["url"]
+
+
+def test_okx_fetch_history_candles_error_payload_returns_empty(monkeypatch):
+    venue = OKXVenue(mode="paper")
+    monkeypatch.setattr(
+        venue, "_request",
+        lambda method, url, **kwargs: {"code": "50114", "msg": "x",
+                                       "data": []})
+    assert venue.fetch_history_candles("BTC-USDT", "M1", 300) == []

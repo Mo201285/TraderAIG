@@ -32,6 +32,7 @@ from operations.okx_feed import OKXFeed
 from operations.pairs_provider import provider_symbols
 from operations.position_manager import PositionManager, _MANAGEMENT_META_KEYS
 from operations.twelvedata_feed import TwelveDataFeed
+from research.strategy_lab.contracts import classify_venue
 from schools.board import school_board
 
 
@@ -82,22 +83,33 @@ def _load_registry_entries() -> List[Dict[str, Any]]:
         return []
 
 
-def _is_order_eligible(entry: Dict[str, Any]) -> bool:
+def _is_order_eligible(entry: Dict[str, Any],
+                         venue: str = "mt5") -> bool:
     """Whether one registry entry is a promotion-cleared strategy.
 
     The same predicate the governor's strategy floor applies: stage `paper`
     or `production`, and an instrument type that is actually classified (an
     `unknown` or tokenized-equity type is not a strategy the desk can grade,
-    so it never counts as cleared).
+    so it never counts as cleared). The entry must also belong to the
+    asking venue: a CEX entry never clears for the MT5 engine and vice
+    versa. A missing venue is derived from the asset (the engine reads
+    the raw registry file, so legacy rows stored before the ``venue``
+    field existed carry no key); a stored-but-invalid venue never
+    clears for any venue.
     """
     stage = str(entry.get("stage") or "").strip().lower()
     instrument_type = str(
         entry.get("instrument_type") or "unknown").strip().lower()
+    venue_raw = str(entry.get("venue") or "").strip().lower()
+    if not venue_raw:
+        venue_raw = classify_venue(str(entry.get("asset") or ""))
+    if venue_raw != str(venue or "mt5").strip().lower():
+        return False
     return (stage in ORDER_ELIGIBLE_STAGES
             and instrument_type not in ("", "unknown", "tokenized_equity"))
 
 
-def promotion_cleared_strategies() -> List[str]:
+def promotion_cleared_strategies(venue: str = "mt5") -> List[str]:
     """Strategy ids the governor would let reach an order right now.
 
     Reads the same persisted registry file, and the same stage vocabulary, that
@@ -109,12 +121,12 @@ def promotion_cleared_strategies() -> List[str]:
     out: List[str] = []
     for entry in _load_registry_entries():
         sid = str(entry.get("strategy_id") or "").strip()
-        if sid and _is_order_eligible(entry):
+        if sid and _is_order_eligible(entry, venue=venue):
             out.append(sid)
     return out
 
 
-def promotion_cleared_symbols() -> List[str]:
+def promotion_cleared_symbols(venue: str = "mt5") -> List[str]:
     """Symbols with at least one promotion-cleared strategy.
 
     The symbol comes from the registry entry's explicit `asset` field (e.g.
@@ -125,7 +137,7 @@ def promotion_cleared_symbols() -> List[str]:
     """
     out: List[str] = []
     for entry in _load_registry_entries():
-        if not _is_order_eligible(entry):
+        if not _is_order_eligible(entry, venue=venue):
             continue
         asset = str(entry.get("asset") or "").strip().upper()
         if asset and asset not in out:
@@ -134,7 +146,8 @@ def promotion_cleared_symbols() -> List[str]:
 
 
 def derive_active_symbols(configured: Sequence[str],
-                          state_ref: Optional[Any] = None) -> List[str]:
+                          state_ref: Optional[Any] = None,
+                          venue: str = "mt5") -> List[str]:
     """The engine's active symbols: provider ∩ configured ∩ cleared ∩ policy-allowed.
 
     - `provider` is the fixed pairs provider's universe (``operations/
@@ -170,7 +183,7 @@ def derive_active_symbols(configured: Sequence[str],
     universe = [sym for sym in provider if sym in configured_set]
     if not universe:
         return []
-    cleared = set(promotion_cleared_symbols())
+    cleared = set(promotion_cleared_symbols(venue=venue))
     if not cleared:
         return []
     candidates = [sym for sym in universe if sym in cleared]
@@ -516,7 +529,7 @@ class LiveEngine:
             return
         try:
             active = derive_active_symbols(self._configured_symbols,
-                                           self._state)
+                                           self._state, venue="mt5")
         except Exception as exc:  # noqa: BLE001 - derive is total; never kill the loop
             log.error("LiveEngine symbol refresh failed: %s", exc)
             return
@@ -825,7 +838,7 @@ class LiveEngine:
     def _eligible_strategies(self) -> List[str]:
         if self._eligible_strategies_provider is not None:
             return self._eligible_strategies_provider()
-        return promotion_cleared_strategies()
+        return promotion_cleared_strategies(venue="mt5")
 
     def _launch_check_kwargs(self) -> Dict[str, Any]:
         """The per-account identity + evidence for this engine's gate.
@@ -1423,7 +1436,7 @@ def _worker_engine_readiness(account_id: str,
     login = str(row.get("venue_login") or "").strip()
     server = str(row.get("venue_server") or "").strip()
     armed = mt5_live_armed()
-    cleared = promotion_cleared_strategies()
+    cleared = promotion_cleared_strategies(venue="mt5")
     quarantined = quarantined_strategies()
     from accounts.live_authorization import account_live_authorizations
 
@@ -1501,7 +1514,7 @@ def live_engine_readiness_for_engine(
     from accounts.live_authorization import account_live_authorizations
     from operations.launch import collect_mt5_runtime_checks
 
-    cleared = promotion_cleared_strategies()
+    cleared = promotion_cleared_strategies(venue="mt5")
     quarantined = quarantined_strategies()
     armed = mt5_live_armed()
     # No terminal adapter (cloud): the engine has no MT5 identity to

@@ -385,7 +385,7 @@ def test_paper_engine_keeps_configured_loops_when_registry_missing(
     assert set(engine._loops) == {"BTCUSD", "XAUUSD"}
     assert set(engine._paper_desks) == {"BTCUSD", "XAUUSD"}
     # Simulate CI: the registry file is absent, so nothing is cleared.
-    monkeypatch.setattr(le, "promotion_cleared_symbols", lambda: [])
+    monkeypatch.setattr(le, "promotion_cleared_symbols", lambda venue="mt5": [])
     engine._refresh_symbols()
     assert engine.status()["symbols"] == ["BTCUSD", "XAUUSD"]
     assert set(engine._loops) == {"BTCUSD", "XAUUSD"}
@@ -394,3 +394,54 @@ def test_paper_engine_keeps_configured_loops_when_registry_missing(
     from operations.backtest import PaperExecutor
     assert all(isinstance(d, PaperExecutor)
                for d in engine._paper_desks.values())
+
+
+# ------------------------------------------------------------ venue (CEX leg)
+
+def test_promotion_cleared_symbols_venue_isolation(registry, monkeypatch):
+    _no_policy(monkeypatch)
+    _write(registry, [
+        {**_entry("btcusd:ict_liquidity_sweep_reversal:v1", "paper", "BTCUSD"),
+         "venue": "mt5"},
+        {**_entry("btcusdt:ict_liquidity_sweep_reversal:v1", "paper", "BTCUSDT"),
+         "venue": "cex"},
+    ])
+    assert le.promotion_cleared_symbols(venue="mt5") == ["BTCUSD"]
+    assert le.promotion_cleared_symbols(venue="cex") == ["BTCUSDT"]
+    assert le.promotion_cleared_strategies(venue="mt5") == [
+        "btcusd:ict_liquidity_sweep_reversal:v1"]
+    assert le.promotion_cleared_strategies(venue="cex") == [
+        "btcusdt:ict_liquidity_sweep_reversal:v1"]
+
+
+def test_derive_excludes_wrong_venue_entries(registry, monkeypatch):
+    _no_policy(monkeypatch)
+    _write(registry, [
+        {**_entry("btcusd:ict_liquidity_sweep_reversal:v1", "paper", "BTCUSD"),
+         "venue": "cex"},
+    ])
+    assert le.derive_active_symbols(["BTCUSD"], venue="mt5") == []
+    assert le.derive_active_symbols(["BTCUSD"], venue="cex") == ["BTCUSD"]
+
+
+def test_unknown_venue_never_eligible(registry, monkeypatch):
+    _no_policy(monkeypatch)
+    _write(registry, [
+        {**_entry("btcusd:ict_liquidity_sweep_reversal:v1", "paper", "BTCUSD"),
+         "venue": "bogus"},
+    ])
+    assert le.promotion_cleared_symbols(venue="mt5") == []
+    assert le.promotion_cleared_symbols(venue="cex") == []
+    assert le._is_order_eligible(
+        {"stage": "paper", "asset": "BTCUSD", "instrument_type": "crypto",
+         "venue": "bogus"}, venue="mt5") is False
+
+
+def test_missing_venue_derives_from_asset(registry, monkeypatch):
+    _no_policy(monkeypatch)
+    _write(registry, [
+        _entry("btcusd:ict_liquidity_sweep_reversal:v1", "paper", "BTCUSD"),
+        _entry("btcusdt:ict_liquidity_sweep_reversal:v1", "paper", "BTCUSDT"),
+    ])
+    assert le.promotion_cleared_symbols(venue="mt5") == ["BTCUSD"]
+    assert le.promotion_cleared_symbols(venue="cex") == ["BTCUSDT"]

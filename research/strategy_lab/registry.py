@@ -20,7 +20,11 @@ from .contracts import (
     StrategyRegistryEntry,
     TOKENIZED_EQUITY_INSTRUMENT_TYPE,
     UNKNOWN_INSTRUMENT_TYPE,
+    VENUE_CEX,
+    VENUE_MT5,
+    VENUE_UNKNOWN,
     ValidationReport,
+    classify_venue,
     classify_instrument_type,
 )
 
@@ -155,6 +159,39 @@ def _atomic_write_json(path: str, payload: list) -> None:
     _fsync_directory(directory)
 
 
+def entry_from_dict(d: Dict) -> StrategyRegistryEntry:
+    """Build one registry entry from a stored dict (shared builder).
+
+    The single construction site for ``StrategyRegistry.load()`` and
+    ``PriorProvider.load()`` so the two readers cannot drift apart.
+    A stored venue of ``mt5``/``cex`` is kept as-is; a missing venue
+    is derived from the asset (all pre-venue rows are MT5-leg); a
+    stored-but-invalid venue stays ``unknown`` -- fail-closed, never
+    silently re-derived.
+    """
+    venue_raw = str(d.get("venue") or "").strip().lower()
+    if venue_raw in (VENUE_MT5, VENUE_CEX):
+        venue = venue_raw
+    elif venue_raw == "":
+        venue = classify_venue(d["asset"])
+    else:
+        venue = VENUE_UNKNOWN
+    return StrategyRegistryEntry(
+        strategy_id=d["strategy_id"],
+        variant_hash=d["variant_hash"],
+        family=StrategyFamily(d["family"]),
+        asset=d["asset"],
+        stage=PromotionStage(d["stage"]),
+        validation=ValidationReport(**d["validation"])
+        if d.get("validation") else None,
+        history=list(d.get("history", [])),
+        live_performance=d.get("live_performance") or {},
+        instrument_type=str(
+            d.get("instrument_type") or "unknown").strip().lower(),
+        venue=venue,
+    )
+
+
 class StrategyRegistry:
     def __init__(self, path: Optional[str] = None) -> None:
         self.path = path
@@ -168,8 +205,13 @@ class StrategyRegistry:
                  initial: PromotionStage = PromotionStage.RESEARCH,
                  validation: Optional[ValidationReport] = None,
                  instrument_type: str = "unknown",
+                 venue: str = "mt5",
                  ) -> StrategyRegistryEntry:
         requested_type = str(instrument_type or "unknown").strip().lower()
+        requested_venue = str(venue or "mt5").strip().lower()
+        if requested_venue not in (VENUE_MT5, VENUE_CEX):
+            raise ValueError(
+                "venue must be 'mt5' or 'cex', got %r" % venue)
         if requested_type == UNKNOWN_INSTRUMENT_TYPE:
             # No type given: derive it from the asset symbol. An explicit
             # type still wins; only a genuinely unclassifiable asset stays
@@ -210,6 +252,15 @@ class StrategyRegistry:
                 entry.stage = initial
             if requested_type != UNKNOWN_INSTRUMENT_TYPE:
                 entry.instrument_type = requested_type
+            current_venue = str(entry.venue or VENUE_UNKNOWN).strip().lower()
+            if (current_venue in (VENUE_MT5, VENUE_CEX)
+                    and current_venue != requested_venue):
+                raise ValueError(
+                    f"strategy {strategy_id} already has venue "
+                    f"{entry.venue!r}; refusing to replace it "
+                    f"with {requested_venue!r}")
+            if current_venue not in (VENUE_MT5, VENUE_CEX):
+                entry.venue = requested_venue
             entry.history.append(f"registered#{initial.value}")
             self._save()
             return entry
@@ -232,6 +283,7 @@ class StrategyRegistry:
             validation=validation,
             history=[f"registered#{initial.value}"],
             instrument_type=requested_type,
+            venue=requested_venue,
         )
         self._entries[strategy_id] = entry
         self._save()
@@ -265,6 +317,29 @@ class StrategyRegistry:
             return None
         entry.instrument_type = derived
         entry.history.append(f"reclassify#{derived}")
+        self._save()
+        return derived
+
+    def refresh_venue(self, strategy_id: str) -> Optional[str]:
+        """Re-derive one entry's venue from its asset symbol.
+
+        Mirror of ``refresh_instrument_type``: only fills in rows
+        whose stored venue is missing or invalid and whose asset
+        classifies cleanly. Every other row is left untouched --
+        an explicit venue still wins. The change is a label only;
+        it never moves a stage.
+        """
+        entry = self._entries.get(strategy_id)
+        if entry is None:
+            return None
+        current = str(entry.venue or "").strip().lower()
+        if current in (VENUE_MT5, VENUE_CEX):
+            return None
+        derived = classify_venue(entry.asset)
+        if derived in ("", VENUE_UNKNOWN):
+            return None
+        entry.venue = derived
+        entry.history.append(f"reclassify_venue#{derived}")
         self._save()
         return derived
 
@@ -326,6 +401,10 @@ class StrategyRegistry:
         if (instrument_type in ("", UNKNOWN_INSTRUMENT_TYPE)
                 and target in (PromotionStage.PAPER, PromotionStage.PRODUCTION)):
             return "instrument_type_unknown_research_only"
+        venue = str(entry.venue or "").strip().lower()
+        if (venue not in (VENUE_MT5, VENUE_CEX)
+                and target in (PromotionStage.PAPER, PromotionStage.PRODUCTION)):
+            return "venue_unknown_research_only"
         return None
 
     def demote(self, strategy_id: str, reason: str) -> bool:
@@ -495,18 +574,6 @@ class StrategyRegistry:
             return 0
         data = _read_json_with_retry(self.path)
         for d in data:
-            entry = StrategyRegistryEntry(
-                strategy_id=d["strategy_id"],
-                variant_hash=d["variant_hash"],
-                family=StrategyFamily(d["family"]),
-                asset=d["asset"],
-                stage=PromotionStage(d["stage"]),
-                validation=ValidationReport(**d["validation"])
-                if d.get("validation") else None,
-                history=list(d.get("history", [])),
-                live_performance=d.get("live_performance") or {},
-                instrument_type=str(
-                    d.get("instrument_type") or "unknown").strip().lower(),
-            )
+            entry = entry_from_dict(d)
             self._entries[entry.strategy_id] = entry
         return len(data)

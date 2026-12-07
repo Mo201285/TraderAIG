@@ -38,6 +38,7 @@ from research.strategy_lab.contracts import (  # noqa: E402
     StrategyFamily,
     TradeObservation,
     ValidationReport,
+    classify_venue,
 )
 from research.strategy_lab.features import extract_features  # noqa: E402
 from research.strategy_lab.genome import matrix_variants  # noqa: E402
@@ -114,7 +115,8 @@ _GENERATION_PROTECTED_STAGES = (
 def _sync_registry_entry(registry: StrategyRegistry, sid: str,
                          variant_hash: str, family: StrategyFamily,
                          asset: str, report: ValidationReport,
-                         generation_guard: bool = False) -> None:
+                         generation_guard: bool = False,
+                         venue: str = "mt5") -> None:
     """Register/refresh a strategy's entry from the current run's evidence.
 
     Always attaches the latest validation so the registry never carries a
@@ -136,8 +138,16 @@ def _sync_registry_entry(registry: StrategyRegistry, sid: str,
 
     All mutations batch into a single registry write per call (see
     StrategyRegistry.batch_saves); the per-asset loop in run_all
-    batches further to one write per asset.
+    batches further to one write per asset. The entry is tagged
+    with ``venue`` (``mt5`` or ``cex``); an asset whose derived
+    venue (USDT suffix -> cex, else mt5) does not match ``venue``
+    raises ValueError before any registry write.
     """
+    expected_venue = classify_venue(asset)
+    if str(venue or "mt5").strip().lower() != expected_venue:
+        raise ValueError(
+            "asset %s belongs to venue %s, not %s"
+            % (asset, expected_venue, venue))
     # One write per variant: register + attach_validation + promote
     # used to cost up to three full registry rewrites each.
     with registry.batch_saves():
@@ -146,7 +156,8 @@ def _sync_registry_entry(registry: StrategyRegistry, sid: str,
                 and existing.stage in _GENERATION_PROTECTED_STAGES):
             return
         if existing is None:
-            registry.register(sid, variant_hash, family, asset)
+            registry.register(sid, variant_hash, family, asset,
+                               venue=venue)
         else:
             # Pre-existing rows were registered before the classifier
             # existed (or before it could read their asset), so their
@@ -156,6 +167,7 @@ def _sync_registry_entry(registry: StrategyRegistry, sid: str,
             # from paper/production on a stale label. Typed rows are
             # untouched; the change is a label only, never a stage.
             registry.refresh_instrument_type(sid)
+            registry.refresh_venue(sid)
         registry.attach_validation(sid, report)
         entry = registry.get(sid)
         if report.passed and entry:
@@ -422,7 +434,8 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
             progress_cb=None, start_pos: int = 0,
             assets: Optional[Sequence[str]] = None,
             interval: str = "1min",
-            generation_guard: bool = False) -> Dict:
+            generation_guard: bool = False,
+            venue: str = "mt5") -> Dict:
     """Full pipeline across the selected assets (default: ASSETS).
 
     With ``generation_guard`` the run is an automated generation cycle:
@@ -494,7 +507,8 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
                 all_reports.append(report)
                 _sync_registry_entry(registry, sid, variant.variant_hash,
                                      variant.family, sym, report,
-                                     generation_guard=generation_guard)
+                                     generation_guard=generation_guard,
+                                     venue=venue)
 
         # Export observations to jsonl (fresh per run; append is a crash hazard)
         obs_path = out_dir / f"observations_{asset}.jsonl"
@@ -638,6 +652,10 @@ def main(argv=None) -> int:
     ap.add_argument("--assets", type=str, default=None,
                     help="comma-separated asset subset (default: all of ASSETS); "
                     "lets one pair run bounded, e.g. --assets eurusd")
+    ap.add_argument("--venue", type=str, default="mt5",
+                    choices=["mt5", "cex"],
+                    help="venue leg to run (default mt5); the asset's "
+                    "derived venue must match, else the run refuses")
     ap.add_argument("--generation-guard", action="store_true",
                     help="automated generation mode: registry writes stop at "
                     "CANDIDATE, governed entries (validated/paper/production/"
@@ -657,6 +675,7 @@ def main(argv=None) -> int:
         assets=(args.assets.split(",") if args.assets else None),
         interval=args.interval,
         generation_guard=args.generation_guard,
+        venue=args.venue,
     )
     print_summary(summary)
     return 0

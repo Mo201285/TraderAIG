@@ -163,28 +163,6 @@ def _sl_guard_params() -> tuple[float, float]:
     return (spreads if spreads > 0 else 0.0, ticks if ticks > 0 else 0.0)
 
 
-def trailing_drawdown_pct(peak_equity: Any, current_equity: Any) -> Optional[float]:
-    """True trailing drawdown from the equity peak, as a fraction.
-
-    ``1 - equity / peak``: 0.0 at a new peak, 0.10 at a 10% retreat from it.
-    Returns None when the peak was never measured (peak <= 0) or either
-    value is not a number -- an unmeasurable drawdown is not a zero one.
-
-    Local copy of ``risk.evaluation.trailing_drawdown_pct`` from main:
-    this branch predates the real-account evaluation cycle (which owns
-    ``risk/evaluation.py``), so the gate's helper lives here until the
-    branches converge. Same formula, same contract.
-    """
-    try:
-        peak = float(peak_equity)
-        equity = float(current_equity)
-    except (TypeError, ValueError):
-        return None
-    if peak <= 0:
-        return None
-    return 1.0 - equity / peak
-
-
 class RiskGovernor:
     """Hard gate for every trade. Cannot be bypassed by other components."""
 

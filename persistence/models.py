@@ -402,6 +402,45 @@ class LiveStateSnapshotDB(Base):
         Float, default=lambda: datetime.now(timezone.utc).timestamp())
 
 
+class MirrorLabSummaryDB(Base):
+    """Latest device-pushed lab-summary snapshots (cloud mirror, design §3.1).
+
+    Display-only: counts per stage/asset + the paper list + the registry
+    hash. The cloud never governs from this table.
+    """
+
+    __tablename__ = "mirror_lab_summaries"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    content_hash: Mapped[str] = mapped_column(String(64), default="")
+    collected_at: Mapped[float] = mapped_column(Float, default=0.0)
+    received_at: Mapped[float] = mapped_column(Float, default=0.0)
+    source: Mapped[str] = mapped_column(String(32), default="device")
+    published_by: Mapped[str] = mapped_column(String(64), default="")
+
+
+class MirrorVenueCandlesDB(Base):
+    """Latest device-pushed venue-candle windows (cloud mirror, design §3.2b).
+
+    Display-only: one row per symbol + timeframe. The cloud never governs
+    from this table, and these bars are never mixed into the canonical
+    plane (Twelve Data bars own the plane; venue bars live here only).
+    """
+
+    __tablename__ = "mirror_venue_candles"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    symbol: Mapped[str] = mapped_column(String(16), default="")
+    timeframe: Mapped[str] = mapped_column(String(8), default="")
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    content_hash: Mapped[str] = mapped_column(String(64), default="")
+    collected_at: Mapped[float] = mapped_column(Float, default=0.0)
+    received_at: Mapped[float] = mapped_column(Float, default=0.0)
+    source: Mapped[str] = mapped_column(String(32), default="device")
+    published_by: Mapped[str] = mapped_column(String(64), default="")
+
+
 class LiveGrantRequestDB(Base):
     """Deferred live-authorization request (bundle §5.3).
 

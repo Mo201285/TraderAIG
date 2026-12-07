@@ -11,7 +11,7 @@ import json
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
@@ -36,6 +36,8 @@ from persistence.models import (
     EvaluationHaltRecord,
     LiveGrantRequestDB,
     LiveStateSnapshotDB,
+    MirrorLabSummaryDB,
+    MirrorVenueCandlesDB,
     OpsRunRecordDB,
     ProductEntitlementDB,
     UserRecord,
@@ -1036,6 +1038,110 @@ class LiveStateRepository:
             "source": row.source or "device",
             "updated_at": row.updated_at,
         }
+
+    def latest_received_at(self) -> Optional[float]:
+        """Newest received_at across live_state_snapshots, or None.
+
+        The health mirror line reads through this so a missing table or
+        an empty store degrades to "missing" instead of raising.
+        """
+        value = self._session.execute(
+            select(func.max(LiveStateSnapshotDB.received_at))).scalar_one_or_none()
+        return float(value) if value is not None else None
+
+
+class MirrorRepository:
+    """Display-only mirror snapshots pushed by the device (cloud mirror).
+
+    Append-only with a bounded history: the newest MIRROR_MAX_SNAPSHOTS
+    rows per stream are kept (24h at a 5-minute push); older rows are
+    pruned on save. Reads return the latest row only. Nothing here is
+    ever read by a governance path.
+    """
+
+    def __init__(self, session: Optional[Session] = None) -> None:
+        self._session = session if session is not None else bind_test_session()
+
+    def save_lab_summary(self, payload: Dict[str, Any], *,
+                         received_at: float) -> Dict[str, Any]:
+        row = MirrorLabSummaryDB(
+            payload_json=dumps(payload),
+            content_hash=str(payload.get("content_hash") or ""),
+            collected_at=float(payload.get("collected_at") or 0.0),
+            received_at=float(received_at),
+            source=str(payload.get("source") or "device"),
+            published_by=str(payload.get("published_by") or ""),
+        )
+        self._session.add(row)
+        self._session.commit()
+        self._prune(MirrorLabSummaryDB)
+        return self._row_to_entry(row)
+
+    def get_latest_lab_summary(self) -> Optional[Dict[str, Any]]:
+        row = self._session.execute(
+            select(MirrorLabSummaryDB)
+            .order_by(MirrorLabSummaryDB.id.desc())).scalars().first()
+        return self._row_to_entry(row) if row is not None else None
+
+    def save_venue_candles(self, symbol: str, timeframe: str,
+                           payload: Dict[str, Any], *,
+                           received_at: float) -> Dict[str, Any]:
+        row = MirrorVenueCandlesDB(
+            symbol=str(symbol or "").upper(),
+            timeframe=str(timeframe or "").upper(),
+            payload_json=dumps(payload),
+            content_hash=str(payload.get("content_hash") or ""),
+            collected_at=float(payload.get("collected_at") or 0.0),
+            received_at=float(received_at),
+            source=str(payload.get("source") or "device"),
+            published_by=str(payload.get("published_by") or ""),
+        )
+        self._session.add(row)
+        self._session.commit()
+        self._prune(MirrorVenueCandlesDB, symbol=row.symbol,
+                    timeframe=row.timeframe)
+        return self._row_to_entry(row)
+
+    def get_latest_venue_candles(self, symbol: str,
+                                 timeframe: str) -> Optional[Dict[str, Any]]:
+        row = self._session.execute(
+            select(MirrorVenueCandlesDB)
+            .where(MirrorVenueCandlesDB.symbol == str(symbol).upper())
+            .where(MirrorVenueCandlesDB.timeframe == str(timeframe).upper())
+            .order_by(MirrorVenueCandlesDB.id.desc())).scalars().first()
+        return self._row_to_entry(row) if row is not None else None
+
+    def _prune(self, model, *, symbol: Optional[str] = None,
+               timeframe: Optional[str] = None) -> None:
+        """Keep only the newest MIRROR_MAX_SNAPSHOTS rows per stream."""
+        from operations.mirror import MIRROR_MAX_SNAPSHOTS
+
+        stmt = select(model.id).order_by(model.id.desc())
+        if symbol is not None:
+            stmt = stmt.where(model.symbol == symbol)
+        if timeframe is not None:
+            stmt = stmt.where(model.timeframe == timeframe)
+        stale_ids = self._session.execute(
+            stmt.offset(MIRROR_MAX_SNAPSHOTS)).scalars().all()
+        if stale_ids:
+            self._session.execute(
+                delete(model).where(model.id.in_(stale_ids)))
+            self._session.commit()
+
+    @staticmethod
+    def _row_to_entry(row) -> Dict[str, Any]:
+        entry = {
+            "payload": loads(row.payload_json),
+            "content_hash": row.content_hash,
+            "collected_at": row.collected_at,
+            "received_at": row.received_at,
+            "source": row.source or "device",
+            "published_by": row.published_by,
+        }
+        if isinstance(row, MirrorVenueCandlesDB):
+            entry["symbol"] = row.symbol
+            entry["timeframe"] = row.timeframe
+        return entry
 
 
 class LiveGrantRequestRepository:

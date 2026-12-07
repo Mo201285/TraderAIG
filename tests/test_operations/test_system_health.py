@@ -319,3 +319,33 @@ def test_database_health_is_memory_only_when_persistence_off(client):
     comp = client.get("/system/health").json()["components"]["database"]
     assert comp["ok"] is False
     assert comp["detail"] == "memory-only (persistence layer off)"
+# ---------------------------------------------------------------------------
+# Cloud mirror (§3.3): by-design-off components carry a mode, and the rollup
+# counts only active-mode components
+# ---------------------------------------------------------------------------
+
+
+def test_system_health_components_carry_a_mode(client):
+    """Every component reports its mode: active, or by-design-off."""
+    body = client.get("/system/health").json()
+    for label, comp in body["components"].items():
+        assert comp["mode"] in ("active", "by-design-off"), label
+
+
+def test_system_health_by_design_components_say_so(client):
+    """On the cloud, execution/ai/dspy are absent BY DESIGN, not broken."""
+    body = client.get("/system/health").json()
+    comps = body["components"]
+    for label in ("ai", "dspy", "execution"):
+        assert comps[label]["mode"] == "by-design-off", label
+        assert "by design" in comps[label]["detail"], label
+    assert comps["market_data"]["mode"] == "active"
+
+
+def test_system_health_mirror_line_is_present(client):
+    """The health response carries the mirror line (§3.3)."""
+    body = client.get("/system/health").json()
+    mirror = body["mirror"]
+    assert mirror["state"] in ("fresh", "stale", "missing")
+    assert "last_device_snapshot_at" in mirror
+    assert "age_seconds" in mirror

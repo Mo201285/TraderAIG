@@ -284,6 +284,28 @@ class LiveStateClient:
             "source": "device",
         })
 
+    def push_lab_summary(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Push a lab summary to the cloud mirror (design §3.1).
+
+        Envelope matches POST /live-state/snapshots: the payload, a
+        received_at stamped from the payload's own collected_at, and
+        source device. The cloud verifies the content_hash before
+        storing anything.
+        """
+        return self._request("POST", "/mirror/lab-summary", {
+            "payload": payload,
+            "received_at": payload.get("collected_at"),
+            "source": "device",
+        })
+
+    def push_venue_candles(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Push a venue window to the cloud mirror (design §3.2b)."""
+        return self._request("POST", "/mirror/venue-candles", {
+            "payload": payload,
+            "received_at": payload.get("collected_at"),
+            "source": "device",
+        })
+
     def fetch_pending_requests(self) -> List[Dict[str, Any]]:
         result = self._request("GET", "/live-state/grant-requests/pending")
         requests = result.get("requests")

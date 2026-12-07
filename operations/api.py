@@ -739,8 +739,13 @@ def system_health() -> Dict:
     """Aggregate system health across the UPDATE.md IIOS layers.
 
     Read-only; never imports dspy in-process and never raises. Each component
-    is ``{status, ok, detail}`` with status in Healthy/Degraded/Disconnected/
-    Error, so the dashboard can render the §50 "System Health" screen.
+    is ``{status, ok, detail, mode}`` with status in
+    Healthy/Degraded/Disconnected/Error, so the dashboard can render the
+    §50 "System Health" screen. ``mode`` is "active" for a live component
+    and "by-design-off" for a component that is absent BY DESIGN on this
+    deployment (execution/ai/dspy on the cloud); the overall rollup counts
+    only active-mode components, so a by-design absence never drags the
+    badge to Degraded (cloud mirror, design §3.3).
     """
     import datetime as _dt
     from core.config import settings
@@ -748,10 +753,12 @@ def system_health() -> Dict:
     components: Dict[str, Dict] = {}
 
     def _comp(label: str, ok: bool, detail: str,
-              status: Optional[str] = None) -> None:
+              status: Optional[str] = None,
+              mode: str = "active") -> None:
         if status is None:
             status = ("Healthy" if ok else "Disconnected")
-        components[label] = {"status": status, "ok": bool(ok), "detail": detail}
+        components[label] = {"status": status, "ok": bool(ok),
+                             "detail": detail, "mode": mode}
 
     _comp("api", True, f"{settings.api.host}:{settings.api.port} (v1.0.0)")
 
@@ -809,8 +816,10 @@ def system_health() -> Dict:
         reason = disabled_reason()
         enabled = not reason
         _comp("ai", enabled,
-              f"dspy {dspy_version()} ({reason or 'enabled'})",
-              "Healthy" if enabled else "Degraded")
+              (f"dspy {dspy_version()} (enabled)" if enabled
+               else f"by design: dspy gated off ({reason})"),
+              "Healthy" if enabled else "Degraded",
+              mode="active" if enabled else "by-design-off")
     except Exception as exc:
         _comp("ai", False, f"probe failed: {exc}")
 
@@ -819,7 +828,11 @@ def system_health() -> Dict:
         reg = ProgramRegistry().as_dict()
         count = int(reg.get("count", 0))
         _comp("dspy", count > 0,
-              f"registry candidates: {count}", "Healthy" if count else "Degraded")
+              (f"registry candidates: {count}" if count
+               else "by design: no DSPy programs on the cloud "
+                    "(registry candidates: 0)"),
+              "Healthy" if count else "Degraded",
+              mode="active" if count else "by-design-off")
     except Exception as exc:
         _comp("dspy", False, f"registry probe failed: {exc}")
 
@@ -831,8 +844,12 @@ def system_health() -> Dict:
         from execution.mt5_adapter import mt5_adapter
         live = bool(getattr(mt5_adapter, "available", False))
         _comp("execution", live,
-              f"MT5 venue available={live} (paper/backtest otherwise)",
-              "Healthy" if live else "Disconnected")
+              (f"MT5 venue available={live} (paper/backtest otherwise)"
+               if live else
+               "by design: execution lives on the device "
+               "(MT5 venue available=False; paper/backtest otherwise)"),
+              "Healthy" if live else "Disconnected",
+              mode="active" if live else "by-design-off")
     except Exception as exc:
         _comp("execution", False, f"probe failed: {exc}")
 
@@ -873,7 +890,12 @@ def system_health() -> Dict:
 
     _comp("storage", True, "registry JSON + strategy-lab data on local disk")
 
-    statuses = [c["status"] for c in components.values()]
+    # The rollup counts only active-mode components: a by-design-off
+    # component is a fact about the deployment shape, not a failure, and
+    # must not drag the overall badge to Degraded. Its mode is reported
+    # so the site can render "by design" instead of a red badge.
+    statuses = [c["status"] for c in components.values()
+                if c.get("mode", "active") == "active"]
     overall = ("Healthy" if all(s == "Healthy" for s in statuses)
                else "Degraded" if any(s in ("Degraded",) for s in statuses)
                else "Degraded" if any(s in ("Disconnected", "Error")
@@ -888,6 +910,7 @@ def system_health() -> Dict:
                       "-> governance -> promotion (never learning -> production)",
         "tenancy": _tenancy_report(),
         "auth": auth.status(),
+        "mirror": _mirror_health_line(),
         "mt5_history_sync": _mt5_history_sync_status(),
     }
 
@@ -899,6 +922,39 @@ def _mt5_history_sync_status() -> Dict[str, Any]:
         return mt5_history_sync.status()
     except Exception as exc:  # noqa: BLE001
         return {"enabled": False, "state": "error", "last_error": type(exc).__name__}
+
+
+def _mirror_health_line() -> Dict[str, Any]:
+    """Newest device snapshot the cloud has received (cloud mirror §3.3).
+
+    Never raises: a missing table, an empty store or a read error all
+    degrade to "missing" with null timestamps. The mirror line reads
+    the live-state snapshots table -- the newest device push of any
+    stream -- because the mirror is the device's publication channel.
+    """
+    line = {"last_device_snapshot_at": None, "age_seconds": None,
+            "state": "missing"}
+    try:
+        from operations.live_state import SNAPSHOT_MAX_AGE_SECONDS
+        from persistence.db import make_live_session, persistence_enabled
+        from persistence.repositories import LiveStateRepository
+        if not persistence_enabled():
+            return line
+        session = make_live_session()
+        try:
+            latest = LiveStateRepository(session).latest_received_at()
+        finally:
+            session.close()
+        if latest is None:
+            return line
+        age = max(0.0, time.time() - float(latest))
+        line = {"last_device_snapshot_at": float(latest),
+                "age_seconds": round(age, 1),
+                "state": ("fresh" if age <= SNAPSHOT_MAX_AGE_SECONDS
+                          else "stale")}
+    except Exception:  # noqa: BLE001
+        pass
+    return line
 
 
 @app.get("/system/routes")
@@ -8730,6 +8786,182 @@ def resolve_live_grant_request(request: Request, request_id: str,
     return result
 
 
+# ---------------------------------------------------------------------------
+# Cloud mirror (design §3): display-only snapshots the device publishes.
+#
+# One-way only. The cloud NEVER governs from these snapshots: no step_down,
+# no evaluation module, no ReviewLoop, no stage change reads them. POSTs
+# are device-authenticated with the bridge token (same as the live-state
+# POSTs); GETs are session-gated reads like any other read. There is no
+# write path from the cloud back to the device anywhere in this section.
+# ---------------------------------------------------------------------------
+
+
+def _mirror_envelope(request: Request, payload: Dict) -> Dict:
+    """Validate the mirror envelope and stamp received_at (device auth)."""
+    from operations.live_state import snapshot_state
+
+    _live_state_device_token(request)
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    if payload.get("source") != "device":
+        raise HTTPException(status_code=400,
+                            detail="source must be device")
+    if not isinstance(payload.get("payload"), dict):
+        raise HTTPException(status_code=400, detail="payload is required")
+    received_at = float((payload or {}).get("received_at") or time.time())
+    return {"payload": payload["payload"], "received_at": received_at,
+            "state": snapshot_state({"received_at": received_at})}
+
+
+@app.post("/mirror/lab-summary")
+def receive_mirror_lab_summary(request: Request, payload: Dict) -> Dict:
+    """Store a device-pushed lab summary (design §3.1, device auth only).
+
+    The summary is counts per stage/asset + the paper list + the registry
+    hash -- the full 245-entry registry is never carried and never stored.
+    The content_hash is verified before the row is written; a mismatch is
+    refused and never stored.
+    """
+    from operations.mirror import validate_lab_summary
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import MirrorRepository
+
+    envelope = _mirror_envelope(request, payload)
+    inner = envelope["payload"]
+    error = validate_lab_summary(inner)
+    if error is not None:
+        raise HTTPException(status_code=400, detail=error)
+    if not persistence_enabled():
+        raise HTTPException(status_code=503,
+                            detail="persistence is unavailable")
+    session = make_live_session()
+    try:
+        MirrorRepository(session).save_lab_summary(
+            inner, received_at=envelope["received_at"])
+    finally:
+        session.close()
+    return {"ok": True, "state": envelope["state"],
+            "received_at": envelope["received_at"]}
+
+
+@app.get("/mirror/lab-summary")
+def get_mirror_lab_summary() -> Dict:
+    """Latest lab summary, with provenance (session-gated read).
+
+    When nothing has ever been published the payload is null and the
+    state is "missing": the site renders the provenance line, never a
+    silent zero.
+    """
+    from operations.live_state import snapshot_state
+    from operations.mirror import MIRROR_MAX_AGE_SECONDS
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import MirrorRepository
+
+    if not persistence_enabled():
+        return {"ok": True, "payload": None, "received_at": None,
+                "state": "missing",
+                "provenance": "no lab summary published yet"}
+    session = make_live_session()
+    try:
+        entry = MirrorRepository(session).get_latest_lab_summary()
+    finally:
+        session.close()
+    if entry is None:
+        return {"ok": True, "payload": None, "received_at": None,
+                "state": "missing",
+                "provenance": "no lab summary published yet"}
+    freshness = snapshot_state({"received_at": entry["received_at"]},
+                               max_age_seconds=MIRROR_MAX_AGE_SECONDS)
+    return {"ok": True, "payload": entry["payload"],
+            "received_at": entry["received_at"], "state": freshness,
+            "provenance": _mirror_provenance(entry)}
+
+
+@app.post("/mirror/venue-candles")
+def receive_mirror_venue_candles(request: Request, payload: Dict) -> Dict:
+    """Store a device-pushed venue window (design §3.2b, device auth only).
+
+    Venue MT5 bars are stored here and ONLY here: they are never mixed
+    into the canonical plane and never served by /market/candles.
+    """
+    from operations.mirror import validate_venue_candles
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import MirrorRepository
+
+    envelope = _mirror_envelope(request, payload)
+    inner = envelope["payload"]
+    error = validate_venue_candles(inner)
+    if error is not None:
+        raise HTTPException(status_code=400, detail=error)
+    if not persistence_enabled():
+        raise HTTPException(status_code=503,
+                            detail="persistence is unavailable")
+    session = make_live_session()
+    try:
+        MirrorRepository(session).save_venue_candles(
+            str(inner.get("symbol") or ""), str(inner.get("timeframe") or ""),
+            inner, received_at=envelope["received_at"])
+    finally:
+        session.close()
+    return {"ok": True, "state": envelope["state"],
+            "received_at": envelope["received_at"]}
+
+
+@app.get("/mirror/venue-candles")
+def get_mirror_venue_candles(symbol: str = "",
+                             timeframe: str = "M15") -> Dict:
+    """Latest venue window for one symbol + timeframe (session-gated read).
+
+    The venue stream is 2x-timeframe fresh (M15 -> 30 min), which is the
+    state rule applied here; the provenance line names the source and the
+    age so the site never shows venue bars as live when they are stale.
+    """
+    from operations.mirror import MIRROR_VENUE_TIMEFRAME
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import MirrorRepository
+
+    symbol = str(symbol or "").strip().upper()
+    timeframe = str(timeframe or "").strip().upper() or MIRROR_VENUE_TIMEFRAME
+    if not symbol:
+        raise HTTPException(status_code=400, detail="symbol is required")
+    if not persistence_enabled():
+        return {"ok": True, "payload": None, "received_at": None,
+                "state": "missing",
+                "provenance": "no venue candles published yet"}
+    session = make_live_session()
+    try:
+        entry = MirrorRepository(session).get_latest_venue_candles(
+            symbol, timeframe)
+    finally:
+        session.close()
+    if entry is None:
+        return {"ok": True, "payload": None, "received_at": None,
+                "state": "missing",
+                "provenance": "no venue candles published yet"}
+    seconds = {"M1": 60, "M5": 300, "M15": 900, "M30": 1800,
+               "H1": 3600, "H4": 14400, "D1": 86400}.get(timeframe, 900)
+    age = max(0.0, time.time() - float(entry["received_at"]))
+    freshness = "fresh" if age <= 2 * seconds else "stale"
+    return {"ok": True, "payload": entry["payload"],
+            "received_at": entry["received_at"], "state": freshness,
+            "provenance": _mirror_provenance(entry)}
+
+
+def _mirror_provenance(entry: Dict) -> str:
+    """Provenance line for a stored mirror snapshot (§5)."""
+    import datetime as _dt
+
+    payload = entry.get("payload") or {}
+    collected = payload.get("collected_at")
+    when = (_dt.datetime.fromtimestamp(
+        float(collected), tz=_dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        if isinstance(collected, (int, float)) else "unknown time")
+    return (f"published by {entry.get('published_by') or 'device'} "
+            f"from the device at {when} "
+            f"(source: {entry.get('source') or 'device'})")
+
+
 @app.get("/market/candles")
 def get_market_candles(request: Request, symbol: str = "",
                        timeframe: str = "M15", count: int = 300) -> Dict:
@@ -8754,8 +8986,48 @@ def get_market_candles(request: Request, symbol: str = "",
     except CloudCandlesError as exc:
         raise HTTPException(
             status_code=exc.http_status, detail=str(exc)) from exc
+    _publish_candles_to_plane(symbol, timeframe, result)
     return {"ok": True, "source": "twelvedata", "served_by": "cloud",
             **result}
+
+
+def _publish_candles_to_plane(symbol: str, timeframe: str,
+                              result: Dict) -> None:
+    """Publish a fetched Twelve Data window into the canonical plane.
+
+    Design §3.2a: the fetch already happened (cached or fresh), so this
+    costs zero extra Twelve Data credits -- it reuses the bars the
+    response already carries. The plane is the Twelve Data window only;
+    venue MT5 bars never enter it (they live in /mirror/venue-candles).
+    A publish failure never breaks the candles response.
+    """
+    try:
+        from core.contracts import Candle
+        from core.market_plane import market_plane
+
+        bars = result.get("candles") or []
+        if not bars:
+            return
+        candles = []
+        for bar in bars:
+            candles.append(Candle(
+                symbol=str(symbol).upper(),
+                timeframe=str(timeframe).upper(),
+                time=float(bar["time"]),
+                open=float(bar["open"]),
+                high=float(bar["high"]),
+                low=float(bar["low"]),
+                close=float(bar["close"]),
+                volume=float(bar.get("volume") or 0.0),
+                # Twelve Data reports traded volume only; there is no
+                # tick volume in its bars.
+                tick_volume=0.0,
+            ))
+        market_plane.publish_candles(symbol, timeframe, candles,
+                                     source="twelvedata")
+    except Exception as exc:  # noqa: BLE001
+        log.debug("plane publish skipped for %s %s: %s", symbol, timeframe,
+                  exc)
 
 
 def _start_managed_engine(account_id: str, managed: Dict,

@@ -185,6 +185,20 @@ def _required_schema() -> dict[str, dict[str, str]]:
         # engine ran has no process to name, and a fresh CREATE still has them.
         "account_connections": {"pid": "INTEGER", "port": "INTEGER",
                                 "instance": "TEXT"},
+        # Complete veto rows (veto-row fix, 2026-12-07): strategy, account,
+        # symbol, signal, reason code, proposed size, guard values. All
+        # nullable/additive: pre-fix rows stay unattributed rather than
+        # gaining a fabricated strategy or account.
+        "risk_vetoes": {
+            "strategy_id": "VARCHAR(128)",
+            "strategy_stage": "VARCHAR(32)",
+            "account_id": "VARCHAR(64)",
+            "symbol": "VARCHAR(32)",
+            "thesis_id": "VARCHAR(64)",
+            "reason_code": "VARCHAR(64)",
+            "proposed_size": "FLOAT",
+            "guard_values_json": "TEXT DEFAULT '{}'",
+        },
     }
 
 

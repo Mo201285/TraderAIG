@@ -20,6 +20,7 @@ from .contracts import (
 from .logging import get_logger
 
 from core.rejection import RejectionClass, RejectionReason
+from core.events import Event, EventType, bus
 
 
 log = get_logger("core.state")
@@ -174,6 +175,9 @@ class RiskState:
     last_risk_check: float = field(default_factory=time.time)
     risk_score: float = 0.0
     vetoes: List[Dict[str, Any]] = field(default_factory=list)
+    # Veto rows whose durable write failed (the row stays in memory and
+    # the failure is loud: error log + risk.veto_persist_failed event).
+    veto_persist_failures: int = 0
     breaches: List[Dict[str, Any]] = field(default_factory=list)
 
     def as_dict(self) -> Dict[str, Any]:
@@ -409,16 +413,39 @@ class CanonicalState:
             if "recorded_at" not in veto:
                 veto["recorded_at"] = time.time()
             self.risk.vetoes.append(veto)
-        self._persist_veto(veto)
+        if not self._persist_veto(veto):
+            # Fail CLOSED on a storage error: the row stays in memory,
+            # and the loss is loud (error log + bus event + counter)
+            # instead of the old debug-only swallow. Never raises into
+            # the trading path.
+            with self._lock:
+                self.risk.veto_persist_failures += 1
+            log.error(f"Veto persistence FAILED for {veto.get('decision_id', '?')}: "
+                      f"row kept in memory only; check the database")
+            try:
+                bus.emit(Event(
+                    type=EventType.RISK_VETO_PERSIST_FAILED,
+                    source="core.state",
+                    payload={"decision_id": veto.get("decision_id"),
+                             "reason": veto.get("reason")},
+                ))
+            except Exception:  # noqa: BLE001 - recording must never brick a refusal
+                log.exception("veto persist-failure event could not be emitted")
 
     @staticmethod
-    def _persist_veto(veto: Dict[str, Any]) -> None:
+    def _persist_veto(veto: Dict[str, Any]) -> bool:
+        """Persist one veto row. True when saved or persistence is off.
+
+        False only on a storage error (the session is still always
+        closed). Callers treat False as a loud failure, never a silent
+        skip.
+        """
         try:
             from persistence.db import make_live_session, persistence_enabled
             from persistence.repositories import RiskVetoRepository
 
             if not persistence_enabled():
-                return
+                return True
             session = make_live_session()
             try:
                 RiskVetoRepository(session).save(veto)
@@ -426,8 +453,9 @@ class CanonicalState:
                 # Each veto created a fresh session that was never closed; the
                 # pool exhausted and unrelated DB lookups timed out (§98).
                 session.close()
+            return True
         except Exception:  # noqa: BLE001
-            log.debug(f"Veto persistence skipped for {veto.get('decision_id', '?')}")
+            return False
 
     def hydrate_risk_vetoes(self, limit: int = 300) -> int:
         """Load persisted vetoes into memory once (no-op if already populated).

@@ -79,6 +79,21 @@ class VetoRecordDB(Base):
     recorded_at: Mapped[float] = mapped_column(
         Float, default=lambda: datetime.now(timezone.utc).timestamp())
 
+    # Complete-row fields (veto-row fix, 2026-12-07): the strategy the
+    # refusal belongs to, the account/symbol/signal it was for, the
+    # proposed size, the reason CODE, and the guard values at decision
+    # time. All nullable: a row written before the fix has no strategy
+    # to name, and inventing one would attribute a historical refusal
+    # to a strategy it never touched.
+    strategy_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    strategy_stage: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    account_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    symbol: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    thesis_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    reason_code: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    proposed_size: Mapped[float | None] = mapped_column(Float, nullable=True)
+    guard_values_json: Mapped[str] = mapped_column(Text, default="{}")
+
 
 class EvaluationHaltRecord(Base):
     """One halted real account awaiting its comprehensive evaluation.

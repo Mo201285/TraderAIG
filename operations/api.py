@@ -8174,6 +8174,32 @@ def risk_vetoes(limit: int = 200) -> List[Dict]:
     return rows[-max(1, limit):]
 
 
+@app.get("/risk/vetoes/by-strategy")
+def risk_vetoes_by_strategy() -> List[Dict]:
+    """Per-strategy veto counts by reason code (the linkage view).
+
+    One entry per (strategy_id, reason_code) with its count, most
+    refused first. Rows with no strategy are grouped under
+    strategy_id "" (unattributed). Rows written before the complete-row
+    fix carry no reason_code; their code is re-derived from the first
+    failed check, or "unspecified" when there is none.
+    """
+    s = _caller_state()
+    s.hydrate_risk_vetoes()  # lazy: refill from persistence after a restart
+    counts: Dict[tuple, int] = {}
+    for row in s.risk.vetoes:
+        code = str(row.get("reason_code") or "")
+        if not code:
+            failed = [c for c in (row.get("checks") or [])
+                      if not c.get("passed", True)]
+            code = str(failed[0].get("name")) if failed else "unspecified"
+        key = (str(row.get("strategy_id") or ""), code)
+        counts[key] = counts.get(key, 0) + 1
+    return [{"strategy_id": strategy_id, "reason_code": code, "count": n}
+            for (strategy_id, code), n in
+            sorted(counts.items(), key=lambda kv: -kv[1])]
+
+
 # ---------------------------------------------------------------------------
 # Portfolio Intelligence (Phase A)
 # ---------------------------------------------------------------------------

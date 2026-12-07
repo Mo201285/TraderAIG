@@ -265,7 +265,8 @@ class _Board:
 
 
 class _Governor:
-    def veto_reason(self, candidate, policy=None, spread_ratio_limit=None):
+    def veto_reason(self, candidate, policy=None, spread_ratio_limit=None,
+                    account_id=None):
         return _approved()
 
 

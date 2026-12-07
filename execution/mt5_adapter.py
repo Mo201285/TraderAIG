@@ -43,6 +43,7 @@ from governance.identity import RiskPolicy
 from risk.evaluation import EvaluationHaltStore
 from risk.governor import (
     RiskDecision, RiskDecisionKind, RiskGovernor, live_stage_resolver)
+from risk.veto_record import record_refusal
 
 
 log = get_logger("execution.mt5")
@@ -607,6 +608,29 @@ class MT5Adapter:
     # ------------------------------------------------------------------
     # Execution
     # ------------------------------------------------------------------
+    def _record_refusal(self, candidate: TradeCandidate) -> None:
+        """Write the veto row for the refusal stored in `_last_rejection`.
+
+        Recording only: never raises into the trading path (a storage
+        error is surfaced by the writer itself as a loud log + event).
+        The local hard gate is the one refusal NOT recorded here --
+        `veto_reason` already wrote its row inside `_gate_enable`.
+        """
+        rejection = getattr(self, "_last_rejection", None)
+        if rejection is None:
+            return
+        try:
+            record_refusal(
+                state, candidate, kind="refused",
+                reason=rejection.reason or "order refused",
+                reason_code=rejection.code or "unspecified",
+                account_id=self._scoped_account_id(),
+                guard_values={"rejection_class": rejection.rejection_class.value},
+            )
+        except Exception:  # noqa: BLE001 - recording must never brick a refusal
+            log.exception("veto row write failed for refused candidate "
+                          f"{candidate.candidate_id[:8]}")
+
     def place_position(self, candidate: TradeCandidate,
                        decision_kind: RiskDecisionKind,
                        policy: Optional[RiskPolicy] = None) -> Optional[PositionState]:
@@ -620,12 +644,14 @@ class MT5Adapter:
             self._last_rejection = RejectionReason.governance(
                 "candidate was not approved by the risk gate",
                 code="not_approved")
+            self._record_refusal(candidate)
             return None
 
         if not self.connected:
             log.warning("place_position skipped: MT5 not connected")
             self._last_rejection = RejectionReason.transport(
                 "MT5 not connected", code="not_connected")
+            self._record_refusal(candidate)
             return None
 
         # Local hard gate (mirror of governor; independent of Python policy).
@@ -640,6 +666,7 @@ class MT5Adapter:
             log.error(f"unknown symbol {candidate.symbol}")
             self._last_rejection = RejectionReason.transport(
                 f"unknown symbol {candidate.symbol}", code="unknown_symbol")
+            self._record_refusal(candidate)
             return None
 
         # Filling mode: some brokers advertise one mode but only accept
@@ -650,6 +677,7 @@ class MT5Adapter:
             log.error(f"no tick for {candidate.symbol}")
             self._last_rejection = RejectionReason.transport(
                 f"no tick for {candidate.symbol}", code="no_tick")
+            self._record_refusal(candidate)
             return None
 
         request = {
@@ -675,6 +703,7 @@ class MT5Adapter:
                     and self._last_rejection.rejection_class
                     == RejectionClass.GOVERNANCE):
                 self._record_execution(candidate, self._last_rejection.reason)
+                self._record_refusal(candidate)
                 bus.emit(Event(
                     type=EventType.ORDER_REJECTED,
                     source="execution.mt5",
@@ -692,6 +721,7 @@ class MT5Adapter:
             self._last_rejection = RejectionReason.venue_send(
                 str(err), code=classify_venue_error(str(err)).value)
             self._record_execution(candidate, err)
+            self._record_refusal(candidate)
             bus.emit(Event(
                 type=EventType.ORDER_REJECTED,
                 source="execution.mt5",
@@ -1606,6 +1636,31 @@ class LiveMT5Executor:
             from execution.worker_client import endpoint_for as resolver
         return resolver(account_id)
 
+    def _record_refusal(self, candidate: TradeCandidate,
+                        decision: Any, reason_code: str, reason: str,
+                        guard_values: Optional[Dict[str, Any]] = None) -> None:
+        """Write the veto row for an executor-level refusal.
+
+        The executor writes the refusal the governor never saw (a
+        non-approved decision handed to it, a linkage abstention, a
+        worker/transport failure). The adapter's own refusals are
+        recorded inside `place_position` and are NOT repeated here.
+        A worker-rail refusal is recorded twice by design -- once by
+        the worker's adapter on the terminal, once here -- with the
+        governor decision id linking this row to the approval.
+        """
+        try:
+            record_refusal(
+                self._state, candidate, kind="refused",
+                reason=reason, reason_code=reason_code,
+                account_id=self.account_id(),
+                guard_values={**(guard_values or {}),
+                              "governor_decision_id": str(getattr(decision, "decision_id", "") or "")},
+            )
+        except Exception:  # noqa: BLE001 - recording must never brick a refusal
+            log.exception("veto row write failed for refused candidate "
+                          f"{candidate.candidate_id[:8]}")
+
     def execute(self, candidate: TradeCandidate,
                 decision: RiskDecision) -> Optional[Any]:
         from execution.engine import ExecutionStatus, OrderTicket
@@ -1613,6 +1668,9 @@ class LiveMT5Executor:
         if decision.kind != RiskDecisionKind.APPROVED:
             log.warning("LiveMT5Executor.execute() with non-approved decision "
                         f"({decision.kind.value}); abort")
+            self._record_refusal(candidate, decision, "not_approved",
+                                 f"execute() called with non-approved decision ({decision.kind.value})",
+                                 {"governor_kind": decision.kind.value})
             return None
 
         if not str(getattr(candidate, "strategy_id", "") or "").strip():
@@ -1637,6 +1695,9 @@ class LiveMT5Executor:
             log.info(
                 f"MT5 execution abstained for {candidate.candidate_id[:8]} "
                 f"({candidate.symbol}): no live strategy linkage")
+            self._record_refusal(candidate, decision,
+                                 "no_live_strategy_linkage", rejection.reason,
+                                 {"strategy_id": getattr(candidate, "strategy_id", None)})
             return ticket
 
         order = OrderState(
@@ -1677,6 +1738,9 @@ class LiveMT5Executor:
             self._finish(order, ticket, filled=False,
                          rejection=RejectionReason.transport(
                              note, code="worker_lookup_failed"))
+            self._record_refusal(candidate, decision,
+                                 "worker_lookup_failed", note,
+                                 {"error_type": type(exc).__name__})
             log.error(f"MT5 order refused: {note}")
             return ticket
         if endpoint is not None:
@@ -1688,6 +1752,8 @@ class LiveMT5Executor:
             self._finish(order, ticket, filled=False,
                          rejection=RejectionReason.transport(
                              note, code="worker_missing"))
+            self._record_refusal(candidate, decision,
+                                 "worker_missing", note)
             return ticket
 
         if not self._adapter._lazy_connect_if_possible():
@@ -1698,6 +1764,9 @@ class LiveMT5Executor:
                          rejection=RejectionReason.transport(
                              "MT5 terminal not reachable",
                              code="terminal_unreachable"))
+            self._record_refusal(candidate, decision,
+                                 "terminal_unreachable",
+                                 "MT5 terminal not reachable")
             return ticket
 
         pos = self._adapter.place_position(candidate, decision.kind)
@@ -1794,6 +1863,9 @@ class LiveMT5Executor:
                 self._finish(order, ticket, filled=False,
                              rejection=RejectionReason.transport(
                                  str(exc), code="worker_unreachable"))
+                self._record_refusal(candidate, decision,
+                                     "worker_unreachable", str(exc),
+                                     {"worker_account_id": endpoint.account_id})
                 log.error(f"worker order failed for {candidate.symbol}: {exc}")
                 return ticket
 
@@ -1804,6 +1876,10 @@ class LiveMT5Executor:
             self._finish(order, ticket, filled=False,
                          rejection=RejectionReason.venue_send(
                              note, code=classify_venue_error(note).value))
+            self._record_refusal(candidate, decision,
+                                 classify_venue_error(note).value, note,
+                                 {"rail": "worker",
+                                  "worker_account_id": endpoint.account_id})
             log.warning(f"worker rejected {candidate.candidate_id[:8]}: {note}")
             return ticket
 
@@ -1818,6 +1894,10 @@ class LiveMT5Executor:
                          rejection=RejectionReason.transport(
                              "worker reported a fill with no ticket",
                              code="worker_inconsistent_reply"))
+            self._record_refusal(candidate, decision,
+                                 "worker_inconsistent_reply",
+                                 "worker reported a fill with no ticket",
+                                 {"worker_account_id": endpoint.account_id})
             return ticket
 
         existing = self._state.get_position(pos.position_id)

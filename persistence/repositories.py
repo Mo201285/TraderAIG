@@ -286,6 +286,17 @@ class RiskVetoRepository:
             reason=str(veto.get("reason") or ""),
             checks_json=dumps(veto.get("checks") or []),
             recorded_at=float(veto.get("recorded_at") or 0.0) or None,
+            # Complete-row fields (veto-row fix): None stays None -- a row
+            # with no strategy at decision time is unattributed, not guessed.
+            strategy_id=str(veto.get("strategy_id") or "") or None,
+            strategy_stage=str(veto.get("strategy_stage") or "") or None,
+            account_id=str(veto.get("account_id") or "") or None,
+            symbol=str(veto.get("symbol") or "") or None,
+            thesis_id=str(veto.get("thesis_id") or "") or None,
+            reason_code=str(veto.get("reason_code") or "") or None,
+            proposed_size=(float(veto["proposed_size"])
+                           if veto.get("proposed_size") is not None else None),
+            guard_values_json=dumps(veto.get("guard_values") or {}),
         )
         self._session.merge(row)
         self._session.commit()
@@ -297,6 +308,35 @@ class RiskVetoRepository:
         ).scalars().all()
         return [self._row_to_veto(r) for r in reversed(rows)]
 
+    def by_strategy(self, limit: int = 1000) -> List[Dict]:
+        """Per-strategy veto counts by reason code (the linkage query).
+
+        One row per (strategy_id, reason_code) with its count, most
+        refused first. Rows with no strategy are unattributed and are
+        not counted here -- use `list()` for the unattributed tail.
+        """
+        rows = self._session.execute(
+            select(VetoRecordDB.strategy_id, VetoRecordDB.reason_code,
+                   func.count(VetoRecordDB.decision_id))
+            .where(VetoRecordDB.strategy_id.isnot(None))
+            .where(VetoRecordDB.strategy_id != "")
+            .group_by(VetoRecordDB.strategy_id, VetoRecordDB.reason_code)
+            .order_by(func.count(VetoRecordDB.decision_id).desc())
+            .limit(limit)
+        ).all()
+        return [{"strategy_id": s, "reason_code": c, "count": n}
+                for s, c, n in rows]
+
+    def list_by_strategy(self, strategy_id: str,
+                         limit: int = 300) -> List[Dict]:
+        """All veto rows for one strategy, newest last."""
+        rows = self._session.execute(
+            select(VetoRecordDB).where(
+                VetoRecordDB.strategy_id == str(strategy_id or ""),
+            ).order_by(VetoRecordDB.recorded_at.desc()).limit(limit)
+        ).scalars().all()
+        return [self._row_to_veto(r) for r in reversed(rows)]
+
     @staticmethod
     def _row_to_veto(row: VetoRecordDB) -> Dict:
         return {
@@ -305,6 +345,14 @@ class RiskVetoRepository:
             "kind": row.kind,
             "reason": row.reason,
             "checks": loads(row.checks_json),
+            "strategy_id": row.strategy_id,
+            "strategy_stage": row.strategy_stage,
+            "account_id": row.account_id,
+            "symbol": row.symbol,
+            "thesis_id": row.thesis_id,
+            "reason_code": row.reason_code,
+            "proposed_size": row.proposed_size,
+            "guard_values": loads(row.guard_values_json or "{}"),
             "recorded_at": row.recorded_at,
         }
 

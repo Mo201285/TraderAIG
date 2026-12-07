@@ -23,6 +23,8 @@ from core.state import CanonicalState, state
 from decision.candidate import TradeCandidate
 from governance.identity import RiskPolicy
 from risk.evaluation import trailing_drawdown_pct
+from risk.veto_record import (guard_values_from_checks,
+                            primary_reason_code, record_refusal)
 
 # Module-level defaults only. Both are overridden by the registered challenge
 # policy when one is active, so the policy stays the authority and these are
@@ -210,7 +212,8 @@ class RiskGovernor:
     # ------------------------------------------------------------------
     def veto_reason(self, candidate: TradeCandidate,
                     policy: Optional[RiskPolicy] = None,
-                    spread_ratio_limit: Optional[float] = None) -> RiskDecision:
+                    spread_ratio_limit: Optional[float] = None,
+                    *, account_id: Optional[str] = None) -> RiskDecision:
         """Evaluate and decide; always produces a written RiskDecision.
 
         `policy` (if given) is the *enforceable* user policy. Limits are
@@ -231,7 +234,8 @@ class RiskGovernor:
         # never a halt.
         checks.append(self._check_evaluation_halt(limit, reasons))
         if reasons:
-            return self._finish_decision(candidate, checks, reasons)
+            return self._finish_decision(candidate, checks, reasons,
+                                          account_id=account_id)
 
         checks.append(self._check_stop_loss(candidate, limit, reasons))
         checks.append(self._check_sl_distance(candidate, reasons))
@@ -252,10 +256,12 @@ class RiskGovernor:
         checks.append(self._check_challenge_policy(candidate, reasons))
         checks.append(self._check_total_risk_cap(candidate, reasons))
 
-        return self._finish_decision(candidate, checks, reasons)
+        return self._finish_decision(candidate, checks, reasons,
+                                      account_id=account_id)
 
     def _finish_decision(self, candidate: TradeCandidate,
-                         checks: List[Dict], reasons: List[str]) -> RiskDecision:
+                         checks: List[Dict], reasons: List[str],
+                         account_id: Optional[str] = None) -> RiskDecision:
         """Build, record, and emit the decision `veto_reason` reached.
 
         Split out so the evaluation-halt short-circuit returns the same
@@ -289,10 +295,74 @@ class RiskGovernor:
                 payload={"decision": decision.as_dict(),
                          "candidate": candidate.as_dict()},
             ))
-            self._state.record_veto(decision.as_dict())
+            self._state.record_veto(self._complete_veto_row(
+                decision, candidate, checks, account_id))
             log.warning(f"Risk VETO candidate {candidate.candidate_id[:8]}: "
                         f"{decision.reason}")
         return decision
+
+    def _account_id_for_veto(self) -> str:
+        """The account a veto row attributes to, when no registry id was passed.
+
+        The pipeline passes its registry account id explicitly; the local
+        MT5 gate has no registry context, so the terminal login is the
+        identity it can state. "" means "unattributed", never a guess.
+        """
+        try:
+            login = int(getattr(self._state.account, "login", 0) or 0)
+        except (TypeError, ValueError):
+            login = 0
+        return str(login) if login > 0 else ""
+
+    def _complete_veto_row(self, decision: RiskDecision,
+                           candidate: TradeCandidate,
+                           checks: List[Dict],
+                           account_id: Optional[str]) -> Dict[str, Any]:
+        """The governor veto row: decision + strategy link + guard values.
+
+        The failed checks' `detail` dicts ARE the guard values at decision
+        time (spread vs limit, SL distance vs floor, exposure current /
+        proposed / max, open vs max positions, daily PnL vs limit,
+        drawdown) -- recorded as they were, not re-derived later.
+        """
+        guard = guard_values_from_checks(checks)
+        guard["candidate"] = {
+            "entry": candidate.entry,
+            "stop_loss": candidate.stop_loss,
+            "size": candidate.size,
+            "direction": candidate.direction.value,
+        }
+        return {
+            **decision.as_dict(),
+            "symbol": candidate.symbol,
+            "strategy_id": str(candidate.strategy_id or "") or None,
+            "strategy_stage": str(getattr(candidate, "strategy_stage", "") or "") or None,
+            "thesis_id": str(candidate.thesis_id or "") or None,
+            "proposed_size": candidate.size,
+            "reason_code": primary_reason_code(checks),
+            "guard_values": guard,
+            "account_id": account_id or self._account_id_for_veto(),
+        }
+
+    def record_refusal(self, candidate: Optional[TradeCandidate] = None, *,
+                       reason: str, reason_code: Any,
+                       decision_id: Optional[str] = None,
+                       account_id: Optional[str] = None,
+                       guard_values: Optional[Dict[str, Any]] = None,
+                       kind: str = "refused",
+                       symbol: Optional[str] = None) -> Dict[str, Any]:
+        """Write one complete refusal row for a post-governor refusal.
+
+        Thin delegate over `risk.veto_record.record_refusal` with this
+        governor's state and account fallback. Used by the pipeline and
+        the executor for refusals the governor itself never saw.
+        """
+        return record_refusal(
+            self._state, candidate, kind=kind, reason=reason,
+            reason_code=reason_code, decision_id=decision_id,
+            account_id=account_id or self._account_id_for_veto(),
+            symbol=symbol, guard_values=guard_values,
+        )
 
     # -- Enforcement ------------------------------------------------
     def _enforceable_limits(self, policy: Optional[RiskPolicy]) -> Dict[str, float]:

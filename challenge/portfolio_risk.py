@@ -124,6 +124,62 @@ def check_portfolio_risk(per_symbol: Dict[str, float], equity: float,
                 f"{cap_fraction:.0%} cap of {room['cap_usd']:.2f}")}
 
 
+# Why one position's risk could not be measured. The governor's refusal
+# detail carries these so the next review can tell the causes apart without
+# reading this module: a book refused for a missing stop is a different fact
+# from one refused for a missing market. `zero_distance_stop` names the Dec 3
+# cause (a breakeven stop); since the fix it measures 0.0 rather than
+# refusing, so it never appears in a refusal -- it stays in the vocabulary so
+# a refusal detail written before the fix, or a caller that reports one, is
+# still readable.
+UNMEASURABLE_REASON_NO_STOP = "no_stop"
+UNMEASURABLE_REASON_ZERO_DISTANCE_STOP = "zero_distance_stop"
+UNMEASURABLE_REASON_NO_TICK = "no_tick"
+UNMEASURABLE_REASON_NO_MARKET = "no_market"
+
+
+def unmeasurable_reason(position: Any, market: Any) -> Optional[str]:
+    """Why one position's risk is unknown or zero, or None when it is a positive measured figure.
+
+    Mirrors the failure branches of `account_currency_risk` in the same
+    order, so the reason names the check that actually refused the position:
+    a missing stop, a missing market, or missing tick economics. A stop at
+    the entry returns `zero_distance_stop` -- the position measures 0.0 at a
+    breakeven stop, which is a known figure rather than an unknown one, so
+    `book_risk` does not list it as unmeasurable. A position whose entry or
+    volume cannot be read has no named cause in the vocabulary and returns
+    None; its symbol is still listed as unmeasurable, only without a reason
+    entry (no live position reaches this -- the terminal always supplies
+    both).
+    """
+    sl = getattr(position, "sl", None)
+    if sl in (None, 0, 0.0):
+        return UNMEASURABLE_REASON_NO_STOP
+    if market is None:
+        return UNMEASURABLE_REASON_NO_MARKET
+    try:
+        stop = float(sl)
+    except (TypeError, ValueError):
+        return UNMEASURABLE_REASON_NO_STOP
+    try:
+        tick_size = float(getattr(market, "tick_size", 0.0) or 0.0)
+        tick_value = float(getattr(market, "tick_value", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return UNMEASURABLE_REASON_NO_TICK
+    if tick_size <= 0 or tick_value <= 0:
+        return UNMEASURABLE_REASON_NO_TICK
+    try:
+        entry = float(getattr(position, "entry_price", 0.0) or 0.0)
+        volume = float(getattr(position, "volume", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if entry <= 0 or volume <= 0:
+        return None
+    if abs(entry - stop) == 0:
+        return UNMEASURABLE_REASON_ZERO_DISTANCE_STOP
+    return None
+
+
 def account_currency_risk(position: Any, market: Any) -> Optional[float]:
     """One position's loss at its stop, in account currency.
 
@@ -138,6 +194,11 @@ def account_currency_risk(position: Any, market: Any) -> Optional[float]:
     arithmetic the sizer uses. Ticks are quoted in points, so tick_size and
     tick_value are both required; a market that does not supply them yields None
     rather than a guess, and the caller reports the position as unmeasurable.
+
+    A stop at the entry is a breakeven stop, not a missing one: its loss at the
+    stop is 0.0, so it measures 0.0. A missing stop (None/0) is the unmeasurable
+    case and still returns None -- the distinction is what kept the Dec 3 book
+    measurable after this fix.
     """
     sl = getattr(position, "sl", None)
     if sl in (None, 0, 0.0):
@@ -153,8 +214,13 @@ def account_currency_risk(position: Any, market: Any) -> Optional[float]:
     if entry <= 0 or volume <= 0 or tick_size <= 0 or tick_value <= 0:
         return None
     distance = abs(entry - stop)
-    if distance <= 0:
-        return None
+    if distance == 0:
+        # A stop at the entry is a breakeven stop: the loss at its stop is
+        # zero, which is a measured figure, not an unknown one. Returning
+        # None here marked the whole symbol unmeasurable and refused the book
+        # for its safest positions (Dec 3, 1848210: seven live refusals while
+        # the measurable part of the book was known).
+        return 0.0
     return (distance / tick_size) * tick_value * volume
 
 
@@ -166,9 +232,17 @@ def book_risk(positions: Iterable[Any], market_for: Any) -> Dict[str, Any]:
     under `unmeasurable` rather than counted as zero, so the caller can refuse
     the book instead of discovering later that the cap was computed from a
     partial view of it.
+
+    `unmeasurable_reasons` names, per symbol, WHICH positions could not be
+    measured and WHY (one entry per unmeasurable position, in book order):
+    `{"position_id": <the broker ticket>, "reason": <one of the
+    UNMEASURABLE_REASON_* values>}`. A breakeven stop is NOT listed here --
+    it measures 0.0. The key is additive: `risk_by_symbol`, `unmeasurable`
+    and `total` keep exactly their old meanings.
     """
     per_symbol: Dict[str, float] = {}
     unmeasurable: List[str] = []
+    unmeasurable_reasons: Dict[str, List[Dict[str, str]]] = {}
     for position in positions:
         symbol = str(getattr(position, "symbol", "") or "")
         if not symbol:
@@ -178,10 +252,18 @@ def book_risk(positions: Iterable[Any], market_for: Any) -> Dict[str, Any]:
         if risk is None:
             if symbol not in unmeasurable:
                 unmeasurable.append(symbol)
+            reason = unmeasurable_reason(position, market)
+            if reason is not None:
+                position_ref = (getattr(position, "position_id", "") or
+                                getattr(position, "venue_position_ref", "") or
+                                symbol)
+                unmeasurable_reasons.setdefault(symbol, []).append(
+                    {"position_id": str(position_ref), "reason": reason})
             continue
         per_symbol[symbol] = per_symbol.get(symbol, 0.0) + risk
     return {"risk_by_symbol": per_symbol,
             "unmeasurable": sorted(unmeasurable),
+            "unmeasurable_reasons": unmeasurable_reasons,
             "total": total_open_risk(per_symbol)}
 
 

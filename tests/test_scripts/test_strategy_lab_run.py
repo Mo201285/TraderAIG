@@ -210,3 +210,107 @@ def test_sync_does_not_auto_advance_validated_or_live_stage_entries(tmp_path):
         entry = reg.get(sid)
         assert entry.stage is stage
         assert entry.validation.passed is True
+
+
+# -- forex expansion --------------------------------------------------------
+
+
+def test_assets_include_the_seven_forex_majors():
+    for sym in ("eurusd", "gbpusd", "usdjpy", "audusd", "usdcad", "usdchf",
+                "nzdusd"):
+        assert sym in slr.ASSETS
+    assert slr.ASSETS[:2] == ("xauusd", "btcusd")  # original universe kept
+    # The provider adds the two remaining majors the old hardcoded list
+    # never had.
+    assert "usdcnh" in slr.ASSETS
+    assert "usdsek" in slr.ASSETS
+
+
+def test_assets_include_the_terminal_verified_indices_and_cryptos():
+    """Indices joined the provider 2026-12-01 (standing owner rule):
+    the lab researches them, after the historical universe, plus the
+    terminal-verified cryptos beyond BTCUSD."""
+    for sym in ("us30", "us100", "us500", "ger30", "uk100", "aus200",
+                "eu50", "fra40"):
+        assert sym in slr.ASSETS
+    for sym in ("ethusd", "xrpusd", "solusd", "bnbusd"):
+        assert sym in slr.ASSETS
+    # Indices run last, after metal, crypto and forex.
+    assert slr.ASSETS[-8:] == ("us30", "us100", "us500", "ger30", "uk100",
+                               "aus200", "eu50", "fra40")
+
+
+def test_assets_equal_the_provider_universe():
+    """The lab researches exactly the provider's pairs -- no hardcoded
+    stragglers, no missing provider pair."""
+    from operations.pairs_provider import provider_symbols
+    expected = {s.lower() for s in provider_symbols()}
+    assert set(slr.ASSETS) == expected
+    assert len(slr.ASSETS) == len(expected)  # no duplicates
+
+
+def test_default_assets_follows_the_provider(monkeypatch):
+    """A versioned change to pairs.yaml reaches the lab with no code
+    change: _default_assets() re-reads the provider per call."""
+    def fake_pairs_by_class(cls):
+        return {"metal": ["XAUUSD"], "crypto": ["BTCUSD"],
+                "forex": ["EURUSD", "EURUSD", " GBPUSD "]}.get(cls, [])
+    monkeypatch.setattr(slr, "pairs_by_class", fake_pairs_by_class)
+    assert slr._default_assets() == ("xauusd", "btcusd", "eurusd", "gbpusd")
+
+
+def test_default_assets_fail_closed_on_unreadable_provider(monkeypatch):
+    """An unreadable provider yields no assets; run_all then refuses
+    instead of running on a guessed universe."""
+    monkeypatch.setattr(slr, "pairs_by_class", lambda cls: [])
+    assert slr._default_assets() == ()
+
+
+def test_run_all_accepts_an_asset_subset(tmp_path):
+    summary = slr.run_all(source="synthetic", count=150, output_dir=tmp_path,
+                          assets=["eurusd"])
+    assert list(summary["assets"]) == ["eurusd"]
+    assert all(e["asset"] == "EURUSD" for e in summary["registry"])
+
+
+def test_run_all_rejects_an_empty_asset_subset(tmp_path):
+    import pytest
+    with pytest.raises(ValueError, match="no assets selected"):
+        slr.run_all(source="synthetic", count=150, output_dir=tmp_path,
+                    assets=["  ", ""])
+
+
+def test_sync_classifies_forex_and_metal_entries(tmp_path):
+    reg = StrategyRegistry(str(tmp_path / "registry.json"))
+    report = _report("eurusd:ict_liquidity_sweep_reversal:v0", win=True)
+    slr._sync_registry_entry(
+        reg, "eurusd:ict_liquidity_sweep_reversal:v0", "h",
+        StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL, "EURUSD", report)
+    entry = reg.get("eurusd:ict_liquidity_sweep_reversal:v0")
+    assert entry.instrument_type == "forex"
+
+    report_xau = _report("xauusd:ict_liquidity_sweep_reversal:v0", win=True)
+    slr._sync_registry_entry(
+        reg, "xauusd:ict_liquidity_sweep_reversal:v0", "h",
+        StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL, "XAUUSD", report_xau)
+    entry_xau = reg.get("xauusd:ict_liquidity_sweep_reversal:v0")
+    assert entry_xau.instrument_type == "metal"
+
+
+def test_sync_reclassifies_an_existing_unknown_row(tmp_path):
+    """The 2026-11-29 regression: a run re-evaluated the 24 pre-classifier
+    XAUUSD rows but never re-derived their type, because _sync only called
+    register() for *new* entries. An existing unknown row must come back
+    typed after a sync, with its stage untouched."""
+    sid = "xauusd:ob_mitigation:v2"
+    reg = StrategyRegistry(str(tmp_path / "registry.json"))
+    reg.register(sid, "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
+                 initial=PromotionStage.CANDIDATE)
+    reg.get(sid).instrument_type = "unknown"  # as the live registry stores it
+    report = _report(sid, win=False)          # failing: no promotion either way
+    slr._sync_registry_entry(reg, sid, "h", StrategyFamily.OB_MITIGATION,
+                             "XAUUSD", report)
+    entry = reg.get(sid)
+    assert entry.instrument_type == "metal"
+    assert entry.stage is PromotionStage.CANDIDATE
+    assert entry.validation.passed is False

@@ -2605,6 +2605,136 @@ export interface ForTradersAffiliateTrackingView {
   share_url_error?: string;
 }
 
+export interface ReferralFunnelClicks {
+  redirect_requests: number;
+  last_redirect_at: number | null;
+  click_tracking_only: true;
+  conversion_tracking: false;
+  provider_id: string;
+  affiliate_code: string;
+  redirect_path: string;
+  note?: string;
+}
+
+export interface ReferralFunnelProviderRow {
+  provider_id: string;
+  issued: number;
+  attributed: number;
+  verified: number;
+  declined: number;
+  pending: number;
+  events_received: number;
+  rewarded: number;
+  reward_failed: number;
+  orphaned_events: number;
+}
+
+export interface ReferralFunnelCodeRow {
+  referral_code: string;
+  provider_id: string;
+  issued: number;
+  attributed: number;
+  verified: number;
+  declined: number;
+  pending: number;
+  events_received: number;
+  rewarded: number;
+  reward_failed: number;
+  orphaned_events: number;
+}
+
+export interface ReferralFunnelSeriesRow {
+  day: string;
+  issued: number;
+  attributed: number;
+  verified: number;
+  rewarded: number;
+  events_received: number;
+  orphaned: number;
+}
+
+export interface ReferralOrphanRow {
+  event_id: string;
+  provider_id: string;
+  referral_code: string;
+  referral_id: string;
+  external_registration_id: string;
+  kinds: string[];
+  created_at: string;
+}
+
+export interface ReferralFunnel {
+  issued: number;
+  attributed: number;
+  verified: number;
+  declined: number;
+  pending: number;
+  events_received: number;
+  rewarded: number;
+  reward_failed: number;
+  orphaned_events: number;
+  by_provider: Record<string, ReferralFunnelProviderRow>;
+  by_code: ReferralFunnelCodeRow[];
+  series: ReferralFunnelSeriesRow[];
+  series_basis: string;
+  orphans: ReferralOrphanRow[];
+  clicks: ReferralFunnelClicks | null;
+  scope: { programmes: string[] };
+  is_authorisation: false;
+  trade_authority: string;
+  read_only: true;
+}
+
+export interface ReferralJourneyEvent {
+  event_id: string;
+  provider_id: string;
+  referral_code: string;
+  referral_id: string;
+  external_registration_id: string;
+  channel: string;
+  referred_user_id: string;
+  account_id: string;
+  reward_product: string;
+  event_status: string;
+  reward_status: string;
+  error_detail: string;
+  note: string;
+  created_at: string;
+  updated_at: string;
+  orphaned: boolean;
+  orphan_kinds: string[];
+}
+
+export interface ReferralJourneyReward {
+  granted: boolean;
+  reward_status: string;
+  reward_product: string;
+  error_detail: string;
+}
+
+export interface ReferralJourney {
+  provider_id: string;
+  referral_code: string;
+  referral: Record<string, unknown>;
+  events: ReferralJourneyEvent[];
+  reward: ReferralJourneyReward | null;
+  gaps: string[];
+  clicks: ReferralFunnelClicks | null;
+  is_authorisation: false;
+  trade_authority: string;
+  read_only: true;
+}
+
+export interface ReferralTrackingAlerts {
+  orphans_today: number;
+  orphan_threshold: number;
+  orphan_breached: boolean;
+  webhook_failures_24h: number;
+  webhook_failure_threshold: number;
+  webhook_breached: boolean;
+  alerted: string[];
+}
+
 export interface ForTradersAccountType {
   id: string;
   group: string;

@@ -27,12 +27,11 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from .contracts import (
     PromotionStage,
-    StrategyFamily,
     StrategyRegistryEntry,
     TOKENIZED_EQUITY_INSTRUMENT_TYPE,
     UNKNOWN_INSTRUMENT_TYPE,
-    ValidationReport,
 )
+from .registry import entry_from_dict
 
 
 # Registry stages whose validated edge may be consumed by the runtime.
@@ -65,6 +64,7 @@ class PriorEdge:
     session_edge: Dict[str, float] = field(default_factory=dict)
     regimes_allowed: List[str] = field(default_factory=list)
     sessions_allowed: List[str] = field(default_factory=list)
+    venue: str = "mt5"
 
     @property
     def is_live_eligible(self) -> bool:
@@ -107,6 +107,7 @@ class PriorEdge:
             "session_edge": {k: round(v, 4) for k, v in self.session_edge.items()},
             "regimes_allowed": list(self.regimes_allowed),
             "sessions_allowed": list(self.sessions_allowed),
+            "venue": self.venue,
         }
 
 
@@ -125,6 +126,7 @@ def registry_entry_to_prior(entry: StrategyRegistryEntry) -> Optional[PriorEdge]
         strategy_id=entry.strategy_id,
         family=entry.family.value,
         asset=entry.asset,
+        venue=entry.venue,
         stage=entry.stage.value,
         expected_value=v.expected_value,
         win_rate=v.win_rate,
@@ -190,20 +192,7 @@ class PriorProvider:
             return 0
         for d in data:
             try:
-                validation = None
-                if d.get("validation"):
-                    validation = ValidationReport(**d["validation"])
-                entry = StrategyRegistryEntry(
-                    strategy_id=d["strategy_id"],
-                    variant_hash=d["variant_hash"],
-                    family=StrategyFamily(d["family"]),
-                    asset=d["asset"],
-                    stage=PromotionStage(d["stage"]),
-                    validation=validation,
-                    history=list(d.get("history", [])),
-                    instrument_type=str(
-                        d.get("instrument_type") or "unknown").strip().lower(),
-                )
+                entry = entry_from_dict(d)
             except (KeyError, ValueError, TypeError):
                 continue
             prior = registry_entry_to_prior(entry)
@@ -225,7 +214,7 @@ class PriorProvider:
 
     def lookup(self, asset: Optional[str] = None, family: Optional[str] = None,
                regime: Optional[str] = None, session: Optional[str] = None,
-               live_only: bool = False) -> List[PriorEdge]:
+               live_only: bool = False, venue: Optional[str] = None) -> List[PriorEdge]:
         """Best-matched validated priors, ordered by conditional EV desc."""
         rows = list(self._priors)
         if live_only:
@@ -234,6 +223,10 @@ class PriorProvider:
             rows = [p for p in rows if p.asset.upper() == asset.upper()]
         if family:
             rows = [p for p in rows if p.family == family]
+        if venue:
+            wanted = str(venue).strip().lower()
+            rows = [p for p in rows
+                    if str(p.venue or "").strip().lower() == wanted]
 
         def sort_key(p: PriorEdge):
             return p.edge_for(regime, session)
@@ -242,7 +235,7 @@ class PriorProvider:
 
     def best_for(self, asset: Optional[str] = None, family: Optional[str] = None,
                  regime: Optional[str] = None, session: Optional[str] = None,
-                 live_only: bool = False,
+                 live_only: bool = False, venue: Optional[str] = None,
                  min_edge: float = 0.0) -> Optional[PriorEdge]:
         """The single best validated prior matching the conditions, or None.
 
@@ -250,7 +243,7 @@ class PriorProvider:
         EV is below the floor is not worth blending into the decision.
         """
         rows = self.lookup(asset=asset, family=family, regime=regime,
-                           session=session, live_only=live_only)
+                           session=session, live_only=live_only, venue=venue)
         for p in rows:
             if p.edge_for(regime, session) >= min_edge:
                 return p
@@ -294,14 +287,14 @@ class _RegistryStageLens:
                 data = json.load(fh)
             for d in data:
                 try:
-                    stage = PromotionStage(d["stage"]).value
-                    instrument_type = str(
-                        d.get("instrument_type") or UNKNOWN_INSTRUMENT_TYPE
-                    ).strip().lower()
-                    if (stage in LIVE_STAGES
-                            and instrument_type in (
+                    entry = entry_from_dict(d)
+                    stage = entry.stage.value
+                    instrument_type = entry.instrument_type
+                    if (stage in LIVE_STAGES and (
+                            instrument_type in (
                                 "", UNKNOWN_INSTRUMENT_TYPE,
-                                TOKENIZED_EQUITY_INSTRUMENT_TYPE)):
+                                TOKENIZED_EQUITY_INSTRUMENT_TYPE)
+                            or entry.venue not in ("mt5", "cex"))):
                         stage = "research_only"
                     self._stages[str(d["strategy_id"])] = stage
                 except (KeyError, ValueError, TypeError):

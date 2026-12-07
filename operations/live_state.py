@@ -22,6 +22,8 @@ import os
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 # A snapshot older than this is "stale": the site shows "unavailable",
@@ -31,6 +33,95 @@ SNAPSHOT_MAX_AGE_SECONDS = 300
 LIVE_STATE_SCHEMA = 1
 LIVE_STATE_TOKEN_ENV = "TRADERAIG_LIVE_STATE_TOKEN"
 LIVE_STATE_CLOUD_URL_ENV = "TRADERAIG_LIVE_STATE_CLOUD_URL"
+
+# Durable observability logs (review step 15, C16/C25): the
+# scheduled push/poll tasks ignore stdout, so each run appends
+# one JSONL line per account / resolved request to logs/.
+# Append-only, never truncated; a missing or read-only logs
+# directory drops the line silently -- observability must never
+# break the bridge.
+LIVE_STATE_PUSH_LOG_FILENAME = "live_state_push.jsonl"
+LIVE_STATE_POLL_LOG_FILENAME = "live_state_poll.jsonl"
+
+
+def live_state_log_path(filename: str) -> Path:
+    """Repo logs/ path for a live-state JSONL file."""
+    return Path(__file__).resolve().parent.parent / "logs" / filename
+
+
+def _utc_iso(now: Optional[float] = None) -> str:
+    """UTC ISO timestamp (Z-suffixed) for a log line."""
+    if now is None:
+        moment = datetime.now(timezone.utc)
+    else:
+        moment = datetime.fromtimestamp(float(now), tz=timezone.utc)
+    return moment.isoformat().replace("+00:00", "Z")
+
+
+def _append_jsonl(path, record: Dict[str, Any]) -> None:
+    """Append one JSON object line; never raise (see the note above)."""
+    try:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False,
+                                    sort_keys=True) + "\n")
+    except OSError:
+        pass
+
+
+def record_push_outcome(*, account_id: str, login: str = "",
+                        outcome: str, received_at=None,
+                        error: str = "", log_path=None,
+                        now: Optional[float] = None) -> Dict[str, Any]:
+    """Append one push line; return the record written.
+
+    Fields: timestamp (UTC ISO), account_id, login ("" when the
+    snapshot never built, so the login is unknown), outcome ("ok"
+    | "failed"), received_at (the cloud's value for the snapshot,
+    as returned), error ("" on success). Carries no secret:
+    logins and ids only.
+    """
+    record = {
+        "timestamp": _utc_iso(now),
+        "account_id": str(account_id),
+        "login": str(login or ""),
+        "outcome": str(outcome),
+        "received_at": received_at,
+        "error": str(error or ""),
+    }
+    _append_jsonl(log_path or live_state_log_path(
+        LIVE_STATE_PUSH_LOG_FILENAME), record)
+    return record
+
+
+def record_poll_outcome(*, request_id: str, login: str = "",
+                        kind: str = "", outcome: str, reason: str = "",
+                        reported: bool = False, log_path=None,
+                        now: Optional[float] = None) -> Dict[str, Any]:
+    """Append one poll line; return the record written.
+
+    Fields: timestamp (UTC ISO, when the outcome was logged),
+    request_id, login, kind ("grant" | "revoke"), outcome
+    ("granted" | "refused"), reason, reported (whether the outcome
+    reached the cloud), resolved_at (UTC ISO, when the outcome was
+    determined). Carries no secret: request ids, logins and
+    reasons only.
+    """
+    stamp = _utc_iso(now)
+    record = {
+        "timestamp": stamp,
+        "request_id": str(request_id),
+        "login": str(login or ""),
+        "kind": str(kind or ""),
+        "outcome": str(outcome),
+        "reason": str(reason or ""),
+        "reported": bool(reported),
+        "resolved_at": stamp,
+    }
+    _append_jsonl(log_path or live_state_log_path(
+        LIVE_STATE_POLL_LOG_FILENAME), record)
+    return record
 
 
 class LiveStateError(Exception):
@@ -193,6 +284,28 @@ class LiveStateClient:
             "source": "device",
         })
 
+    def push_lab_summary(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Push a lab summary to the cloud mirror (design §3.1).
+
+        Envelope matches POST /live-state/snapshots: the payload, a
+        received_at stamped from the payload's own collected_at, and
+        source device. The cloud verifies the content_hash before
+        storing anything.
+        """
+        return self._request("POST", "/mirror/lab-summary", {
+            "payload": payload,
+            "received_at": payload.get("collected_at"),
+            "source": "device",
+        })
+
+    def push_venue_candles(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Push a venue window to the cloud mirror (design §3.2b)."""
+        return self._request("POST", "/mirror/venue-candles", {
+            "payload": payload,
+            "received_at": payload.get("collected_at"),
+            "source": "device",
+        })
+
     def fetch_pending_requests(self) -> List[Dict[str, Any]]:
         result = self._request("GET", "/live-state/grant-requests/pending")
         requests = result.get("requests")
@@ -252,6 +365,7 @@ def process_pending_grant_requests(client: "LiveStateClient", *,
         status = "refused"
         reason = ""
         device_account_id = ""
+        venue_login = ""
         if kind not in ("grant", "revoke"):
             reason = f"unknown request kind: {kind}"
         else:
@@ -304,6 +418,7 @@ def process_pending_grant_requests(client: "LiveStateClient", *,
             "request_id": request_id,
             "account_id": account_id,
             "device_account_id": device_account_id,
+            "login": venue_login,
             "kind": kind,
             "status": status,
             "reason": reason,

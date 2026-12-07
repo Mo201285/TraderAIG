@@ -243,7 +243,7 @@ def test_state_is_published_for_operator_surfaces(tmp_path):
     assert (tmp_path / "host_events.jsonl").exists()
 
 
-def test_host_lock_admits_one_owner_and_reclaims_the_dead(tmp_path):
+def test_host_lock_admits_one_owner_and_reclaims_stale(tmp_path):
     import os
 
     from operations.host import acquire_host_lock
@@ -251,7 +251,10 @@ def test_host_lock_admits_one_owner_and_reclaims_the_dead(tmp_path):
     assert acquire_host_lock(tmp_path) is True
     assert acquire_host_lock(tmp_path) is True, "the owner re-acquiring is fine"
 
-    # A different live pid holding the lock refuses a second Host.
+    # A different live pid holding the lock is NOT the Host: its command
+    # line has no traderaig_host marker, so this is pid reuse and the
+    # lock is reclaimed (the old behaviour -- refuse on any live pid --
+    # is what let a Chrome crashpad-handler block the Host for ~5 h).
     import subprocess
     import sys as _sys
 
@@ -259,7 +262,8 @@ def test_host_lock_admits_one_owner_and_reclaims_the_dead(tmp_path):
                                 "import time; time.sleep(30)"])
     try:
         (tmp_path / ".traderaig_host.lock").write_text(str(sleeper.pid))
-        assert acquire_host_lock(tmp_path) is False
+        assert acquire_host_lock(tmp_path) is True
+        assert (tmp_path / ".traderaig_host.lock").read_text() == str(os.getpid())
     finally:
         sleeper.terminate()
 
@@ -267,6 +271,65 @@ def test_host_lock_admits_one_owner_and_reclaims_the_dead(tmp_path):
     (tmp_path / ".traderaig_host.lock").write_text("99999999")
     assert acquire_host_lock(tmp_path) is True
     assert (tmp_path / ".traderaig_host.lock").read_text() == str(os.getpid())
+
+
+def test_host_lock_refuses_a_live_host_holder(tmp_path):
+    import subprocess
+    import sys as _sys
+
+    from operations.host import acquire_host_lock
+
+    # A live process whose command line carries the Host marker IS the
+    # Host: a second Host must refuse. The marker is passed as an argv
+    # entry, which is exactly how it appears in a real Host command line.
+    holder = subprocess.Popen([_sys.executable, "-c",
+                               "import time; time.sleep(30)",
+                               "traderaig_host.py"])
+    try:
+        (tmp_path / ".traderaig_host.lock").write_text(str(holder.pid))
+        assert acquire_host_lock(tmp_path) is False
+        assert (tmp_path / ".traderaig_host.lock").read_text() == str(holder.pid)
+    finally:
+        holder.terminate()
+
+
+def test_host_lock_reclaims_when_command_line_unreadable(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys as _sys
+
+    import operations.host as _host_mod
+    from operations.host import acquire_host_lock
+
+    monkeypatch.setattr(_host_mod, "_process_command_line",
+                        lambda pid: None)
+
+    sleeper = subprocess.Popen([_sys.executable, "-c",
+                                "import time; time.sleep(30)"])
+    try:
+        (tmp_path / ".traderaig_host.lock").write_text(str(sleeper.pid))
+        assert acquire_host_lock(tmp_path) is True
+        assert (tmp_path / ".traderaig_host.lock").read_text() == str(os.getpid())
+    finally:
+        sleeper.terminate()
+
+
+def test_host_command_line_markers():
+    from operations.host import _is_host_command_line
+
+    assert _is_host_command_line(
+        r'"C:\Program Files\Python311\python.exe" '
+        r"C:\projac\TraderAIG\scripts\traderaig_host.py run")
+    assert _is_host_command_line(
+        r'"C:\Program Files\Python311\python.exe" -m scripts.traderaig_host run')
+    assert not _is_host_command_line(
+        r'"C:\Program Files\Python311\python.exe" -m scripts.account_worker --port 8100')
+    assert not _is_host_command_line(
+        r'"C:\Program Files\Python311\python.exe" main.py')
+    assert not _is_host_command_line(
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe "
+        r"--type=crashpad-handler --no-upload")
+    assert not _is_host_command_line("")
 
 
 def test_no_handover_when_the_worker_has_its_own_terminal(
@@ -313,3 +376,79 @@ def test_supervisor_wiring_passes_the_worker_terminal_path(
     assert host._supervisor() == "supervisor-double"
     assert captured["worker_terminal_path"] == \
         r"C:\terms\worker\terminal64.exe"
+
+
+# --- Console-control handler (scripts/traderaig_host.py) ---
+
+
+def test_console_ctrl_handler_swallows_close_logoff_shutdown():
+    import scripts.traderaig_host as host_entry
+
+    assert host_entry._console_ctrl_handler(host_entry.CTRL_CLOSE_EVENT) == 1
+    assert host_entry._console_ctrl_handler(host_entry.CTRL_LOGOFF_EVENT) == 1
+    assert host_entry._console_ctrl_handler(
+        host_entry.CTRL_SHUTDOWN_EVENT) == 1
+
+
+def test_console_ctrl_handler_refuses_ctrl_c_and_ctrl_break():
+    import scripts.traderaig_host as host_entry
+
+    assert host_entry._console_ctrl_handler(host_entry.CTRL_C_EVENT) == 0
+    assert host_entry._console_ctrl_handler(host_entry.CTRL_BREAK_EVENT) == 0
+
+
+def test_install_console_ctrl_handler_is_a_noop_off_windows(monkeypatch):
+    import scripts.traderaig_host as host_entry
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert host_entry.install_console_ctrl_handler() is False
+
+
+def test_install_console_ctrl_handler_registers_on_windows(monkeypatch):
+    import ctypes
+
+    import scripts.traderaig_host as host_entry
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    calls = {}
+
+    class _FakeKernel32:
+        def SetConsoleCtrlHandler(self, routine, add):
+            calls["routine"] = routine
+            calls["add"] = add
+            return 1
+
+    class _FakeWindll:
+        kernel32 = _FakeKernel32()
+
+    monkeypatch.setattr(ctypes, "windll", _FakeWindll(), raising=False)
+    monkeypatch.setattr(
+        ctypes, "WINFUNCTYPE", lambda restype, *argtypes: (lambda f: f),
+        raising=False)
+    assert host_entry.install_console_ctrl_handler() is True
+    assert calls["add"] is True
+    routine = calls["routine"]
+    assert routine(host_entry.CTRL_CLOSE_EVENT) == 1
+    assert routine(host_entry.CTRL_C_EVENT) == 0
+
+
+def test_install_console_ctrl_handler_returns_false_when_registration_fails(
+        monkeypatch):
+    import ctypes
+
+    import scripts.traderaig_host as host_entry
+
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    class _FailingKernel32:
+        def SetConsoleCtrlHandler(self, routine, add):
+            return 0
+
+    class _FakeWindll:
+        kernel32 = _FailingKernel32()
+
+    monkeypatch.setattr(ctypes, "windll", _FakeWindll(), raising=False)
+    monkeypatch.setattr(
+        ctypes, "WINFUNCTYPE", lambda restype, *argtypes: (lambda f: f),
+        raising=False)
+    assert host_entry.install_console_ctrl_handler() is False

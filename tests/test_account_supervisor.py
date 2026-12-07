@@ -9,6 +9,8 @@ reconciled.
 """
 from __future__ import annotations
 
+import os
+import socket
 import sys
 from pathlib import Path
 
@@ -528,3 +530,319 @@ def test_default_spawn_uses_the_project_detached_launcher(monkeypatch, tmp_path)
     # lost when the process dies natively. It is a Python runtime var only.
     assert captured["env"]["PYTHONUNBUFFERED"] == "1"
     assert captured["log_name"] == "account-acct-abcdef1"
+
+
+# -- worker adoption (Host orphan recovery) --------------------------------
+# A live worker the supervisor did not spawn -- the Host died and restarted
+# while the worker survived -- is adopted on its recorded port instead of
+# spawning a replacement that would die at attach on the terminal the
+# orphan already owns. The probe is mocked (no real port is bound).
+
+LIVE_PID = 4636
+DEAD_PID = 5555
+ADOPT_PORT = 8150
+
+
+def _record_dead_runtime(connections, account_id, *, port=ADOPT_PORT):
+    connections.set_runtime(account_id, MT5_TERMINAL, pid=DEAD_PID,
+                            port=port, status="starting")
+
+
+def _live_worker_request(account_id, *, login="TEST-ACCT-1",
+                         server="FTTrading-Server", attached=True):
+    """A fake `_worker_request` answering as the live orphan worker."""
+
+    def fake(acc_id, port, path, *, method, payload=None):
+        assert port == ADOPT_PORT
+        if path == "/worker/health":
+            return {"ok": True, "role": "mt5_account_worker",
+                    "account_id": acc_id, "attached": attached,
+                    "uptime_s": 76075.0, "cycles": 14885}
+        if path == "/worker/account":
+            return {"ok": True, "account_id": acc_id,
+                    "account": {"login": login, "server": server},
+                    "trade_allowed": True,
+                    "identity": {"venue_login": login,
+                                 "venue_server": server}}
+        raise AssertionError(f"unexpected worker path {path!r}")
+
+    return fake
+
+
+def _adopt_stack(stack, monkeypatch, *, login="TEST-ACCT-1",
+                 server="FTTrading-Server", attached=True, live_pid=LIVE_PID):
+    """Supervisor + fakes for one adoption attempt; returns (sup, account, calls)."""
+    registry, connections, credentials = stack
+    account = _mt5_account(registry, None, credentials)
+    _record_dead_runtime(connections, account["account_id"])
+    calls = {"spawn": 0, "pid_on_port": 0}
+
+    def spawn(plan):
+        calls["spawn"] += 1
+        return 7777
+
+    sup = AccountSupervisor(registry=registry, connections=connections,
+                            credentials=credentials, spawn=spawn)
+    monkeypatch.setattr(AccountSupervisor, "_worker_request",
+                        staticmethod(_live_worker_request(
+                            account["account_id"], login=login,
+                            server=server, attached=attached)))
+    import tools.tradraig as tradraig
+
+    def pid_on_port(port):
+        calls["pid_on_port"] += 1
+        return live_pid
+
+    monkeypatch.setattr(tradraig, "pid_on_port", pid_on_port)
+    monkeypatch.setattr("accounts.supervisor.pid_alive",
+                        lambda pid: int(pid) == live_pid)
+    return sup, account, calls
+
+
+def test_start_adopts_a_live_worker_on_the_recorded_port(stack, monkeypatch):
+    sup, account, calls = _adopt_stack(stack, monkeypatch)
+
+    result = sup.start(account["account_id"])
+
+    assert calls["spawn"] == 0, "adoption must not spawn a replacement"
+    assert calls["pid_on_port"] == 1
+    assert result["adopted"] is True
+    assert result["pid"] == LIVE_PID
+    assert result["port"] == ADOPT_PORT
+    assert result["status"] == "connected"
+    assert result["identity"] == {"venue_login": "TEST-ACCT-1",
+                                  "venue_server": "FTTrading-Server"}
+    after = sup.runtime(account["account_id"])
+    assert after["pid"] == LIVE_PID
+    assert after["port"] == ADOPT_PORT
+    assert after["status"] == "connected"
+    assert after["process_alive"] is True
+
+
+def test_start_refuses_a_worker_on_a_foreign_login(stack, monkeypatch):
+    sup, account, calls = _adopt_stack(stack, monkeypatch, login="OTHER-9")
+
+    with pytest.raises(SupervisorError) as exc:
+        sup.start(account["account_id"])
+    assert "different login/server" in str(exc.value)
+    assert "left running" in str(exc.value)
+    assert calls["spawn"] == 0, "a foreign session must never be replaced"
+    after = sup.runtime(account["account_id"])
+    assert after["pid"] == DEAD_PID, "the stale record is untouched"
+
+
+def test_start_spawns_when_the_port_worker_is_not_attached(stack, monkeypatch):
+    sup, account, calls = _adopt_stack(stack, monkeypatch, attached=False)
+
+    result = sup.start(account["account_id"])
+
+    assert result["started"] is True
+    assert result["pid"] == 7777
+    assert calls["spawn"] == 1
+    assert calls["pid_on_port"] == 0, "no pid is needed without an attach"
+
+
+def test_start_spawns_when_nothing_answers_on_the_recorded_port(
+        stack, monkeypatch):
+    registry, connections, credentials = stack
+    account = _mt5_account(registry, None, credentials)
+    _record_dead_runtime(connections, account["account_id"])
+    calls = {"spawn": 0}
+
+    def spawn(plan):
+        calls["spawn"] += 1
+        return 7777
+
+    sup = AccountSupervisor(registry=registry, connections=connections,
+                            credentials=credentials, spawn=spawn)
+
+    def unreachable(acc_id, port, path, *, method, payload=None):
+        raise SupervisorError("unreachable")
+
+    monkeypatch.setattr(AccountSupervisor, "_worker_request",
+                        staticmethod(unreachable))
+    monkeypatch.setattr("accounts.supervisor.pid_alive",
+                        lambda pid: False)
+
+    result = sup.start(account["account_id"])
+
+    assert result["started"] is True
+    assert result["pid"] == 7777
+    assert calls["spawn"] == 1
+
+
+def test_start_spawns_when_no_port_is_recorded(stack, monkeypatch):
+    registry, connections, credentials = stack
+    account = _mt5_account(registry, None, credentials)
+    sup = AccountSupervisor(registry=registry, connections=connections,
+                            credentials=credentials,
+                            spawn=lambda plan: 7777)
+
+    def boom(*args, **kwargs):
+        raise AssertionError("adoption must not probe without a recorded port")
+
+    monkeypatch.setattr(AccountSupervisor, "_worker_request",
+                        staticmethod(boom))
+    import tools.tradraig as tradraig
+
+    monkeypatch.setattr(tradraig, "pid_on_port", boom)
+
+    result = sup.start(account["account_id"])
+
+    assert result["started"] is True
+    assert result["pid"] == 7777
+
+
+def test_start_refuses_a_live_recorded_pid_without_probing(
+        stack, monkeypatch):
+    registry, connections, credentials = stack
+    account = _mt5_account(registry, None, credentials)
+    connections.set_runtime(account["account_id"], MT5_TERMINAL, pid=6001,
+                            port=ADOPT_PORT)
+    calls = {"probe": 0, "pid_on_port": 0, "spawn": 0}
+
+    def boom_request(*args, **kwargs):
+        calls["probe"] += 1
+        raise AssertionError(
+            "adoption must not probe when the recorded pid is alive")
+
+    def boom_pid(port):
+        calls["pid_on_port"] += 1
+        raise AssertionError(
+            "adoption must not look up a pid when the recorded pid is alive")
+
+    def spawn(plan):
+        calls["spawn"] += 1
+        return 7777
+
+    sup = AccountSupervisor(registry=registry, connections=connections,
+                            credentials=credentials, spawn=spawn)
+    monkeypatch.setattr(AccountSupervisor, "_worker_request",
+                        staticmethod(boom_request))
+    import tools.tradraig as tradraig
+
+    monkeypatch.setattr(tradraig, "pid_on_port", boom_pid)
+    monkeypatch.setattr("accounts.supervisor.pid_alive", lambda pid: True)
+
+    with pytest.raises(SupervisorError) as exc:
+        sup.start(account["account_id"])
+    assert "already has a running engine" in str(exc.value)
+    assert calls == {"probe": 0, "pid_on_port": 0, "spawn": 0}
+
+
+def test_adopt_records_a_live_pid_and_refuses_a_dead_one(stack, monkeypatch):
+    registry, connections, credentials = stack
+    account = _mt5_account(registry, None, credentials)
+    _record_dead_runtime(connections, account["account_id"])
+    sup = AccountSupervisor(registry=registry, connections=connections,
+                            credentials=credentials)
+    monkeypatch.setattr("accounts.supervisor.pid_alive",
+                        lambda pid: int(pid) == LIVE_PID)
+
+    with pytest.raises(SupervisorError) as exc:
+        sup.adopt(account["account_id"], pid=DEAD_PID, port=ADOPT_PORT)
+    assert "not alive" in str(exc.value)
+
+    result = sup.adopt(account["account_id"], pid=LIVE_PID, port=ADOPT_PORT)
+    assert result["adopted"] is True
+    assert result["pid"] == LIVE_PID
+    assert result["status"] == "connected"
+
+
+def test_adopt_refuses_to_clobber_a_live_recorded_pid(stack, monkeypatch):
+    registry, connections, credentials = stack
+    account = _mt5_account(registry, None, credentials)
+    connections.set_runtime(account["account_id"], MT5_TERMINAL, pid=6001,
+                            port=ADOPT_PORT, status="connected")
+    sup = AccountSupervisor(registry=registry, connections=connections,
+                            credentials=credentials)
+    monkeypatch.setattr("accounts.supervisor.pid_alive",
+                        lambda pid: int(pid) in (6001, LIVE_PID))
+
+    with pytest.raises(SupervisorError) as exc:
+        sup.adopt(account["account_id"], pid=LIVE_PID, port=ADOPT_PORT)
+    assert "already has a running engine" in str(exc.value)
+    assert sup.runtime(account["account_id"])["pid"] == 6001
+
+def _drop_connection_row(session, account_id):
+    """Remove the account's connection row, as the December enrolment
+    wrappers did by writing accounts + bindings directly to the DB
+    instead of going through the registry (which declares the row)."""
+    from sqlalchemy import delete
+
+    session.execute(delete(AccountConnectionRecord).where(
+        AccountConnectionRecord.account_id == account_id))
+    session.commit()
+
+
+def test_start_declares_the_connection_row_when_none_exists(stack, session):
+    """2026-12-02: the December accounts had no `account_connections`
+    row, so `start` spawned a real worker whose pid/port were silently
+    dropped by the update-only `set_runtime` -- the Host then recorded
+    pid=None, saw no ports in use, and handed both workers :8100. A
+    start must declare the route before recording its runtime."""
+    registry, connections, credentials = stack
+    account = _mt5_account(registry, None, credentials)
+    _drop_connection_row(session, account["account_id"])
+    assert connections.get(account["account_id"], MT5_TERMINAL) is None
+
+    sup = AccountSupervisor(registry=registry, connections=connections,
+                            credentials=credentials, spawn=lambda p: 4242)
+    result = sup.start(account["account_id"])
+    assert result["started"] is True
+    assert result["pid"] == 4242
+    assert result["port"] is not None
+    row = connections.get(account["account_id"], MT5_TERMINAL)
+    assert row is not None
+    assert row["pid"] == 4242
+    assert row["port"] == result["port"]
+
+
+def test_adopt_declares_the_connection_row_when_none_exists(stack, session):
+    """Same gap on the adoption path: a live worker the Host never
+    recorded (the December workers, pid 1312/572 on :8100) must be
+    adoptable, not refused for a missing row the identity probe
+    already closed."""
+    registry, connections, credentials = stack
+    account = _mt5_account(registry, None, credentials)
+    _drop_connection_row(session, account["account_id"])
+    assert connections.get(account["account_id"], MT5_TERMINAL) is None
+
+    sup = AccountSupervisor(registry=registry, connections=connections,
+                            credentials=credentials)
+    result = sup.adopt(account["account_id"], pid=os.getpid(), port=8199)
+    assert result["adopted"] is True
+    assert result["pid"] == os.getpid()
+    row = connections.get(account["account_id"], MT5_TERMINAL)
+    assert row is not None
+    assert row["pid"] == os.getpid()
+    assert row["port"] == 8199
+
+
+def test_port_in_use_detects_a_listener_and_a_bound_socket():
+    """2026-12-02: a bind-only probe with SO_REUSEADDR succeeds against
+    a live listener on Windows, so both December workers were allocated
+    :8100. A listener must answer the probe, and so must a socket that
+    is bound but not listening; a port that was bound and released is
+    free."""
+    from accounts.supervisor import port_in_use
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    listener_port = listener.getsockname()[1]
+    try:
+        assert port_in_use(listener_port) is True
+    finally:
+        listener.close()
+
+    bound = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    bound.bind(("127.0.0.1", 0))
+    bound_port = bound.getsockname()[1]
+    try:
+        assert port_in_use(bound_port) is True
+    finally:
+        bound.close()
+
+    assert port_in_use(bound_port) is False

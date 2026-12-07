@@ -146,8 +146,12 @@ def test_list_requests_shows_the_recorded_request(client, _test_db):
 
 # -- device snapshot endpoints ----------------------------------------------
 
-def test_snapshot_push_requires_a_configured_bridge_token(client):
-    # no token configured in this test: 503, never open access
+def test_snapshot_push_requires_a_configured_bridge_token(client, monkeypatch):
+    # no token configured in this test: 503, never open access. The device
+    # .env now provisions a real bridge token, so remove it explicitly --
+    # otherwise core.config load_dotenv supplies it and the route answers
+    # 401 instead of 503.
+    monkeypatch.delenv("TRADERAIG_LIVE_STATE_TOKEN", raising=False)
     resp = client.post("/live-state/snapshots", json={
         "account_id": ACCOUNT_ID, "payload": {"authorized": True}})
     assert resp.status_code == 503

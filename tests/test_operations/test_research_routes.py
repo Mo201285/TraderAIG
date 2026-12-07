@@ -274,3 +274,60 @@ def test_tenancy_report_describes_research_factory(client, monkeypatch):
     assert "POST /research/packages" in t["research_knowledge_factory"]
     assert any("research/packages" in entry
                for entry in t["ownership_enforced_on"])
+
+
+def _stub_lab_run(monkeypatch):
+    """Stub the runner so the route is tested without running the lab."""
+    import scripts.strategy_lab_run as runner
+
+    calls = []
+    summary = {"run_id": "test-run", "start_pos": 0, "ranking": [],
+               "validation_reports": []}
+
+    def fake_run_all(**kwargs):
+        calls.append(kwargs)
+        return dict(summary)
+
+    monkeypatch.setattr(runner, "run_all", fake_run_all)
+    return calls
+
+
+def test_lab_run_passes_assets_through(client, monkeypatch):
+    calls = _stub_lab_run(monkeypatch)
+    r = client.post("/research/run",
+                    json={"source": "synthetic", "count": 10,
+                          "assets": ["EURUSD", "gbpusd"]})
+    assert r.status_code == 200, r.text
+    assert r.json()["ok"] is True
+    assert r.json()["run_id"] == "test-run"
+    assert len(calls) == 1
+    assert calls[0]["assets"] == ["eurusd", "gbpusd"]
+    assert calls[0]["source"] == "synthetic"
+    assert calls[0]["count"] == 10
+
+
+def test_lab_run_without_assets_runs_all(client, monkeypatch):
+    calls = _stub_lab_run(monkeypatch)
+    r = client.post("/research/run", json={"source": "synthetic", "count": 10})
+    assert r.status_code == 200, r.text
+    assert r.json()["ok"] is True
+    assert calls[0]["assets"] is None
+
+
+def test_lab_run_rejects_unknown_assets(client, monkeypatch):
+    calls = _stub_lab_run(monkeypatch)
+    r = client.post("/research/run",
+                    json={"assets": ["eurusd", "FOO"]})
+    assert r.status_code == 400, r.text
+    assert r.json()["reason"] == "unknown_assets"
+    assert "foo" in r.json()["detail"]
+    assert calls == []
+
+
+def test_lab_run_rejects_empty_or_non_list_assets(client, monkeypatch):
+    calls = _stub_lab_run(monkeypatch)
+    for bad in ([], "eurusd", ["  ", ""]):
+        r = client.post("/research/run", json={"assets": bad})
+        assert r.status_code == 400, (bad, r.text)
+        assert r.json()["reason"] == "invalid_assets"
+    assert calls == []

@@ -643,6 +643,36 @@ class OKXVenue(VenueAdapter):
             (float(r[0]) / 1000.0, r[1], r[2], r[3], r[4], r[5]) for r in rows
         ])
 
+    def fetch_history_candles(self, symbol: str, timeframe: str = "M1",
+                              count: int = 300,
+                              before_ms: Optional[int] = None) -> list:
+        """Public history candles for the lab's CEX leg (no keys needed).
+
+        Reads ``/api/v5/market/history-candles`` -- the endpoint that
+        serves older bars (``/market/candles`` caps at the latest 1,440).
+        OKX returns newest first; rows are flipped to oldest first, like
+        :meth:`fetch_candles`. ``before_ms`` is a cursor in
+        milliseconds: it is sent as the ``after`` query parameter -- OKX's
+        ``after`` walks BACKWARD in time (``before`` walks forward), so
+        the lab pages by passing the oldest timestamp seen so far.
+        ``count`` is clamped to OKX's 1..300 per call; callers page for
+        more.
+        """
+        count = max(1, min(int(count), 300))
+        bar = _TF_INTERVAL_OKX.get(timeframe, "1m")
+        path = (f"/api/v5/market/history-candles?instId={symbol}"
+                f"&bar={bar}&limit={count}")
+        if before_ms is not None:
+            path += f"&after={int(before_ms)}"
+        data = self._request("GET", f"{self._base}{path}")
+        rows = data.get("data") or []
+        if "error" in data or not rows:
+            return []
+        rows = list(reversed(rows))  # OKX returns newest first
+        return self._mk_candles(symbol=symbol, timeframe=timeframe, rows=[
+            (float(r[0]) / 1000.0, r[1], r[2], r[3], r[4], r[5]) for r in rows
+        ])
+
 
 class BybitVenue(VenueAdapter):
     name = "bybit"

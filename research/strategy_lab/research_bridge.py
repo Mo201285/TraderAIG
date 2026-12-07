@@ -63,6 +63,7 @@ from .contracts import (
     StrategyFamily,
     StrategyRegistryEntry,
     TriggerModel,
+    classify_venue,
 )
 from .genome import default_grid, generate_variants
 from .models import build_variant
@@ -576,7 +577,8 @@ class ResearchStrategyBridge:
     def compile(self, package: Dict, **opts) -> ResearchStrategyProposal:
         return self._compiler.compile(package, **opts)
 
-    def register(self, proposal: ResearchStrategyProposal) -> Dict:
+    def register(self, proposal: ResearchStrategyProposal,
+                 venue: Optional[str] = None) -> Dict:
         """Register a compiled proposal at RESEARCH and bind its provenance."""
         if not proposal.ok:
             raise ResearchBridgeError(
@@ -589,16 +591,18 @@ class ResearchStrategyBridge:
         variant_hash = build_variant(proposal.definition).variant_hash
         entry: StrategyRegistryEntry = self._registry.register(
             proposal.strategy_id, variant_hash, proposal.family,
-            proposal.asset, initial=PromotionStage.RESEARCH)
+            proposal.asset, initial=PromotionStage.RESEARCH,
+            venue=venue or classify_venue(proposal.asset))
         binding = self._store.record(proposal, entry.stage)
         return {"strategy_id": proposal.strategy_id,
                 "stage": entry.stage.value,
                 "entry": entry.as_dict(),
                 "binding": binding}
 
-    def compile_and_register(self, package: Dict, **opts) -> Dict:
+    def compile_and_register(self, package: Dict,
+                             venue: Optional[str] = None, **opts) -> Dict:
         proposal = self.compile(package, **opts)
-        result = self.register(proposal)
+        result = self.register(proposal, venue=venue)
         return {"ok": True, "proposal": proposal.as_dict(), **result,
                 "is_authorisation": IS_AUTHORISATION,
                 "trade_authority": TRADE_AUTHORITY}
@@ -623,7 +627,8 @@ def run_research_validation(proposal: ResearchStrategyProposal, *,
                             start_pos: int = 0,
                             data_dir: Path,
                             registry_path: Optional[Path] = None,
-                            obs_prefix: str = "research_obs") -> Dict:
+                            obs_prefix: str = "research_obs",
+                            venue: Optional[str] = None) -> Dict:
     """Run a compiled research strategy through the real lab pipeline.
 
     Reuses exactly the candle -> features -> runner -> out-of-sample folds ->
@@ -707,7 +712,8 @@ def run_research_validation(proposal: ResearchStrategyProposal, *,
     registry.load()
     if registry.get(strategy_id) is None:
         registry.register(strategy_id, variant.variant_hash, definition.family,
-                          definition.asset.upper())
+                          definition.asset.upper(),
+                          venue=venue or classify_venue(definition.asset))
     registry.attach_validation(strategy_id, report)
     promoted = False
     if report.passed:

@@ -6,6 +6,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import tempfile
+import json
 import os
 from dataclasses import replace
 
@@ -18,7 +19,10 @@ from research.strategy_lab.contracts import (
     SpreadBucket,
     StrategyFamily,
     TradeObservation,
+    VENUE_MATCH_TRADER,
     VolatilityBucket,
+    classify_instrument_type,
+    classify_venue,
 )
 from research.strategy_lab.registry import StrategyRegistry
 from research.strategy_lab.validation import ValidationLab
@@ -125,16 +129,21 @@ def test_existing_tokenized_entry_cannot_bypass_initial_stage_guard():
 def test_unknown_instrument_cannot_register_at_a_live_eligible_stage():
     reg = StrategyRegistry()
 
+    # "FOO" is not classifiable: register() derives the type from the
+    # asset, so the unknown guard is exercised on an asset the classifier
+    # cannot read (a classifiable asset such as XAUUSD now types itself).
     with pytest.raises(ValueError, match="unknown instrument_type"):
         reg.register(
-            "legacy:unknown", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
+            "legacy:unknown", "h", StrategyFamily.OB_MITIGATION, "FOO",
             initial=PromotionStage.PAPER)
 
 
 def test_unknown_instrument_can_be_validated_but_not_promoted_to_paper():
     reg = StrategyRegistry()
     report = _passing_report("legacy:unknown")
-    reg.register("legacy:unknown", "h", StrategyFamily.OB_MITIGATION, "XAUUSD")
+    # "FOO" is not classifiable (see the test above): the entry stays
+    # "unknown" so the research-only guard can be exercised.
+    reg.register("legacy:unknown", "h", StrategyFamily.OB_MITIGATION, "FOO")
     assert reg.promote("legacy:unknown")
     assert reg.promote("legacy:unknown", validation=report)
     assert reg.get("legacy:unknown").stage is PromotionStage.VALIDATED
@@ -293,3 +302,280 @@ def test_tokenized_equity_cannot_be_reinstated_to_a_live_eligible_stage():
         "tokenized_equity_research_only")
     assert reg.reinstate("okx:aapl", validation=passing) is False
     assert reg.get("okx:aapl").stage is PromotionStage.QUARANTINED
+
+# -- refresh_instrument_type (one-time reclassification) ----------------------
+
+def _legacy_unknown_row(reg, strategy_id, asset,
+                        stage=PromotionStage.CANDIDATE):
+    """A row as the pre-classifier registry stored it: type "unknown".
+
+    register() derives the type for new rows today, so the legacy state
+    is simulated by writing the stored type back, exactly as the live
+    registry.json still holds it for the 24 XAUUSD / 25 BTCUSD rows.
+    """
+    reg.register(strategy_id, "h", StrategyFamily.OB_MITIGATION, asset,
+                 initial=stage)
+    entry = reg.get(strategy_id)
+    entry.instrument_type = "unknown"
+    return entry
+
+
+def test_refresh_reclassifies_an_unknown_metal_row():
+    reg = StrategyRegistry()
+    _legacy_unknown_row(reg, "xauusd:ob_mitigation:v2", "XAUUSD")
+    assert reg.refresh_instrument_type("xauusd:ob_mitigation:v2") == "metal"
+    entry = reg.get("xauusd:ob_mitigation:v2")
+    assert entry.instrument_type == "metal"
+    assert entry.stage is PromotionStage.CANDIDATE  # label only, no promotion
+    assert "reclassify#metal" in entry.history
+
+
+def test_refresh_reclassifies_an_unknown_crypto_row():
+    reg = StrategyRegistry()
+    _legacy_unknown_row(reg, "btcusd:ob_mitigation:v0", "BTCUSD")
+    assert reg.refresh_instrument_type("btcusd:ob_mitigation:v0") == "crypto"
+    assert reg.get("btcusd:ob_mitigation:v0").instrument_type == "crypto"
+
+
+def test_refresh_leaves_an_unclassifiable_row_unknown():
+    reg = StrategyRegistry()
+    _legacy_unknown_row(reg, "legacy:unknown", "FOO")
+    assert reg.refresh_instrument_type("legacy:unknown") is None
+    assert reg.get("legacy:unknown").instrument_type == "unknown"
+
+
+def test_refresh_never_overwrites_an_explicit_type():
+    reg = StrategyRegistry()
+    reg.register("btcusd:ob_mitigation:v0", "h", StrategyFamily.OB_MITIGATION,
+                 "BTCUSD", instrument_type="crypto")
+    assert reg.refresh_instrument_type("btcusd:ob_mitigation:v0") is None
+    assert reg.get("btcusd:ob_mitigation:v0").instrument_type == "crypto"
+
+    reg.register("okx:aapl", "h", StrategyFamily.OB_MITIGATION, "AAPL",
+                 instrument_type="tokenized_equity")
+    assert reg.refresh_instrument_type("okx:aapl") is None
+    assert reg.get("okx:aapl").instrument_type == "tokenized_equity"
+
+
+def test_refresh_of_a_missing_row_is_a_noop():
+    assert StrategyRegistry().refresh_instrument_type("nope") is None
+
+
+def test_refresh_persists_through_reload(tmp_path):
+    path = tmp_path / "registry.json"
+    reg = StrategyRegistry(str(path))
+    _legacy_unknown_row(reg, "xauusd:ob_mitigation:v2", "XAUUSD")
+    reg._save()
+    reg2 = StrategyRegistry(str(path))
+    assert reg2.load() == 1
+    assert reg2.refresh_instrument_type("xauusd:ob_mitigation:v2") == "metal"
+    reg3 = StrategyRegistry(str(path))
+    assert reg3.load() == 1
+    assert reg3.get("xauusd:ob_mitigation:v2").instrument_type == "metal"
+
+
+# ---------------------------------------------------------------------------
+# step_down: one stage down, never into the quarantine sink
+# ---------------------------------------------------------------------------
+
+def test_step_down_moves_exactly_one_stage():
+    reg = StrategyRegistry()
+    reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
+                 initial=PromotionStage.PAPER, validation=_passing_report("s1"),
+                 instrument_type="commodity")
+    assert reg.step_down("s1", "retest_failed")
+    assert reg.get("s1").stage is PromotionStage.VALIDATED
+    assert reg.get("s1").history[-1] == "demote#validated"
+    assert reg.step_down("s1", "retest_failed")
+    assert reg.get("s1").stage is PromotionStage.CANDIDATE
+    assert reg.get("s1").history[-1] == "demote#candidate"
+
+
+def test_step_down_full_ladder_then_bottom_refuses():
+    reg = StrategyRegistry()
+    reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
+                 initial=PromotionStage.PRODUCTION,
+                 validation=_passing_report("s1"),
+                 instrument_type="commodity")
+    assert reg.step_down("s1", "r")  # production -> paper
+    assert reg.get("s1").stage is PromotionStage.PAPER
+    assert reg.step_down("s1", "r")  # paper -> validated
+    assert reg.step_down("s1", "r")  # validated -> candidate
+    assert reg.step_down("s1", "r")  # candidate -> research
+    assert reg.get("s1").stage is PromotionStage.RESEARCH
+    assert not reg.step_down("s1", "r")  # research is the bottom
+    assert reg.get("s1").stage is PromotionStage.RESEARCH
+
+
+def test_step_down_refuses_quarantined_and_unknown():
+    reg = StrategyRegistry()
+    reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD")
+    reg.promote("s1")
+    assert reg.demote("s1", "oos_ev_negative")
+    assert reg.get("s1").stage is PromotionStage.QUARANTINED
+    assert not reg.step_down("s1", "r")  # the sink has no step down
+    assert reg.get("s1").stage is PromotionStage.QUARANTINED
+    assert not reg.step_down("ghost", "r")
+
+
+# ------------------------------------------------------------ venue (CEX leg)
+
+def test_classify_venue_usdt_suffix_is_cex():
+    assert classify_venue("BTCUSDT") == "cex"
+    assert classify_venue("ethusdt") == "cex"
+    assert classify_venue("BTCUSD") == "mt5"
+    assert classify_venue("EURUSD") == "mt5"
+    assert classify_venue("") == "mt5"  # rule is suffix -> cex, else mt5
+
+
+def test_classify_instrument_type_usdt_seven_letters_is_crypto():
+    for asset in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT"):
+        assert classify_instrument_type(asset) == "crypto"
+
+
+def test_classify_instrument_type_dogeusdt_stays_unknown():
+    # DOGEUSDT is 8 letters: the 7-letter USDT rule does not fire.
+    assert classify_instrument_type("DOGEUSDT") == "unknown"
+
+
+def test_classify_instrument_type_mt5_assets_unchanged():
+    assert classify_instrument_type("BTCUSD") == "crypto"
+    assert classify_instrument_type("EURUSD") == "forex"
+    assert classify_instrument_type("XAUUSD") == "metal"
+
+
+def test_register_rejects_invalid_venue():
+    reg = StrategyRegistry()
+    with pytest.raises(ValueError, match="venue must be"):
+        reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "BTCUSD",
+                     venue="bogus")
+    assert reg.get("s1") is None
+
+
+def test_register_refuses_venue_change():
+    reg = StrategyRegistry()
+    reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "BTCUSD",
+                 venue="mt5")
+    with pytest.raises(ValueError, match="already has venue"):
+        reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "BTCUSD",
+                     venue="cex")
+
+
+def test_register_stores_cex_venue_and_round_trips(tmp_path):
+    path = str(tmp_path / "registry.json")
+    reg = StrategyRegistry(path)
+    reg.register("btcusdt:ob_mitigation:v0", "h",
+                 StrategyFamily.OB_MITIGATION, "BTCUSDT", venue="cex")
+    entry = reg.get("btcusdt:ob_mitigation:v0")
+    assert entry.venue == "cex"
+    assert entry.as_dict()["venue"] == "cex"
+    reg2 = StrategyRegistry()
+    assert reg2.load(path) == 1
+    assert reg2.get("btcusdt:ob_mitigation:v0").venue == "cex"
+
+
+def _venue_rows():
+    base = {"variant_hash": "h",
+            "family": StrategyFamily.OB_MITIGATION.value,
+            "history": []}
+    return [
+        {**base, "strategy_id": "btcusd:ob_mitigation:v0",
+         "asset": "BTCUSD", "stage": "research",
+         "instrument_type": "crypto"},
+        {**base, "strategy_id": "btcusdt:ob_mitigation:v0",
+         "asset": "BTCUSDT", "stage": "research",
+         "instrument_type": "crypto"},
+    ]
+
+
+def test_load_missing_venue_derives_from_asset(tmp_path):
+    path = tmp_path / "registry.json"
+    path.write_text(json.dumps(_venue_rows()), encoding="utf-8")
+    reg = StrategyRegistry(str(path))
+    assert reg.load() == 2
+    assert reg.get("btcusd:ob_mitigation:v0").venue == "mt5"
+    assert reg.get("btcusdt:ob_mitigation:v0").venue == "cex"
+
+
+def test_load_stored_invalid_venue_becomes_unknown(tmp_path):
+    rows = _venue_rows()
+    rows[0]["venue"] = "bogus"
+    path = tmp_path / "registry.json"
+    path.write_text(json.dumps(rows), encoding="utf-8")
+    reg = StrategyRegistry(str(path))
+    assert reg.load() == 2
+    assert reg.get("btcusd:ob_mitigation:v0").venue == "unknown"
+
+
+def test_promotion_block_reason_venue_unknown(tmp_path):
+    rows = _venue_rows()
+    rows[0].update({"venue": "bogus", "stage": "paper"})
+    rows[1].update({"venue": "cex", "stage": "paper"})
+    path = tmp_path / "registry.json"
+    path.write_text(json.dumps(rows), encoding="utf-8")
+    reg = StrategyRegistry(str(path))
+    assert reg.load() == 2
+    assert reg.promotion_block_reason(
+        "btcusd:ob_mitigation:v0") == "venue_unknown_research_only"
+    assert reg.promotion_block_reason("btcusdt:ob_mitigation:v0") is None
+
+
+def test_refresh_venue_fills_unknown_and_leaves_explicit(tmp_path):
+    reg = StrategyRegistry(str(tmp_path / "registry.json"))
+    reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "BTCUSD")
+    reg.get("s1").venue = "unknown"
+    assert reg.refresh_venue("s1") == "mt5"
+    assert reg.get("s1").venue == "mt5"
+    reg.register("btcusdt:ob_mitigation:v0", "h",
+                 StrategyFamily.OB_MITIGATION, "BTCUSDT", venue="cex")
+    assert reg.refresh_venue("btcusdt:ob_mitigation:v0") is None
+    assert reg.refresh_venue("missing") is None
+
+# ------------------------------------------------------------ venue: match-trader (FundingPips)
+
+def test_venue_match_trader_constant():
+    assert VENUE_MATCH_TRADER == "match-trader"
+    assert classify_venue("BTCUSD") == "mt5"  # never derived from an asset
+
+
+def test_load_stored_match_trader_venue_is_kept(tmp_path):
+    rows = _venue_rows()
+    rows[0]["venue"] = "match-trader"
+    path = tmp_path / "registry.json"
+    path.write_text(json.dumps(rows), encoding="utf-8")
+    reg = StrategyRegistry(str(path))
+    assert reg.load() == 2
+    entry = reg.get("btcusd:ob_mitigation:v0")
+    assert entry.venue == "match-trader"
+    assert entry.as_dict()["venue"] == "match-trader"
+
+
+def test_register_rejects_match_trader_venue():
+    reg = StrategyRegistry()
+    with pytest.raises(ValueError, match="venue must be"):
+        reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "BTCUSD",
+                     venue="match-trader")
+    assert reg.get("s1") is None
+
+
+def test_promotion_block_reason_match_trader(tmp_path):
+    rows = _venue_rows()
+    rows[0].update({"venue": "match-trader", "stage": "validated"})
+    path = tmp_path / "registry.json"
+    path.write_text(json.dumps(rows), encoding="utf-8")
+    reg = StrategyRegistry(str(path))
+    assert reg.load() == 2
+    assert reg.promotion_block_reason(
+        "btcusd:ob_mitigation:v0") == "venue_unknown_research_only"
+    assert not reg.promote("btcusd:ob_mitigation:v0")
+
+
+def test_refresh_venue_leaves_match_trader(tmp_path):
+    rows = _venue_rows()
+    rows[0]["venue"] = "match-trader"
+    path = tmp_path / "registry.json"
+    path.write_text(json.dumps(rows), encoding="utf-8")
+    reg = StrategyRegistry(str(path))
+    assert reg.load() == 2
+    assert reg.refresh_venue("btcusd:ob_mitigation:v0") is None
+    assert reg.get("btcusd:ob_mitigation:v0").venue == "match-trader"

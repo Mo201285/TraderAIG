@@ -39,7 +39,10 @@ from sqlalchemy import delete, inspect, select
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from persistence.db import bind_test_session  # noqa: E402
-from persistence.models_accounts import EvidenceRecord  # noqa: E402
+from persistence.models_accounts import (  # noqa: E402
+    EvidenceRecord,
+    ResearchPackageRecord,
+)
 from persistence.repositories_accounts import (  # noqa: E402
     AccountConsistencyChecker,
     EvidenceRepository,
@@ -362,6 +365,10 @@ def test_drift_reports_bad_rows_and_quiet_after_cleanup(session):
     assert report["evidence_drift"] == 3
 
     session.execute(delete(EvidenceRecord))
+    # packages cite evidence: deleting the evidence orphans any package
+    # row an earlier test left behind, so remove those too before
+    # asserting the checker is quiet.
+    session.execute(delete(ResearchPackageRecord))
     session.commit()
     quiet = AccountConsistencyChecker(session).report()
     assert quiet["ok"] is True

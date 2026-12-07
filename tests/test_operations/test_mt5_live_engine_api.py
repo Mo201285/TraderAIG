@@ -32,7 +32,7 @@ def cleared(monkeypatch):
     """Set the promotion-cleared set the route will see."""
     def _set(ids):
         monkeypatch.setattr("operations.live_engine.promotion_cleared_strategies",
-                            lambda: list(ids))
+                            lambda venue="mt5": list(ids))
     return _set
 
 

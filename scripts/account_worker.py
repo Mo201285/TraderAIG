@@ -75,6 +75,16 @@ from accounts import worker_lifecycle  # noqa: E402 - observability sidecar only
 ACCOUNT_ID_ENV = "TRADERAIG_ACCOUNT_ID"
 ACCOUNT_PORT_ENV = "TRADERAIG_ACCOUNT_PORT"
 
+#: How long a cached venue window may serve before a background refresh
+# is triggered (serve-stale-while-revalidate). The lab autogen -- the
+# only production caller of /worker/candles -- accepts a last bar up to
+# 2h old (crypto) or 7d old (forex/metal), so 5 minutes is far inside
+# its freshness bound while keeping terminal round-trips rare.
+VENUE_CANDLE_TTL_S = 300.0
+
+#: Delay a warming caller is asked to wait before retrying /candles.
+VENUE_CANDLE_WARMING_RETRY_AFTER_S = 5
+
 
 def apply_account_env(account_id: str) -> Dict[str, str]:
     """Populate MT5_* from the account's vault credentials when they are unset.
@@ -222,6 +232,27 @@ class WorkerState:
         self._orders_lock = threading.Lock()
         self.orders = 0
         self.last_order_at: Optional[float] = None
+        # The hosted live engine (Phase 3, per-account engine start).
+        # Built lazily on the first engine request, never at worker
+        # startup: a build failure must not kill the worker, whose
+        # primary job is serving the terminal.
+        self._engine: Any = None
+        # Venue candle cache (2026-12-06 backend-thread-starvation
+        # fix): /worker/candles serves the terminal's own bars from
+        # here, never from a live MT5 fetch on the request thread. A
+        # 60 s MT5 IPC stall used to wedge the request thread -- and,
+        # through the backend's WorkerClient probe, a uvicorn thread
+        # -- for the full stall. The cache is venue-only, fed by
+        # adapter.fetch_candles in a background thread; it is NOT the
+        # engine's market plane (whose BTCUSD window is cloud-owned,
+        # so serving it here would silently feed cloud bars into the
+        # retest's venue leg, and which holds no M1 bars and no bars
+        # for symbols outside the engine's scope).
+        # key (symbol, timeframe) -> {"rows", "fetched_at",
+        # "requested", "limited"}.
+        self._venue_candles: Dict[Any, Dict[str, Any]] = {}
+        self._venue_candle_lock = threading.Lock()
+        self._venue_candle_refreshing = set()
 
     def attach(self, adapter: Any) -> bool:
         """Record the adapter and connect it. False on an attach failure."""
@@ -436,11 +467,21 @@ class WorkerState:
 
     def candles(self, symbol: str, timeframe: str = "M15",
                 count: int = 300) -> Dict[str, Any]:
-        """This account's own candle window, for a caller that is not attached.
+        """This account's own candle window, served from the venue cache.
 
-        The worker fetches from its terminal; it does not interpret, cache or
-        decide. An empty window is reported as such, with the adapter's last
-        error when it has one, rather than fabricated bars.
+        The worker fetches from its terminal in a background thread; it
+        does not interpret or decide. An empty window is reported as
+        such, with the adapter's last error when it has one, rather
+        than fabricated bars.
+
+        Cache contract (2026-12-06 thread-starvation fix): the request
+        thread NEVER calls the terminal. A cold key returns 503
+        ``warming`` and triggers one background refresh; a warm key
+        serves the cached bars with ``served_from: "mt5-cache"``,
+        ``cache_age_s`` and ``stale`` markers. A key whose terminal
+        genuinely holds fewer bars than requested is reported as
+        ``only N bars available`` (no retry loop: history only grows,
+        and the next TTL refresh re-measures it).
         """
         if self._adapter is None:
             return {"ok": False, "error": "no terminal attached"}
@@ -454,22 +495,117 @@ class WorkerState:
         if not 1 <= count <= 5000:
             return {"ok": False, "status": 400,
                     "error": "count must be between 1 and 5000"}
+        now = time.time()
+        key = self._venue_candle_key(symbol, timeframe)
+        with self._venue_candle_lock:
+            entry = self._venue_candles.get(key)
+        if entry is not None:
+            rows = list(entry.get("rows") or [])
+            fetched_at = float(entry.get("fetched_at") or 0.0)
+            age = max(0.0, now - fetched_at)
+            stale = age >= VENUE_CANDLE_TTL_S
+            if len(rows) >= count:
+                if stale:
+                    self._trigger_candle_refresh(
+                        symbol, timeframe,
+                        max(count, int(entry.get("requested") or count)))
+                return {
+                    "ok": True,
+                    "account_id": self.account_id,
+                    "symbol": symbol,
+                    "timeframe": str(rows[0].timeframe or timeframe),
+                    "candles": [asdict(c) for c in rows[-count:]],
+                    "served_from": "mt5-cache",
+                    "fetched_at": fetched_at,
+                    "cache_age_s": round(age, 1),
+                    "stale": stale,
+                }
+            if entry.get("limited"):
+                return {"ok": False, "status": 503,
+                        "error": (f"only {len(rows)} bars available for "
+                                  f"{symbol} {timeframe}"),
+                        "available": len(rows),
+                        "served_from": "mt5-cache"}
+        self._trigger_candle_refresh(
+            symbol, timeframe,
+            max(count, int((entry or {}).get("requested") or count)))
+        return {"ok": False, "status": 503,
+                "error": f"candles warming for {symbol} {timeframe}",
+                "warming": True,
+                "retry_after_s": VENUE_CANDLE_WARMING_RETRY_AFTER_S,
+                "served_from": "mt5-cache"}
+
+    @staticmethod
+    def _venue_candle_key(symbol: str, timeframe: str):
+        return (str(symbol).strip().upper(), str(timeframe).strip())
+
+    def refresh_candles(self, symbol: str, timeframe: str,
+                        count: int) -> bool:
+        """Fetch one venue window into the cache (background thread).
+
+        Synchronous by design: the background refresh calls this, and
+        so do tests that need a warm cache without racing a thread. A
+        failed fetch keeps the previous entry (serve stale, never
+        poison the cache with an empty window); True means rows were
+        stored. The fetch count is the largest count ever requested
+        for the key, so a window only ever grows.
+        """
+        adapter = self._adapter
+        if adapter is None:
+            return False
+        symbol = str(symbol or "").strip().upper()
+        timeframe = str(timeframe or "M15").strip()
         try:
-            rows = self._adapter.fetch_candles(symbol, timeframe, count)
-        except Exception as exc:  # noqa: BLE001 - reported, not swallowed
+            count = int(count)
+        except (TypeError, ValueError):
+            return False
+        try:
+            rows = adapter.fetch_candles(symbol, timeframe, count)
+        except Exception as exc:  # noqa: BLE001 - a dead feed is not a crash
             self.last_error = str(exc)
-            return {"ok": False, "error": str(exc)}
+            return False
+        rows = list(rows or [])
         if not rows:
-            return {"ok": False,
-                    "error": getattr(self._adapter, "_last_error", None)
-                    or f"no candles for {symbol} {timeframe}"}
-        return {
-            "ok": True,
-            "account_id": self.account_id,
-            "symbol": symbol,
-            "timeframe": str(rows[0].timeframe or timeframe),
-            "candles": [asdict(c) for c in rows],
-        }
+            self.last_error = getattr(adapter, "_last_error", None) or \
+                f"no candles for {symbol} {timeframe}"
+            return False
+        key = self._venue_candle_key(symbol, timeframe)
+        with self._venue_candle_lock:
+            entry = self._venue_candles.get(key) or {}
+            entry.update({
+                "rows": rows,
+                "fetched_at": time.time(),
+                "requested": max(count, int(entry.get("requested") or 0)),
+                "limited": len(rows) < count,
+            })
+            self._venue_candles[key] = entry
+        self.last_error = None
+        return True
+
+    def _trigger_candle_refresh(self, symbol: str, timeframe: str,
+                                count: int) -> None:
+        """Start one background refresh for a key, unless one runs.
+
+        Single-flight per key: concurrent requests for a cold key
+        share one fetch instead of hammering the terminal. The thread
+        is a daemon, so it can never block worker shutdown; a stalled
+        MT5 IPC call strands only this thread, never a request thread.
+        """
+        key = self._venue_candle_key(symbol, timeframe)
+        with self._venue_candle_lock:
+            if key in self._venue_candle_refreshing:
+                return
+            self._venue_candle_refreshing.add(key)
+
+        def _run() -> None:
+            try:
+                self.refresh_candles(symbol, timeframe, count)
+            finally:
+                with self._venue_candle_lock:
+                    self._venue_candle_refreshing.discard(key)
+
+        threading.Thread(target=_run, name="worker-candle-refresh",
+                         daemon=True).start()
 
     def quotes(self, symbols: list) -> Dict[str, Any]:
         """Current ticks for this account's terminal, one row per symbol.
@@ -616,6 +752,143 @@ class WorkerState:
     def stop(self) -> None:
         self._stop.set()
 
+    # -- hosted live engine (Phase 3, per-account engine start) --------
+    #
+    # The engine lives in THIS process because this process owns the
+    # account's terminal session (one mt5.initialize() per process per
+    # terminal). It shares the worker's already-connected adapter and
+    # never disconnects it: stopping the engine must not kill the
+    # terminal session this worker serves. The engine is built lazily
+    # on the first engine request; a build failure is reported, never
+    # fatal to the worker.
+
+    def _ensure_engine(self) -> Any:
+        """The account's engine, built on first use, or raise the reason."""
+        if self._engine is not None:
+            return self._engine
+        from operations.managed_accounts import managed_account_entry
+
+        entry = managed_account_entry(self.account_id)
+        if entry is None:
+            raise RuntimeError(
+                f"no managed entry for account {self.account_id} "
+                "in competitions.json")
+        symbols = entry.get("symbols") or []
+        if not symbols:
+            raise RuntimeError(
+                f"no symbols configured for account {self.account_id} "
+                "in competitions.json; the engine scope is required")
+        adapter = self._adapter
+        if adapter is None or not getattr(adapter, "connected", False):
+            raise RuntimeError("no terminal attached")
+        from operations.engine_factory import build_engine_for_worker
+
+        engine = build_engine_for_worker(
+            self.account_id, adapter=adapter,
+            login=entry["login"], server=entry["server"],
+            symbols=list(symbols),
+            reconciliation_evidence=_WorkerSyncEvidence(self))
+        self._engine = engine
+        return engine
+
+    def engine_status(self) -> Dict[str, Any]:
+        """This account's engine readiness, measured in this process.
+
+        The backend proxies its GET /mt5/engine here for a managed
+        account; the worker must never call the backend's readiness
+        (which would proxy back to itself).
+        """
+        try:
+            engine = self._ensure_engine()
+        except Exception as exc:  # noqa: BLE001 - reported, not swallowed
+            self.last_error = str(exc)
+            return {"ok": False, "status": 503, "error": str(exc)}
+        try:
+            from operations.live_engine import (
+                live_engine_readiness_for_engine,
+            )
+
+            readiness = live_engine_readiness_for_engine(
+                engine, self.account_id)
+        except Exception as exc:  # noqa: BLE001 - reported, not swallowed
+            self.last_error = str(exc)
+            return {"ok": False, "status": 503, "error": str(exc)}
+        return {"ok": True, "account_id": self.account_id, **readiness}
+
+    def engine_start(self, interval: Any = 30.0) -> Dict[str, Any]:
+        """Start the hosted engine (full re-validation inside start())."""
+        try:
+            engine = self._ensure_engine()
+        except Exception as exc:  # noqa: BLE001 - reported, not swallowed
+            self.last_error = str(exc)
+            return {"ok": False, "status": 503, "error": str(exc)}
+        try:
+            interval = float(interval)
+        except (TypeError, ValueError):
+            return {"ok": False, "status": 400,
+                    "error": "interval must be a number"}
+        if not 1.0 <= interval <= 3600.0:
+            return {"ok": False, "status": 400,
+                    "error": "interval must be between 1 and 3600 seconds"}
+        started = bool(engine.start(interval))
+        status = engine.status()
+        if not started:
+            return {"ok": False, "status": 409,
+                    "error": "live engine refused to start",
+                    "errors": status.get("errors") or [],
+                    "engine_status": status}
+        return {"ok": True, "started": True, "account_id": self.account_id,
+                "engine_status": status}
+
+    def engine_stop(self, reason: str = "", caller: str = ""
+                    ) -> Dict[str, Any]:
+        """Stop the hosted engine without disconnecting the terminal."""
+        engine = self._engine
+        if engine is None:
+            return {"ok": True, "stopped": False,
+                    "account_id": self.account_id,
+                    "reason": "no engine built for this account"}
+        was_running = bool(engine.status().get("running"))
+        engine.stop(reason=reason or "operator stop via API",
+                    caller=caller or "worker:engine_stop")
+        return {"ok": True, "stopped": was_running,
+                "account_id": self.account_id,
+                "engine_status": engine.status()}
+
+    def stop_engine(self) -> None:
+        """Stop the hosted engine (if any) for worker shutdown."""
+        engine = self._engine
+        if engine is None:
+            return
+        try:
+            engine.stop(reason="worker shutting down",
+                        caller="worker:shutdown")
+        except Exception as exc:  # noqa: BLE001 - shutdown must not fail
+            self.last_error = str(exc)
+
+
+class _WorkerSyncEvidence:
+    """The worker's own reconciliation evidence for the launch gate.
+
+    The sync loop is a reconciliation pass (its own docstring says
+    so): each successful cycle reconciles the terminal session with
+    the durable store. The gate's freshness check reads this, not the
+    process-global reconciliation engine, which has no data in the
+    worker process before a first start -- so without it the gate
+    could never go green.
+    """
+
+    def __init__(self, state: "WorkerState") -> None:
+        self._state = state
+
+    def summary(self, recent: int = 1) -> Dict[str, Any]:
+        return {
+            "attempted": int(self._state.cycles),
+            "last_ok": bool(self._state.cycles > 0
+                            and self._state.last_error is None),
+            "last_at": self._state.last_cycle_at,
+        }
+
 
 def build_handler(state: WorkerState, *, token: str = "",
                   shutdown: Optional[Callable[[], None]] = None) -> type:
@@ -677,6 +950,12 @@ def build_handler(state: WorkerState, *, token: str = "",
                 result = state.quotes([s for s in raw.split(",") if s.strip()])
                 return self._send(int(result.get("status") or
                                       (200 if result.get("ok") else 503)), result)
+            if path in ("/worker/engine", "/engine"):
+                result = state.engine_status()
+                # The code comes from ok, not from result["status"]: the
+                # readiness payload carries its own "status" (the engine
+                # status dict), which is not an HTTP code.
+                return self._send(200 if result.get("ok") else 503, result)
             return self._send(404, {"ok": False, "error": "unknown route",
                                     "routes": ["/worker/health",
                                     "/worker/account",
@@ -684,6 +963,7 @@ def build_handler(state: WorkerState, *, token: str = "",
                                                "/worker/history",
                                                "/worker/candles",
                                                "/worker/quotes",
+                                               "/worker/engine",
                                                "/worker/order",
                                                "/worker/sync"]})
 
@@ -695,10 +975,8 @@ def build_handler(state: WorkerState, *, token: str = "",
                 if shutdown is None:
                     return self._send(503, {
                         "ok": False, "error": "shutdown_unavailable"})
-                # Stop the worker state BEFORE answering: the handler
-                # socket is unbuffered (wbufsize = 0), so the client
-                # can read the 202 and observe state before the next
-                # line runs.
+                # stop first: the client asserts on the stop event
+                # after reading the 202, so sending first is a race.
                 state.stop()
                 self._send(202, {
                     "ok": True,
@@ -742,12 +1020,27 @@ def build_handler(state: WorkerState, *, token: str = "",
                 symbols = body.get("symbols") if isinstance(body, dict) else None
                 result = state.sync(symbols)
                 return self._send(200 if result.get("ok") else 503, result)
+            if path in ("/worker/engine/start", "/engine/start"):
+                body = self._read_json()
+                if body is None:
+                    return
+                result = state.engine_start(body.get("interval", 30))
+                return self._send(int(result.get("status") or 200), result)
+            if path in ("/worker/engine/stop", "/engine/stop"):
+                body = self._read_json()
+                if body is None:
+                    return
+                result = state.engine_stop(str(body.get("reason") or ""),
+                                           str(body.get("caller") or ""))
+                return self._send(int(result.get("status") or 200), result)
             return self._send(404, {"ok": False, "error": "unknown route",
                                     "routes": ["/worker/health",
                                                "/worker/positions",
                                                "/worker/shutdown",
                                                "/worker/order",
-                                               "/worker/sync"]})
+                                               "/worker/sync",
+                                               "/worker/engine/start",
+                                               "/worker/engine/stop"]})
 
         def _read_json(self) -> Optional[Dict[str, Any]]:
             length = int(self.headers.get("Content-Length", "0") or 0)
@@ -876,6 +1169,11 @@ def run(*, port: int, account_id: str, symbols: Optional[list] = None,
         worker_lifecycle.record(account_id, "loop_ended_cleanup")
         print("account_worker: serving loop ended; starting cleanup",
               file=sys.stderr)
+        # The hosted engine first: its thread must end while the
+        # session is still up, and its stop never disconnects the
+        # adapter -- the disconnect below is what releases the
+        # terminal at process exit.
+        state.stop_engine()
         state.stop()
         try:
             mt5_adapter.disconnect()

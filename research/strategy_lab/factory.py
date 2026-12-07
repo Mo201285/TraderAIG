@@ -42,6 +42,7 @@ from .contracts import (
     StrategyFamily,
     StrategyRegistryEntry,
     StrategyVariant,
+    classify_venue,
 )
 from .genome import default_grid, generate_variants
 from .models import build_variant
@@ -471,7 +472,8 @@ class FactorySpecStore:
 
 def build_spec(spec: StrategySpec, registry: StrategyRegistry,
                store: Optional[FactorySpecStore] = None,
-               factory: Optional[StrategyFactory] = None) -> Dict:
+               factory: Optional[StrategyFactory] = None,
+               venue: Optional[str] = None) -> Dict:
     """Compile a spec and register it at RESEARCH (never higher).
 
     Fails closed on an uncompilable spec and on a strategy_id that already
@@ -489,7 +491,8 @@ def build_spec(spec: StrategySpec, registry: StrategyRegistry,
     variant = build_variant(build.definition)
     entry: StrategyRegistryEntry = registry.register(
         build.strategy_id, variant.variant_hash, build.family, build.asset,
-        initial=PromotionStage.RESEARCH)
+        initial=PromotionStage.RESEARCH,
+        venue=venue or classify_venue(build.asset))
     row = store.record(spec, build, entry.stage) if store else None
     return {"strategy_id": build.strategy_id, "stage": entry.stage.value,
             "build": build.as_dict(), "entry": entry.as_dict(),
@@ -502,7 +505,8 @@ def run_spec(build: FactoryBuild, *, source: str, count: int, cost_r: float,
              data_dir: Path, registry_path: Optional[Path] = None,
              start_pos: int = 0,
              factory: Optional[StrategyFactory] = None,
-             obs_prefix: str = "factory_obs") -> Dict:
+             obs_prefix: str = "factory_obs",
+             venue: Optional[str] = None) -> Dict:
     """Run a compiled build through the real lab pipeline (RMI-04 machinery).
 
     Delegates to :func:`research_bridge.run_research_validation` -- the single
@@ -515,4 +519,5 @@ def run_spec(build: FactoryBuild, *, source: str, count: int, cost_r: float,
     return run_research_validation(
         proposal, source=source, count=count, cost_r=cost_r,
         data_dir=data_dir, registry_path=registry_path,
-        start_pos=start_pos, obs_prefix=obs_prefix)
+        start_pos=start_pos, obs_prefix=obs_prefix,
+        venue=venue)

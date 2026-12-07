@@ -122,9 +122,13 @@ WEBHOOK_OPEN_EXCLUDES = frozenset({"/webhooks/deliveries"})
 # has no session and never will, so demanding one would make the bridge
 # unreachable in production while adding no security: the route itself
 # authenticates the bridge token (503 unconfigured, 401 invalid).
-# Only the four device-authenticated routes match -- GET
-# /live-state/snapshots/{account_id} is deliberately NOT here: the site reads
-# it with a session, and the route enforces ownership.
+# Only the device-authenticated routes match -- GET
+# /live-state/snapshots/{account_id} and GET /mirror/* are deliberately NOT
+# here: the site reads them with a session, and the routes enforce
+# ownership. The mirror POSTs are device-authenticated the same way as the
+# live-state POST: the device has no session and authenticates with the
+# same bridge token (TRADERAIG_LIVE_STATE_TOKEN); the route itself
+# authenticates it (503 unconfigured, 401 invalid).
 # The routes are declared as importable constants (webhook precedent) so the
 # policy-coverage test can mirror the exemption without calling the policy
 # itself: a policy asserted only against itself is a comment, not a control.
@@ -135,6 +139,8 @@ LIVE_STATE_DEVICE_ROUTES = frozenset({
     ("POST", "/live-state/snapshots"),
     ("GET", "/live-state/grant-requests/pending"),
     ("GET", "/market/candles"),
+    ("POST", "/mirror/lab-summary"),
+    ("POST", "/mirror/venue-candles"),
 })
 # The resolve route carries a variable request id: POST
 # /live-state/grant-requests/<request_id>/resolve. None marks the variable

@@ -17,6 +17,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional
 
+from challenge.portfolio_risk import UNMEASURABLE_REASON_NO_TICK
 from core.config import settings
 from core.contracts import (
     Candle,
@@ -39,6 +40,7 @@ from core.state import (
 from decision.candidate import TradeCandidate
 from execution import terminal_ownership
 from governance.identity import RiskPolicy
+from risk.evaluation import EvaluationHaltStore
 from risk.governor import (
     RiskDecision, RiskDecisionKind, RiskGovernor, live_stage_resolver)
 
@@ -93,9 +95,30 @@ class MT5Adapter:
       2. Session attach: a running terminal (portable install on this
          machine) is adopted through its data directory, reusing the
          already-authorized demo account *(no password needed)*.
+
+    One adapter serves one account. By default (no arguments) it serves
+    the configured account from ``settings.mt5`` -- the global singleton
+    ``mt5_adapter``. Pass ``login`` / ``server`` / ``password`` /
+    ``terminal_path`` / ``account_id`` to build an adapter for a different
+    account (Option A, multi-engine): its own terminal, its own login and
+    server, its own registry identity. The overrides are construction
+    facts; a re-attach never changes them.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, login: Optional[int] = None,
+                 server: Optional[str] = None,
+                 password: Optional[str] = None,
+                 terminal_path: Optional[str] = None,
+                 account_id: Optional[str] = None) -> None:
+        # Per-account overrides (Option A). None means "the configured
+        # account": every property below falls back to settings.mt5, so
+        # the no-argument adapter behaves exactly as before.
+        self._login_override = login
+        self._server_override = server
+        self._password_override = password
+        self._terminal_path_override = terminal_path
+        self._account_id_override = (
+            str(account_id).strip() if account_id else None)
         self._initialized = False
         self._last_error: str = ""
         # The last refusal, with its class. The pipeline needs to know
@@ -119,6 +142,19 @@ class MT5Adapter:
         # FX/metals book for BTCUSDT every cycle). Remembered so the fact is
         # stated once instead of once per pass.
         self._unoffered_symbols: set = set()
+        # Symbols whose last published quote carried no tick economics.
+        # Remembered so the fact is warned once per symbol instead of once
+        # per pass (same shape as _unoffered_symbols above); a healthy
+        # tick clears the entry so a later hollow publish warns again.
+        self._no_tick_warned: set = set()
+        # Throttle for the challenge-baseline observation in
+        # run_sync_cycle: the durable peak is sampled at the same cadence
+        # as the adapter's other durable work (60s), not on every 5s
+        # watch tick, so a 24/7 host does not merge the same row twelve
+        # times a minute. Tests may set the interval to 0 to observe
+        # every call.
+        self._last_baseline_observe_at: float = 0.0
+        self._baseline_observe_min_interval_s: float = 60.0
         # Login of the account this session is attached to. Stamped onto every
         # deal we ingest so the truth plane can tell this account's fills from
         # rows written by a different account or terminal session.
@@ -128,6 +164,12 @@ class MT5Adapter:
         # have no candidate attached, so this bridge stamps provenance onto
         # the real mt5:* experience records (E1 appendix B).
         self._strategy_by_position: Dict[int, str] = {}
+        # Broker server clock minus UTC, in seconds (cached, refreshed
+        # at most hourly). MT5 position timestamps are server-local;
+        # canonical state keeps UTC epochs. See
+        # _server_utc_offset_seconds().
+        self._server_offset_s: float = 0.0
+        self._server_offset_measured_at: float = 0.0
         # Hard local gates (mirror of institutional defaults, never loosened).
         # Wired with the live registry-stage resolver so a quarantine that
         # lands mid-cycle vetoes locally too (G3 appendix B).
@@ -141,16 +183,53 @@ class MT5Adapter:
         # candidate sails through the gate on the way to the broker. Every
         # other check here can be satisfied by a good-looking signal; this one
         # can only be satisfied by a strategy that actually earned its stage.
+        # Real-account evaluation cycle, defense in depth behind
+        # the desk's wiring: the terminal's own trade_mode says
+        # whether this account is real. The resolver is lazy --
+        # it reads the live terminal per candidate.
         self._gate = RiskGovernor(stage_resolver=live_stage_resolver,
                                   require_strategy_linkage=True,
-                                  live_execution=True)
+                                  live_execution=True,
+                                  evaluation_scope_resolver=self._evaluation_scope,
+                                  evaluation_halt_store=EvaluationHaltStore())
+
+    # ------------------------------------------------------------------
+    # Identity (per-account overrides fall back to the configured account)
+    # ------------------------------------------------------------------
+    @property
+    def login(self) -> int:
+        """This adapter's MT5 login (override, else settings.mt5)."""
+        if self._login_override is not None:
+            return int(self._login_override)
+        return int(getattr(settings.mt5, "login", 0) or 0)
+
+    @property
+    def server(self) -> str:
+        """This adapter's MT5 server (override, else settings.mt5)."""
+        if self._server_override is not None:
+            return str(self._server_override)
+        return str(getattr(settings.mt5, "server", "") or "")
+
+    @property
+    def password(self) -> str:
+        """This adapter's MT5 password (override, else settings.mt5)."""
+        if self._password_override is not None:
+            return str(self._password_override)
+        return str(getattr(settings.mt5, "password", "") or "")
+
+    @property
+    def terminal_path(self) -> str:
+        """This adapter's terminal path (override, else settings.mt5)."""
+        if self._terminal_path_override is not None:
+            return str(self._terminal_path_override)
+        return str(getattr(settings.mt5, "terminal_path", "") or "")
 
     # ------------------------------------------------------------------
     # Connection
     # ------------------------------------------------------------------
     @property
     def available(self) -> bool:
-        return bool(settings.mt5.login > 0 and settings.mt5.password)
+        return bool(self.login > 0 and self.password)
 
     @property
     def connected(self) -> bool:
@@ -170,12 +249,17 @@ class MT5Adapter:
         cannot be read is "unknown", not a guessed id -- an empty tag is treated
         as "belongs to this adapter" by the scoped close logic, which is the
         pre-existing single-account behaviour.
+
+        An adapter built with an explicit ``account_id`` returns it
+        directly (its identity is a construction fact, not a lookup).
         """
+        if self._account_id_override:
+            return self._account_id_override
         cached = getattr(self, "_account_id_cache", None)
         if cached is not None:
             return cached
-        login = int(getattr(settings.mt5, "login", 0) or 0)
-        server = str(getattr(settings.mt5, "server", "") or "")
+        login = int(self.login or 0)
+        server = str(self.server or "")
         resolved = ""
         if login > 0:
             try:
@@ -237,7 +321,7 @@ class MT5Adapter:
         if self._initialized and self.connected:
             return True
 
-        verdict = terminal_ownership.acquire(settings.mt5.terminal_path)
+        verdict = terminal_ownership.acquire(self.terminal_path)
         if not verdict["ok"]:
             self._last_error = f"MT5_OWNERSHIP: {verdict['reason']}"
             log.error(f"{self._last_error}; refusing mt5.initialize()")
@@ -245,28 +329,28 @@ class MT5Adapter:
 
         if self.available:
             args = {
-                "login": settings.mt5.login,
-                "password": settings.mt5.password,
-                "server": settings.mt5.server,
+                "login": self.login,
+                "password": self.password,
+                "server": self.server,
             }
-            if settings.mt5.terminal_path:
-                args["path"] = settings.mt5.terminal_path
+            if self.terminal_path:
+                args["path"] = self.terminal_path
             ok = mt5.initialize(**args)
             mode = "credentials"
-        elif self._terminal_running() and settings.mt5.terminal_path:
+        elif self._terminal_running() and self.terminal_path:
             # Attach to the already-running portable terminal (authorized
             # demo session) without touching credentials.
-            ok = mt5.initialize(path=settings.mt5.terminal_path, timeout=15000)
+            ok = mt5.initialize(path=self.terminal_path, timeout=15000)
             mode = "session-attach"
         else:
-            terminal_ownership.release(settings.mt5.terminal_path)
+            terminal_ownership.release(self.terminal_path)
             self._last_error = ("MT5_LOCKED: no credentials (MT5_LOGIN/MT5_PASSWORD/"
                                 "MT5_SERVER) and no running terminal to attach to")
             log.warning(self._last_error)
             return False
 
         if not ok:
-            terminal_ownership.release(settings.mt5.terminal_path)
+            terminal_ownership.release(self.terminal_path)
             self._last_error = str(mt5.last_error())
             log.error(f"MT5 initialize failed ({mode}): {self._last_error}")
             return False
@@ -288,7 +372,7 @@ class MT5Adapter:
                 self._initialized = False
                 # Release only after shutdown: until then this process is still
                 # bound to the terminal and no other process may take the lock.
-                terminal_ownership.release(settings.mt5.terminal_path)
+                terminal_ownership.release(self.terminal_path)
             log.info("MT5 disconnected")
 
     # ------------------------------------------------------------------
@@ -342,6 +426,8 @@ class MT5Adapter:
         if tick is None or si is None:
             return None
 
+        tick_size = float(getattr(si, "trade_tick_size", 0.0) or 0.0)
+        tick_value = float(getattr(si, "trade_tick_value", 0.0) or 0.0)
         mk = MarketState(
             symbol=symbol,
             bid=tick.bid,
@@ -349,13 +435,39 @@ class MT5Adapter:
             spread=(tick.ask - tick.bid),
             last_price=tick.last if tick.last > 0 else (tick.bid + tick.ask) / 2,
             last_tick_time=tick.time,
-            tick_size=float(getattr(si, "trade_tick_size", 0.0) or 0.0),
-            tick_value=float(getattr(si, "trade_tick_value", 0.0) or 0.0),
+            tick_size=tick_size,
+            tick_value=tick_value,
+            # A quote with no tick economics is published MARKED, never as
+            # healthy: tick_size/tick_value are contract facts, so zero
+            # means this terminal does not know the symbol's contract, and
+            # a reader that trusted the quote would size risk from numbers
+            # that do not exist. The price fields stay (the SL guard can
+            # still enforce its spread term from them), and the downstream
+            # book_risk path already refuses such a book as `no_tick` --
+            # the marker names the cause at the source instead of only at
+            # the symptom. Refusing to publish instead would leave the
+            # previous (stale) quote in place, which is worse: stale data
+            # presented as current. The startup path is unchanged: no tick
+            # at all still returns None above.
+            unmeasurable_reason=(UNMEASURABLE_REASON_NO_TICK
+                                 if tick_size <= 0 or tick_value <= 0
+                                 else None),
             contract_size=float(getattr(si, "trade_contract_size", 0.0) or 0.0),
             volume_min=float(getattr(si, "volume_min", 0.0) or 0.0),
             volume_step=float(getattr(si, "volume_step", 0.0) or 0.0),
             volume_max=float(getattr(si, "volume_max", 0.0) or 0.0),
         )
+        if mk.unmeasurable_reason is not None:
+            self._sync_stats["market_syncs_no_tick"] = (
+                self._sync_stats.get("market_syncs_no_tick", 0) + 1)
+            if symbol not in self._no_tick_warned:
+                self._no_tick_warned.add(symbol)
+                log.warning(
+                    f"{symbol} published without tick economics "
+                    f"(tick_size={tick_size}, tick_value={tick_value}); "
+                    "risk for this symbol is unmeasurable (no_tick)")
+        elif symbol in self._no_tick_warned:
+            self._no_tick_warned.discard(symbol)
         # The plane is the single writer for market data: publishing mirrors the
         # SAME object into canonical state, so risk/execution/schools keep
         # reading one instance while the plane keeps bars+quote+provenance.
@@ -394,6 +506,28 @@ class MT5Adapter:
     # ------------------------------------------------------------------
     # Positions & orders
     # ------------------------------------------------------------------
+    def _server_utc_offset_seconds(self) -> float:
+        """Broker server clock minus UTC, in seconds (cached, hourly)."""
+        # MT5 position timestamps (`p.time`) are server-local; canonical
+        # state keeps UTC epochs (the field default is `time.time()`).
+        # Without the correction every server-time timestamp reads ~1h
+        # late on this broker, which is exactly how the position
+        # manager's time-stop was delayed by an hour on top of the
+        # attribution miss. Unmeasurable -> 0.0 (the old behaviour)
+        # and never raises.
+        now = time.time()
+        if now - self._server_offset_measured_at < 3600.0:
+            return self._server_offset_s
+        self._server_offset_measured_at = now
+        try:
+            from challenge.live import measured_server_utc_offset_hours
+            measured = measured_server_utc_offset_hours()
+        except Exception:  # noqa: BLE001 - measurement is best-effort
+            measured = None
+        self._server_offset_s = (float(measured) * 3600.0
+                                 if measured is not None else 0.0)
+        return self._server_offset_s
+
     def sync_positions(self) -> List[PositionState]:
         """Mirror broker positions into canonical store."""
         mt5 = _mt5()
@@ -419,7 +553,9 @@ class MT5Adapter:
                 current_price=p.price_current,
                 sl=p.sl if p.sl > 0 else None,
                 tp=p.tp if p.tp > 0 else None,
-                open_time=p.time,
+                # Server-local epoch -> UTC: the broker clock runs
+                # UTC+1 here; canonical open_time is a UTC epoch.
+                open_time=p.time - self._server_utc_offset_seconds(),
                 unrealized_pnl=p.profit,
                 realized_pnl=existing.realized_pnl if existing else 0.0,
                 swap=float(p.swap or 0.0),
@@ -906,13 +1042,16 @@ class MT5Adapter:
             pass
 
     def _venue_realized_pnl(self, position_id: str) -> Optional[float]:
-        """The venue's realized profit for one position, from its deals.
+        """The venue's realized result for one position, from its deals.
 
-        Sums the profit of the position's exit deals (OUT/INOUT/OUT_BY)
-        exactly as the terminal reports them, using the position-keyed
-        history query (calendar-free). Returns None when the terminal
-        cannot answer, so callers fall back to their price estimate
-        instead of inventing a figure.
+        Sums profit + commission + swap of the position's exit deals
+        (OUT/INOUT/OUT_BY) exactly as the terminal reports them, using the
+        position-keyed history query (calendar-free). Commission and swap are
+        SIGNED venue figures, so they are added -- the same arithmetic
+        `_deal_to_record` uses. Profit alone understated a close that paid
+        swap (trip #12: +20.11 profit, -5.10 swap, true +15.01). Returns
+        None when the terminal cannot answer, so callers fall back to their
+        price estimate instead of inventing a figure.
         """
         try:
             deals = _mt5().history_deals_get(position=int(position_id))
@@ -925,7 +1064,9 @@ class MT5Adapter:
         for d in deals:
             if int(getattr(d, "entry", 0) or 0) not in (1, 2, 3):
                 continue
-            total += float(getattr(d, "profit", 0.0) or 0.0)
+            total += (float(getattr(d, "profit", 0.0) or 0.0)
+                      + float(getattr(d, "commission", 0.0) or 0.0)
+                      + float(getattr(d, "swap", 0.0) or 0.0))
             found = True
         return total if found else None
 
@@ -1157,7 +1298,16 @@ class MT5Adapter:
         account -> symbols -> market -> positions -> history -> experience."""
         if not self._lazy_connect_if_possible():
             return {"connected": False, "last_error": self._last_error}
-        self.sync_account()
+        account = self.sync_account()
+        if account is not None:
+            # The polling path observes: one venue reading folds into the
+            # durable challenge baseline (peak/day/trading-days). The
+            # governor deliberately does NOT observe -- a veto must not
+            # move the reference points the next veto is measured against
+            # -- so this reconciliation pass is the only live writer.
+            # Best effort: a failed observation must never break the sync
+            # cycle (see _observe_challenge_baseline).
+            self._observe_challenge_baseline(account)
         if symbols is None:
             symbols = self.sync_symbols()
         if symbols:
@@ -1166,6 +1316,79 @@ class MT5Adapter:
         self.sync_history()
         self._durable_sync_best_effort()
         return self._sync_stats
+
+    def _observe_challenge_baseline(self, account: AccountState,
+                                    *, now: Optional[float] = None) -> None:
+        """Fold this sync's account reading into the durable baseline.
+
+        One observation per sync cycle at most, throttled to
+        `_baseline_observe_min_interval_s` (60s by default): the peak,
+        the day's start and the trading-day count advance from venue
+        facts, so the challenge verdict's trailing drawdown stops
+        measuring from `start_equity` (a static rule wearing the
+        trailing name) once a real peak exists. The governor's own
+        in-memory peak (`state.risk.peak_equity`) is untouched by this
+        -- it already advances on every sync_account.
+
+        Day boundary: a REGISTERED broker offset (a provider term) rolls
+        the day on the broker's midnight; with none registered the day
+        rolls on the UTC day window the trading tables use, passed as an
+        explicit `day_epoch` -- never as a 0.0 offset, so the stored
+        epoch never claims to be a broker day nobody registered, and
+        never from a live-measured offset, which is a verdict-path input
+        that can flap across a DST change or a reconnect. A persisted
+        day must come from a registered term or the system's UTC window.
+
+        Never raises: a zero reading, an unresolvable policy, a missing
+        store, or a failed write all skip silently (debug-logged), so a
+        broken observation path degrades to the old behaviour -- the
+        baseline simply does not advance -- instead of taking the sync
+        cycle down with it. `now` is an injection point for tests.
+        """
+        try:
+            login = int(getattr(account, "login", 0) or 0)
+        except (TypeError, ValueError):
+            return
+        if login <= 0:
+            return
+        equity = float(getattr(account, "equity", 0.0) or 0.0)
+        balance = float(getattr(account, "balance", 0.0) or 0.0)
+        if equity <= 0 and balance <= 0:
+            # A terminal reporting nothing (or a dead attach) must not
+            # fold a zero into the low-water marks: a 0 peak/low would
+            # make every later drawdown read as a breach from nothing.
+            return
+        stamp = float(now if now is not None else time.time())
+        if stamp - float(self._last_baseline_observe_at or 0.0) < \
+                float(self._baseline_observe_min_interval_s):
+            return
+        try:
+            from challenge.live import live_policy
+            from challenge.service import challenge_service as svc
+        except Exception:  # noqa: BLE001 - observation is best-effort
+            return
+        kwargs: Dict[str, Any] = {}
+        try:
+            policy = live_policy()
+            offset = getattr(policy, "server_utc_offset_hours", None)
+        except Exception:  # noqa: BLE001 - no registered offset: UTC day
+            offset = None
+        if offset is not None:
+            kwargs["server_utc_offset_hours"] = float(offset)
+        else:
+            kwargs["day_epoch"] = int(stamp // 86400)
+        try:
+            svc.observe(str(login), equity=equity, balance=balance,
+                        margin=float(getattr(account, "margin", 0.0) or 0.0),
+                        # Positions sync later in this same cycle, so no
+                        # open-risk figure exists yet at this point; the
+                        # baseline stores it but nothing reads it back --
+                        # evaluate() passes the current reading's own value.
+                        open_risk=0.0, **kwargs)
+        except Exception:  # noqa: BLE001 - observation never breaks sync
+            log.debug("challenge baseline observation failed", exc_info=True)
+            return
+        self._last_baseline_observe_at = stamp
 
     def _durable_sync_best_effort(self) -> None:
         """Persist canonical in-memory state and derive round trips/cycles.
@@ -1237,9 +1460,9 @@ class MT5Adapter:
             "available": self.available,
             "connected": self.connected,
             "attach_mode": self._attach_mode,
-            "login": settings.mt5.login,
+            "login": self.login,
             "session_login": self._session_login() or None,
-            "server": settings.mt5.server,
+            "server": self.server,
             "account_id": self.account_id(),
             "trade_allowed": self._trade_allowed(),
             "last_error": self._last_error,
@@ -1258,6 +1481,32 @@ class MT5Adapter:
             return bool(ti and ti.trade_allowed)
         except Exception:  # noqa: BLE001
             return None
+
+    def _evaluation_scope(self) -> Optional[Dict[str, Any]]:
+        """The account scope for the evaluation-halt gate, read live.
+
+        Defense in depth behind the desk's wiring: the terminal's own
+        `trade_mode` says whether this account is real (2). When the
+        terminal is not connected `live_identity()` returns None and the
+        scope is None -- the halt check stays inert rather than guessing.
+        The constant is imported lazily: `accounts.onboarding` sits above
+        `execution` in the import graph.
+        """
+        identity = self.live_identity()
+        if identity is None:
+            return None
+        try:
+            from accounts.onboarding import MT5_TRADE_MODE_REAL
+        except Exception:  # noqa: BLE001 - unknown constant, no scope
+            return None
+        try:
+            account_id = self.account_id()
+        except Exception:  # noqa: BLE001 - unknown account, no scope
+            return None
+        if not account_id:
+            return None
+        return {"account_id": account_id,
+                "is_real": identity.get("trade_mode") == MT5_TRADE_MODE_REAL}
 
     def live_identity(self) -> Optional[Dict[str, Any]]:
         """Return the connected MT5 identity used to authorize each order."""
@@ -1288,7 +1537,7 @@ class MT5Adapter:
     def _session_login(self) -> Optional[str]:
         """Read the authorized login persisted in the portable config."""
         try:
-            cfg = settings.mt5.terminal_path
+            cfg = self.terminal_path
             if not cfg:
                 return None
             ini = os.path.join(os.path.dirname(cfg), "config", "common.ini")
@@ -1497,7 +1746,12 @@ class LiveMT5Executor:
             source="execution.mt5",
             payload={"position": pos.as_dict()},
         ))
-        ticket = OrderTicket(str(uuid.uuid4()), order.order_id,
+        # The filled ticket IS the venue position id: the pipeline
+        # attributes the fill's management meta (time-stop, ladder)
+        # under ticket.ticket, and the position manager looks it up
+        # by position id. A random UUID here meant the meta was never
+        # found again (time-stop/TP2 dead).
+        ticket = OrderTicket(str(pos.position_id), order.order_id,
                              ExecutionStatus.FILLED,
                              note=f"filled at {pos.entry_price} (ticket={pos.position_id})")
         self._tickets[order.order_id] = ticket
@@ -1602,8 +1856,10 @@ class LiveMT5Executor:
                      "account_id": endpoint.account_id,
                      "duplicate": bool(result.get("duplicate"))},
         ))
+        # See the local fill path above: the ticket is the venue
+        # position id so attribution survives to the manager.
         ticket = OrderTicket(
-            str(uuid.uuid4()), order.order_id, ExecutionStatus.FILLED,
+            str(pos.position_id), order.order_id, ExecutionStatus.FILLED,
             note=(f"filled at {pos.entry_price} (ticket={pos.position_id}, "
                   f"worker={endpoint.account_id})"))
         self._tickets[order.order_id] = ticket

@@ -33,8 +33,12 @@ from persistence.models import (
     ChallengeProgramBindingDB,
     ChallengeStateDB,
     ExperienceRecordDB,
+    EvaluationEvidenceRecord,
+    EvaluationHaltRecord,
     LiveGrantRequestDB,
     LiveStateSnapshotDB,
+    MirrorLabSummaryDB,
+    MirrorVenueCandlesDB,
     OpsRunRecordDB,
     ProductEntitlementDB,
     SubscriptionRecord,
@@ -359,6 +363,134 @@ class RiskVetoRepository:
             "checks": loads(row.checks_json),
             "recorded_at": row.recorded_at,
             "owner_user_id": row.owner_user_id or "",
+        }
+
+
+class EvaluationHaltRepository:
+    """Persists/loads evaluation-halt rows (one row per halt)."""
+
+    def __init__(self, session: Optional[Session] = None) -> None:
+        self._session = session or bind_test_session()
+
+    def get_open_halt(self, account_id: str) -> Optional[Dict]:
+        rows = self._session.execute(
+            select(EvaluationHaltRecord).where(
+                EvaluationHaltRecord.account_id == str(account_id or ""),
+                EvaluationHaltRecord.status == "open",
+            ).order_by(EvaluationHaltRecord.halted_at.desc()).limit(1)
+        ).scalars().all()
+        return self._row_to_dict(rows[0]) if rows else None
+
+    def get_halt(self, halt_id: str) -> Optional[Dict]:
+        row = self._session.get(EvaluationHaltRecord, str(halt_id or ""))
+        return self._row_to_dict(row) if row is not None else None
+
+    def list_halts(self, account_id: str, *, limit: int = 100) -> List[Dict]:
+        rows = self._session.execute(
+            select(EvaluationHaltRecord).where(
+                EvaluationHaltRecord.account_id == str(account_id or ""),
+            ).order_by(EvaluationHaltRecord.halted_at.desc()).limit(limit)
+        ).scalars().all()
+        return [self._row_to_dict(r) for r in rows]
+
+    def save(self, halt: Dict) -> Dict:
+        row = self._session.get(
+            EvaluationHaltRecord, str(halt.get("halt_id") or ""))
+        if row is None:
+            row = EvaluationHaltRecord(halt_id=str(halt.get("halt_id") or ""))
+            self._session.add(row)
+        row.account_id = str(halt.get("account_id") or "")
+        row.trigger = str(halt.get("trigger") or "")
+        row.status = str(halt.get("status") or "open")
+        row.halted_at = float(halt.get("halted_at") or 0.0)
+        for column in ("daily_pnl_at_halt", "peak_equity_at_halt",
+                       "current_equity_at_halt", "drawdown_pct_at_halt",
+                       "decided_at"):
+            value = halt.get(column)
+            setattr(row, column, None if value is None else float(value))
+        row.open_positions_at_halt = int(halt.get("open_positions_at_halt") or 0)
+        row.open_symbols_at_halt_json = dumps(halt.get("open_symbols_at_halt") or [])
+        row.facts_brief_json = dumps(halt.get("facts_brief") or {})
+        row.operator_judgements_json = dumps(halt.get("operator_judgements") or [])
+        row.learning_proposals_json = dumps(halt.get("learning_proposals") or [])
+        row.resume_decision = halt.get("resume_decision")
+        row.resume_conditions_json = dumps(halt.get("resume_conditions") or {})
+        decided_by = halt.get("decided_by")
+        row.decided_by = None if decided_by is None else str(decided_by)
+        self._session.commit()
+        return self._row_to_dict(row)
+
+    @staticmethod
+    def _row_to_dict(row: EvaluationHaltRecord) -> Dict:
+        return {
+            "halt_id": row.halt_id,
+            "account_id": row.account_id,
+            "trigger": row.trigger,
+            "status": row.status,
+            "halted_at": row.halted_at,
+            "daily_pnl_at_halt": row.daily_pnl_at_halt,
+            "peak_equity_at_halt": row.peak_equity_at_halt,
+            "current_equity_at_halt": row.current_equity_at_halt,
+            "drawdown_pct_at_halt": row.drawdown_pct_at_halt,
+            "open_positions_at_halt": row.open_positions_at_halt,
+            "open_symbols_at_halt": loads(row.open_symbols_at_halt_json),
+            "facts_brief": loads(row.facts_brief_json),
+            "operator_judgements": loads(row.operator_judgements_json),
+            "learning_proposals": loads(row.learning_proposals_json),
+            "resume_decision": row.resume_decision,
+            "resume_conditions": loads(row.resume_conditions_json),
+            "decided_by": row.decided_by,
+            "decided_at": row.decided_at,
+        }
+
+
+class EvaluationEvidenceRepository:
+    """Persists/loads durable reconciliation/health evidence rows."""
+
+    def __init__(self, session: Optional[Session] = None) -> None:
+        self._session = session or bind_test_session()
+
+    def save(self, evidence: Dict) -> Dict:
+        row = self._session.get(
+            EvaluationEvidenceRecord, str(evidence.get("evidence_id") or ""))
+        if row is None:
+            row = EvaluationEvidenceRecord(
+                evidence_id=str(evidence.get("evidence_id") or ""))
+            self._session.add(row)
+        row.halt_id = str(evidence.get("halt_id") or "")
+        row.account_id = str(evidence.get("account_id") or "")
+        row.kind = str(evidence.get("kind") or "")
+        row.recorded_at = float(evidence.get("recorded_at") or 0.0)
+        row.payload_json = dumps(evidence.get("payload") or {})
+        self._session.commit()
+        return self._row_to_dict(row)
+
+    def list_for_halt(self, halt_id: str) -> List[Dict]:
+        rows = self._session.execute(
+            select(EvaluationEvidenceRecord).where(
+                EvaluationEvidenceRecord.halt_id == str(halt_id or ""),
+            ).order_by(EvaluationEvidenceRecord.recorded_at.asc())
+        ).scalars().all()
+        return [self._row_to_dict(r) for r in rows]
+
+    def list_for_account(self, account_id: str, *,
+                         limit: int = 100) -> List[Dict]:
+        rows = self._session.execute(
+            select(EvaluationEvidenceRecord).where(
+                EvaluationEvidenceRecord.account_id == str(account_id or ""),
+            ).order_by(EvaluationEvidenceRecord.recorded_at.desc()).limit(limit)
+        ).scalars().all()
+        return [self._row_to_dict(r) for r in rows]
+
+    @staticmethod
+    def _row_to_dict(row: EvaluationEvidenceRecord) -> Dict:
+        return {
+            "evidence_id": row.evidence_id,
+            "halt_id": row.halt_id,
+            "account_id": row.account_id,
+            "kind": row.kind,
+            "recorded_at": row.recorded_at,
+            "payload": loads(row.payload_json),
         }
 
 
@@ -963,6 +1095,110 @@ class LiveStateRepository:
             "source": row.source or "device",
             "updated_at": row.updated_at,
         }
+
+    def latest_received_at(self) -> Optional[float]:
+        """Newest received_at across live_state_snapshots, or None.
+
+        The health mirror line reads through this so a missing table or
+        an empty store degrades to "missing" instead of raising.
+        """
+        value = self._session.execute(
+            select(func.max(LiveStateSnapshotDB.received_at))).scalar_one_or_none()
+        return float(value) if value is not None else None
+
+
+class MirrorRepository:
+    """Display-only mirror snapshots pushed by the device (cloud mirror).
+
+    Append-only with a bounded history: the newest MIRROR_MAX_SNAPSHOTS
+    rows per stream are kept (24h at a 5-minute push); older rows are
+    pruned on save. Reads return the latest row only. Nothing here is
+    ever read by a governance path.
+    """
+
+    def __init__(self, session: Optional[Session] = None) -> None:
+        self._session = session if session is not None else bind_test_session()
+
+    def save_lab_summary(self, payload: Dict[str, Any], *,
+                         received_at: float) -> Dict[str, Any]:
+        row = MirrorLabSummaryDB(
+            payload_json=dumps(payload),
+            content_hash=str(payload.get("content_hash") or ""),
+            collected_at=float(payload.get("collected_at") or 0.0),
+            received_at=float(received_at),
+            source=str(payload.get("source") or "device"),
+            published_by=str(payload.get("published_by") or ""),
+        )
+        self._session.add(row)
+        self._session.commit()
+        self._prune(MirrorLabSummaryDB)
+        return self._row_to_entry(row)
+
+    def get_latest_lab_summary(self) -> Optional[Dict[str, Any]]:
+        row = self._session.execute(
+            select(MirrorLabSummaryDB)
+            .order_by(MirrorLabSummaryDB.id.desc())).scalars().first()
+        return self._row_to_entry(row) if row is not None else None
+
+    def save_venue_candles(self, symbol: str, timeframe: str,
+                           payload: Dict[str, Any], *,
+                           received_at: float) -> Dict[str, Any]:
+        row = MirrorVenueCandlesDB(
+            symbol=str(symbol or "").upper(),
+            timeframe=str(timeframe or "").upper(),
+            payload_json=dumps(payload),
+            content_hash=str(payload.get("content_hash") or ""),
+            collected_at=float(payload.get("collected_at") or 0.0),
+            received_at=float(received_at),
+            source=str(payload.get("source") or "device"),
+            published_by=str(payload.get("published_by") or ""),
+        )
+        self._session.add(row)
+        self._session.commit()
+        self._prune(MirrorVenueCandlesDB, symbol=row.symbol,
+                    timeframe=row.timeframe)
+        return self._row_to_entry(row)
+
+    def get_latest_venue_candles(self, symbol: str,
+                                 timeframe: str) -> Optional[Dict[str, Any]]:
+        row = self._session.execute(
+            select(MirrorVenueCandlesDB)
+            .where(MirrorVenueCandlesDB.symbol == str(symbol).upper())
+            .where(MirrorVenueCandlesDB.timeframe == str(timeframe).upper())
+            .order_by(MirrorVenueCandlesDB.id.desc())).scalars().first()
+        return self._row_to_entry(row) if row is not None else None
+
+    def _prune(self, model, *, symbol: Optional[str] = None,
+               timeframe: Optional[str] = None) -> None:
+        """Keep only the newest MIRROR_MAX_SNAPSHOTS rows per stream."""
+        from operations.mirror import MIRROR_MAX_SNAPSHOTS
+
+        stmt = select(model.id).order_by(model.id.desc())
+        if symbol is not None:
+            stmt = stmt.where(model.symbol == symbol)
+        if timeframe is not None:
+            stmt = stmt.where(model.timeframe == timeframe)
+        stale_ids = self._session.execute(
+            stmt.offset(MIRROR_MAX_SNAPSHOTS)).scalars().all()
+        if stale_ids:
+            self._session.execute(
+                delete(model).where(model.id.in_(stale_ids)))
+            self._session.commit()
+
+    @staticmethod
+    def _row_to_entry(row) -> Dict[str, Any]:
+        entry = {
+            "payload": loads(row.payload_json),
+            "content_hash": row.content_hash,
+            "collected_at": row.collected_at,
+            "received_at": row.received_at,
+            "source": row.source or "device",
+            "published_by": row.published_by,
+        }
+        if isinstance(row, MirrorVenueCandlesDB):
+            entry["symbol"] = row.symbol
+            entry["timeframe"] = row.timeframe
+        return entry
 
 
 class LiveGrantRequestRepository:

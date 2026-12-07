@@ -124,6 +124,23 @@ def test_a_real_zero_survives_the_round_trip(orders):
     assert orders.get_order(ACCOUNT, "o1")["requested_qty"] == 0.0
 
 
+def test_order_found_by_venue_ref_not_order_id(orders):
+    """The venue ticket is the lookup key that survives a restart:
+    the canonical position's order_id is rebuilt from the broker row,
+    so the order link has to go through the venue ref instead."""
+    orders.save_order(dict(
+        order_id="o-venue-1", account_id=ACCOUNT, venue="mt5", symbol="BTCUSD",
+        side="buy", order_type="market", status="filled",
+        venue_order_ref="61496576", candidate_id="cand-venue-1"))
+    found = orders.get_order_by_venue_ref(ACCOUNT, "61496576")
+    assert found is not None
+    assert found["order_id"] == "o-venue-1"
+    assert found["candidate_id"] == "cand-venue-1"
+    assert orders.get_order_by_venue_ref(OTHER, "61496576") is None
+    assert orders.get_order_by_venue_ref(ACCOUNT, "no-such-ticket") is None
+    assert orders.get_order_by_venue_ref(ACCOUNT, "") is None
+
+
 def test_breakeven_round_trip_is_breakeven_not_missing(round_trips):
     saved = round_trips.save_round_trip(dict(
         round_trip_id="rt1", account_id=ACCOUNT, venue="mt5", symbol="EURUSD",
@@ -615,7 +632,54 @@ def test_round_trip_is_net_of_fees():
     trip = build_round_trip(entry, exit_)
     assert trip["gross_pnl"] == 2.0
     assert trip["fees"] == -4.0
-    assert trip["net_pnl"] == 6.0
+    # Fees are signed (a charge is negative) and are ADDED to gross: 2.0 of
+    # gross against 4.0 of fees is a 2.0 loss, not a 6.0 win. The old
+    # assertion (6.0) subtracted the signed fee and enshrined the bug.
+    assert trip["net_pnl"] == -2.0
+
+
+def test_round_trip_adds_signed_swap_trip_12_regression():
+    """Trip #12 (live, 2026-11-27): a -5.10 swap is a charge, not a profit.
+
+    BTCUSD LONG v3, 61127.5 -> 61328.6, exit deal 47648762: gross +20.11,
+    exit-deal swap -5.10, true net +15.01. The old builder took the entry
+    leg's swap (0.0) and subtracted the signed swap, so the stored trip
+    read swap 0.0 / net 20.11.
+    """
+    entry = normalize_deal(dict(deal_id="47648415", account_id=ACCOUNT,
+                                venue="mt5", symbol="BTCUSD", side="buy",
+                                qty=0.1, price=61127.5, fee=0.0, swap=0.0,
+                                pnl=0.0, entry=0, executed_at=1.0),
+                           venue="mt5", account_id=ACCOUNT)
+    exit_ = normalize_deal(dict(deal_id="47648762", account_id=ACCOUNT,
+                                venue="mt5", symbol="BTCUSD", side="sell",
+                                qty=0.1, price=61328.6, fee=0.0, swap=-5.1,
+                                pnl=20.11, entry=1, executed_at=2.0),
+                           venue="mt5", account_id=ACCOUNT)
+    trip = build_round_trip(entry, exit_)
+    assert trip["gross_pnl"] == 20.11
+    assert trip["fees"] == 0.0
+    assert trip["swap"] == -5.1
+    assert trip["net_pnl"] == pytest.approx(15.01)
+    assert trip["outcome"] == "win"
+
+
+def test_round_trip_sums_swap_across_both_legs():
+    """Swap is the trip's total financing cost, not one leg's figure."""
+    entry = normalize_deal(dict(deal_id="e", account_id=ACCOUNT, venue="mt5",
+                                symbol="X", side="buy", qty=1.0, price=100.0,
+                                fee=0.0, swap=-1.0, pnl=0.0, entry=0,
+                                executed_at=1.0), venue="mt5",
+                           account_id=ACCOUNT)
+    exit_ = normalize_deal(dict(deal_id="x", account_id=ACCOUNT, venue="mt5",
+                                symbol="X", side="sell", qty=1.0, price=110.0,
+                                fee=0.0, swap=-2.0, pnl=10.0, entry=1,
+                                executed_at=2.0), venue="mt5",
+                           account_id=ACCOUNT)
+    trip = build_round_trip(entry, exit_)
+    assert trip["gross_pnl"] == 10.0
+    assert trip["swap"] == -3.0
+    assert trip["net_pnl"] == 7.0
 
 
 def test_an_incomplete_exit_yields_no_result():
@@ -862,6 +926,87 @@ def test_persist_order_preserves_governed_lineage_and_is_idempotent():
         assert row["risk_decision_id"] == "rd-1"
         assert row["venue_order_ref"] == "v-ord-1"
         assert row["status"] == "filled"
+    finally:
+        try:
+            _clean_live_trade_tables(db)
+        except Exception:  # noqa: BLE001
+            pass
+        db.close()
+
+
+def test_persist_order_stores_stop_price():
+    """The stop the venue was given must be provable from the order row.
+
+    `persist_order` hard-coded `stop_price` to None, so the DB could never
+    prove an SL even though the venue got one (0/29 orders live). An order
+    that genuinely carries no stop still stores None.
+    """
+    from types import SimpleNamespace
+    import time
+
+    from execution.trade_persistence import persist_order
+    from persistence.db import make_live_session
+
+    acct = "acct-live-sl-1"
+    now = time.time()
+    db = make_live_session()
+    try:
+        _clean_live_trade_tables(db)
+
+        order = SimpleNamespace(
+            order_id="ord-sl-1",
+            account_id=acct,
+            venue="mt5",
+            venue_order_ref="v-ord-sl-1",
+            symbol="BTCUSD",
+            direction="long",
+            order_type="market",
+            status="filled",
+            volume=0.10,
+            price=50000.0,
+            sl=49900.0,
+            filled_price=50001.0,
+            currency="USD",
+            commission=1.25,
+            candidate_id="cand-1",
+            thesis_id="th-1",
+            strategy_id="strat-1",
+            risk_decision_id="rd-1",
+            created_at=now,
+            updated_at=now,
+        )
+        assert persist_order(order, account_id=acct, venue="mt5") is True
+        rows = TradeOrderRepository(db).list_orders(acct, limit=10)
+        assert len(rows) == 1
+        assert rows[0]["stop_price"] == pytest.approx(49900.0)
+
+        # No stop on the order: None stays correct, never an invented 0.0.
+        order_no_sl = SimpleNamespace(
+            order_id="ord-sl-2",
+            account_id=acct,
+            venue="mt5",
+            venue_order_ref="v-ord-sl-2",
+            symbol="BTCUSD",
+            direction="short",
+            order_type="market",
+            status="filled",
+            volume=0.10,
+            price=50000.0,
+            filled_price=49999.0,
+            currency="USD",
+            commission=1.25,
+            candidate_id="cand-1",
+            thesis_id="th-1",
+            strategy_id="strat-1",
+            risk_decision_id="rd-1",
+            created_at=now,
+            updated_at=now,
+        )
+        assert persist_order(order_no_sl, account_id=acct, venue="mt5") is True
+        rows = TradeOrderRepository(db).list_orders(acct, limit=10)
+        assert len(rows) == 2
+        no_sl = [r for r in rows if r["order_id"] == "ord-sl-2"][0]
+        assert no_sl["stop_price"] is None
     finally:
         try:
             _clean_live_trade_tables(db)
@@ -1523,13 +1668,15 @@ def test_rebuild_is_reproducible_after_restart():
     db2 = make_live_session()
     try:
         _clean_live_trade_tables(db)
+        # MT5 reports commission signed (a charge is negative): 20.0 gross
+        # against 1.0 of costs nets 19.0.
         entry = SimpleNamespace(
             ticket=70001, deal=70001, type=0, entry=0, order=7001, position=7101,
-            symbol="ETHUSD", volume=1.0, price=2000.0, commission=0.5, swap=0.0,
+            symbol="ETHUSD", volume=1.0, price=2000.0, commission=-0.5, swap=0.0,
             profit=0.0, time=base, currency="USD")
         exit_ = SimpleNamespace(
             ticket=70002, deal=70002, type=1, entry=1, order=7002, position=7101,
-            symbol="ETHUSD", volume=1.0, price=2020.0, commission=0.5, swap=0.0,
+            symbol="ETHUSD", volume=1.0, price=2020.0, commission=-0.5, swap=0.0,
             profit=20.0, time=base + 30, currency="USD")
         assert persist_mt5_deal(entry, account_id=acct, strategy_id="strat-restart") is True
         assert persist_mt5_deal(exit_, account_id=acct, strategy_id="strat-restart") is True

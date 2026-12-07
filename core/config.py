@@ -5,8 +5,10 @@ All system components import from here to avoid scattered config.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional, Tuple
 
 from dotenv import load_dotenv
 import os
@@ -54,6 +56,46 @@ def _resolve_terminal_path() -> str:
     return ""
 
 
+def _load_managed_accounts() -> Tuple[MT5ManagedAccount, ...]:
+    """Parse ``MT5_MANAGED_ACCOUNTS`` (a JSON array) into managed accounts.
+
+    Fail-closed: a missing variable, malformed JSON, or a malformed entry
+    yields no managed accounts -- the single-account deployment. An entry
+    needs ``account_id``, ``login`` and ``server``; ``terminal_path``,
+    ``symbols`` and ``enabled`` are optional.
+    """
+    raw = os.getenv("MT5_MANAGED_ACCOUNTS", "").strip()
+    if not raw:
+        return ()
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return ()
+    if not isinstance(parsed, list):
+        return ()
+    accounts: list = []
+    for entry in parsed:
+        if not isinstance(entry, dict):
+            continue
+        account_id = str(entry.get("account_id") or "").strip()
+        server = str(entry.get("server") or "").strip()
+        try:
+            login = int(entry.get("login") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not account_id or login <= 0 or not server:
+            continue
+        accounts.append(MT5ManagedAccount(
+            account_id=account_id,
+            login=login,
+            server=server,
+            terminal_path=str(entry.get("terminal_path") or "").strip(),
+            symbols=str(entry.get("symbols") or "").strip(),
+            enabled=bool(entry.get("enabled", False)),
+        ))
+    return tuple(accounts)
+
+
 @dataclass(frozen=True)
 class DatabaseConfig:
     host: str
@@ -85,6 +127,42 @@ class MT5Config:
     server: str
     terminal_path: str
     symbols: str
+    # Managed trading accounts (Option A, multi-engine). Each entry may get
+    # its own engine, worker and terminal -- but only when explicitly
+    # enabled (Phase 3) and only with the owner's live consent. An empty
+    # list is the single-account deployment: the configured account above
+    # is the only trading account, exactly as before.
+    managed_accounts: Tuple["MT5ManagedAccount", ...] = ()
+
+    def managed_account(
+            self, account_id: str) -> Optional["MT5ManagedAccount"]:
+        """The managed account for a registry id, or None."""
+        wanted = str(account_id or "").strip()
+        if not wanted:
+            return None
+        for account in self.managed_accounts:
+            if account.account_id == wanted:
+                return account
+        return None
+
+
+@dataclass(frozen=True)
+class MT5ManagedAccount:
+    """One managed MT5 trading account (Option A, multi-engine).
+
+    ``account_id`` is the registry id (not the MT5 login). ``login`` /
+    ``server`` / ``terminal_path`` / ``symbols`` are this account's own
+    connection: its own terminal, its own symbols from its program/type.
+    ``enabled`` is False by default -- merely listing an account here
+    never starts an engine for it. Phase 3 enables one explicitly, per
+    account, with the owner's live consent.
+    """
+    account_id: str
+    login: int
+    server: str
+    terminal_path: str = ""
+    symbols: str = ""
+    enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -195,6 +273,7 @@ def load_settings() -> Settings:
             server=os.getenv("MT5_SERVER", ""),
             terminal_path=_resolve_terminal_path(),
             symbols=os.getenv("MT5_SYMBOLS", "XAUUSD"),
+            managed_accounts=_load_managed_accounts(),
         ),
         cex=CexConfig(
             mode=os.getenv("CEX_MODE", "paper").lower(),

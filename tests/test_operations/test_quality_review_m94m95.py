@@ -245,9 +245,13 @@ def test_review_loop_vetoes_unknown_instrument_before_paper():
     registry = StrategyRegistry()
     strategy_id = "legacy:unknown"
     report = _passing_report(strategy_id)
+    # "FOO" is not classifiable: register() derives the instrument type
+    # from the asset, so XAUUSD would type itself "metal" and the entry
+    # would stay eligible for paper instead of hitting the
+    # unknown-instrument research-only guard.
     registry.register(
         strategy_id, "h", StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL,
-        "XAUUSD")
+        "FOO")
     assert registry.promote(strategy_id)
     assert registry.promote(strategy_id, validation=report)
     loop = ReviewLoop(registry, engine_guard=lambda _asset: False)
@@ -312,3 +316,60 @@ def test_review_apply_deferred_while_engine_running(lab_env, ledger_snapshot,
 def test_default_engine_guard_idle_is_false(lab_env):
     from operations.quality import default_engine_guard
     assert default_engine_guard("XAUUSD") is False
+
+
+# ---------------------------------------------------------------------------
+# M9.5 governed step-down (paper -> validated, ...)
+# ---------------------------------------------------------------------------
+
+def test_review_loop_apply_demote_records_from_to():
+    registry = StrategyRegistry()
+    registry.register(strategy_v0, "h",
+                      StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL, "XAUUSD",
+                      initial=PromotionStage.PAPER, validation=_passing_report(),
+                      instrument_type="commodity")
+    loop = ReviewLoop(registry, engine_guard=lambda _asset: False)
+    result = loop.apply("demote", strategy_v0, reason="retest_failed")
+    assert result["applied"] is True
+    assert result["from_stage"] == "paper" and result["to_stage"] == "validated"
+    assert registry.get(strategy_v0).stage is PromotionStage.VALIDATED
+    assert any("demote#validated" in h for h in result["history"])
+    applied_log = loop.queue([])["applied_log"]
+    assert any(e["kind"] == "demote" and e["from_stage"] == "paper"
+               and e["to_stage"] == "validated" for e in applied_log)
+
+
+def test_review_loop_apply_demote_deferred_while_engine_running():
+    registry = StrategyRegistry()
+    registry.register(strategy_v0, "h",
+                      StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL, "XAUUSD",
+                      initial=PromotionStage.PAPER, validation=_passing_report(),
+                      instrument_type="commodity")
+    loop = ReviewLoop(registry, engine_guard=lambda _asset: True)
+    result = loop.apply("demote", strategy_v0, reason="retest_failed")
+    assert result["applied"] is False
+    assert result["reason"] == "engine_running"
+    assert registry.get(strategy_v0).stage is PromotionStage.PAPER
+
+
+def test_review_apply_demote(lab_env, ledger_snapshot):
+    out = api.review_apply({"kind": "demote", "strategy_id": strategy_v0,
+                            "reason": "retest_failed"})
+    assert out["ok"] is True and out["applied"] is True
+    assert out["from_stage"] == "paper" and out["to_stage"] == "validated"
+    assert any("demote#validated" in h for h in out["history"])
+
+
+def test_review_apply_demote_refuses_at_research(lab_env, ledger_snapshot):
+    out = api.review_apply({"kind": "demote", "strategy_id": strategy_v1})
+    assert out["ok"] is True and out["to_stage"] == "research"
+    with pytest.raises(HTTPException) as exc:
+        api.review_apply({"kind": "demote", "strategy_id": strategy_v1})
+    assert exc.value.status_code == 409
+    assert "registry refused" in exc.value.detail
+
+
+def test_review_apply_rejects_unknown_kind(lab_env, ledger_snapshot):
+    with pytest.raises(HTTPException) as exc:
+        api.review_apply({"kind": "explode", "strategy_id": strategy_v0})
+    assert exc.value.status_code == 400

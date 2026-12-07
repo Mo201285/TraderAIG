@@ -207,33 +207,102 @@ class AccountLiveAuthorizationService:
         exact-match only (``get_engine``): revoking one account must
         never stop another account's engine, so the singleton fallback
         (``resolve_live_engine``) is deliberately NOT used here.
+
+        A worker-hosted engine (Phase 3) is not in this process's
+        registry, so it is stopped through its worker as well. A
+        worker that is recorded but unreachable may still be running
+        its engine, so the revocation is refused (409) rather than
+        clearing the record under a live engine; a dead worker (no
+        live process) has no running engine and does not block the
+        revocation.
         """
+        stopped = False
         try:
             from operations.live_engine import get_engine
         except Exception:  # noqa: BLE001 - no engine module, nothing to stop
-            return False
+            get_engine = None
+        if get_engine is not None:
+            try:
+                engine = get_engine(account_id)
+            except Exception:  # noqa: BLE001 - registry failure, nothing to stop
+                engine = None
+            if engine is not None:
+                try:
+                    running = bool(engine.status().get("running"))
+                except Exception:  # noqa: BLE001 - unreadable status, do not stop blind
+                    running = False
+                if running:
+                    try:
+                        engine.stop(reason="live authorization revoked",
+                                    caller="accounts/live_authorization.py:revoke")
+                    except Exception as exc:  # noqa: BLE001 - stop failed, refuse revoke
+                        raise LiveAuthorizationError(
+                            "engine_stop_failed",
+                            "live engine could not be stopped before revocation",
+                            409,
+                        ) from exc
+                    stopped = True
         try:
-            engine = get_engine(account_id)
+            from operations.live_engine import managed_account_row
+        except Exception:  # noqa: BLE001 - no engine module, nothing to stop
+            return stopped
+        try:
+            managed = managed_account_row(account_id)
         except Exception:  # noqa: BLE001 - registry failure, nothing to stop
-            return False
-        if engine is None:
-            return False
+            return stopped
+        if managed is None:
+            return stopped
         try:
-            running = bool(engine.status().get("running"))
-        except Exception:  # noqa: BLE001 - unreadable status, do not stop blind
-            return False
-        if not running:
-            return False
-        try:
-            engine.stop(reason="live authorization revoked",
-                        caller="accounts/live_authorization.py:revoke")
-        except Exception as exc:  # noqa: BLE001 - stop failed, refuse revoke
+            from execution.worker_client import (
+                WorkerClient,
+                WorkerError,
+                endpoint_for,
+            )
+
+            endpoint = endpoint_for(account_id)
+        except WorkerError:
+            # A dead worker cannot be running an engine; anything else
+            # is a live-but-unreachable worker, which refuses.
+            try:
+                from accounts.supervisor import AccountSupervisor
+
+                view = AccountSupervisor().runtime(account_id)
+            except Exception as exc:  # noqa: BLE001 - unreadable runtime, refuse blind
+                raise LiveAuthorizationError(
+                    "engine_stop_failed",
+                    "the account worker runtime could not be read before "
+                    "revocation",
+                    409,
+                ) from exc
+            if view.get("process_alive") is False:
+                return stopped
             raise LiveAuthorizationError(
                 "engine_stop_failed",
-                "live engine could not be stopped before revocation",
+                "the account worker could not be reached to stop its "
+                "engine before revocation",
+                409,
+            ) from None
+        if endpoint is None:
+            return stopped
+        try:
+            result = WorkerClient(endpoint).engine_stop(
+                reason="live authorization revoked",
+                caller="accounts/live_authorization.py:revoke")
+        except WorkerError as exc:
+            raise LiveAuthorizationError(
+                "engine_stop_failed",
+                "the account worker engine could not be stopped before "
+                "revocation",
                 409,
             ) from exc
-        return True
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            raise LiveAuthorizationError(
+                "engine_stop_failed",
+                "the account worker engine could not be stopped before "
+                "revocation",
+                409,
+            )
+        return bool(stopped or result.get("stopped"))
 
     def status(self, account_id: str, *,
                owner_user_id: Optional[str] = None) -> Dict[str, Any]:

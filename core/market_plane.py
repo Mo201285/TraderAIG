@@ -66,6 +66,8 @@ VENUE_TIMEFRAME_ALIASES: Dict[str, str] = {
 # Source priority: a direct live feed outranks the file bridge, which outranks
 # a local pull used only as a fallback. Equal priorities never mix.
 SOURCE_PRIORITY: Dict[str, int] = {
+    "cloud": 115,  # the cloud-served Twelve Data feed
+    "twelvedata": 110,
     "mt5": 100,
     "cex": 90,
     "bridge": 50,
@@ -505,13 +507,16 @@ class MarketPlane:
     def publish_candles(self, symbol: str, timeframe: str,
                         candles: Sequence[Candle], source: str = "mt5",
                         *, fetched_at: Optional[float] = None,
-                        account_scope: str = "") -> Optional[FeedWindow]:
+                        account_scope: str = "", reown: bool = False,
+                        ) -> Optional[FeedWindow]:
         """Publish a real bar window for (symbol, timeframe) from a live feed.
 
         The window is replaced by the incoming series (that is what a full
         fetch means). Never mixes sources: a publish from a lower-ranked
         source than the window's owner is recorded in `shadowed` and the live
-        window is left untouched.
+        window is left untouched — unless `reown` is set, which only the
+        plane's own fallback pull passes after the window's owner failed, so
+        the fallback visibly takes over instead of being shadowed.
         """
         if not candles:
             return None
@@ -521,7 +526,7 @@ class MarketPlane:
             tf = canonical_timeframe(timeframe)
             key = (scope, sym, tf)
             win = self._existing(sym, tf, scope)
-            if win is not None and win.source and \
+            if not reown and win is not None and win.source and \
                     source_rank(win.source) > source_rank(source):
                 win.shadowed.append({"source": source, "at": _now(),
                                      "bars": len(candles),
@@ -892,6 +897,14 @@ class MarketPlane:
         `bridge:file`, which appends bars as frames arrive) is never a pull
         target — otherwise a low-ranked publisher can hold a window forever and
         starve a higher-ranked feed that holds real history.
+
+        On failure the pull tries the next-ranked feed, so a dead primary
+        never starves the window while a lower-ranked feed holds real
+        history. The fallback publish re-owns the window — visibly, in
+        `win.source` and the window's error record — and the window then
+        stays with the fallback until a restart re-pulls from the
+        highest-ranked feed. Provenance is never faked: the window's source
+        is always the feed whose bars it actually holds.
         """
         with self._lock:
             feeds = {source: fetcher for (scope, source), fetcher
@@ -900,19 +913,32 @@ class MarketPlane:
             owner = win.source if win is not None else ""
         if not feeds:
             return None
+        ranked = sorted(feeds, key=lambda s: (source_rank(s), s), reverse=True)
         if owner in feeds:
-            source = owner
+            candidates = [owner] + [s for s in ranked if s != owner]
         else:
             # Highest rank wins; a rank tie resolves by name so the pull target
             # is never left to dict ordering.
-            source = sorted(feeds, key=lambda s: (source_rank(s), s))[-1]
-        return self._fetch_into(source, feeds[source], symbol, timeframe, count,
-                                now, account_scope)
+            candidates = ranked
+        for index, source in enumerate(candidates):
+            window = self._fetch_into(
+                source, feeds[source], symbol, timeframe, count, now,
+                account_scope, reown=index > 0,
+            )
+            if window is not None:
+                return window
+            if index + 1 < len(candidates):
+                log.warning(
+                    "market plane: feed %s failed for %s %s; trying the next feed",
+                    source, symbol, timeframe,
+                )
+        return None
 
     def _fetch_into(self, source: str, fetcher: CandleFetcher, symbol: str,
                     timeframe: str, count: int,
                     now: float,
-                    account_scope: str = "") -> Optional[FeedWindow]:
+                    account_scope: str = "", reown: bool = False,
+                    ) -> Optional[FeedWindow]:
         with self._lock:
             key = (account_scope, symbol, timeframe)
             self._last_pull_at[key] = now
@@ -936,7 +962,7 @@ class MarketPlane:
             self._pulls += 1
         return self.publish_candles(symbol, timeframe, list(bars or []),
                                     source=source, fetched_at=now,
-                                    account_scope=account_scope)
+                                    account_scope=account_scope, reown=reown)
 
     def refresh(self, symbol: str, timeframe: str, count: int = 300,
                 source: Optional[str] = None, *,

@@ -22,6 +22,9 @@ import type {
   ChallengePolicyRegistration,
   ForTradersPublicReference,
   ForTradersAffiliateTrackingView,
+  ReferralFunnel,
+  ReferralJourney,
+  ReferralTrackingAlerts,
   ForTradersAccountCatalog,
   ChangeRequest,
   ChangeStatus,
@@ -3109,6 +3112,87 @@ export const api = {
         error: String(e),
       };
     }
+  },
+
+
+  // -- Referral tracking (referral-tracking bundle, §6 Phase 3) ------------
+  // Read-only funnel + per-code journey + the operator alert check. Clicks
+  // come back in a separate column and are never folded into signups; a
+  // missing click aggregate is null, never zero. Offline the funnel is
+  // EMPTY -- a mock never fabricates referral numbers.
+  async getReferralTracking(params?: {
+    provider_id?: string;
+    since?: string;
+    until?: string;
+  }): Promise<Envelope<{ ok: boolean; tracking: ReferralFunnel }>> {
+    if (!health.live) {
+      return {
+        ok: false,
+        data: null as unknown as { ok: boolean; tracking: ReferralFunnel },
+        source: "mock",
+        error: "API is offline",
+      };
+    }
+    try {
+      const query = new URLSearchParams();
+      if (params?.provider_id) query.set("provider_id", params.provider_id);
+      if (params?.since) query.set("since", params.since);
+      if (params?.until) query.set("until", params.until);
+      const suffix = query.toString() ? `?${query.toString()}` : "";
+      const res = await authorizedFetch(`/referrals/tracking${suffix}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return {
+        ok: true,
+        data: (await res.json()) as { ok: boolean; tracking: ReferralFunnel },
+        source: "live",
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        data: null as unknown as { ok: boolean; tracking: ReferralFunnel },
+        source: "mock",
+        error: String(e),
+      };
+    }
+  },
+  async getReferralJourney(
+    providerId: string,
+    code: string,
+  ): Promise<Envelope<{ ok: boolean; journey: ReferralJourney }>> {
+    if (!health.live) {
+      return {
+        ok: false,
+        data: null as unknown as { ok: boolean; journey: ReferralJourney },
+        source: "mock",
+        error: "API is offline",
+      };
+    }
+    try {
+      const res = await authorizedFetch(
+        `/referrals/${encodeURIComponent(code)}/journey?provider_id=${encodeURIComponent(providerId)}`,
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return {
+        ok: true,
+        data: (await res.json()) as { ok: boolean; journey: ReferralJourney },
+        source: "live",
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        data: null as unknown as { ok: boolean; journey: ReferralJourney },
+        source: "mock",
+        error: String(e),
+      };
+    }
+  },
+  async checkReferralTrackingAlerts(): Promise<
+    Envelope<{ ok: boolean; alerts: ReferralTrackingAlerts }>
+  > {
+    return postJson<{ ok: boolean; alerts: ReferralTrackingAlerts }>(
+      "/referrals/tracking/check-alerts",
+      {},
+    );
   },
 
   // -- Reverse Engineering Agent (research/rea) ----------------------------

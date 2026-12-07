@@ -299,23 +299,102 @@ def test_worker_client_allows_time_for_historical_sync():
     assert captured["timeout"] == 60.0
 
 
-def test_http_candles_route_returns_the_workers_own_window(worker_server):
+def test_http_candles_route_serves_the_venue_cache_not_the_terminal(
+        worker_server, monkeypatch):
+    """2026-12-06 thread-starvation fix: /worker/candles serves the
+    venue cache; the request thread never calls the terminal."""
     adapter = FakeAdapter()
     state = WorkerState(ACCOUNT_A)
     state.attach(adapter)
     port = worker_server(state)
     client = WorkerClient(WorkerEndpoint(ACCOUNT_A, port), timeout=5)
 
+    # Cold cache: 503 warming (a 5xx with a structured body is
+    # returned, not raised). The refresh is recorded, not run, so
+    # the "never touched the terminal" assertion is deterministic.
+    spawned = []
+    monkeypatch.setattr(state, "_trigger_candle_refresh",
+                        lambda *args: spawned.append(args))
+    payload = client.candles("btcusd", "M15", 2)
+    assert payload["ok"] is False
+    assert payload["warming"] is True
+    assert payload["served_from"] == "mt5-cache"
+    assert spawned == [("BTCUSD", "M15", 2)]
+    assert adapter.candle_calls == []
+
+    # Warm the cache the way the background refresh does, then serve.
+    assert state.refresh_candles("BTCUSD", "M15", 2) is True
+    assert adapter.candle_calls == [("BTCUSD", "M15", 2)]
+
     payload = client.candles("btcusd", "M15", 2)
     assert payload["ok"] is True
     assert payload["account_id"] == ACCOUNT_A
     assert payload["symbol"] == "BTCUSD"
     assert [c["close"] for c in payload["candles"]] == [100.5, 101.5]
+    assert payload["served_from"] == "mt5-cache"
+    assert payload["stale"] is False
+
+    # A second read is served from the cache: no second terminal call.
+    assert client.candles("btcusd", "M15", 2)["ok"] is True
     assert adapter.candle_calls == [("BTCUSD", "M15", 2)]
 
     with pytest.raises(WorkerError) as exc:
         client.candles("BTCUSD", "M15", 0)
     assert exc.value.status == 400
+
+
+def test_worker_candles_serve_stale_while_a_refresh_runs(monkeypatch):
+    """A stale window still serves (with the stale marker) while the
+    background refresh re-fetches; the request never waits."""
+    adapter = FakeAdapter()
+    state = WorkerState(ACCOUNT_A)
+    state.attach(adapter)
+    assert state.refresh_candles("BTCUSD", "M15", 2) is True
+    # Age the entry past the TTL without waiting for it.
+    import time as _time
+
+    key = WorkerState._venue_candle_key("BTCUSD", "M15")
+    state._venue_candles[key]["fetched_at"] = _time.time() - 600.0
+    spawned = []
+    monkeypatch.setattr(state, "_trigger_candle_refresh",
+                        lambda *args: spawned.append(args))
+    payload = state.candles("BTCUSD", "M15", 2)
+    assert payload["ok"] is True
+    assert payload["stale"] is True
+    assert payload["cache_age_s"] >= 600.0
+    assert [c["close"] for c in payload["candles"]] == [100.5, 101.5]
+    assert spawned == [("BTCUSD", "M15", 2)]
+    assert adapter.candle_calls == [("BTCUSD", "M15", 2)]
+
+
+def test_worker_candles_short_terminal_window_reports_available():
+    """A terminal that genuinely holds fewer bars than requested is
+    reported as available=N, not retried into a warming loop."""
+
+    class ShortAdapter(FakeAdapter):
+        def fetch_candles(self, symbol, timeframe="M15", count=300):
+            self.candle_calls.append((symbol, timeframe, count))
+            return [Candle(symbol=symbol, timeframe=timeframe,
+                           time=1000.0, open=100.0, high=101.0,
+                           low=99.0, close=100.5, volume=10.0,
+                           tick_volume=5.0)]
+
+    adapter = ShortAdapter()
+    state = WorkerState(ACCOUNT_A)
+    state.attach(adapter)
+    assert state.refresh_candles("BTCUSD", "M15", 2) is True
+    assert adapter.candle_calls == [("BTCUSD", "M15", 2)]
+
+    short = state.candles("BTCUSD", "M15", 2)
+    assert short["ok"] is False
+    assert short["status"] == 503
+    assert short["available"] == 1
+    # No retry loop: the short answer did not trigger another fetch.
+    assert adapter.candle_calls == [("BTCUSD", "M15", 2)]
+
+    served = state.candles("BTCUSD", "M15", 1)
+    assert served["ok"] is True
+    assert len(served["candles"]) == 1
 
 
 def test_http_quotes_route_returns_only_the_market_fields(worker_server):
@@ -608,9 +687,48 @@ def test_place_order_uses_a_longer_timeout_than_reads():
 
     client = WorkerClient(WorkerEndpoint(ACCOUNT_B, 8100), opener=opener)
     client.place_order(_frame())
+    client.engine_status()
     client.positions()
     assert seen["http://127.0.0.1:8100/worker/order"] >= 30.0
+    # A readiness read re-validates the launch gate inside the worker,
+    # so it gets a longer floor than a start (2026-12-03: the 30 s floor
+    # was still too short -- the slowest observed warm reads are ~42 s,
+    # and reads on a running-engine worker exceeded 60 s; a timed-out
+    # read makes a healthy worker look unreachable, refuses the
+    # auto-start and exhausts the Host's restart budget).
+    assert seen["http://127.0.0.1:8100/worker/engine"] >= 60.0
     assert seen["http://127.0.0.1:8100/worker/positions"] == 5.0
+
+
+def test_worker_client_splits_connect_and_read_timeouts():
+    """2026-12-06: connect fails fast (2 s loopback), reads are capped
+    at 60 s, and the evidence-based floors are unchanged."""
+    seen = {}
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return b'{"ok": true}'
+
+    def opener(req, timeout=None):
+        seen[req.full_url] = timeout
+        return _Resp()
+
+    default = WorkerClient(WorkerEndpoint(ACCOUNT_B, 8100))
+    assert default.connect_timeout == 2.0
+    assert default.timeout == 5.0
+
+    capped = WorkerClient(WorkerEndpoint(ACCOUNT_B, 8100), timeout=120,
+                          opener=opener)
+    capped.engine_status()
+    capped.positions()
+    assert seen["http://127.0.0.1:8100/worker/engine"] == 60.0
+    assert seen["http://127.0.0.1:8100/worker/positions"] == 60.0
 
 
 def test_executor_recovers_a_fill_whose_reply_was_lost(

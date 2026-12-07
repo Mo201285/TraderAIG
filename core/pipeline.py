@@ -461,9 +461,11 @@ class TradingLoop:
                 symbol, regime=regime, session=session)
         try:
             from research.strategy_lab.priors import default_provider
+            from research.strategy_lab.contracts import classify_venue
             prior = default_provider().best_for(
                 asset=symbol, regime=regime, session=session,
-                live_only=True, min_edge=0.0)
+                live_only=True, min_edge=0.0,
+                venue=classify_venue(symbol))
             if prior is not None:
                 log.info(f"{symbol}: resolved validated prior "
                          f"{prior.strategy_id} ({prior.stage}) edge="

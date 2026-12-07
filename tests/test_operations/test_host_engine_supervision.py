@@ -74,10 +74,17 @@ def _settings():
 
 def _host(tmp_path, *, ensure, engine_probe=None, engine_start=None,
           port_owner=None, clock=None):
+    # Pin an empty managed list: `_trading_accounts()` now reads
+    # `competitions.json`, and the real repo file lists enabled
+    # accounts -- without this pin these tests would supervise (and
+    # try to restart) those accounts' engines too. These tests pin
+    # the configured account's supervision only; the managed-list
+    # inclusion is pinned in test_per_account_engine_start.py.
     return HostSupervisor(
         settings=_settings(), accounts=_Accounts(),
         probe=lambda *a, **k: dict(HEALTHY_PROBE),
         ensure=ensure, state_dir=tmp_path,
+        competitions_file=tmp_path / "competitions.json",
         supervisor_factory=_Supervisor,
         engine_probe=engine_probe,
         engine_start=engine_start,
@@ -230,3 +237,33 @@ def test_engine_auto_restart_is_bounded_then_escalates(tmp_path):
     assert engine["escalated"] is True
     assert engine["auto_restarts"] == 3
     assert "escalated" in _kinds(snapshot)
+
+
+def test_a_refused_engine_start_names_the_reason_in_the_event(tmp_path):
+    """A named backend refusal reaches the Host event.
+
+    The Host used to throw the response body away, so a 403 and a
+    timeout looked identical in the Host log ("refused by the backend").
+    """
+
+    class _RefusingEnsure(_Ensure):
+        def http_post(self, url, payload):
+            return 403, {"detail": {
+                "reason": "not_owner",
+                "detail": "this account is registered to another user",
+                "caller_authenticated": False}}
+
+    host = _host(
+        tmp_path, ensure=_RefusingEnsure(),
+        engine_probe=lambda: {"running": False, "would_start": True,
+                              "last_stop": None})
+
+    snapshot = host.run_once()
+
+    failed = [event for event in snapshot["events"]
+              if event["kind"] == "engine_restart_failed"]
+    assert len(failed) == 1
+    assert "refused by the backend" in failed[0]["detail"]
+    assert "not_owner" in failed[0]["detail"]
+    assert "this account is registered to another user" in failed[0]["detail"]
+    assert "not_owner" in host._last_engine_start_refusal

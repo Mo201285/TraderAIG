@@ -109,6 +109,63 @@ class VetoRecordDB(Base):
                                                index=True)
 
 
+class EvaluationHaltRecord(Base):
+    """One halted real account awaiting its comprehensive evaluation.
+
+    One row per halt (bundle §3.3, §5.2): the time, the trigger, the
+    figures at the halt, the generated facts brief, the operator's
+    judgements, the learning proposals, and the resume decision with its
+    conditions. The live halted state derives from this table: an open halt
+    is a row with status "open" (no resume decision). It is not a
+    subscription status and never touches `SubscriptionStatus`.
+    """
+
+    __tablename__ = "evaluation_halts"
+
+    halt_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(String(64), index=True)
+    trigger: Mapped[str] = mapped_column(String(32), default="")
+    status: Mapped[str] = mapped_column(String(16), default="open", index=True)
+    halted_at: Mapped[float] = mapped_column(
+        Float, default=lambda: datetime.now(timezone.utc).timestamp())
+    daily_pnl_at_halt: Mapped[float | None] = mapped_column(Float, nullable=True)
+    peak_equity_at_halt: Mapped[float | None] = mapped_column(Float, nullable=True)
+    current_equity_at_halt: Mapped[float | None] = mapped_column(Float, nullable=True)
+    drawdown_pct_at_halt: Mapped[float | None] = mapped_column(Float, nullable=True)
+    open_positions_at_halt: Mapped[int] = mapped_column(Integer, default=0)
+    open_symbols_at_halt_json: Mapped[str] = mapped_column(Text, default="[]")
+    facts_brief_json: Mapped[str] = mapped_column(Text, default="{}")
+    operator_judgements_json: Mapped[str] = mapped_column(Text, default="[]")
+    learning_proposals_json: Mapped[str] = mapped_column(Text, default="[]")
+    resume_decision: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    resume_conditions_json: Mapped[str] = mapped_column(Text, default="{}")
+    decided_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    decided_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
+
+
+class EvaluationEvidenceRecord(Base):
+    """One durable reconciliation/health evidence row for an evaluation halt.
+
+    One row per snapshot (bundle §4 item 5, decided 2026-11-30): the halt
+    it belongs to, the evidence kind, when it was recorded, and a
+    structured payload. The facts brief reads these rows instead of
+    parsing logs -- a row that does not exist is evidence that does not
+    exist, and the brief says so rather than inventing it.
+    """
+
+    __tablename__ = "evaluation_evidence"
+
+    evidence_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    halt_id: Mapped[str] = mapped_column(String(64), index=True)
+    account_id: Mapped[str] = mapped_column(String(64), index=True)
+    kind: Mapped[str] = mapped_column(String(32), default="")
+    recorded_at: Mapped[float] = mapped_column(
+        Float, default=lambda: datetime.now(timezone.utc).timestamp())
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
+
+
 class OpsRunRecordDB(Base):
     """Persisted summary of the last in-process exercise run (singleton row)."""
 
@@ -372,6 +429,45 @@ class LiveStateSnapshotDB(Base):
     source: Mapped[str] = mapped_column(String(32), default="device")
     updated_at: Mapped[float] = mapped_column(
         Float, default=lambda: datetime.now(timezone.utc).timestamp())
+
+
+class MirrorLabSummaryDB(Base):
+    """Latest device-pushed lab-summary snapshots (cloud mirror, design §3.1).
+
+    Display-only: counts per stage/asset + the paper list + the registry
+    hash. The cloud never governs from this table.
+    """
+
+    __tablename__ = "mirror_lab_summaries"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    content_hash: Mapped[str] = mapped_column(String(64), default="")
+    collected_at: Mapped[float] = mapped_column(Float, default=0.0)
+    received_at: Mapped[float] = mapped_column(Float, default=0.0)
+    source: Mapped[str] = mapped_column(String(32), default="device")
+    published_by: Mapped[str] = mapped_column(String(64), default="")
+
+
+class MirrorVenueCandlesDB(Base):
+    """Latest device-pushed venue-candle windows (cloud mirror, design §3.2b).
+
+    Display-only: one row per symbol + timeframe. The cloud never governs
+    from this table, and these bars are never mixed into the canonical
+    plane (Twelve Data bars own the plane; venue bars live here only).
+    """
+
+    __tablename__ = "mirror_venue_candles"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    symbol: Mapped[str] = mapped_column(String(16), default="")
+    timeframe: Mapped[str] = mapped_column(String(8), default="")
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    content_hash: Mapped[str] = mapped_column(String(64), default="")
+    collected_at: Mapped[float] = mapped_column(Float, default=0.0)
+    received_at: Mapped[float] = mapped_column(Float, default=0.0)
+    source: Mapped[str] = mapped_column(String(32), default="device")
+    published_by: Mapped[str] = mapped_column(String(64), default="")
 
 
 class LiveGrantRequestDB(Base):

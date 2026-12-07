@@ -175,3 +175,17 @@ def test_generate_variants_ctx_deprecation_not_required():
     for v in vs:
         assert v.variant_hash
         assert v.family is StrategyFamily.OB_MITIGATION
+
+
+def test_runner_observation_carries_sl_dist():
+    # The 1R unit must survive onto the observation so the
+    # spread-derived sensitivity cost can be computed from the
+    # realized trades without re-running the replay. Fixture: atr 0.5
+    # (row default) x sl_atr 1.0 (variant default) = 0.5 price units.
+    candles = _candles_rising(entry_at=2)
+    rows = _rows_one_trigger(candles)
+    res = StrategyRunner(cost_r=0.0).run(candles, rows, _ob_variant(), "r1")
+    assert res.trade_count == 1
+    o = res.observations[0]
+    assert o.sl_dist == 0.5
+    assert o.as_dict()["sl_dist"] == 0.5

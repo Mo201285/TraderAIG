@@ -19,6 +19,7 @@ from research.strategy_lab.contracts import (
     SpreadBucket,
     StrategyFamily,
     TradeObservation,
+    VENUE_MATCH_TRADER,
     VolatilityBucket,
     classify_instrument_type,
     classify_venue,
@@ -529,3 +530,52 @@ def test_refresh_venue_fills_unknown_and_leaves_explicit(tmp_path):
                  StrategyFamily.OB_MITIGATION, "BTCUSDT", venue="cex")
     assert reg.refresh_venue("btcusdt:ob_mitigation:v0") is None
     assert reg.refresh_venue("missing") is None
+
+# ------------------------------------------------------------ venue: match-trader (FundingPips)
+
+def test_venue_match_trader_constant():
+    assert VENUE_MATCH_TRADER == "match-trader"
+    assert classify_venue("BTCUSD") == "mt5"  # never derived from an asset
+
+
+def test_load_stored_match_trader_venue_is_kept(tmp_path):
+    rows = _venue_rows()
+    rows[0]["venue"] = "match-trader"
+    path = tmp_path / "registry.json"
+    path.write_text(json.dumps(rows), encoding="utf-8")
+    reg = StrategyRegistry(str(path))
+    assert reg.load() == 2
+    entry = reg.get("btcusd:ob_mitigation:v0")
+    assert entry.venue == "match-trader"
+    assert entry.as_dict()["venue"] == "match-trader"
+
+
+def test_register_rejects_match_trader_venue():
+    reg = StrategyRegistry()
+    with pytest.raises(ValueError, match="venue must be"):
+        reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "BTCUSD",
+                     venue="match-trader")
+    assert reg.get("s1") is None
+
+
+def test_promotion_block_reason_match_trader(tmp_path):
+    rows = _venue_rows()
+    rows[0].update({"venue": "match-trader", "stage": "validated"})
+    path = tmp_path / "registry.json"
+    path.write_text(json.dumps(rows), encoding="utf-8")
+    reg = StrategyRegistry(str(path))
+    assert reg.load() == 2
+    assert reg.promotion_block_reason(
+        "btcusd:ob_mitigation:v0") == "venue_unknown_research_only"
+    assert not reg.promote("btcusd:ob_mitigation:v0")
+
+
+def test_refresh_venue_leaves_match_trader(tmp_path):
+    rows = _venue_rows()
+    rows[0]["venue"] = "match-trader"
+    path = tmp_path / "registry.json"
+    path.write_text(json.dumps(rows), encoding="utf-8")
+    reg = StrategyRegistry(str(path))
+    assert reg.load() == 2
+    assert reg.refresh_venue("btcusd:ob_mitigation:v0") is None
+    assert reg.get("btcusd:ob_mitigation:v0").venue == "match-trader"

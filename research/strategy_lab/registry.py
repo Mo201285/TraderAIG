@@ -21,6 +21,7 @@ from .contracts import (
     TOKENIZED_EQUITY_INSTRUMENT_TYPE,
     UNKNOWN_INSTRUMENT_TYPE,
     VENUE_CEX,
+    VENUE_MATCH_TRADER,
     VENUE_MT5,
     VENUE_UNKNOWN,
     ValidationReport,
@@ -164,13 +165,14 @@ def entry_from_dict(d: Dict) -> StrategyRegistryEntry:
 
     The single construction site for ``StrategyRegistry.load()`` and
     ``PriorProvider.load()`` so the two readers cannot drift apart.
-    A stored venue of ``mt5``/``cex`` is kept as-is; a missing venue
+    A stored venue of ``mt5``/``cex``/``match-trader`` is kept as-is;
+    a missing venue
     is derived from the asset (all pre-venue rows are MT5-leg); a
     stored-but-invalid venue stays ``unknown`` -- fail-closed, never
     silently re-derived.
     """
     venue_raw = str(d.get("venue") or "").strip().lower()
-    if venue_raw in (VENUE_MT5, VENUE_CEX):
+    if venue_raw in (VENUE_MT5, VENUE_CEX, VENUE_MATCH_TRADER):
         venue = venue_raw
     elif venue_raw == "":
         venue = classify_venue(d["asset"])
@@ -333,7 +335,7 @@ class StrategyRegistry:
         if entry is None:
             return None
         current = str(entry.venue or "").strip().lower()
-        if current in (VENUE_MT5, VENUE_CEX):
+        if current in (VENUE_MT5, VENUE_CEX, VENUE_MATCH_TRADER):
             return None
         derived = classify_venue(entry.asset)
         if derived in ("", VENUE_UNKNOWN):

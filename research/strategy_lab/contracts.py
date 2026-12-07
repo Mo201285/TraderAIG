@@ -44,6 +44,11 @@ METAL_INSTRUMENT_TYPE = "metal"
 # account and vice versa.
 VENUE_MT5 = "mt5"
 VENUE_CEX = "cex"
+# Read-only vocabulary for the FundingPips/Match-Trader venue: never
+# derivable from an asset (classify_venue never returns it) and never
+# writable via register; a stored match-trader entry is kept as-is on
+# load and stays blocked from paper/production.
+VENUE_MATCH_TRADER = "match-trader"
 VENUE_UNKNOWN = "unknown"
 
 

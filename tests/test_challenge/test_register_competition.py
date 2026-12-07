@@ -233,7 +233,7 @@ def test_dry_run_the5ers_is_open_ended_and_reports_the_guard():
     assert PASSWORD not in repr(report)
 
 
-def test_dry_run_247_uses_the_cycle_version_and_the_23_symbols():
+def test_dry_run_247_uses_the_cycle_version_and_the_31_symbols():
     challenge = _FakeChallenge()
     args = _args(["--program", "24/7 Clash", "--login", "1",
                   "--competition-type", "24/7",
@@ -247,7 +247,7 @@ def test_dry_run_247_uses_the_cycle_version_and_the_23_symbols():
     assert report["server"] == "FTTrading-Server"
     assert report["policy_version"] == "2026-12-07-v1"
     assert report["account_size"] == 100000.0
-    assert len(report["symbols"]) == 23
+    assert len(report["symbols"]) == 31
     assert report["one_position_only_required"] is False
     assert challenge.calls == [], "a dry run writes nothing"
     assert PASSWORD not in repr(report)

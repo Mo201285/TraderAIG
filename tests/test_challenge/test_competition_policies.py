@@ -114,7 +114,7 @@ def test_wednesday_clash_policy_refuses_every_symbol():
 
 def test_247_clash_policy_carries_the_monthly_terms():
     # Cycle 1 defaults: Dec 7 02:01 -> Dec 14 02:01, $100,000, 10% max
-    # drawdown, the 23 monthly symbols. No profit target, no daily
+    # drawdown, the 31 monthly symbols. No profit target, no daily
     # loss limit -- a free tournament, not the paid 24/7 Trading
     # challenge (no 10% target, no 5% static cap, no 3% daily).
     policy = build_247_clash_policy()
@@ -152,8 +152,8 @@ def test_247_clash_policy_is_missing_only_the_leverage_cap():
     assert policy.max_leverage.is_unresolved
 
 
-def test_247_clash_policy_allows_the_23_symbols():
-    """The allow-list is the monthly 23 symbols from the provider,
+def test_247_clash_policy_allows_the_31_symbols():
+    """The allow-list is the monthly 31 symbols from the provider,
     resolved at build time -- not the Wednesday empty list. Default
     DENIED still refuses anything outside the provider's four
     classes.
@@ -162,7 +162,7 @@ def test_247_clash_policy_allows_the_23_symbols():
 
     assert policy.instruments.default == Restriction.DENIED
     assert policy.instruments.allowed_symbols == _expected_monthly_symbols()
-    assert len(policy.instruments.allowed_symbols) == 23
+    assert len(policy.instruments.allowed_symbols) == 31
     assert policy.instruments.verdict("EURUSD") == Restriction.ALLOWED
     assert policy.instruments.verdict("BTCUSD") == Restriction.ALLOWED
     assert policy.instruments.verdict("DOGEUSD") == Restriction.DENIED
@@ -222,7 +222,7 @@ def test_build_policy_247_resolves_size_from_the_event_table():
 def test_247_competition_type_facts():
     info = competition_type_info("24/7")
     assert info["label"] == "24/7 Clash"
-    assert len(info["symbols"]) == 23
+    assert len(info["symbols"]) == 31
     assert info["symbols"] == _expected_monthly_symbols()
     assert symbols_for_competition_type("24/7") == _expected_monthly_symbols()
 

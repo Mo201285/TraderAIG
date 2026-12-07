@@ -41,7 +41,7 @@ Four competition types, and the distinction is load-bearing:
   source stating it is unknown, never a guessed number.
 * ``24/7`` -- 24/7 Clash, the weekly For Traders tournament branch
   (7-day cycles, a fresh MT5 account per cycle, same terms as the
-  monthly: $100,000, 10% max drawdown, the 23 symbols from the
+  monthly: $100,000, 10% max drawdown, the 31 symbols from the
   provider). Its terms are built explicitly by
   `build_247_clash_policy`: the size resolves from
   `TWENTYFOUR_SEVEN_EVENT_SIZES` by cycle start date, and the policy
@@ -281,7 +281,7 @@ def symbols_for_competition_type(competition_type: str) -> List[str]:
 
     Monthly: the provider's Forex + indices + crypto + metal
     (standing owner rule 2026-12-01), resolved at read time.
-    24/7: the same 23 symbols as monthly, resolved at read time.
+    24/7: the same 31 symbols as monthly, resolved at read time.
     Wednesday: empty --
     Forex-only with no published pair list, so nothing is allow-listed.
     """
@@ -419,7 +419,7 @@ def build_247_clash_policy(
     $100,000 starting balance, 10% max drawdown, free, one account
     per player, no re-join after drawdown, hedging / margin-release
     techniques prohibited, open strategy. The allow-list is the
-    monthly 23 symbols (Forex + indices + crypto + metal from the
+    monthly 31 symbols (Forex + indices + crypto + metal from the
     fixed pairs provider), resolved at build time so a governance
     production increase reaches registrations without a second edit.
 
@@ -454,7 +454,7 @@ def build_247_clash_policy(
     provider terms): drawdown_type TRAILING (the provider states
     "Max Drawdown 10%" without specifying the basis; TRAILING is the
     strictest, matching the November Clash v4 precedent) and the
-    instrument policy (the 23 symbols with default DENIED, so a
+    instrument policy (the 31 symbols with default DENIED, so a
     symbol outside the provider's four classes is refused).
     """
     if account_size is None:
@@ -537,7 +537,7 @@ def build_247_clash_policy(
         weekend_source=HELP_ARTICLE_URL,
         notes=(
             "24/7 Clash (weekly tournament, $100,000, 10% max "
-            "drawdown, the 23 symbols). Built explicitly from the "
+            "drawdown, the 31 symbols). Built explicitly from the "
             "monthly terms as confirmed by the user 2026-12-03; not "
             "the paid 24/7 Trading challenge (no profit target, no "
             "5% static cap, no daily loss). A 24/7 account stays in "

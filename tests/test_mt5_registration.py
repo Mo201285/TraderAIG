@@ -355,7 +355,7 @@ def test_monthly_happy_path(fakes, monkeypatch):
     assert report["program"] == "December Clash"
     assert report["policy_version"] == "2026-12-v1"
     assert report["account_size"] == 100000.0
-    assert len(report["symbols"]) == 23
+    assert len(report["symbols"]) == 31
     assert report["server"] == {"resolved": True,
                                 "server": "FTTrading-Server",
                                 "status": "resolved"}
@@ -564,7 +564,7 @@ def test_247_dry_run_per_cycle(fakes, monkeypatch):
         assert report["competition_type"] == "24/7"
         assert report["policy_version"] == version
         assert report["account_size"] == 100000.0
-        assert len(report["symbols"]) == 23
+        assert len(report["symbols"]) == 31
         assert report["monitoring_only"] is True
         assert report["would"]["register_policy"].endswith(
             f":{version}:FTTrading-Server")

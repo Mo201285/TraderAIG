@@ -334,6 +334,11 @@ class TradeObservation:
     entry_price: float = 0.0
     exit_price: float = 0.0
     direction: str = ""
+    # Original stop distance in price units (the 1R unit).
+    # Flattened from the runner so a spread-derived sensitivity
+    # cost can be computed from the realized trades without
+    # re-running the replay (see runner._Position.sl_dist).
+    sl_dist: float = 0.0
 
     def as_dict(self) -> dict:
         d = vars(self).copy()

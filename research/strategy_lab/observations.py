@@ -102,6 +102,7 @@ class ObservationRecorder:
                     entry_price=float(d.get("entry_price", 0.0)),
                     exit_price=float(d.get("exit_price", 0.0)),
                     direction=d.get("direction", ""),
+                    sl_dist=float(d.get("sl_dist", 0.0)),
                 )
                 self.record(obs)
                 loaded += 1

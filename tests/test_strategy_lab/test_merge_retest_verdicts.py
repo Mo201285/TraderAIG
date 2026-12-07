@@ -127,3 +127,36 @@ def test_cli_writes_merged_file(tmp_path):
     saved = json.loads(out.read_text(encoding="utf-8"))
     assert saved["merge"]["strategies"] == 1
     assert saved["merge"]["passed"] == 1
+
+
+def test_window_starting_at_validation_end_accepted(tmp_path):
+    # The Match-Trader retest window starts exactly at the validation
+    # end (2026-12-01 00:39): 0% overlap, so it is accepted, not
+    # treated as overlapping the validation window.
+    mod = _load_merge()
+    cycle = tmp_path / "retest_matchtrader_dec7.json"
+    _file(cycle, {"EURUSD": _window("2026-12-01 00:39 -> 2026-12-07 02:30")},
+          {"eurusd:ob_mitigation:v3":
+           _verdict("eurusd:ob_mitigation:v3", "EURUSD", True)})
+    merged = mod.merge_retest_files([str(cycle)])
+    rec = merged["merge"]["per_asset"]["EURUSD"]
+    assert rec["decision"] == "accepted"
+    assert rec["overlap_fraction"] == 0.0
+    assert "eurusd:ob_mitigation:v3" in merged["results"]
+
+
+def test_window_without_range_rejected(tmp_path):
+    # A window that records no fetched range cannot be placed against
+    # the validation end: rejected, and its verdicts never enter.
+    mod = _load_merge()
+    cycle = tmp_path / "retest_matchtrader_dec7.json"
+    window = {"fetched": 5000, "strategies_reported": 2,
+              "disjoint_from_validation": True}
+    _file(cycle, {"EURUSD": window},
+          {"eurusd:ob_mitigation:v3":
+           _verdict("eurusd:ob_mitigation:v3", "EURUSD", True)})
+    merged = mod.merge_retest_files([str(cycle)])
+    assert merged["results"] == {}
+    rec = merged["merge"]["per_asset"]["EURUSD"]
+    assert rec["decision"] == "rejected"
+    assert "no fetched range" in rec["reason"]

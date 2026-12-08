@@ -529,6 +529,37 @@ class MT5Adapter:
                                  if measured is not None else 0.0)
         return self._server_offset_s
 
+    def _durable_realized_pnl(self, ticket: str, *, repo=None) -> float:
+        """Durable realized PnL for one ticket, or 0.0 when unknown.
+
+        The durable position row is the memory of partials already
+        banked: the terminal reports only unrealised profit, so after
+        a restart the in-memory value is 0.0 for a position that
+        already took a TP2 (61489176 banked +121.93, then read back
+        as 0.0). `sync_positions` takes the max of this and the
+        in-memory value. Fail-closed: any read failure keeps today's
+        0.0, and a missing row is 0.0 -- a failed read can only ever
+        leave the in-memory value standing, never invent one. `repo`
+        is a seam for tests (a repository bound to the test session);
+        production passes none and reads the live store.
+        """
+        try:
+            from persistence.repositories_trades import (
+                TradePositionRepository,
+            )
+
+            repository = (repo if repo is not None
+                          else TradePositionRepository())
+            row = repository.get_position(str(ticket))
+        except Exception:  # noqa: BLE001 - durability is best-effort here
+            return 0.0
+        if not row:
+            return 0.0
+        try:
+            return float(row.get("realized_pnl") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
     def sync_positions(self) -> List[PositionState]:
         """Mirror broker positions into canonical store."""
         mt5 = _mt5()
@@ -545,6 +576,17 @@ class MT5Adapter:
             # separate financing-cost field (E4) instead of mislabeling it
             # realized PnL.
             existing = state.get_position(str(p.ticket))
+            # A restart rebuilds memory from the terminal, which reports
+            # only unrealised profit: a partial already banked (61489176's
+            # TP2 +121.93) would come back as 0.0 and the next persist
+            # would clobber the durable row. The durable row is the memory
+            # of partials -- the CEX gateway restores the same way -- so
+            # the merge takes the higher of the two. A durable value is
+            # only ever lowered by an evidence-backed settle
+            # (operations.growth_ledger), never by a sync.
+            realized = max(
+                float(existing.realized_pnl or 0.0) if existing else 0.0,
+                self._durable_realized_pnl(str(p.ticket)))
             pos = PositionState(
                 position_id=str(p.ticket),
                 symbol=p.symbol,
@@ -558,7 +600,7 @@ class MT5Adapter:
                 # UTC+1 here; canonical open_time is a UTC epoch.
                 open_time=p.time - self._server_utc_offset_seconds(),
                 unrealized_pnl=p.profit,
-                realized_pnl=existing.realized_pnl if existing else 0.0,
+                realized_pnl=realized,
                 swap=float(p.swap or 0.0),
                 account_id=acct,
                 venue="mt5",

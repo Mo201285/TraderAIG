@@ -9,6 +9,7 @@ from sqlalchemy import (
     Boolean,
     Float,
     Integer,
+    PrimaryKeyConstraint,
     String,
     Text,
     UniqueConstraint,
@@ -234,7 +235,81 @@ class ChallengeBaselineDB(Base):
     origin: Mapped[str] = mapped_column(String(32), default="observed")
     source: Mapped[str | None] = mapped_column(Text, nullable=True)
     seeded_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # `onupdate` is the baseline fix (integration-design step 4):
+    # without it a merge-save that changed the equity figures left
+    # `updated_at` at the seed time, because merge copies only the
+    # attributes the transient object carries and `updated_at` is never
+    # one of them. The stamp now advances on every real update, so a
+    # frozen stamp means "no update since seed" instead of lying about
+    # it. No migration: the column is unchanged, only the write rule.
     updated_at: Mapped[float] = mapped_column(
+        Float, default=lambda: datetime.now(timezone.utc).timestamp(),
+        onupdate=lambda: datetime.now(timezone.utc).timestamp())
+
+
+class AccountGrowthLedgerDB(Base):
+    """One durable row per account per UTC day: the growth ledger.
+
+    Integration-design step 4 (design §4/§5/§6): the loop's
+    measurement joint. Growth is measured per account instead of
+    only per day, so the 500% mandate (6x the declared start equity)
+    can be tracked as compounding on each account -- December's
+    1556265 and 1848210 today, any future account (manual or
+    advisory) tomorrow, with the same shape.
+
+    `start_equity` is the account's declared opening equity (the
+    growth base, e.g. 100,000); `equity_start` is the equity at the
+    start of *this* day. Milestones and the target are measured
+    against `start_equity`; the day's own P&L is measured against
+    `equity_start`. They are different numbers and must not be
+    confused.
+
+    A field the evidence does not establish is NULL, never a guessed
+    zero, and is listed in `unknown_json`: a day with no closed trips
+    is an honest empty day (trips 0, profit_factor NULL), and the
+    three design fields with no counter to read yet (independent
+    signals, feed health, evaluator coverage) stay unknown rather
+    than fabricated. `milestone_reached` / `milestone_next` are
+    labels ("+50%", "+100%", "+200%", "+350%", "+500%") or NULL.
+
+    `target_ratio` is 6.0 (500% = 6x) by default; an account whose
+    growth target differs carries its own ratio, so the ledger never
+    assumes every account chases the same multiple.
+    """
+
+    __tablename__ = "account_growth_ledger"
+    __table_args__ = (
+        PrimaryKeyConstraint("account_id", "day",
+                             name="pk_account_growth_ledger"),
+    )
+
+    account_id: Mapped[str] = mapped_column(String(64))
+    day: Mapped[str] = mapped_column(String(10))  # YYYY-MM-DD (UTC)
+    start_equity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    equity_start: Mapped[float | None] = mapped_column(Float, nullable=True)
+    equity_end: Mapped[float | None] = mapped_column(Float, nullable=True)
+    equity_peak: Mapped[float | None] = mapped_column(Float, nullable=True)
+    realised_pnl_day: Mapped[float | None] = mapped_column(Float, nullable=True)
+    unrealised_pnl_day: Mapped[float | None] = mapped_column(Float, nullable=True)
+    trips: Mapped[int] = mapped_column(Integer, default=0)
+    wins: Mapped[int] = mapped_column(Integer, default=0)
+    losses: Mapped[int] = mapped_column(Integer, default=0)
+    breakevens: Mapped[int] = mapped_column(Integer, default=0)
+    profit_factor: Mapped[float | None] = mapped_column(Float, nullable=True)
+    trailing_dd_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    static_dd_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    trailing_dd_budget_pct: Mapped[float] = mapped_column(Float, default=10.0)
+    target_ratio: Mapped[float] = mapped_column(Float, default=6.0)
+    target_progress_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    milestone_reached: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    milestone_next: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    independent_signals: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    feed_health_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    evaluator_coverage_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    per_strategy_json: Mapped[str] = mapped_column(Text, default="{}")
+    unknown_json: Mapped[str] = mapped_column(Text, default="[]")
+    source: Mapped[str] = mapped_column(String(64), default="growth_ledger")
+    computed_at: Mapped[float] = mapped_column(
         Float, default=lambda: datetime.now(timezone.utc).timestamp())
 
 

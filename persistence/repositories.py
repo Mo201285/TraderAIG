@@ -26,6 +26,7 @@ from learning.experience import ErrorType, ExperienceRecord, MarketSnapshot
 from persistence.db import bind_test_session, make_live_session
 from persistence.models_events import EVENT_SCHEMA_VERSION, EventLogRecord
 from persistence.models import (
+    AccountGrowthLedgerDB,
     AuditRecordDB,
     ChallengeBaselineDB,
     ChallengePolicyDB,
@@ -424,6 +425,125 @@ class ManagementProofRepository:
             "kind": row.kind,
             "recorded_at": row.recorded_at,
             "detail": loads(row.detail_json or "{}"),
+        }
+
+
+class GrowthLedgerRepository:
+    """Persists/loads per-account per-day growth-ledger rows.
+
+    One row per (account_id, day), upserted by `save_day`: a
+    close-of-day re-run rewrites the same row instead of duplicating
+    it, because the day's measurement is a revision, not a second
+    day. The session defaults to the live store (like
+    ChallengeRepository): the ledger is a history that must survive a
+    restart, and a test-session default would silently throw it away.
+    Callers that need a test session pass one in.
+    """
+
+    def __init__(self, session: Optional[Session] = None) -> None:
+        self._session = session or make_live_session()
+
+    def save_day(self, row: Dict) -> None:
+        account_id = str(row.get("account_id") or "")
+        day = str(row.get("day") or "")
+        if not account_id or not day:
+            raise ValueError("a ledger row needs account_id and day")
+        record = AccountGrowthLedgerDB(
+            account_id=account_id,
+            day=day,
+            start_equity=_opt_float(row.get("start_equity")),
+            equity_start=_opt_float(row.get("equity_start")),
+            equity_end=_opt_float(row.get("equity_end")),
+            equity_peak=_opt_float(row.get("equity_peak")),
+            realised_pnl_day=_opt_float(row.get("realised_pnl_day")),
+            unrealised_pnl_day=_opt_float(row.get("unrealised_pnl_day")),
+            trips=_opt_int(row.get("trips")) or 0,
+            wins=_opt_int(row.get("wins")) or 0,
+            losses=_opt_int(row.get("losses")) or 0,
+            breakevens=_opt_int(row.get("breakevens")) or 0,
+            profit_factor=_opt_float(row.get("profit_factor")),
+            trailing_dd_pct=_opt_float(row.get("trailing_dd_pct")),
+            static_dd_pct=_opt_float(row.get("static_dd_pct")),
+            trailing_dd_budget_pct=(
+                _opt_float(row.get("trailing_dd_budget_pct")) or 10.0),
+            target_ratio=_opt_float(row.get("target_ratio")) or 6.0,
+            target_progress_pct=_opt_float(row.get("target_progress_pct")),
+            milestone_reached=(str(row.get("milestone_reached") or "")
+                               or None),
+            milestone_next=(str(row.get("milestone_next") or "") or None),
+            independent_signals=_opt_int(row.get("independent_signals")),
+            feed_health_pct=_opt_float(row.get("feed_health_pct")),
+            evaluator_coverage_pct=_opt_float(
+                row.get("evaluator_coverage_pct")),
+            per_strategy_json=dumps(row.get("per_strategy") or {}),
+            unknown_json=dumps(list(row.get("unknown") or [])),
+            source=str(row.get("source") or "growth_ledger"),
+        )
+        self._session.merge(record)
+        self._session.commit()
+
+    def get_day(self, account_id: str, day: str) -> Optional[Dict]:
+        """One account's ledger row for one UTC day, or None."""
+        row = self._session.get(
+            AccountGrowthLedgerDB, (str(account_id or ""), str(day or "")))
+        return self._row_to_day(row) if row is not None else None
+
+    def list_for_account(self, account_id: str, *, start_day: str = "",
+                         end_day: str = "") -> List[Dict]:
+        """One account's ledger rows, oldest day first.
+
+        `start_day` / `end_day` are inclusive YYYY-MM-DD bounds; empty
+        means open-ended. The growth curve of one account is read
+        here, never by mixing accounts.
+        """
+        query = select(AccountGrowthLedgerDB).where(
+            AccountGrowthLedgerDB.account_id == str(account_id or ""))
+        if start_day:
+            query = query.where(AccountGrowthLedgerDB.day >= str(start_day))
+        if end_day:
+            query = query.where(AccountGrowthLedgerDB.day <= str(end_day))
+        rows = self._session.execute(
+            query.order_by(AccountGrowthLedgerDB.day)).scalars().all()
+        return [self._row_to_day(r) for r in rows]
+
+    def list_for_day(self, day: str) -> List[Dict]:
+        """Every account's ledger row for one UTC day (the fleet view)."""
+        rows = self._session.execute(
+            select(AccountGrowthLedgerDB).where(
+                AccountGrowthLedgerDB.day == str(day or "")
+            ).order_by(AccountGrowthLedgerDB.account_id)).scalars().all()
+        return [self._row_to_day(r) for r in rows]
+
+    @staticmethod
+    def _row_to_day(row: AccountGrowthLedgerDB) -> Dict:
+        return {
+            "account_id": row.account_id,
+            "day": row.day,
+            "start_equity": row.start_equity,
+            "equity_start": row.equity_start,
+            "equity_end": row.equity_end,
+            "equity_peak": row.equity_peak,
+            "realised_pnl_day": row.realised_pnl_day,
+            "unrealised_pnl_day": row.unrealised_pnl_day,
+            "trips": row.trips,
+            "wins": row.wins,
+            "losses": row.losses,
+            "breakevens": row.breakevens,
+            "profit_factor": row.profit_factor,
+            "trailing_dd_pct": row.trailing_dd_pct,
+            "static_dd_pct": row.static_dd_pct,
+            "trailing_dd_budget_pct": row.trailing_dd_budget_pct,
+            "target_ratio": row.target_ratio,
+            "target_progress_pct": row.target_progress_pct,
+            "milestone_reached": row.milestone_reached,
+            "milestone_next": row.milestone_next,
+            "independent_signals": row.independent_signals,
+            "feed_health_pct": row.feed_health_pct,
+            "evaluator_coverage_pct": row.evaluator_coverage_pct,
+            "per_strategy": loads(row.per_strategy_json or "{}"),
+            "unknown": loads(row.unknown_json or "[]"),
+            "source": row.source,
+            "computed_at": row.computed_at,
         }
 
 

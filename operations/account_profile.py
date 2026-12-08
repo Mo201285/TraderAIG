@@ -7,15 +7,22 @@ joins by a config change, not a build. The loop reads the profile
 and verifies it (login, server, offered symbols) before any action
 — the evaluator's dynamic pattern, extended to the whole loop.
 
-Exactly the §2 fields, no more: venue; server + login;
-symbols_offered (DISCOVERED from the terminal/venue, never stored);
-execution_mode; limits_provider; limits_owner; dd_rule (DERIVED
-from the two limits — never stored, so it cannot drift from them);
-sizing_base; cleared_file; session; competition_id. The registry
-key (``name``) is the profile's identity in the registry file, not
-a §2 field. CEX extension fields (design §8.2, step 7b) are NOT
-here: a profile carrying one is refused at load
-(``ProfileError: unknown field``) until step 7b lands.
+Exactly the §2 fields, plus the CEX extension fields of design
+§8.2 (step 7b): venue; server + login; symbols_offered (DISCOVERED
+from the terminal/venue, never stored); execution_mode;
+limits_provider; limits_owner; dd_rule (DERIVED from the two limits
+— never stored, so it cannot drift from them); sizing_base;
+cleared_file; session; competition_id; and, for a CEX profile,
+exchange; mode; credentials_ref (a Secure Vault slot reference
+only — never a secret); market_type; symbols (DISCOVERED from the
+exchange, never stored); fees and contract (READ from the exchange,
+never stored); watch_cadence (DERIVED from execution_mode — never
+stored). The registry key (``name``) is the profile's identity in
+the registry file, not a §2 field. A CEX profile carries venue
+"cex": it has no MT5 server or login (both must be null — the
+exchange account is identified by credentials_ref), its session is
+24/7 with no windows, and its cleared file is required unless the
+mode is paper (paper never touches the network).
 
 Fail-closed rules, each with a named reason code (see
 ``ValidationResult``): a missing or still-placeholder login refuses
@@ -38,12 +45,17 @@ migration). The live check is read-only and path-only, copied from
 the FundedNext evaluator: the terminal is attached by path, the
 login/server are verified against the profile, and the offered
 symbols are discovered with ``symbols_get()``. The check never
-receives a password and can never log in as another account.
+receives a password and can never log in as another account. A CEX
+profile refuses the terminal check outright
+(``verify_wrong_venue``) — exchange verification (balances and
+instruments via the venue adapter) is a later step (m8/m10), not
+this one.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -53,7 +65,10 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 __all__ = [
     "DEFAULT_REGISTRY_PATH",
     "DEFAULT_SIZING_BASE",
+    "CEX_MARKET_TYPES",
+    "CEX_MODES",
     "EXECUTION_MODES",
+    "KNOWN_CEX_EXCHANGES",
     "KNOWN_VENUES",
     "LOGIN_PLACEHOLDER",
     "OWNER_LIMITS",
@@ -65,6 +80,7 @@ __all__ = [
     "Reason",
     "ValidationResult",
     "effective_dd_rule",
+    "effective_watch_cadence_minutes",
     "is_placeholder_login",
     "list_profiles",
     "load_profile",
@@ -83,8 +99,10 @@ __all__ = [
 #: the FundingPips cleared file says venue "match-trader". Design
 #: §2's "fundednext-mcp" names the MCP data channel, not a terminal
 #: venue — no live file carries it, so it is NOT accepted here; a
-#: distinct fundednext-mcp venue would be a schema addition.
-KNOWN_VENUES = ("mt5", "match-trader")
+#: distinct fundednext-mcp venue would be a schema addition. "cex"
+#: (step 7b, design §8.2) is the CEX venue: no MT5 server or login,
+#: session 24/7, exchange named by the CEX fields below.
+KNOWN_VENUES = ("mt5", "match-trader", "cex")
 
 #: Execution modes (design §2): "auto" (MT5 engine) or "advisory"
 #: (manual execution, recommendations only).
@@ -93,6 +111,33 @@ EXECUTION_MODES = ("auto", "advisory")
 #: Session modes (design §2): "monitoring-only" (no trading, empty
 #: allow-list) or "trading".
 SESSION_MODES = ("monitoring-only", "trading")
+
+#: CEX exchanges (design §8.2, step 7b): OKX first by
+#: construction. A second exchange needs its own adapter
+#: (``build_venue`` in execution/cex/venues.py) and a governance
+#: decision — not just a config value. Note the code already holds
+#: a BybitVenue adapter, but it has no fetch_history_candles (the
+#: lab/CEX leg needs 3,000 M1 bars) and a BinanceVenue class that
+#: build_venue does not register — neither is accepted here.
+KNOWN_CEX_EXCHANGES = ("okx",)
+
+#: CEX modes (design §8.2; the VenueAdapter.PAPER/TESTNET/LIVE
+#: vocabulary in execution/cex/venues.py): "paper" never touches
+#: the network (the _guard_order gate); "testnet" is the OKX demo
+#: environment (x-simulated-trading, demo keys only); "live" needs
+#: the live_armed gate plus live consent — a separate user tap.
+CEX_MODES = ("paper", "testnet", "live")
+
+#: CEX market types (design §8.2): "spot" today — the OKX market
+#: order is tdMode "cash", so no funding and no liquidation.
+#: "perp" is a later fork (funding, liquidation, margin) and is
+#: refused as unsupported, not as unknown.
+CEX_MARKET_TYPES = ("spot",)
+
+#: Watch cadence in minutes, by execution mode (design §8.2/§8.3):
+#: a live (auto) account is watched every 10 minutes, an advisory
+#: account every 30 — the same rhythm as the MT5 live accounts.
+WATCH_CADENCE_MINUTES = {"auto": 10, "advisory": 30}
 
 #: The login placeholder the Wednesday checklist uses until the Hub
 #: supplies the account number on the day. Any login containing
@@ -120,10 +165,13 @@ DEFAULT_SIZING_BASE: Dict[str, Any] = {
     "nominal_cap_pct": 6.0,
 }
 
-#: The §2 fields, in the design table's order. "dd_rule" is among
-#: them but is DERIVED (see AccountProfile.effective_dd_rule), and
+#: The §2 fields, in the design table's order, plus the §8.2 CEX
+#: extension fields in that table's order. "dd_rule" is among them
+#: but is DERIVED (see AccountProfile.effective_dd_rule), and
 #: "symbols_offered" is among them but is DISCOVERED (see validate):
 #: both are in the schema, neither is stored as a fact in the file.
+#: "watch_cadence" is the same shape as "dd_rule": in the schema,
+#: derived from execution_mode, never stored.
 PROFILE_FIELDS = (
     "venue",
     "server",
@@ -137,6 +185,14 @@ PROFILE_FIELDS = (
     "cleared_file",
     "session",
     "competition_id",
+    "exchange",
+    "mode",
+    "credentials_ref",
+    "market_type",
+    "symbols",
+    "fees",
+    "contract",
+    "watch_cadence",
 )
 
 #: Fields a profile file must carry are judged by validate(), not
@@ -254,6 +310,41 @@ def _parse_iso(value: Any) -> Optional[datetime]:
     return parsed.astimezone(timezone.utc)
 
 
+_VAULT_SLOT_RE = re.compile(r"^[a-z][a-z0-9]*(?:\.[a-z0-9_]+)+$")
+
+
+def _is_vault_slot_ref(value: Any) -> bool:
+    """True when a credentials_ref is a Secure Vault slot reference
+    — a dotted lowercase path such as "cex.okx.demo" — and not a
+    raw secret. The reference names the credential SET (the slot
+    prefix); the venue resolves "<ref>_api_key",
+    "<ref>_api_secret" and "<ref>_passphrase" from it, exactly the
+    slots OKXVenue already reads (cex.okx.demo_api_key and friends
+    in execution/cex/venues.py). A raw key, secret or passphrase
+    has no dotted shape (long mixed-case base64, dashes, spaces)
+    and is refused as not-a-reference."""
+    if not isinstance(value, str):
+        return False
+    return bool(_VAULT_SLOT_RE.match(value.strip()))
+
+
+def _slot_is_demo_set(ref: str) -> bool:
+    """True when a slot reference names the OKX demo credential
+    set: exactly "cex.okx.demo" or a sub-slot beneath it
+    ("cex.okx.demo.<...>"). The dot boundary matters: "cex.okx.
+    demolition" is not the demo set."""
+    return ref == "cex.okx.demo" or ref.startswith("cex.okx.demo.")
+
+
+def _slot_is_live_set(ref: str) -> bool:
+    """True when a slot reference names the OKX live credential
+    set: exactly "cex.okx" or a sub-slot beneath it — and never
+    the demo set."""
+    if _slot_is_demo_set(ref):
+        return False
+    return ref == "cex.okx" or ref.startswith("cex.okx.")
+
+
 def effective_dd_rule(
     limits_provider: Optional[Dict[str, Any]],
     limits_owner: Optional[Dict[str, Any]],
@@ -293,6 +384,19 @@ def effective_dd_rule(
     }
 
 
+def effective_watch_cadence_minutes(
+    execution_mode: Optional[str],
+) -> Optional[int]:
+    """The §8.2 watch cadence in minutes, derived from
+    execution_mode at read time: a live (auto) account is watched
+    every 10 minutes, an advisory account every 30 — the same
+    rhythm as the MT5 live accounts (design §8.2/§8.3). An unknown
+    mode has no cadence (None); validate() refuses the mode itself.
+    The cadence is never stored: a stored copy would be a second
+    source of truth, exactly like dd_rule."""
+    return WATCH_CADENCE_MINUTES.get(execution_mode or "")
+
+
 # ---------------------------------------------------------------------------
 # The profile
 # ---------------------------------------------------------------------------
@@ -309,6 +413,15 @@ class AccountProfile:
     state, not a corrupt file). ``symbols_offered`` must be None in
     the stored file: offered symbols are discovered from the
     terminal at verify time, never read from config.
+
+    A CEX profile (venue "cex") carries no server or login — both
+    must be None, the exchange account is identified by
+    ``credentials_ref`` — and its session is 24/7 with no windows.
+    ``symbols`` must be None in the stored file, like
+    ``symbols_offered``: exchange instrument identifiers are
+    discovered from the exchange (the explicit CEX_ASSETS mapping),
+    never stored. ``fees`` and ``contract`` must be None too: both
+    are read from the exchange, never assumed.
     """
 
     name: str
@@ -323,6 +436,20 @@ class AccountProfile:
     cleared_file: Optional[str] = None
     session: Optional[Dict[str, Any]] = None
     competition_id: Optional[int] = None
+    # CEX extension fields (design §8.2, step 7b). All default to
+    # None: an MT5/match-trader profile carries none of them, and a
+    # CEX profile states the ones that apply — exchange, mode,
+    # credentials_ref, market_type — while symbols, fees and
+    # contract stay None (discovered/read from the exchange, never
+    # stored). watch_cadence is derived, not a field (see
+    # effective_watch_cadence).
+    exchange: Optional[str] = None
+    mode: Optional[str] = None
+    credentials_ref: Optional[str] = None
+    market_type: Optional[str] = None
+    symbols: Optional[Tuple[str, ...]] = None
+    fees: Optional[Dict[str, Any]] = None
+    contract: Optional[Dict[str, Any]] = None
 
     # -- derived reads -------------------------------------------------
 
@@ -330,6 +457,12 @@ class AccountProfile:
         """The §2 dd_rule, derived from the two limits at read time
         — never stored, so it cannot drift from them."""
         return effective_dd_rule(self.limits_provider, self.limits_owner)
+
+    def effective_watch_cadence(self) -> Optional[int]:
+        """The §8.2 watch cadence in minutes, derived from
+        execution_mode at read time — never stored, so it cannot
+        drift from the mode."""
+        return effective_watch_cadence_minutes(self.execution_mode)
 
     @property
     def is_monitoring_only(self) -> bool:
@@ -342,9 +475,11 @@ class AccountProfile:
 
     def to_dict(self) -> Dict[str, Any]:
         """The §2 fields in the design table's order, with the
-        derived dd_rule included for readers. ``login`` is emitted
-        as stored — a placeholder stays a placeholder until the Hub
-        supplies the number and the file is updated."""
+        derived dd_rule included for readers, plus the §8.2 CEX
+        fields in that table's order (with the derived
+        watch_cadence). ``login`` is emitted as stored — a
+        placeholder stays a placeholder until the Hub supplies the
+        number and the file is updated."""
         return {
             "venue": self.venue,
             "server": self.server,
@@ -361,6 +496,17 @@ class AccountProfile:
             "cleared_file": self.cleared_file,
             "session": self.session,
             "competition_id": self.competition_id,
+            "exchange": self.exchange,
+            "mode": self.mode,
+            "credentials_ref": self.credentials_ref,
+            "market_type": self.market_type,
+            "symbols": (
+                list(self.symbols)
+                if self.symbols is not None else None
+            ),
+            "fees": self.fees,
+            "contract": self.contract,
+            "watch_cadence": self.effective_watch_cadence(),
         }
 
     @classmethod
@@ -370,9 +516,9 @@ class AccountProfile:
         problems do not raise — validate() names them as reasons.
         A stored ``dd_rule`` is refused: the rule is derived from
         the limits, and a stored copy would be a second source of
-        truth. An unknown field is refused: it is usually a
-        mistyped field name, and CEX fields (§8.2, step 7b) must
-        not slip in before step 7b lands."""
+        truth. A stored ``watch_cadence`` is refused for the same
+        reason: it is derived from execution_mode. An unknown field
+        is refused: it is usually a mistyped field name."""
         if not isinstance(data, dict):
             raise ProfileError(
                 f"profile {name!r} is not an object")
@@ -386,11 +532,22 @@ class AccountProfile:
                 f"profile {name!r} stores 'dd_rule': the drawdown rule "
                 f"is derived from limits_provider + limits_owner at "
                 f"read time and must not be stored")
+        if "watch_cadence" in data:
+            raise ProfileError(
+                f"profile {name!r} stores 'watch_cadence': the watch "
+                f"cadence is derived from execution_mode at read "
+                f"time and must not be stored")
         symbols = data.get("symbols_offered")
         if symbols is not None and not isinstance(symbols, (list, tuple)):
             raise ProfileError(
                 f"profile {name!r}: 'symbols_offered' must be a list or "
                 f"null, not {type(symbols).__name__}")
+        cex_symbols = data.get("symbols")
+        if cex_symbols is not None and not isinstance(
+                cex_symbols, (list, tuple)):
+            raise ProfileError(
+                f"profile {name!r}: 'symbols' must be a list or null, "
+                f"not {type(cex_symbols).__name__}")
         return cls(
             name=name,
             venue=data.get("venue"),
@@ -407,6 +564,16 @@ class AccountProfile:
             cleared_file=data.get("cleared_file"),
             session=data.get("session"),
             competition_id=data.get("competition_id"),
+            exchange=data.get("exchange"),
+            mode=data.get("mode"),
+            credentials_ref=data.get("credentials_ref"),
+            market_type=data.get("market_type"),
+            symbols=(
+                tuple(str(s) for s in cex_symbols)
+                if cex_symbols is not None else None
+            ),
+            fees=data.get("fees"),
+            contract=data.get("contract"),
         )
 
     # -- validation ----------------------------------------------------
@@ -430,17 +597,40 @@ class AccountProfile:
             refuse(
                 "unknown_venue",
                 f"venue {self.venue!r} is not one of {list(KNOWN_VENUES)}")
-        if self.server is None or (
-                isinstance(self.server, str) and not self.server.strip()):
-            refuse("server_missing", "server is missing")
-        if self.login is None or (
-                isinstance(self.login, str) and not self.login.strip()):
-            refuse("login_missing", "login is missing")
-        elif is_placeholder_login(self.login):
-            refuse(
-                "login_placeholder",
-                f"login {self.login!r} is a placeholder, not an account "
-                f"number — the number comes from the Hub on the day")
+        if self.venue == "cex":
+            # A CEX profile has no MT5 server or login: the exchange
+            # endpoint is fixed by the venue adapter, and the
+            # exchange account is identified by credentials_ref.
+            if self.server is not None and (
+                    not isinstance(self.server, str)
+                    or self.server.strip()):
+                refuse(
+                    "server_not_applicable",
+                    "server must be null for a CEX profile — an "
+                    "exchange has no MT5 server")
+            if self.login is not None and (
+                    not isinstance(self.login, str)
+                    or self.login.strip()):
+                refuse(
+                    "login_not_applicable",
+                    "login must be null for a CEX profile — the "
+                    "exchange account is identified by "
+                    "credentials_ref, not by an MT5 login")
+        else:
+            if self.server is None or (
+                    isinstance(self.server, str)
+                    and not self.server.strip()):
+                refuse("server_missing", "server is missing")
+            if self.login is None or (
+                    isinstance(self.login, str)
+                    and not self.login.strip()):
+                refuse("login_missing", "login is missing")
+            elif is_placeholder_login(self.login):
+                refuse(
+                    "login_placeholder",
+                    f"login {self.login!r} is a placeholder, not an "
+                    f"account number — the number comes from the Hub "
+                    f"on the day")
 
         # -- execution mode -------------------------------------------
         if self.execution_mode is None or (
@@ -452,6 +642,141 @@ class AccountProfile:
                 "unknown_execution_mode",
                 f"execution_mode {self.execution_mode!r} is not one of "
                 f"{list(EXECUTION_MODES)}")
+
+        # -- CEX fields (design §8.2, step 7b) ------------------------
+        # Each field is judged against the venue: a CEX field on a
+        # non-CEX profile refuses as not-applicable, and a CEX
+        # profile must state the ones that apply. symbols, fees and
+        # contract are never stored on any venue — they are
+        # discovered/read from the exchange at run time.
+        is_cex = self.venue == "cex"
+        if self.exchange is not None and (
+                not isinstance(self.exchange, str)
+                or self.exchange.strip()):
+            if not is_cex:
+                refuse(
+                    "exchange_not_applicable",
+                    "exchange applies to CEX profiles only — an MT5 "
+                    "profile has no exchange")
+            elif self.exchange not in KNOWN_CEX_EXCHANGES:
+                refuse(
+                    "unknown_exchange",
+                    f"exchange {self.exchange!r} is not one of "
+                    f"{list(KNOWN_CEX_EXCHANGES)} — OKX first by "
+                    f"construction; another exchange needs its own "
+                    f"adapter (build_venue) and a governance "
+                    f"decision, not just config")
+        elif is_cex:
+            refuse(
+                "exchange_missing",
+                "exchange is missing — a CEX profile names its "
+                "exchange ('okx')")
+        if self.mode is not None and (
+                not isinstance(self.mode, str) or self.mode.strip()):
+            if not is_cex:
+                refuse(
+                    "mode_not_applicable",
+                    "mode applies to CEX profiles only — an MT5 "
+                    "profile has no paper/testnet/live mode")
+            elif self.mode not in CEX_MODES:
+                refuse(
+                    "unknown_mode",
+                    f"mode {self.mode!r} is not one of "
+                    f"{list(CEX_MODES)}")
+        elif is_cex:
+            refuse(
+                "mode_missing",
+                "mode is missing — a CEX profile states paper, "
+                "testnet or live")
+        if self.credentials_ref is not None and (
+                not isinstance(self.credentials_ref, str)
+                or self.credentials_ref.strip()):
+            if not is_cex:
+                refuse(
+                    "credentials_ref_not_applicable",
+                    "credentials_ref applies to CEX profiles only")
+            elif self.mode == "paper":
+                refuse(
+                    "credentials_ref_not_applicable",
+                    "credentials_ref must be null for a paper CEX "
+                    "profile — paper never touches the network")
+            elif self.mode in ("testnet", "live"):
+                if not _is_vault_slot_ref(self.credentials_ref):
+                    refuse(
+                        "credentials_ref_not_a_reference",
+                        f"credentials_ref "
+                        f"{self.credentials_ref!r} is not a Secure "
+                        f"Vault slot reference (e.g. 'cex.okx.demo') "
+                        f"— a raw key, secret or passphrase is never "
+                        f"written in a profile")
+                elif self.mode == "testnet" and not _slot_is_demo_set(
+                        str(self.credentials_ref)):
+                    refuse(
+                        "credentials_ref_wrong_mode",
+                        "a testnet CEX profile must reference the "
+                        "demo credential set ('cex.okx.demo...') — "
+                        "live keys must never back a testnet profile")
+                elif self.mode == "live" and not _slot_is_live_set(
+                        str(self.credentials_ref)):
+                    refuse(
+                        "credentials_ref_wrong_mode",
+                        "a live CEX profile must reference the live "
+                        "credential set ('cex.okx...'), never the "
+                        "demo set")
+            # Mode missing or unknown: the mode reason already
+            # covers the profile — no credentials judgement is
+            # decidable without a known mode.
+        elif is_cex and self.mode in ("testnet", "live"):
+            refuse(
+                "credentials_ref_required",
+                f"credentials_ref is missing — a {self.mode} CEX "
+                f"profile needs its Secure Vault slot reference "
+                f"(e.g. 'cex.okx.demo' for testnet)")
+        if self.market_type is not None and (
+                not isinstance(self.market_type, str)
+                or self.market_type.strip()):
+            if not is_cex:
+                refuse(
+                    "market_type_not_applicable",
+                    "market_type applies to CEX profiles only")
+            elif self.market_type == "perp":
+                refuse(
+                    "market_type_unsupported",
+                    "market_type 'perp' is a later fork — it adds "
+                    "funding, liquidation and margin and needs a "
+                    "separate decision and build; spot first")
+            elif self.market_type not in CEX_MARKET_TYPES:
+                refuse(
+                    "unknown_market_type",
+                    f"market_type {self.market_type!r} is not one of "
+                    f"{list(CEX_MARKET_TYPES)}")
+        elif is_cex:
+            refuse(
+                "market_type_missing",
+                "market_type is missing — a CEX profile states "
+                "'spot' (perp is a later fork)")
+        if self.symbols is not None:
+            refuse(
+                "symbols_stored",
+                "symbols must be null in the profile — exchange "
+                "instrument identifiers are discovered from the "
+                "exchange (the explicit CEX_ASSETS mapping), never "
+                "stored")
+        if self.fees is not None:
+            refuse(
+                "fees_stored",
+                "fees must be null in the profile — maker/taker "
+                "fees are read from the exchange account's fee "
+                "tier, never stored")
+        elif is_cex:
+            unknowns.append("fees")
+        if self.contract is not None:
+            refuse(
+                "contract_stored",
+                "contract must be null in the profile — instrument "
+                "conventions (base/quote, minimum quantity, tick "
+                "size, 6-decimal rounding) are read from the "
+                "exchange, never assumed")
 
         # -- symbols: discovered, never stored ------------------------
         if self.symbols_offered is not None:
@@ -573,6 +898,21 @@ class AccountProfile:
             refuse(
                 "session_malformed",
                 f"session must be an object, not {type(session).__name__}")
+        elif self.venue == "cex":
+            # CEX sessions are 24/7 with no windows (design §8.2):
+            # no market close, no weekend, no start/end. A windowed
+            # session or any other mode on a CEX profile refuses.
+            if session.get("mode") != "24/7":
+                refuse(
+                    "session_mode_not_24_7",
+                    f"session mode {session.get('mode')!r} is not "
+                    f"'24/7' — a CEX session has no windows")
+            if (session.get("start") is not None
+                    or session.get("end") is not None):
+                refuse(
+                    "session_window_not_applicable",
+                    "a CEX session is 24/7 — it carries no start/end "
+                    "window")
         else:
             start = _parse_iso(session.get("start"))
             end_raw = session.get("end")
@@ -620,10 +960,25 @@ class AccountProfile:
         """The cleared-file rules (design §2: one cleared file per
         venue, never merged across venues). A null cleared file is
         allowed ONLY for a monitoring-only advisory profile — the
-        Wednesday state. Anything else must name a file that exists
-        and proves it belongs to this venue."""
+        Wednesday state — or, on a CEX profile, for a paper mode
+        (paper never touches the network). Anything else must name
+        a file that exists and proves it belongs to this venue."""
         reasons: List[Reason] = []
         if self.cleared_file is None:
+            if self.venue == "cex":
+                # A CEX profile's null-cleared-file allowance is
+                # mode-based, not session-based: the CEX session is
+                # always 24/7, so there is no monitoring-only
+                # session to key on. Paper never touches the
+                # network, so it needs no cleared file; testnet and
+                # live can trade, so they need their venue's file.
+                if self.mode != "paper":
+                    reasons.append(Reason(
+                        "cleared_file_required",
+                        "cleared_file is null but the CEX mode is not "
+                        "'paper' — a testnet/live CEX profile needs "
+                        "its venue's cleared file"))
+                return reasons
             if self.execution_mode == "auto" or not self.is_monitoring_only:
                 reasons.append(Reason(
                     "cleared_file_required",
@@ -775,8 +1130,23 @@ def verify_against_terminal(
     a profile awaiting its Hub number never opens a terminal.
     ``terminal_path`` is a caller-supplied runtime input (resolved
     from competitions.json / the terminal-copy step) — it is NOT a
-    profile field, so §2 stays exactly the design's fields.
+    profile field, so §2 stays exactly the design's fields. A CEX
+    profile refuses before any of that (``verify_wrong_venue``):
+    there is no terminal to attach to, and exchange verification
+    (balances and instruments via the venue adapter) is a later
+    step (m8/m10).
     """
+    if profile.venue == "cex":
+        return LiveCheck(
+            ok=False,
+            reasons=(Reason(
+                "verify_wrong_venue",
+                "profile venue is 'cex' — terminal verification "
+                "applies to MT5 profiles only; exchange verification "
+                "(balances and instruments via the venue adapter) "
+                "is a later step (m8/m10)"),),
+            terminal_path=terminal_path,
+        )
     if profile.login is None or (
             isinstance(profile.login, str)
             and not profile.login.strip()):
@@ -905,6 +1275,11 @@ def _render_validation(
     lines.append(
         f"dd_rule: {dd_rule['kind']} {dd_rule['pct']}% "
         f"(basis: {dd_rule['basis']}, provider: {dd_rule['provider']})")
+    if profile.venue == "cex":
+        lines.append(
+            f"exchange: {profile.exchange}  mode: {profile.mode}  "
+            f"market_type: {profile.market_type}  "
+            f"watch: {profile.effective_watch_cadence()} min")
     if result.unknowns:
         lines.append(f"unknown: {', '.join(result.unknowns)}")
     for reason in result.reasons:
@@ -1020,6 +1395,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ],
             "unknowns": list(result.unknowns),
             "dd_rule": profile.effective_dd_rule(),
+            "watch_cadence": profile.effective_watch_cadence(),
         }, indent=2))
     else:
         print(_render_validation(profile, result))

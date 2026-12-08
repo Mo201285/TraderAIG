@@ -587,9 +587,9 @@ def _write_registry(tmp_path, profiles, version=1):
     return path
 
 
-def test_load_registry_lists_the_shipped_profile():
+def test_load_registry_lists_the_shipped_profiles():
     assert ap.list_profiles(DEFAULT_REGISTRY_PATH) == [
-        "wednesday-2026-12-09"]
+        "okx-demo", "wednesday-2026-12-09"]
 
 
 def test_load_unknown_profile_names_the_known_ones():

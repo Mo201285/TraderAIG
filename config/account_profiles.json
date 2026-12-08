@@ -25,6 +25,36 @@
         "mode": "monitoring-only"
       },
       "competition_id": null
+    },
+    "okx-demo": {
+      "venue": "cex",
+      "server": null,
+      "login": null,
+      "symbols_offered": null,
+      "execution_mode": "advisory",
+      "limits_provider": null,
+      "limits_owner": {
+        "per_trade_pct": 1.0,
+        "daily_pct": 3.0,
+        "trailing_dd_pct": 10.0
+      },
+      "sizing_base": {
+        "basis": "equity",
+        "risk_per_trade_pct": 1.0,
+        "nominal_cap_pct": 6.0
+      },
+      "cleared_file": null,
+      "session": {
+        "mode": "24/7"
+      },
+      "competition_id": null,
+      "exchange": "okx",
+      "mode": "testnet",
+      "credentials_ref": null,
+      "market_type": "spot",
+      "symbols": null,
+      "fees": null,
+      "contract": null
     }
   }
 }

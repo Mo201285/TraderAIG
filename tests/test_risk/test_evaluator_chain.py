@@ -985,11 +985,12 @@ def test_cli_match_trader_without_transport_exits_2(tmp_path, capsys):
                      server=None))
     profile = _profile(tmp_path, cleared, login="101377873",
                        venue="match-trader", server="Match-Trader")
-    # to_dict() includes the derived dd_rule for readers, but
-    # from_dict() refuses a stored copy -- strip it, as a real
-    # registry file must.
+    # to_dict() includes the derived dd_rule and watch_cadence for
+    # readers, but from_dict() refuses stored copies -- strip them,
+    # as a real registry file must.
     entry = profile.to_dict()
     entry.pop("dd_rule", None)
+    entry.pop("watch_cadence", None)
     registry = {"version": 1, "profiles": {"test-chain": entry}}
     reg_path = _write(tmp_path, "profiles.json", registry)
     account_path = _write(tmp_path, "mt-account.json", _mt_account())

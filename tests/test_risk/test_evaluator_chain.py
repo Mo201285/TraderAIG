@@ -689,6 +689,10 @@ def test_run_warmup_revives_a_stale_feed(tmp_path):
 
 def test_run_alert_sink_receives_the_event(tmp_path):
     seen = []
+
+    def _collect(event, bars):
+        seen.append((event, list(bars)))
+
     cleared = _write(tmp_path, "c.json", _cleared_doc([_entry()]))
     profile = _profile(tmp_path, cleared)
     result = run_chain(
@@ -696,13 +700,18 @@ def test_run_alert_sink_receives_the_event(tmp_path):
         adapter=Mt5VenueAdapter(mt5=FakeMT5(), signal=FakeSignal()),
         account=_account(), definitions=_definitions(),
         cleared_path=cleared, now=NOW_S, record=False,
-        alert_sink=seen.append)
+        alert_sink=_collect)
     assert len(seen) == 1
-    assert seen[0]["alert_id"] == result.recommendations[0].alert_id
+    event, bars = seen[0]
+    assert event["alert_id"] == result.recommendations[0].alert_id
+    # The sink receives the evaluation bars themselves, not a
+    # re-fetch: the window must BE the evaluation window.
+    assert len(bars) == event["bar_window_ref"]["bars"]
+    assert bars
 
 
 def test_run_failing_alert_sink_is_noted_not_fatal(tmp_path):
-    def _boom(_event):
+    def _boom(_event, _bars):
         raise RuntimeError("mirror down")
 
     cleared = _write(tmp_path, "c.json", _cleared_doc([_entry()]))
@@ -1002,3 +1011,58 @@ def test_cli_missing_required_args_exits_2():
     with pytest.raises(SystemExit) as excinfo:
         main([])
     assert excinfo.value.code == 2
+
+
+# ---------------------------------------------------------------------------
+# Step (b): the chain's sink pushes the alert window + record
+# ---------------------------------------------------------------------------
+
+def test_run_alert_sink_pushes_window_and_record(tmp_path):
+    """The sink receives the event + the evaluation bars, and
+    the pusher writes exactly those bars as the alert window
+    and then the alert record. A refusal in the push is
+    noted by the chain, never fatal."""
+    from operations.alert_push import AlertPusher
+
+    class _FakeTransport:
+        def __init__(self):
+            self.windows = []
+            self.records = []
+
+        def push_alert_window(self, payload):
+            self.windows.append(payload)
+            return {"ok": True,
+                    "received_at": payload["collected_at"]}
+
+        def push_alert_record(self, payload):
+            self.records.append(payload)
+            return {"ok": True,
+                    "received_at": payload["collected_at"]}
+
+    transport = _FakeTransport()
+    pusher = AlertPusher(
+        transport,
+        state_path=str(tmp_path / "alert_push_state.json"),
+        published_by="TAIG-Test-Chain")
+    cleared = _write(tmp_path, "c.json", _cleared_doc([_entry()]))
+    profile = _profile(tmp_path, cleared)
+    result = run_chain(
+        profile=profile,
+        adapter=Mt5VenueAdapter(mt5=FakeMT5(), signal=FakeSignal()),
+        account=_account(), definitions=_definitions(),
+        cleared_path=cleared, now=NOW_S, record=False,
+        alert_sink=pusher.make_sink())
+    assert len(result.recommendations) == 1
+    assert len(result.alert_events) == 1
+    assert len(pusher.receipts) == 1
+    assert pusher.receipts[0]["pushed"] is True
+    assert len(transport.windows) == 1
+    assert len(transport.records) == 1
+    window = transport.windows[0]
+    record = transport.records[0]
+    event = result.alert_events[0]
+    assert window["alert_id"] == event["alert_id"]
+    assert record["alert_id"] == event["alert_id"]
+    assert len(window["bars"]) == event["bar_window_ref"]["bars"]
+    assert record["status"] == "open"
+    assert record["venue"] == event["venue"] == "mt5"

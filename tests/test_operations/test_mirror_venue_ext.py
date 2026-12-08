@@ -52,6 +52,7 @@ def _clear_mirror_tables():
     from persistence.db import bind_test_session, make_live_session
     from persistence.models import (
         LiveStateSnapshotDB,
+        MirrorAlertDB,
         MirrorAlertWindowDB,
         MirrorLabSummaryDB,
         MirrorVenueCandlesDB,
@@ -63,8 +64,9 @@ def _clear_mirror_tables():
     for make_session in (make_live_session, bind_test_session):
         session = make_session()
         try:
-            for model in (MirrorAlertWindowDB, MirrorLabSummaryDB,
-                          MirrorVenueCandlesDB, LiveStateSnapshotDB):
+            for model in (MirrorAlertDB, MirrorAlertWindowDB,
+                          MirrorLabSummaryDB, MirrorVenueCandlesDB,
+                          LiveStateSnapshotDB):
                 session.execute(delete(model))
             session.commit()
         finally:
@@ -73,8 +75,9 @@ def _clear_mirror_tables():
     for make_session in (make_live_session, bind_test_session):
         session = make_session()
         try:
-            for model in (MirrorAlertWindowDB, MirrorLabSummaryDB,
-                          MirrorVenueCandlesDB, LiveStateSnapshotDB):
+            for model in (MirrorAlertDB, MirrorAlertWindowDB,
+                          MirrorLabSummaryDB, MirrorVenueCandlesDB,
+                          LiveStateSnapshotDB):
                 session.execute(delete(model))
             session.commit()
         finally:

@@ -306,6 +306,26 @@ class LiveStateClient:
             "source": "device",
         })
 
+    def push_alert_window(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Push one alert's evaluation bar window to the cloud mirror
+        (chart-alerts §2.2, step (b)). The window is the alert's own
+        bars, written with the alert."""
+        return self._request("POST", "/mirror/alert-window", {
+            "payload": payload,
+            "received_at": payload.get("collected_at"),
+            "source": "device",
+        })
+
+    def push_alert_record(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Push one alert event to the cloud mirror register
+        (chart-alerts §1/§10, step (b)). The record is the
+        recommendation as issued, status open."""
+        return self._request("POST", "/mirror/alert", {
+            "payload": payload,
+            "received_at": payload.get("collected_at"),
+            "source": "device",
+        })
+
     def fetch_pending_requests(self) -> List[Dict[str, Any]]:
         result = self._request("GET", "/live-state/grant-requests/pending")
         requests = result.get("requests")

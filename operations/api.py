@@ -9087,6 +9087,102 @@ def get_mirror_alert_window(alert_id: str = "") -> Dict:
             "provenance": _mirror_provenance(entry)}
 
 
+@app.post("/mirror/alert")
+def receive_mirror_alert(request: Request, payload: Dict) -> Dict:
+    """Store one alert event in the register (design §1/§10, device auth).
+
+    The record is the recommendation as issued (status ``open``); its
+    evaluation bars live in the window (POST /mirror/alert-window), never
+    here. The pusher writes the window first: a record without its window
+    is unmeasurable (design §5), so a record is never stored alone.
+    """
+    from operations.mirror import validate_alert_record
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import MirrorRepository
+
+    envelope = _mirror_envelope(request, payload)
+    inner = envelope["payload"]
+    error = validate_alert_record(inner)
+    if error is not None:
+        raise HTTPException(status_code=400, detail=error)
+    if not persistence_enabled():
+        raise HTTPException(status_code=503,
+                            detail="persistence is unavailable")
+    session = make_live_session()
+    try:
+        MirrorRepository(session).save_alert_record(
+            str(inner.get("alert_id") or ""),
+            inner, received_at=envelope["received_at"])
+    finally:
+        session.close()
+    return {"ok": True, "state": envelope["state"],
+            "received_at": envelope["received_at"]}
+
+
+@app.get("/mirror/alert")
+def get_mirror_alert(alert_id: str = "") -> Dict:
+    """One alert record by id, with its register status.
+
+    The record is the recommendation as issued; the outcome (step (c))
+    moves the status from ``open``. The bars are read from the window
+    (GET /mirror/alert-window), never from this record.
+    """
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import MirrorRepository
+
+    alert_id = str(alert_id or "").strip()
+    if not alert_id:
+        raise HTTPException(status_code=400, detail="alert_id is required")
+    if not persistence_enabled():
+        return {"ok": True, "payload": None, "received_at": None,
+                "state": "missing",
+                "provenance": "no alert published yet"}
+    session = make_live_session()
+    try:
+        entry = MirrorRepository(session).get_alert_record(alert_id)
+    finally:
+        session.close()
+    if entry is None:
+        return {"ok": True, "payload": None, "received_at": None,
+                "state": "missing",
+                "provenance": "no alert published yet"}
+    return {"ok": True, "payload": entry["payload"],
+            "received_at": entry["received_at"],
+            "state": str(entry["payload"].get("status") or "open"),
+            "provenance": _mirror_provenance(entry)}
+
+
+@app.get("/mirror/alerts")
+def list_mirror_alerts(status: str = "", venue: str = "",
+                       symbol: str = "", limit: int = 100) -> Dict:
+    """The register list (design §10.1): newest first, never pruned.
+
+    ``status`` is a comma-separated list: ``open,entered`` is the NEW
+    group, the settled statuses are FINISHED. An empty status lists
+    every record. The chart layer (step (d)) reads this list; the
+    outcome job (step (c)) moves the statuses.
+    """
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import MirrorRepository
+
+    statuses = [part.strip() for part in str(status or "").split(",")
+                if part.strip()]
+    venue = str(venue or "").strip().lower()
+    symbol = str(symbol or "").strip().upper()
+    if not persistence_enabled():
+        return {"ok": True, "alerts": [], "count": 0,
+                "provenance": "no alert published yet"}
+    session = make_live_session()
+    try:
+        entries = MirrorRepository(session).list_alert_records(
+            statuses=statuses or None,
+            venue=venue or None, symbol=symbol or None, limit=limit)
+    finally:
+        session.close()
+    return {"ok": True, "alerts": entries, "count": len(entries),
+            "provenance": "mirror register"}
+
+
 def _mirror_provenance(entry: Dict) -> str:
     """Provenance line for a stored mirror snapshot (§5)."""
     import datetime as _dt

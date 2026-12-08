@@ -9,7 +9,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
@@ -43,6 +43,7 @@ from persistence.models import (
     LiveStateSnapshotDB,
     ManualPretradeCheckDB,
     ManagementProofEventDB,
+    MirrorAlertDB,
     MirrorAlertWindowDB,
     MirrorLabSummaryDB,
     MirrorVenueCandlesDB,
@@ -1928,6 +1929,67 @@ class MirrorRepository:
         return self.save_alert_window(alert_id, merged,
                                       received_at=received_at)
 
+    def save_alert_record(self, alert_id: str, payload: Dict[str, Any], *,
+                          received_at: float) -> Dict[str, Any]:
+        """Upsert one alert record, keyed by alert_id.
+
+        No pruning: the register is permanent (design §10.1). Re-saving
+        the same alert_id replaces the row whole — the record is one
+        payload, never a partial merge. Only the outcome job (step (c))
+        moves the status; the push writes ``open``.
+        """
+        alert_id = str(alert_id or "").strip()
+        row = MirrorAlertDB(
+            alert_id=alert_id,
+            venue=str(payload.get("venue") or "").strip().lower(),
+            symbol=str(payload.get("symbol") or "").upper(),
+            timeframe=str(payload.get("timeframe") or "").upper(),
+            status=str(payload.get("status") or "open"),
+            account=str(payload.get("account") or ""),
+            payload_json=dumps(payload),
+            content_hash=str(payload.get("content_hash") or ""),
+            collected_at=float(payload.get("collected_at") or 0.0),
+            received_at=float(received_at),
+            source=str(payload.get("source") or "device"),
+            published_by=str(payload.get("published_by") or ""),
+        )
+        self._session.merge(row)
+        self._session.commit()
+        return self._row_to_entry(row)
+
+    def get_alert_record(self, alert_id: str) -> Optional[Dict[str, Any]]:
+        row = self._session.execute(
+            select(MirrorAlertDB)
+            .where(MirrorAlertDB.alert_id
+                   == str(alert_id or "").strip())
+        ).scalars().first()
+        return self._row_to_entry(row) if row is not None else None
+
+    def list_alert_records(self, *, statuses: Optional[Sequence[str]] = None,
+                           venue: Optional[str] = None,
+                           symbol: Optional[str] = None,
+                           limit: int = 100) -> List[Dict[str, Any]]:
+        """The register list (design §10.1): newest first.
+
+        ``statuses`` selects the group — ("open", "entered") is NEW,
+        the settled statuses are FINISHED. No filter returns every
+        record, newest first; the register is never pruned.
+        """
+        stmt = select(MirrorAlertDB).order_by(
+            MirrorAlertDB.received_at.desc(),
+            MirrorAlertDB.alert_id.desc())
+        if statuses:
+            stmt = stmt.where(MirrorAlertDB.status.in_(list(statuses)))
+        if venue:
+            stmt = stmt.where(MirrorAlertDB.venue
+                              == str(venue).strip().lower())
+        if symbol:
+            stmt = stmt.where(MirrorAlertDB.symbol
+                              == str(symbol).strip().upper())
+        stmt = stmt.limit(max(1, min(int(limit), 500)))
+        return [self._row_to_entry(row)
+                for row in self._session.execute(stmt).scalars().all()]
+
     def _prune(self, model, *, venue: Optional[str] = None,
                symbol: Optional[str] = None,
                timeframe: Optional[str] = None) -> None:
@@ -1969,6 +2031,13 @@ class MirrorRepository:
             entry["timeframe"] = row.timeframe
             entry["window_start"] = row.window_start
             entry["window_end"] = row.window_end
+        if isinstance(row, MirrorAlertDB):
+            entry["alert_id"] = row.alert_id
+            entry["venue"] = row.venue
+            entry["symbol"] = row.symbol
+            entry["timeframe"] = row.timeframe
+            entry["status"] = row.status
+            entry["account"] = row.account
         return entry
 
 

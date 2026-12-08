@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import json
 import time
+from datetime import datetime, timezone
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -492,3 +493,170 @@ def alert_window_state(last_bar_time: Optional[float], timeframe: str, *,
     moment = time.time() if now is None else float(now)
     return "fresh" if moment - float(last_bar_time) <= 2 * step else "stale"
 
+# ---------------------------------------------------------------------------
+# Alert records (chart-alerts design §1/§10, step (b))
+# ---------------------------------------------------------------------------
+
+# The register's statuses (design §1): an alert is born ``open``; the
+# outcome job (step (c)) moves it from there. Intake accepts ``open``
+# only — a pushed record claiming a settled outcome at birth is corrupt.
+ALERT_STATUSES = (
+    "open", "entered", "won", "lost", "expired_open",
+    "expired_untouched", "indeterminate",
+)
+
+
+def _parse_iso_utc(text):
+    """ISO-8601 UTC text -> epoch seconds, or None when unparseable."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(
+            text.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _check_alert_record_fields(data):
+    """Field checks shared by build_alert_record and validate_alert_record."""
+    if not str(data.get("alert_id") or "").strip():
+        return "alert_id is required"
+    venue = _canonical_venue(data.get("venue") or "")
+    if venue not in MIRROR_VENUES:
+        return f"unsupported venue: {venue}"
+    symbol = _canonical_symbol(data.get("symbol") or "")
+    if not symbol:
+        return "symbol is required"
+    timeframe = _canonical_timeframe(data.get("timeframe") or "")
+    if timeframe not in _TIMEFRAME_SECONDS:
+        return f"unsupported timeframe: {timeframe}"
+    if str(data.get("status") or "") != "open":
+        return "status must be open at intake"
+    if not str(data.get("account") or "").strip():
+        return "account is required"
+    if not str(data.get("strategy_id") or "").strip():
+        return "strategy_id is required"
+    if str(data.get("direction") or "") not in ("long", "short"):
+        return "direction must be long or short"
+    entry_range = data.get("entry_range")
+    if not isinstance(entry_range, (list, tuple)) or len(entry_range) != 2:
+        return "entry_range must be [low, high]"
+    try:
+        low, high = float(entry_range[0]), float(entry_range[1])
+    except (TypeError, ValueError):
+        return "entry_range must be numeric"
+    if not low < high:
+        return "entry_range low must be below high"
+    for field in ("entry", "stop_loss", "sl_distance", "take_profit_1",
+                  "take_profit_2"):
+        try:
+            float(data.get(field))
+        except (TypeError, ValueError):
+            return f"{field} must be numeric"
+    try:
+        lots = float(data.get("lots"))
+        risk_usd = float(data.get("risk_usd"))
+    except (TypeError, ValueError):
+        return "lots and risk_usd must be numeric"
+    if lots <= 0:
+        return "lots must be positive"
+    if risk_usd <= 0:
+        return "risk_usd must be positive"
+    if _parse_iso_utc(data.get("issued_at")) is None:
+        return "issued_at must be ISO-8601 UTC"
+    if _parse_iso_utc(data.get("expires_at")) is None:
+        return "expires_at must be ISO-8601 UTC"
+    if _parse_iso_utc(data.get("entry_bar_time")) is None:
+        return "entry_bar_time must be ISO-8601 UTC"
+    ref = data.get("bar_window_ref")
+    if not isinstance(ref, dict):
+        return "bar_window_ref must be an object"
+    if _canonical_venue(ref.get("venue") or "") != venue:
+        return "bar_window_ref venue must match the record venue"
+    if _canonical_symbol(ref.get("symbol") or "") != symbol:
+        return "bar_window_ref symbol must match the record symbol"
+    if _canonical_timeframe(ref.get("timeframe") or "") != timeframe:
+        return "bar_window_ref timeframe must match the record timeframe"
+    try:
+        bar_count = int(ref.get("bars"))
+    except (TypeError, ValueError):
+        return "bar_window_ref bars must be a positive count"
+    if bar_count <= 0:
+        return "bar_window_ref bars must be a positive count"
+    if _parse_iso_utc(ref.get("from")) is None:
+        return "bar_window_ref from must be ISO-8601 UTC"
+    if _parse_iso_utc(ref.get("to")) is None:
+        return "bar_window_ref to must be ISO-8601 UTC"
+    return None
+
+
+def build_alert_record(event, *, published_by, collected_at=None):
+    """Package one alert event for the mirror register (design §1/§10).
+
+    The record is the event itself — the recommendation as issued,
+    status ``open`` — wrapped in the mirror envelope. It references its
+    evaluation window by ``alert_id``; the bars live in the window
+    payload (POST /mirror/alert-window), never here. The record is
+    display only: it carries the proposed size and risk for reading,
+    never an order.
+    """
+    collected = time.time() if collected_at is None else float(collected_at)
+    if not isinstance(event, dict):
+        raise ValueError("alert event must be an object")
+    if str(event.get("status") or "") != "open":
+        raise ValueError("status must be open at intake")
+    record = dict(event)
+    record["status"] = "open"
+    if not record.get("timeframe"):
+        # The chain's event carries the timeframe only in the
+        # bar_window_ref (design §1); the record needs it top-level.
+        record["timeframe"] = (
+            record.get("bar_window_ref") or {}).get("timeframe")
+    error = _check_alert_record_fields(record)
+    if error is not None:
+        raise ValueError(error)
+    payload = {
+        "schema": MIRROR_SCHEMA,
+        "kind": "alert",
+        "source": "device",
+        "published_by": str(published_by or "").strip(),
+        "collected_at": collected,
+        "content_hash": "",
+        "alert_id": str(record["alert_id"]).strip(),
+        "venue": _canonical_venue(record.get("venue")),
+        "symbol": _canonical_symbol(record.get("symbol")),
+        "timeframe": _canonical_timeframe(record.get("timeframe")),
+        "account": str(record.get("account") or "").strip(),
+        "strategy_id": str(record.get("strategy_id") or "").strip(),
+        "direction": str(record.get("direction")),
+        "entry": record.get("entry"),
+        "entry_range": [float(record["entry_range"][0]),
+                        float(record["entry_range"][1])],
+        "entry_bar_time": str(record.get("entry_bar_time")),
+        "issued_at": str(record.get("issued_at")),
+        "expires_at": str(record.get("expires_at")),
+        "stop_loss": record.get("stop_loss"),
+        "sl_distance": record.get("sl_distance"),
+        "take_profit_1": record.get("take_profit_1"),
+        "take_profit_2": record.get("take_profit_2"),
+        "lots": record.get("lots"),
+        "risk_usd": record.get("risk_usd"),
+        "reason": dict(record.get("reason") or {}),
+        "invalidation": str(record.get("invalidation") or ""),
+        "condition": record.get("condition"),
+        "bar_window_ref": dict(record.get("bar_window_ref") or {}),
+        "status": "open",
+    }
+    payload["content_hash"] = content_hash(payload)
+    return payload
+
+
+def validate_alert_record(payload):
+    """Return an error string, or None when the record is acceptable."""
+    error = _validate_envelope(payload, "alert")
+    if error is not None:
+        return error
+    return _check_alert_record_fields(payload)

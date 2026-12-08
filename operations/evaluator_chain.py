@@ -74,8 +74,10 @@ Hard rules, all inherited, none re-decided here:
 
 The alert event (chart-alerts design §1) is built by the chain
 and returned in the result; an optional ``alert_sink`` callable
-receives it. The chain never pushes anything itself -- step (b)
-owns the push to the mirror. A failing sink is logged and noted,
+receives it together with the evaluation bars it was built on.
+The chain never pushes anything itself -- step (b) owns the push
+to the mirror, and the push needs THOSE bars (a re-fetch would
+be a different window). A failing sink is logged and noted,
 never fatal to the run.
 """
 
@@ -187,6 +189,7 @@ class ChainReasonCode(str, Enum):
     COMMISSION_KILLS_EV = "commission_kills_ev"
     PRETRADE_CHECK_FAILED = "pretrade_check_failed"
     TRANSPORT_UNAVAILABLE = "transport_unavailable"
+    PUSH_UNCONFIGURED = "push_unconfigured"
     SIGNAL_BACKEND_UNAVAILABLE = "signal_backend_unavailable"
     AUTO_MODE_NO_RECOMMENDATION = "auto_mode_no_recommendation"
     UNKNOWN = "unknown"
@@ -1616,10 +1619,10 @@ def build_recommendation(
 def build_alert_event(recommendation: Recommendation) -> Dict[str, Any]:
     """The chart-alerts step (b) seam: the §1 alert event for one
     issued recommendation. The chain builds it and returns it in
-    the run result (and to the optional ``alert_sink``); it never
-    pushes it anywhere itself -- step (b) owns the push to the
-    mirror. ``status`` starts ``open``; the outcome job (step
-    (c)) moves it from there."""
+    the run result (and to the optional ``alert_sink``, with the
+    evaluation bars); it never pushes it anywhere itself --
+    step (b) owns the push to the mirror. ``status`` starts
+    ``open``; the outcome job (step (c)) moves it from there."""
     event = recommendation.to_dict()
     event["status"] = "open"
     return event
@@ -1754,7 +1757,8 @@ def run_chain(
         bars_limit: int = BARS_M1,
         now: Optional[float] = None,
         base_dir: Optional[Path] = None,
-        alert_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
+        alert_sink: Optional[Callable[[Dict[str, Any],
+                                       Sequence[VenueBar]], None]] = None,
         record: bool = True,
         session: Optional[Any] = None,
 ) -> ChainRunResult:
@@ -1771,6 +1775,11 @@ def run_chain(
     venue connection. ``run_dir`` (when given) holds the
     UTC-day risk-state file; without it the state is seeded
     per-run and noted.
+
+    ``alert_sink`` (when given) receives each issued alert event
+    together with the evaluation bars it was built on. The push
+    (step (b)) needs those bars themselves: the alert window must
+    BE the evaluation window, and only the chain holds it.
     """
     issued = time.time() if now is None else float(now)
     run_id = str(uuid.uuid4())
@@ -1982,7 +1991,7 @@ def run_chain(
         alert_events.append(event)
         if alert_sink is not None:
             try:
-                alert_sink(event)
+                alert_sink(event, bars)
             except Exception as exc:  # noqa: BLE001 -- a failing
                 # sink is a finding, never fatal to the run.
                 logger.exception(
@@ -2050,6 +2059,13 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--no-record", action="store_true",
                         help="do not persist the run / sizing / check "
                         "records")
+    parser.add_argument("--push-alerts", action="store_true",
+                        help="push issued alerts to the mirror "
+                        "(chart-alerts step (b); needs --push-state "
+                        "or --run-dir for the pushed-alert state)")
+    parser.add_argument("--push-state", default=None,
+                        help="pushed-alert state file (default: "
+                        "<run-dir>/alert_push_state.json)")
     parser.add_argument("--format", default="text",
                         choices=("text", "json"))
     return parser.parse_args(argv)
@@ -2078,11 +2094,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             adapter: VenueAdapter = Mt5VenueAdapter()
         else:
             adapter = MatchTraderVenueAdapter()
+        sink = None
+        pusher = None
+        if args.push_alerts:
+            from operations.alert_push import (
+                AlertPushError, AlertPusher)
+            state_path = args.push_state
+            if state_path is None and args.run_dir:
+                state_path = str(
+                    Path(args.run_dir) / "alert_push_state.json")
+            if state_path is None:
+                raise ChainError(
+                    ChainReasonCode.PUSH_UNCONFIGURED,
+                    "--push-alerts needs --push-state or --run-dir")
+            try:
+                pusher = AlertPusher.from_env(
+                    published_by="TAIG-Evaluator-Chain",
+                    state_path=state_path)
+            except AlertPushError as exc:
+                raise ChainError(
+                    ChainReasonCode.TRANSPORT_UNAVAILABLE,
+                    str(exc)) from exc
+            sink = pusher.make_sink()
         result = run_chain(
             profile=profile, adapter=adapter, account=account,
             definitions=definitions, cleared_path=args.cleared_file,
             run_dir=args.run_dir, risk_state=risk_state,
-            bars_limit=args.bars, record=not args.no_record)
+            bars_limit=args.bars, record=not args.no_record,
+            alert_sink=sink)
     except ChainError as exc:
         print(json.dumps({"verdict": "ERROR", "code": exc.code,
                           "error": exc.detail,
@@ -2096,8 +2135,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                           "generated_at_utc": _utc_iso(time.time())},
                          ensure_ascii=False))
         return 2
+    receipts = list(pusher.receipts) if pusher is not None else []
     if args.format == "json":
-        print(json.dumps(result.to_dict(), indent=2,
+        out = result.to_dict()
+        out["push"] = [dict(receipt) for receipt in receipts]
+        print(json.dumps(out, indent=2,
                          ensure_ascii=False, default=str))
     else:
         print(f"run {result.run_id} -- profile {result.profile_name} "
@@ -2121,6 +2163,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                       f"{row['refusal_reason']}")
         for note in result.notes:
             print(f"note: {note}")
+        for receipt in receipts:
+            if receipt.get("pushed"):
+                print(f"PUSHED {receipt['alert_id']} "
+                      f"({receipt['window_bars']} bars)")
+            else:
+                print(f"PUSH SKIP {receipt['alert_id']}: "
+                      f"{receipt.get('skipped')}")
         print(f"recorded: {result.recorded}")
     return 0
 

@@ -16,9 +16,12 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 import math
 import os
+import time
 
+from core.contracts import TradeDirection
 from core.events import Event, EventType, bus
 from core.logging import get_logger
+from core.market_plane import DEFAULT_STALE_QUOTE_SECONDS
 from core.state import CanonicalState, state
 from decision.candidate import TradeCandidate
 from governance.identity import RiskPolicy
@@ -29,6 +32,27 @@ from risk.evaluation import trailing_drawdown_pct
 # the values that apply to an unmanaged account.
 from challenge.leverage import DEFAULT_INTERNAL_MARGIN_FLOOR_PCT
 from challenge.portfolio_risk import DEFAULT_TOTAL_RISK_CAP_FRACTION
+
+# The sane-spread bound: a spread wider than this fraction of the price is
+# not a tradeable quote. This is the institutional price-quality bound
+# (previously the literal 0.002 inside `_check_price_quality`); the
+# feed-health check reuses the same bound so the two checks cannot drift
+# apart. Same value, no behaviour change.
+MAX_SPREAD_RATIO = 0.002
+
+# Venue-vs-cloud (Twelve Data) divergence limit: a signal is refused when
+# the executable venue price is further than this fraction from the
+# cloud-derived setup price (`candidate.entry`).
+#
+# PROPOSED STARTING VALUE, NOT A VERIFIED THRESHOLD. The December 5 fault
+# it guards against measured +3.65% (venue day -2.61% vs Twelve Data
+# -5.32%); 1% is the design's starting value (automation-balance fork f2,
+# integration-design §5 m4) and must be re-tuned from the measured gap
+# distribution after two weeks of measurement before anyone treats it as
+# a calibrated limit. Overridable per deployment with
+# TRADERAIG_VENUE_CLOUD_DIVERGENCE_LIMIT; a missing, malformed or
+# non-positive value falls back to this constant.
+VENUE_CLOUD_DIVERGENCE_LIMIT = 0.01
 
 
 log = get_logger("risk.governor")
@@ -163,6 +187,23 @@ def _sl_guard_params() -> tuple[float, float]:
     return (spreads if spreads > 0 else 0.0, ticks if ticks > 0 else 0.0)
 
 
+def _divergence_limit() -> float:
+    """Venue/cloud divergence limit (see VENUE_CLOUD_DIVERGENCE_LIMIT).
+
+    Same env-override pattern as `_sl_guard_params`: a missing, malformed
+    or non-positive TRADERAIG_VENUE_CLOUD_DIVERGENCE_LIMIT falls back to
+    the constant. Non-positive is not a valid limit (0 would veto every
+    signal with any gap at all) so it is treated as misconfiguration,
+    not as "refuse everything".
+    """
+    try:
+        limit = float(os.getenv("TRADERAIG_VENUE_CLOUD_DIVERGENCE_LIMIT",
+                                str(VENUE_CLOUD_DIVERGENCE_LIMIT)))
+    except (TypeError, ValueError):
+        return VENUE_CLOUD_DIVERGENCE_LIMIT
+    return limit if limit > 0 else VENUE_CLOUD_DIVERGENCE_LIMIT
+
+
 class RiskGovernor:
     """Hard gate for every trade. Cannot be bypassed by other components."""
 
@@ -233,6 +274,13 @@ class RiskGovernor:
         if reasons:
             return self._finish_decision(candidate, checks, reasons)
 
+        # Feed-health precondition (build step 2): before the SL-distance
+        # guard and before any check that trusts the feed -- a broken
+        # feed refuses the decision, it never passes on an unmeasured
+        # floor. The divergence guard sits next to it: both are
+        # preconditions on the feed/signal, not risk limits.
+        checks.append(self._check_feed_health(candidate, reasons))
+        checks.append(self._check_venue_cloud_divergence(candidate, reasons))
         checks.append(self._check_stop_loss(candidate, limit, reasons))
         checks.append(self._check_sl_distance(candidate, reasons))
         checks.append(self._check_open_positions(limit, reasons))
@@ -310,6 +358,185 @@ class RiskGovernor:
         }
 
     # -- Individual checks ---------------------------------------------
+    def _check_feed_health(self, candidate: TradeCandidate,
+                           reasons: List[str]) -> Dict:
+        """Feed-health precondition (integration-design build step 2).
+
+        Runs FIRST in `veto_reason`, before the SL-distance guard and
+        before any check that trusts the feed. A broken feed must refuse
+        the decision, never pass it on an unmeasured floor: on Dec 5 the
+        spread read 0.0 in every veto check, so the SL-distance guard's
+        floor was 0 and the guard "passed" without measuring anything
+        (68/106 checks on Dec 6). The guard's own fail-open arithmetic is
+        deliberately untouched -- this check is what refuses instead.
+
+        What is verified, in order:
+          * a market state exists for the symbol at all;
+          * the spread is present (spread > 0 -- the Dec 5 shape);
+          * the spread is sane (spread / last_price below the
+            institutional price-quality bound MAX_SPREAD_RATIO);
+          * the tick economics are measurable (the publisher's
+            `unmeasurable_reason` marker, or tick_size/tick_value > 0 on
+            a live quote);
+          * the quote is fresh (age since the plane last published it is
+            within the plane's quote-freshness rule,
+            DEFAULT_STALE_QUOTE_SECONDS).
+
+        The last two sub-checks are LIVE-ONLY: they key on
+        `MarketState.published_at`, the wall-clock stamp
+        `MarketPlane.publish_quote` writes. A quote that never passed
+        through the plane (backtest / paper / test fixture, published_at
+        == 0.0) is a simulated feed -- wall-clock freshness and terminal
+        contract facts do not apply to it, and the check skips those two
+        sub-checks rather than vetoing every simulated decision. The
+        spread sub-checks apply to every quote: a zero spread means no
+        measurable market in any path. `last_tick_time` is deliberately
+        NOT used for freshness: it is the venue's clock (MT5 server-local,
+        UTC+1 on FTTrading), so a wall-clock age computed from it reads
+        ~0 for every live tick and only fires after a stall longer than
+        the server offset.
+        """
+        mk = self._state.get_market(candidate.symbol)
+        detail: Dict[str, Any] = {"spread": mk.spread if mk else None,
+                                   "last_price": mk.last_price if mk else None,
+                                   "ratio": None,
+                                   "limit": MAX_SPREAD_RATIO,
+                                   "tick_size": mk.tick_size if mk else None,
+                                   "tick_value": mk.tick_value if mk else None,
+                                   "unmeasurable_reason": (getattr(
+                                       mk, "unmeasurable_reason", None)
+                                       if mk else None),
+                                   "published_at": (float(getattr(
+                                       mk, "published_at", 0.0) or 0.0)
+                                       if mk else None),
+                                   "quote_age_seconds": None,
+                                   "cause": None}
+        if mk is None:
+            reasons.append(f"no market data for {candidate.symbol}")
+            detail["cause"] = "no_market_data"
+            return {"name": "feed_health", "passed": False, "detail": detail}
+
+        ok = True
+        if mk.spread <= 0:
+            # The Dec 5 shape: spread unreadable, so no guard downstream
+            # may be evaluated on this quote -- refuse before the
+            # SL-distance guard sees a zero floor.
+            reasons.append(f"spread unreadable for {candidate.symbol}")
+            detail["cause"] = "spread_unreadable"
+            ok = False
+        elif mk.last_price > 0:
+            ratio = mk.spread / mk.last_price
+            detail["ratio"] = ratio
+            if ratio >= MAX_SPREAD_RATIO:
+                reasons.append(
+                    f"spread exceeds sane bound for {candidate.symbol} "
+                    f"(ratio {ratio:.4f} >= {MAX_SPREAD_RATIO})")
+                if detail["cause"] is None:
+                    detail["cause"] = "spread_exceeds_sane_bound"
+                ok = False
+
+        if mk.unmeasurable_reason is not None:
+            reasons.append(
+                f"tick economics unmeasurable for {candidate.symbol} "
+                f"({mk.unmeasurable_reason})")
+            if detail["cause"] is None:
+                detail["cause"] = "tick_economics_unmeasurable"
+            ok = False
+
+        published_at = float(getattr(mk, "published_at", 0.0) or 0.0)
+        if published_at > 0:
+            # Live quote (plane-published): terminal contract facts and
+            # wall-clock freshness apply. A synthetic quote (published_at
+            # == 0.0) carries neither -- see the docstring. The marker
+            # above already named the cause when the publisher set it, so
+            # the numeric check only fires without the marker.
+            if (mk.unmeasurable_reason is None
+                    and (mk.tick_size <= 0 or mk.tick_value <= 0)):
+                reasons.append(
+                    f"tick economics unmeasurable for {candidate.symbol}")
+                if detail["cause"] is None:
+                    detail["cause"] = "tick_economics_unmeasurable"
+                ok = False
+            age = time.time() - published_at
+            detail["quote_age_seconds"] = age
+            if age > DEFAULT_STALE_QUOTE_SECONDS:
+                reasons.append(
+                    f"quote stale for {candidate.symbol} "
+                    f"(age {age:.0f}s > {DEFAULT_STALE_QUOTE_SECONDS:.0f}s)")
+                if detail["cause"] is None:
+                    detail["cause"] = "quote_stale"
+                ok = False
+
+        return {"name": "feed_health", "passed": ok, "detail": detail}
+
+    def _check_venue_cloud_divergence(self, candidate: TradeCandidate,
+                                      reasons: List[str]) -> Dict:
+        """Venue-vs-cloud divergence guard (integration-design build step 2).
+
+        The signal is computed on cloud candles (Twelve Data via the
+        plane) but the order fills at the venue's live tick: a MARKET
+        order fills at ask (LONG) / bid (SHORT), never at the candidate's
+        entry. When the venue price has moved away from the cloud-derived
+        setup price, the fill happens at a price the setup never priced
+        -- on Dec 5 the venue sat +3.65% above Twelve Data (venue day
+        -2.61% vs Twelve Data -5.32%). Refuse when the gap exceeds
+        VENUE_CLOUD_DIVERGENCE_LIMIT.
+
+        The cloud reference is `candidate.entry`: the mean of the thesis
+        entry zone, built from the cloud candle window
+        (`CandidateBoard.add_candidate`). The venue reference is the
+        direction-aware executable price (ask for LONG, bid for SHORT),
+        falling back to `last_price` when the book side is unusable.
+
+        LIVE-ONLY: the guard runs only on a plane-published quote
+        (`published_at` > 0), where the venue tick and the cloud bars are
+        genuinely different series. On a synthetic quote the "venue"
+        price IS the bar close (backtest / paper publish the close as
+        bid/ask), so the gap would measure how far the entry zone sits
+        from the close -- entry-zone distance, not venue/cloud
+        divergence -- and the guard skips. When either price is
+        unmeasurable the guard passes with a note: the feed-health check
+        is the one that vetoes on missing data, like `_check_sl_distance`
+        and `_check_price_quality` already do.
+        """
+        mk = self._state.get_market(candidate.symbol)
+        limit = _divergence_limit()
+        detail: Dict[str, Any] = {"venue_price": None, "cloud_price": None,
+                                   "gap": None, "gap_pct": None,
+                                   "limit": limit, "direction": None,
+                                   "reason_code": None}
+        if mk is None or float(getattr(mk, "published_at", 0.0) or 0.0) <= 0:
+            return {"name": "venue_cloud_divergence", "passed": True,
+                    "detail": detail}
+        cloud_price = float(getattr(candidate, "entry", 0.0) or 0.0)
+        detail["cloud_price"] = cloud_price if cloud_price > 0 else None
+        direction = getattr(candidate, "direction", None)
+        detail["direction"] = (direction.value
+                               if direction is not None else None)
+        venue_price = 0.0
+        if direction == TradeDirection.LONG and mk.ask > 0:
+            venue_price = mk.ask
+        elif direction == TradeDirection.SHORT and mk.bid > 0:
+            venue_price = mk.bid
+        elif mk.last_price > 0:
+            venue_price = mk.last_price
+        detail["venue_price"] = venue_price if venue_price > 0 else None
+        if venue_price <= 0 or cloud_price <= 0:
+            return {"name": "venue_cloud_divergence", "passed": True,
+                    "detail": detail}
+        gap = abs(venue_price - cloud_price) / cloud_price
+        detail["gap"] = gap
+        detail["gap_pct"] = gap * 100.0
+        ok = gap <= limit
+        if not ok:
+            reasons.append(
+                f"venue/cloud divergence {gap:.2%} exceeds "
+                f"{limit:.0%} limit for {candidate.symbol} "
+                f"(venue {venue_price}, cloud entry {cloud_price})")
+            detail["reason_code"] = "venue_cloud_divergence"
+        return {"name": "venue_cloud_divergence", "passed": ok,
+                "detail": detail}
+
     def _check_stop_loss(self, candidate: TradeCandidate,
                          limit: Dict, reasons: List[str]) -> Dict:
         ok = candidate.stop_loss > 0
@@ -651,7 +878,7 @@ class RiskGovernor:
             return {"name": "price_quality", "passed": True,
                     "detail": {"spread": mk.spread if mk else None}}
         spread_ratio = mk.spread / mk.last_price if mk.last_price else 0
-        limit = spread_ratio_limit if spread_ratio_limit is not None else 0.002
+        limit = spread_ratio_limit if spread_ratio_limit is not None else MAX_SPREAD_RATIO
         ok = spread_ratio < limit
         if not ok:
             reasons.append("spread too wide for execution")

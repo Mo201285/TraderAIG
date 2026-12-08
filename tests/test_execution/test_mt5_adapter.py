@@ -87,6 +87,27 @@ def _candidate(**kwargs) -> TradeCandidate:
     base.update(kwargs)
     return TradeCandidate(**base)
 
+def _publish_market():
+    """Mirror the fake terminal's tick into canonical state.
+
+    The adapter's local gate re-checks every candidate, and the
+    feed-health precondition (build step 2) refuses a decision with no
+    market data at all -- so a `place_position` test must publish the
+    market the fake terminal would have synced, not just the account.
+    The quote mirrors the fake tick (bid 1999.9 / ask 2000.1) and is
+    stamped fresh, so the gate's live-only sub-checks pass.
+    """
+    import time
+
+    from core.state import MarketState
+    state.upsert_market(MarketState(
+        symbol="XAUUSD", bid=1999.9, ask=2000.1, spread=0.2,
+        last_price=2000.0, last_tick_time=1000,
+        tick_size=0.01, tick_value=1.0, published_at=time.time(),
+        volume_min=0.01, volume_step=0.01, volume_max=100.0))
+
+
+
 
 @pytest.fixture
 def adapter():
@@ -666,6 +687,7 @@ def test_place_position_fills_when_approved_and_connected(monkeypatch, adapter):
     state.set_account(AccountState(login=123, balance=10_000.0,
                                    equity=10_000.0, leverage=100))
     state.risk.daily_pnl = 0.0
+    _publish_market()
 
     fake.order_send = lambda req: SimpleNamespace(
         retcode=10009, order=777, price=2000.1, comment="done")
@@ -705,6 +727,7 @@ def test_the_fill_log_reports_the_booked_price_not_zero(monkeypatch, adapter):
     state.set_account(AccountState(login=123, balance=10_000.0,
                                    equity=10_000.0, leverage=100))
     state.risk.daily_pnl = 0.0
+    _publish_market()
 
     fake.order_send = lambda req: SimpleNamespace(
         retcode=10009, order=778, price=0.0, comment="done")
@@ -751,6 +774,7 @@ def test_place_position_falls_back_across_filling_modes(monkeypatch, adapter):
     state.set_account(AccountState(login=123, balance=10_000.0,
                                    equity=10_000.0, leverage=100))
     state.risk.daily_pnl = 0.0
+    _publish_market()
 
     filled = {"done": False}
     fake.positions_get = lambda: ([SimpleNamespace(

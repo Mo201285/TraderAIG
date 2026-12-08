@@ -504,6 +504,13 @@ ALERT_STATUSES = (
     "open", "entered", "won", "lost", "expired_open",
     "expired_untouched", "indeterminate",
 )
+# NEW statuses: the alert is still live, its outcome not yet
+# decided. FINISHED statuses: the outcome job (step (c)) has
+# settled the alert; a settled status is final, never
+# recomputed on a different window (design §4).
+OPEN_ALERT_STATUSES = ("open", "entered")
+SETTLED_ALERT_STATUSES = ("won", "lost", "expired_open",
+                         "expired_untouched", "indeterminate")
 
 
 def _parse_iso_utc(text):
@@ -520,7 +527,7 @@ def _parse_iso_utc(text):
     return parsed.timestamp()
 
 
-def _check_alert_record_fields(data):
+def _check_alert_record_fields(data, *, require_open=True):
     """Field checks shared by build_alert_record and validate_alert_record."""
     if not str(data.get("alert_id") or "").strip():
         return "alert_id is required"
@@ -533,8 +540,12 @@ def _check_alert_record_fields(data):
     timeframe = _canonical_timeframe(data.get("timeframe") or "")
     if timeframe not in _TIMEFRAME_SECONDS:
         return f"unsupported timeframe: {timeframe}"
-    if str(data.get("status") or "") != "open":
-        return "status must be open at intake"
+    if require_open:
+        if str(data.get("status") or "") != "open":
+            return "status must be open at intake"
+    elif str(data.get("status") or "") not in ALERT_STATUSES:
+        return "alert status must be one of %s" % (
+            ", ".join(ALERT_STATUSES),)
     if not str(data.get("account") or "").strip():
         return "account is required"
     if not str(data.get("strategy_id") or "").strip():
@@ -659,4 +670,197 @@ def validate_alert_record(payload):
     error = _validate_envelope(payload, "alert")
     if error is not None:
         return error
-    return _check_alert_record_fields(payload)
+    return _check_alert_record_fields(payload, require_open=False)
+# ---------------------------------------------------------------------------
+# Alert outcomes (chart-alerts step (c), design §3/§4)
+# ---------------------------------------------------------------------------
+
+def _iso_utc(moment):
+    """Epoch seconds -> ISO-8601 UTC text."""
+    return datetime.fromtimestamp(
+        float(moment), tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _check_outcome_block(outcome):
+    """Validate the outcome block the job measured (design §3).
+
+    The block is the evidence: the status, the chart-measured R,
+    the entry/exit bars, which rule fired. R is chart-measured
+    only -- it never enters the growth ledger as money or the
+    proof-of-fire counters (step (e) links it to learning core as
+    recommendation_outcome).
+    """
+    if not isinstance(outcome, dict):
+        return "outcome must be an object"
+    status = str(outcome.get("status") or "")
+    if status not in ALERT_STATUSES:
+        return "outcome status must be one of %s" % (
+            ", ".join(ALERT_STATUSES),)
+    for key in ("r", "realised_r", "unrealised_r", "entry_price",
+                "exit_price"):
+        value = outcome.get(key)
+        if value is not None and not isinstance(value, (int, float)):
+            return "outcome %s must be numeric or absent" % key
+    for key in ("entry_bar", "exit_bar"):
+        value = outcome.get(key)
+        if value is not None and not isinstance(value, (int, float)):
+            return "outcome %s must be an epoch time or absent" % key
+    if not isinstance(outcome.get("path"), list):
+        return "outcome path must be a list"
+    if not isinstance(outcome.get("gap_entry"), bool):
+        return "outcome gap_entry must be a boolean"
+    if not isinstance(outcome.get("no_tp"), bool):
+        return "outcome no_tp must be a boolean"
+    measured_from = outcome.get("measured_from")
+    if not isinstance(measured_from, dict):
+        return "outcome measured_from must be an object"
+    for key in ("venue", "symbol", "timeframe"):
+        if not str(measured_from.get(key) or "").strip():
+            return "outcome measured_from %s is required" % key
+    if not isinstance(measured_from.get("bars"), int):
+        return "outcome measured_from bars must be an integer"
+    if _parse_iso_utc(outcome.get("decided_at")) is None:
+        return "outcome decided_at must be ISO-8601 UTC"
+    # -- the status/R shape, per status (design §3) ---------------------
+    if status in ("open", "entered"):
+        if outcome.get("r") is not None:
+            return "outcome r must be absent while the alert is open"
+        if outcome.get("realised_r") is not None:
+            return "outcome realised_r must be absent while open"
+        if outcome.get("unrealised_r") is not None:
+            return "outcome unrealised_r must be absent while open"
+        if outcome.get("exit_bar") is not None:
+            return "outcome exit_bar must be absent while open"
+    if status == "open":
+        if outcome.get("entry_bar") is not None:
+            return "outcome entry_bar must be absent while open"
+        if outcome.get("entry_price") is not None:
+            return "outcome entry_price must be absent while open"
+    if status in ("entered", "won", "lost", "expired_open",
+                  "indeterminate"):
+        if outcome.get("entry_bar") is None:
+            return "outcome entry_bar is required once entered"
+        if outcome.get("entry_price") is None:
+            return "outcome entry_price is required once entered"
+    if status in ("won", "lost"):
+        if outcome.get("r") is None:
+            return "outcome r is required for a closed alert"
+        if outcome.get("realised_r") is None:
+            return "outcome realised_r is required for a closed alert"
+        if outcome.get("unrealised_r") is not None:
+            return "outcome unrealised_r must be absent once closed"
+        if outcome.get("exit_bar") is None:
+            return "outcome exit_bar is required for a closed alert"
+    if status == "expired_open":
+        if outcome.get("r") is None:
+            return "outcome r is required for expired_open"
+        if outcome.get("realised_r") is None:
+            return "outcome realised_r is required for expired_open"
+        if outcome.get("unrealised_r") is None:
+            return "outcome unrealised_r is required for expired_open"
+        if outcome.get("exit_bar") is None:
+            return "outcome exit_bar is required for expired_open"
+    if status == "expired_untouched":
+        if outcome.get("r") is not None:
+            return "outcome r must be absent for expired_untouched"
+        if outcome.get("entry_bar") is not None:
+            return "outcome entry_bar must be absent for expired_untouched"
+        if outcome.get("exit_bar") is not None:
+            return "outcome exit_bar must be absent for expired_untouched"
+    if status == "indeterminate":
+        if outcome.get("r") is not None:
+            return "outcome r must be absent for indeterminate"
+        if outcome.get("exit_bar") is None:
+            return "outcome exit_bar is required for indeterminate"
+    return None
+
+
+def apply_alert_outcome(record, outcome, *, decided_at=None):
+    """Settle (or move) an alert record with the measured outcome.
+
+    Pure: returns the new payload, never mutates the record. The
+    status may only move forward -- open -> entered, or open/entered
+    -> a settled status (design §10). A settled record is final:
+    applying another outcome to it raises. The content hash is
+    recomputed; the outcome block is stored as measured.
+    """
+    if not isinstance(record, dict):
+        raise ValueError("alert record must be an object")
+    error = _check_outcome_block(outcome)
+    if error is not None:
+        raise ValueError(error)
+    current = str(record.get("status") or "")
+    new_status = str(outcome.get("status") or "")
+    if current in SETTLED_ALERT_STATUSES:
+        raise ValueError(
+            "alert is already settled (%s): the outcome is final"
+            % current)
+    if current == "open" and new_status not in ("entered",) + \
+            SETTLED_ALERT_STATUSES:
+        raise ValueError(
+            "alert cannot move from open to %s" % new_status)
+    if current == "entered" and new_status not in \
+            SETTLED_ALERT_STATUSES:
+        raise ValueError(
+            "alert cannot move from entered to %s" % new_status)
+    if current not in OPEN_ALERT_STATUSES:
+        raise ValueError("alert status %s is not a live status" % current)
+    settled = dict(record)
+    settled["status"] = new_status
+    settled["outcome"] = dict(outcome)
+    if decided_at is not None:
+        settled["outcome"]["decided_at"] = _iso_utc(decided_at)
+    settled["content_hash"] = content_hash(settled)
+    error = validate_settled_alert_record(
+        settled, stored_status=current, stored=record)
+    if error is not None:
+        raise ValueError(error)
+    return settled
+
+
+def validate_settled_alert_record(payload, *, stored_status,
+                                  stored=None):
+    """Validate a settled alert record against its stored record.
+
+    ``stored_status`` is the status the record had before the
+    outcome; the new status must be a forward move from it
+    (open -> entered / settled, entered -> settled). ``stored``,
+    when given, is the pre-outcome record: the identity fields
+    (alert_id, venue, symbol, timeframe, account, strategy_id,
+    direction, entry, entry_range, stop_loss, sl_distance,
+    take_profit_1/2, lots, risk_usd, issued_at, expires_at,
+    bar_window_ref) must be unchanged -- an outcome settles the
+    alert, it never rewrites the recommendation.
+    """
+    if not isinstance(payload, dict):
+        return "alert record must be an object"
+    error = _check_alert_record_fields(payload, require_open=False)
+    if error is not None:
+        return error
+    error = _check_outcome_block(payload.get("outcome"))
+    if error is not None:
+        return error
+    current = str(payload.get("status") or "")
+    if stored_status in SETTLED_ALERT_STATUSES:
+        return "alert is already settled (%s): the outcome is final" % (
+            stored_status,)
+    if stored_status == "open" and current not in ("entered",) + \
+            SETTLED_ALERT_STATUSES:
+        return "alert cannot move from open to %s" % current
+    if stored_status == "entered" and current not in \
+            SETTLED_ALERT_STATUSES:
+        return "alert cannot move from entered to %s" % current
+    if stored_status not in OPEN_ALERT_STATUSES:
+        return "alert status %s is not a live status" % stored_status
+    if str(payload.get("outcome", {}).get("status") or "") != current:
+        return "outcome status must match the record status"
+    if stored is not None:
+        for key in ("alert_id", "venue", "symbol", "timeframe",
+                    "account", "strategy_id", "direction", "entry",
+                    "entry_range", "stop_loss", "sl_distance",
+                    "take_profit_1", "take_profit_2", "lots",
+                    "risk_usd", "issued_at", "expires_at",
+                    "bar_window_ref"):
+            if payload.get(key) != stored.get(key):
+                return "alert %s must not change with the outcome" % key
+    return _validate_envelope(payload, "alert")

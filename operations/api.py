@@ -9119,6 +9119,50 @@ def receive_mirror_alert(request: Request, payload: Dict) -> Dict:
             "received_at": envelope["received_at"]}
 
 
+@app.post("/mirror/alert/outcome")
+def receive_mirror_alert_outcome(request: Request, payload: Dict) -> Dict:
+    """Settle one alert with its measured outcome (design §10, step (c)).
+
+    Device auth. The record must already exist (404); a settled
+    record is final (409); a tampered identity or a bad outcome
+    block is refused (400). The outcome never rewrites the
+    recommendation -- only the status and the outcome block move.
+    """
+    from operations.mirror import validate_settled_alert_record
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import MirrorRepository
+
+    envelope = _mirror_envelope(request, payload)
+    inner = envelope["payload"]
+    alert_id = str(inner.get("alert_id") or "").strip()
+    if not alert_id:
+        raise HTTPException(status_code=400, detail="alert_id is required")
+    if not persistence_enabled():
+        raise HTTPException(status_code=503,
+                            detail="persistence is unavailable")
+    session = make_live_session()
+    try:
+        repo = MirrorRepository(session)
+        entry = repo.get_alert_record(alert_id)
+        if entry is None:
+            raise HTTPException(status_code=404,
+                                detail="unknown alert: %s" % alert_id)
+        stored = entry["payload"]
+        stored_status = str(stored.get("status") or "")
+        error = validate_settled_alert_record(
+            inner, stored_status=stored_status, stored=stored)
+        if error is not None:
+            if "already settled" in error:
+                raise HTTPException(status_code=409, detail=error)
+            raise HTTPException(status_code=400, detail=error)
+        repo.save_alert_record(alert_id, inner,
+                               received_at=envelope["received_at"])
+    finally:
+        session.close()
+    return {"ok": True, "state": envelope["state"],
+            "received_at": envelope["received_at"]}
+
+
 @app.get("/mirror/alert")
 def get_mirror_alert(alert_id: str = "") -> Dict:
     """One alert record by id, with its register status.

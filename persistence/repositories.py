@@ -39,6 +39,7 @@ from persistence.models import (
     LearningLessonDB,
     LiveGrantRequestDB,
     LiveStateSnapshotDB,
+    ManualPretradeCheckDB,
     ManagementProofEventDB,
     MirrorAlertWindowDB,
     MirrorLabSummaryDB,
@@ -572,6 +573,88 @@ class GrowthLedgerRepository:
             "unknown": loads(row.unknown_json or "[]"),
             "source": row.source,
             "computed_at": row.computed_at,
+        }
+
+
+class PretradeCheckRepository:
+    """Persists/loads manual pre-trade check records.
+
+    One row per check run (check_id is a uuid): a re-check is a
+    second event, never an overwrite of the first row, because the
+    loop's question -- "was the check done? when? with what
+    verdict?" -- needs the whole history. The session defaults to
+    the live store (like ChallengeRepository and the growth ledger):
+    the check record is a governance record that must survive a
+    restart. Callers that need a test session pass one in.
+    """
+
+    def __init__(self, session: Optional[Session] = None) -> None:
+        self._session = session or make_live_session()
+
+    def save_check(self, row: Dict) -> None:
+        check_id = str(row.get("check_id") or "")
+        if not check_id:
+            raise ValueError("a check record needs check_id")
+        record = ManualPretradeCheckDB(
+            check_id=check_id,
+            account_id=str(row.get("account_id") or ""),
+            profile_name=str(row.get("profile_name") or ""),
+            venue=str(row.get("venue") or ""),
+            server=str(row.get("server") or ""),
+            symbol=str(row.get("symbol") or ""),
+            strategy_id=str(row.get("strategy_id") or ""),
+            direction=str(row.get("direction") or ""),
+            recommendation_key=(str(row.get("recommendation_key") or "")
+                                or None),
+            verdict=str(row.get("verdict") or ""),
+            reason_codes_json=dumps(list(row.get("reason_codes") or [])),
+            reasons_json=dumps(list(row.get("reasons") or [])),
+            guard_values_json=dumps(row.get("guard_values") or {}),
+            unknowns_json=dumps(list(row.get("unknowns") or [])),
+            recommendation_json=dumps(row.get("recommendation") or {}),
+            checked_at=_opt_float(row.get("checked_at")) or 0.0,
+            source=str(row.get("source") or "manual_pretrade_check"),
+        )
+        self._session.merge(record)
+        self._session.commit()
+
+    def get_check(self, check_id: str) -> Optional[Dict]:
+        """One check record by its id, or None."""
+        row = self._session.get(
+            ManualPretradeCheckDB, str(check_id or ""))
+        return self._row_to_check(row) if row is not None else None
+
+    def list_for_account(
+            self, account_id: str, *, limit: int = 100) -> List[Dict]:
+        """One account's check records, newest first."""
+        rows = self._session.execute(
+            select(ManualPretradeCheckDB).where(
+                ManualPretradeCheckDB.account_id == str(account_id or "")
+            ).order_by(
+                ManualPretradeCheckDB.checked_at.desc()
+            ).limit(max(int(limit), 1))).scalars().all()
+        return [self._row_to_check(r) for r in rows]
+
+    @staticmethod
+    def _row_to_check(row: ManualPretradeCheckDB) -> Dict:
+        return {
+            "check_id": row.check_id,
+            "account_id": row.account_id,
+            "profile_name": row.profile_name,
+            "venue": row.venue,
+            "server": row.server,
+            "symbol": row.symbol,
+            "strategy_id": row.strategy_id,
+            "direction": row.direction,
+            "recommendation_key": row.recommendation_key,
+            "verdict": row.verdict,
+            "reason_codes": loads(row.reason_codes_json or "[]"),
+            "reasons": loads(row.reasons_json or "[]"),
+            "guard_values": loads(row.guard_values_json or "{}"),
+            "unknowns": loads(row.unknowns_json or "[]"),
+            "recommendation": loads(row.recommendation_json or "{}"),
+            "checked_at": row.checked_at,
+            "source": row.source,
         }
 
 

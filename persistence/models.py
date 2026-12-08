@@ -313,6 +313,119 @@ class AccountGrowthLedgerDB(Base):
         Float, default=lambda: datetime.now(timezone.utc).timestamp())
 
 
+class LearningEvidenceDB(Base):
+    """One durable row per (account, strategy, regime, day): the
+    shared learning core's evidence ledger.
+
+    Integration-design step 5 (design §1/§3.2/§5 joint م1, §6 step 5):
+    the loop's learning joint. Every account's measured evidence --
+    growth ledger rows (step 4), management proof-of-fire counters
+    (step 3), veto/refusal rows (step 1), exit deals and round trips
+    -- is aggregated here (operations.learning_core) into a live
+    ledger per strategy per regime, attributable to its account.
+    The fleet view is computed on read (rollup_window), never by
+    blending rows.
+
+    `regime` is stored verbatim ("" when no label was supplied --
+    the core never invents one) and is part of the key because the
+    same strategy's evidence splits by regime. `bar_source` is
+    "cloud" today (verified 2026-12-06) and "venue" after step 6.
+    A field the evidence does not establish is NULL and is listed in
+    `unknown_json`, never a guessed zero: `independent_signals`,
+    `feed_health_pct`, `evaluator_coverage_pct` and `ev_per_trip_r`
+    have no counter to read yet, and `profit_factor` is undefined
+    without losses.
+    """
+
+    __tablename__ = "learning_evidence"
+    __table_args__ = (
+        PrimaryKeyConstraint("account_id", "strategy_id", "regime", "day",
+                             name="pk_learning_evidence"),
+    )
+
+    account_id: Mapped[str] = mapped_column(String(64))
+    strategy_id: Mapped[str] = mapped_column(String(128))
+    regime: Mapped[str] = mapped_column(String(64), default="")
+    day: Mapped[str] = mapped_column(String(10))  # YYYY-MM-DD (UTC)
+    bar_source: Mapped[str] = mapped_column(String(16), default="cloud")
+    trips: Mapped[int] = mapped_column(Integer, default=0)
+    wins: Mapped[int] = mapped_column(Integer, default=0)
+    losses: Mapped[int] = mapped_column(Integer, default=0)
+    breakevens: Mapped[int] = mapped_column(Integer, default=0)
+    net_pnl: Mapped[float] = mapped_column(Float, default=0.0)
+    gross_win: Mapped[float] = mapped_column(Float, default=0.0)
+    gross_loss: Mapped[float] = mapped_column(Float, default=0.0)
+    profit_factor: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ev_per_trip_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ev_per_trip_r: Mapped[float | None] = mapped_column(Float, nullable=True)
+    independent_signals: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    vetoes_total: Mapped[int] = mapped_column(Integer, default=0)
+    vetoes_by_reason_json: Mapped[str] = mapped_column(Text, default="{}")
+    tp2_opportunities: Mapped[int] = mapped_column(Integer, default=0)
+    tp2_fires: Mapped[int] = mapped_column(Integer, default=0)
+    tp2_missed: Mapped[int] = mapped_column(Integer, default=0)
+    tp2_fire_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    time_stop_opportunities: Mapped[int] = mapped_column(Integer, default=0)
+    time_stop_fires: Mapped[int] = mapped_column(Integer, default=0)
+    time_stop_missed: Mapped[int] = mapped_column(Integer, default=0)
+    time_stop_fire_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    breakeven_opportunities: Mapped[int] = mapped_column(Integer, default=0)
+    breakeven_fires: Mapped[int] = mapped_column(Integer, default=0)
+    breakeven_missed: Mapped[int] = mapped_column(Integer, default=0)
+    breakeven_fire_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    stop_hits: Mapped[int] = mapped_column(Integer, default=0)
+    stop_hits_after_tp2: Mapped[int] = mapped_column(Integer, default=0)
+    stop_hits_after_breakeven: Mapped[int] = mapped_column(Integer, default=0)
+    stop_hits_after_time_stop: Mapped[int] = mapped_column(Integer, default=0)
+    stop_hits_nothing_fired: Mapped[int] = mapped_column(Integer, default=0)
+    stop_hit_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    unknown_reason_exits: Mapped[int] = mapped_column(Integer, default=0)
+    equity_end: Mapped[float | None] = mapped_column(Float, nullable=True)
+    trailing_dd_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    target_progress_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    feed_health_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    evaluator_coverage_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    symbols_json: Mapped[str] = mapped_column(Text, default="[]")
+    unknown_json: Mapped[str] = mapped_column(Text, default="[]")
+    source: Mapped[str] = mapped_column(String(64), default="learning_core")
+    computed_at: Mapped[float] = mapped_column(
+        Float, default=lambda: datetime.now(timezone.utc).timestamp())
+
+
+class LearningLessonDB(Base):
+    """One durable lesson in the sprint-ledger shape (step 5).
+
+    A lesson is a proposal until governance decides: `status` is
+    "proposed" at record time and only governance moves it (via
+    `record_lesson_status`, which records the verdict -- it never
+    performs the change the lesson proposes). `account_id` "" means
+    the lesson generalises across accounts (the shared ledger); a
+    per-account lesson names its account. `what_changed` stays NULL
+    until the lesson is acted on or documented as "watch another
+    week" (status "watching" + `review_by`).
+    """
+
+    __tablename__ = "learning_lessons"
+
+    lesson_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    day: Mapped[str] = mapped_column(String(10), index=True)
+    account_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    strategy_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    regime: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    statement: Mapped[str] = mapped_column(Text, default="")
+    evidence_refs_json: Mapped[str] = mapped_column(Text, default="{}")
+    what_changed: Mapped[str | None] = mapped_column(Text, nullable=True)
+    pending_decision: Mapped[str | None] = mapped_column(Text, nullable=True)
+    owner: Mapped[str] = mapped_column(String(64), default="")
+    review_by: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="proposed", index=True)
+    source: Mapped[str] = mapped_column(String(32), default="daily_review")
+    decided_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    decided_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    recorded_at: Mapped[float] = mapped_column(
+        Float, default=lambda: datetime.now(timezone.utc).timestamp())
+
+
 class ChallengeStateDB(Base):
     """Persisted challenge account states, so a HALTED account stays halted.
 

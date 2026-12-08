@@ -40,6 +40,7 @@ class EventType(str, Enum):
     RISK_VETO = "risk.veto"
     RISK_VETO_PERSIST_FAILED = "risk.veto_persist_failed"
     MANAGEMENT_PROOF_PERSIST_FAILED = "risk.management_proof_persist_failed"
+    LEARNING_CORE_PERSIST_FAILED = "learning.core_persist_failed"
     RISK_LIMIT_BREACH = "risk.limit_breach"
     SCHOOL_VETO = "decision.school_veto"
     POLICY_UPDATED = "learning.school_policy_updated"

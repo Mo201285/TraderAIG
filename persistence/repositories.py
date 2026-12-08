@@ -35,6 +35,8 @@ from persistence.models import (
     ExperienceRecordDB,
     EvaluationEvidenceRecord,
     EvaluationHaltRecord,
+    LearningEvidenceDB,
+    LearningLessonDB,
     LiveGrantRequestDB,
     LiveStateSnapshotDB,
     ManagementProofEventDB,
@@ -359,6 +361,31 @@ class RiskVetoRepository:
         }
 
 
+    def list_for_day(self, day_start: float, day_end: float, *,
+                     account_id: Optional[str] = None,
+                     limit: int = 5000) -> List[Dict]:
+        """All veto rows recorded in one UTC day, oldest first.
+
+        `account_id` filters to one account; with none given, all
+        accounts are read (the daily review covers both December
+        accounts). A row with no recorded_at cannot be placed in a
+        day and is excluded, never assigned to a day it may not
+        belong to -- the same rule as the proof-event day window.
+        """
+        query = select(VetoRecordDB).where(
+            VetoRecordDB.recorded_at >= float(day_start),
+            VetoRecordDB.recorded_at < float(day_end),
+        )
+        if account_id:
+            query = query.where(
+                VetoRecordDB.account_id == str(account_id))
+        rows = self._session.execute(
+            query.order_by(VetoRecordDB.recorded_at,
+                           VetoRecordDB.decision_id).limit(limit)
+        ).scalars().all()
+        return [self._row_to_veto(r) for r in rows]
+
+
 class ManagementProofRepository:
     """Persists/loads management proof events (idempotent by event_id)."""
 
@@ -544,6 +571,313 @@ class GrowthLedgerRepository:
             "unknown": loads(row.unknown_json or "[]"),
             "source": row.source,
             "computed_at": row.computed_at,
+        }
+
+
+class LearningEvidenceRepository:
+    """Persists/loads per-strategy per-regime per-day evidence rows.
+
+    One row per (account_id, strategy_id, regime, day), upserted by
+    `save_day`: a re-run rewrites the same row instead of duplicating
+    it, because the day's measurement is a revision, not a second
+    day. The session defaults to the live store (like
+    GrowthLedgerRepository): the learning ledger is a history that
+    must survive a restart, and a test-session default would silently
+    throw it away. Callers that need a test session pass one in.
+    """
+
+    def __init__(self, session: Optional[Session] = None) -> None:
+        self._session = session or make_live_session()
+
+    def save_day(self, row: Dict) -> None:
+        account_id = str(row.get("account_id") or "")
+        strategy_id = str(row.get("strategy_id") or "")
+        day = str(row.get("day") or "")
+        if not account_id or not strategy_id or not day:
+            raise ValueError(
+                "an evidence row needs account_id, strategy_id and day")
+        record = LearningEvidenceDB(
+            account_id=account_id,
+            strategy_id=strategy_id,
+            regime=str(row.get("regime") or ""),
+            day=day,
+            bar_source=str(row.get("bar_source") or "cloud"),
+            trips=_opt_int(row.get("trips")) or 0,
+            wins=_opt_int(row.get("wins")) or 0,
+            losses=_opt_int(row.get("losses")) or 0,
+            breakevens=_opt_int(row.get("breakevens")) or 0,
+            net_pnl=_opt_float(row.get("net_pnl")) or 0.0,
+            gross_win=_opt_float(row.get("gross_win")) or 0.0,
+            gross_loss=_opt_float(row.get("gross_loss")) or 0.0,
+            profit_factor=_opt_float(row.get("profit_factor")),
+            ev_per_trip_usd=_opt_float(row.get("ev_per_trip_usd")),
+            ev_per_trip_r=_opt_float(row.get("ev_per_trip_r")),
+            independent_signals=_opt_int(row.get("independent_signals")),
+            vetoes_total=_opt_int(row.get("vetoes_total")) or 0,
+            vetoes_by_reason_json=dumps(row.get("vetoes_by_reason") or {}),
+            tp2_opportunities=_opt_int(row.get("tp2_opportunities")) or 0,
+            tp2_fires=_opt_int(row.get("tp2_fires")) or 0,
+            tp2_missed=_opt_int(row.get("tp2_missed")) or 0,
+            tp2_fire_rate=_opt_float(row.get("tp2_fire_rate")),
+            time_stop_opportunities=(
+                _opt_int(row.get("time_stop_opportunities")) or 0),
+            time_stop_fires=_opt_int(row.get("time_stop_fires")) or 0,
+            time_stop_missed=_opt_int(row.get("time_stop_missed")) or 0,
+            time_stop_fire_rate=_opt_float(row.get("time_stop_fire_rate")),
+            breakeven_opportunities=(
+                _opt_int(row.get("breakeven_opportunities")) or 0),
+            breakeven_fires=_opt_int(row.get("breakeven_fires")) or 0,
+            breakeven_missed=_opt_int(row.get("breakeven_missed")) or 0,
+            breakeven_fire_rate=_opt_float(row.get("breakeven_fire_rate")),
+            stop_hits=_opt_int(row.get("stop_hits")) or 0,
+            stop_hits_after_tp2=_opt_int(row.get("stop_hits_after_tp2")) or 0,
+            stop_hits_after_breakeven=(
+                _opt_int(row.get("stop_hits_after_breakeven")) or 0),
+            stop_hits_after_time_stop=(
+                _opt_int(row.get("stop_hits_after_time_stop")) or 0),
+            stop_hits_nothing_fired=(
+                _opt_int(row.get("stop_hits_nothing_fired")) or 0),
+            stop_hit_rate=_opt_float(row.get("stop_hit_rate")),
+            unknown_reason_exits=_opt_int(row.get("unknown_reason_exits")) or 0,
+            equity_end=_opt_float(row.get("equity_end")),
+            trailing_dd_pct=_opt_float(row.get("trailing_dd_pct")),
+            target_progress_pct=_opt_float(row.get("target_progress_pct")),
+            feed_health_pct=_opt_float(row.get("feed_health_pct")),
+            evaluator_coverage_pct=_opt_float(
+                row.get("evaluator_coverage_pct")),
+            symbols_json=dumps(list(row.get("symbols") or [])),
+            unknown_json=dumps(list(row.get("unknown") or [])),
+            source=str(row.get("source") or "learning_core"),
+        )
+        self._session.merge(record)
+        self._session.commit()
+
+    def get_day(self, account_id: str, strategy_id: str,
+                regime: Optional[str], day: str) -> Optional[Dict]:
+        """One account's evidence row for one strategy/regime/day."""
+        row = self._session.get(
+            LearningEvidenceDB,
+            (str(account_id or ""), str(strategy_id or ""),
+             str(regime or ""), str(day or "")))
+        return self._row_to_evidence(row) if row is not None else None
+
+    def list_for_day(self, day: str, *,
+                     account_id: Optional[str] = None) -> List[Dict]:
+        """Every account's evidence rows for one UTC day."""
+        query = select(LearningEvidenceDB).where(
+            LearningEvidenceDB.day == str(day or ""))
+        if account_id:
+            query = query.where(
+                LearningEvidenceDB.account_id == str(account_id))
+        rows = self._session.execute(
+            query.order_by(LearningEvidenceDB.account_id,
+                           LearningEvidenceDB.strategy_id,
+                           LearningEvidenceDB.regime)).scalars().all()
+        return [self._row_to_evidence(r) for r in rows]
+
+    def list_for_strategy(self, strategy_id: str, *,
+                          start_day: str = "", end_day: str = "",
+                          account_id: Optional[str] = None) -> List[Dict]:
+        """One strategy's evidence rows, oldest day first.
+
+        `start_day` / `end_day` are inclusive YYYY-MM-DD bounds;
+        empty means open-ended. The weekly verdict reads a strategy
+        here, regime by regime, never by mixing strategies.
+        """
+        query = select(LearningEvidenceDB).where(
+            LearningEvidenceDB.strategy_id == str(strategy_id or ""))
+        if start_day:
+            query = query.where(LearningEvidenceDB.day >= str(start_day))
+        if end_day:
+            query = query.where(LearningEvidenceDB.day <= str(end_day))
+        if account_id:
+            query = query.where(
+                LearningEvidenceDB.account_id == str(account_id))
+        rows = self._session.execute(
+            query.order_by(LearningEvidenceDB.day,
+                           LearningEvidenceDB.account_id,
+                           LearningEvidenceDB.regime)).scalars().all()
+        return [self._row_to_evidence(r) for r in rows]
+
+    def list_for_window(self, start_day: str, end_day: str, *,
+                        account_id: Optional[str] = None) -> List[Dict]:
+        """All evidence rows in an inclusive YYYY-MM-DD window."""
+        query = select(LearningEvidenceDB).where(
+            LearningEvidenceDB.day >= str(start_day),
+            LearningEvidenceDB.day <= str(end_day))
+        if account_id:
+            query = query.where(
+                LearningEvidenceDB.account_id == str(account_id))
+        rows = self._session.execute(
+            query.order_by(LearningEvidenceDB.day,
+                           LearningEvidenceDB.account_id,
+                           LearningEvidenceDB.strategy_id,
+                           LearningEvidenceDB.regime)).scalars().all()
+        return [self._row_to_evidence(r) for r in rows]
+
+    @staticmethod
+    def _row_to_evidence(row: LearningEvidenceDB) -> Dict:
+        return {
+            "account_id": row.account_id,
+            "strategy_id": row.strategy_id,
+            # "" in storage means no regime label was supplied.
+            "regime": row.regime or None,
+            "day": row.day,
+            "bar_source": row.bar_source,
+            "trips": row.trips,
+            "wins": row.wins,
+            "losses": row.losses,
+            "breakevens": row.breakevens,
+            "net_pnl": row.net_pnl,
+            "gross_win": row.gross_win,
+            "gross_loss": row.gross_loss,
+            "profit_factor": row.profit_factor,
+            "ev_per_trip_usd": row.ev_per_trip_usd,
+            "ev_per_trip_r": row.ev_per_trip_r,
+            "independent_signals": row.independent_signals,
+            "vetoes_total": row.vetoes_total,
+            "vetoes_by_reason": loads(row.vetoes_by_reason_json or "{}"),
+            "tp2_opportunities": row.tp2_opportunities,
+            "tp2_fires": row.tp2_fires,
+            "tp2_missed": row.tp2_missed,
+            "tp2_fire_rate": row.tp2_fire_rate,
+            "time_stop_opportunities": row.time_stop_opportunities,
+            "time_stop_fires": row.time_stop_fires,
+            "time_stop_missed": row.time_stop_missed,
+            "time_stop_fire_rate": row.time_stop_fire_rate,
+            "breakeven_opportunities": row.breakeven_opportunities,
+            "breakeven_fires": row.breakeven_fires,
+            "breakeven_missed": row.breakeven_missed,
+            "breakeven_fire_rate": row.breakeven_fire_rate,
+            "stop_hits": row.stop_hits,
+            "stop_hits_after_tp2": row.stop_hits_after_tp2,
+            "stop_hits_after_breakeven": row.stop_hits_after_breakeven,
+            "stop_hits_after_time_stop": row.stop_hits_after_time_stop,
+            "stop_hits_nothing_fired": row.stop_hits_nothing_fired,
+            "stop_hit_rate": row.stop_hit_rate,
+            "unknown_reason_exits": row.unknown_reason_exits,
+            "equity_end": row.equity_end,
+            "trailing_dd_pct": row.trailing_dd_pct,
+            "target_progress_pct": row.target_progress_pct,
+            "feed_health_pct": row.feed_health_pct,
+            "evaluator_coverage_pct": row.evaluator_coverage_pct,
+            "symbols": loads(row.symbols_json or "[]"),
+            "unknown": loads(row.unknown_json or "[]"),
+            "source": row.source,
+            "computed_at": row.computed_at,
+        }
+
+
+class LearningLessonRepository:
+    """Persists/loads learning lessons (idempotent by lesson_id).
+
+    The session defaults to the test store (like
+    ManagementProofRepository): lessons are recorded through
+    `CanonicalState.record_learning_lesson`, which passes an explicit
+    live session when persistence is on. Callers that need a live
+    session pass one in.
+    """
+
+    def __init__(self, session: Optional[Session] = None) -> None:
+        self._session = session or bind_test_session()
+
+    def save(self, lesson: Dict) -> None:
+        lesson_id = str(lesson.get("lesson_id") or "")
+        if not lesson_id:
+            raise ValueError("a lesson needs a lesson_id")
+        if not str(lesson.get("statement") or "").strip():
+            raise ValueError("a lesson needs a non-empty statement")
+        row = LearningLessonDB(
+            lesson_id=lesson_id,
+            day=str(lesson.get("day") or ""),
+            account_id=str(lesson.get("account_id") or ""),
+            strategy_id=(str(lesson.get("strategy_id") or "") or None),
+            regime=(str(lesson.get("regime") or "") or None),
+            statement=str(lesson.get("statement") or ""),
+            evidence_refs_json=dumps(lesson.get("evidence_refs") or {}),
+            what_changed=(str(lesson.get("what_changed") or "") or None),
+            pending_decision=(
+                str(lesson.get("pending_decision") or "") or None),
+            owner=str(lesson.get("owner") or ""),
+            review_by=(str(lesson.get("review_by") or "") or None),
+            status=str(lesson.get("status") or "proposed"),
+            source=str(lesson.get("source") or "daily_review"),
+            decided_by=(str(lesson.get("decided_by") or "") or None),
+            decided_at=_opt_float(lesson.get("decided_at")),
+            recorded_at=_opt_float(lesson.get("recorded_at")) or 0.0,
+        )
+        self._session.merge(row)
+        self._session.commit()
+
+    def get(self, lesson_id: str) -> Optional[Dict]:
+        """One lesson by id, or None."""
+        row = self._session.get(LearningLessonDB, str(lesson_id or ""))
+        return self._row_to_lesson(row) if row is not None else None
+
+    def list(self, *, status: Optional[str] = None,
+             strategy_id: Optional[str] = None,
+             account_id: Optional[str] = None,
+             limit: int = 500) -> List[Dict]:
+        """Lessons, newest day first. Filters are exact matches;
+        with none given, all lessons are read."""
+        query = select(LearningLessonDB)
+        if status:
+            query = query.where(LearningLessonDB.status == str(status))
+        if strategy_id:
+            query = query.where(
+                LearningLessonDB.strategy_id == str(strategy_id))
+        if account_id is not None:
+            query = query.where(
+                LearningLessonDB.account_id == str(account_id))
+        rows = self._session.execute(
+            query.order_by(LearningLessonDB.day.desc(),
+                           LearningLessonDB.lesson_id).limit(limit)
+        ).scalars().all()
+        return [self._row_to_lesson(r) for r in rows]
+
+    def update_status(self, lesson_id: str, status: str, *,
+                      what_changed: Optional[str] = None,
+                      decided_by: Optional[str] = None,
+                      decided_at: Optional[float] = None) -> Optional[Dict]:
+        """Record governance's verdict on a lesson. Bookkeeping only:
+        this changes the lesson's standing, it never performs the
+        change the lesson proposes. Returns the updated lesson, or
+        None when the id is unknown."""
+        row = self._session.get(LearningLessonDB, str(lesson_id or ""))
+        if row is None:
+            return None
+        row.status = str(status)
+        if what_changed is not None:
+            row.what_changed = str(what_changed).strip() or None
+        if decided_by is not None:
+            row.decided_by = str(decided_by).strip() or None
+        row.decided_at = (
+            float(decided_at) if decided_at is not None else row.decided_at)
+        self._session.commit()
+        return self._row_to_lesson(row)
+
+    @staticmethod
+    def _row_to_lesson(row: LearningLessonDB) -> Dict:
+        return {
+            "lesson_id": row.lesson_id,
+            "day": row.day,
+            "account_id": row.account_id,
+            "strategy_id": row.strategy_id,
+            "regime": row.regime,
+            "statement": row.statement,
+            "evidence_refs": loads(row.evidence_refs_json or "{}"),
+            "what_changed": row.what_changed,
+            "pending_decision": row.pending_decision,
+            "owner": row.owner,
+            "review_by": row.review_by,
+            "status": row.status,
+            "source": row.source,
+            "decided_by": row.decided_by,
+            "decided_at": row.decided_at,
+            "recorded_at": row.recorded_at,
+            # Every stored lesson is a proposal until governance
+            # records a final verdict; "watching" still needs one.
+            "requires_governance": row.status in ("proposed", "watching"),
         }
 
 

@@ -183,6 +183,15 @@ class RiskState:
     # and the failure is loud: error log + risk.management_proof_persist_failed
     # event) -- the same fail-closed rule as vetoes.
     proof_persist_failures: int = 0
+    # Lessons the shared learning core recorded (step 5, design §5).
+    # Same shape as vetoes / proof events: complete-by-construction
+    # dicts (operations.learning_core.build_lesson), kept in memory
+    # either way; a durable-write failure is loud, never silent.
+    learning_lessons: List[Dict[str, Any]] = field(default_factory=list)
+    # Lessons whose durable write failed (the lesson stays in memory
+    # and the failure is loud: error log + learning.core_persist_failed
+    # event) -- the same fail-closed rule as vetoes and proof events.
+    learning_core_persist_failures: int = 0
     breaches: List[Dict[str, Any]] = field(default_factory=list)
 
     def as_dict(self) -> Dict[str, Any]:
@@ -474,6 +483,59 @@ class CanonicalState:
                 ))
             except Exception:  # noqa: BLE001 - recording must never brick management
                 log.exception("proof persist-failure event could not be emitted")
+
+    def record_learning_lesson(self, lesson: Dict[str, Any]) -> None:
+        """Record one learning-core lesson (step 5).
+
+        Same fail-closed rule as `record_veto` and
+        `record_management_event`: the lesson stays in memory either
+        way; a storage failure is loud (error log + bus event +
+        counter) and never raises into the trading path. Recording a
+        lesson is not acting on it -- lessons are proposals until
+        governance decides (design §7).
+        """
+        with self._lock:
+            if "recorded_at" not in lesson:
+                lesson["recorded_at"] = time.time()
+            self.risk.learning_lessons.append(lesson)
+        if not self._persist_learning_lesson(lesson):
+            with self._lock:
+                self.risk.learning_core_persist_failures += 1
+            log.error(f"Learning-lesson persistence FAILED for "
+                      f"{lesson.get('lesson_id', '?')}: "
+                      f"lesson kept in memory only; check the database")
+            try:
+                bus.emit(Event(
+                    type=EventType.LEARNING_CORE_PERSIST_FAILED,
+                    source="core.state",
+                    payload={"lesson_id": lesson.get("lesson_id"),
+                             "strategy_id": lesson.get("strategy_id")},
+                ))
+            except Exception:  # noqa: BLE001 - recording must never brick learning
+                log.exception("lesson persist-failure event could not be emitted")
+
+    @staticmethod
+    def _persist_learning_lesson(lesson: Dict[str, Any]) -> bool:
+        """Persist one lesson. True when saved or persistence is off.
+
+        False only on a storage error (the session is still always
+        closed). Callers treat False as a loud failure, never a silent
+        skip.
+        """
+        try:
+            from persistence.db import make_live_session, persistence_enabled
+            from persistence.repositories import LearningLessonRepository
+
+            if not persistence_enabled():
+                return True
+            session = make_live_session()
+            try:
+                LearningLessonRepository(session).save(lesson)
+            finally:
+                session.close()
+            return True
+        except Exception:  # noqa: BLE001
+            return False
 
     @staticmethod
     def _persist_management_event(event: Dict[str, Any]) -> bool:

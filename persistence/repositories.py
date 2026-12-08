@@ -35,6 +35,8 @@ from persistence.models import (
     ExperienceRecordDB,
     EvaluationEvidenceRecord,
     EvaluationHaltRecord,
+    EvaluatorRecommendationDB,
+    EvaluatorRunDB,
     LearningEvidenceDB,
     LearningLessonDB,
     LiveGrantRequestDB,
@@ -2062,4 +2064,198 @@ class LiveGrantRequestRepository:
             "requested_at": row.requested_at,
             "resolved_at": row.resolved_at,
             "resolved_by": row.resolved_by or "",
+        }
+
+
+class EvaluatorChainRepository:
+    """Persists/loads evaluator-chain run + recommendation records.
+
+    One row per run (run_id is a uuid) and one row per issued
+    recommendation (alert_id is the key): a re-run is a second
+    event, never an overwrite of the first run row, because the
+    loop's question -- "what did the evaluator see, what did it
+    refuse, and why?" -- needs the whole history. A re-issue of
+    the same alert merges into the same recommendation row: the
+    alert is the recommendation's identity (chart-alerts design
+    §10). The session defaults to the live store (like
+    ChallengeRepository and the growth ledger): the run record is
+    a governance record that must survive a restart. Callers
+    that need a test session pass one in.
+    """
+
+    def __init__(self, session: Optional[Session] = None) -> None:
+        self._session = session or make_live_session()
+
+    def save_run(self, row: Dict) -> None:
+        run_id = str(row.get("run_id") or "")
+        if not run_id:
+            raise ValueError("a run record needs run_id")
+        record = EvaluatorRunDB(
+            run_id=run_id,
+            account_id=str(row.get("account_id") or ""),
+            profile_name=str(row.get("profile_name") or ""),
+            venue=str(row.get("venue") or ""),
+            server=str(row.get("server") or ""),
+            mode=str(row.get("mode") or ""),
+            verdict=str(row.get("verdict") or ""),
+            cleared_seen=int(row.get("cleared_seen") or 0),
+            recommendations_count=int(
+                row.get("recommendations_count") or 0),
+            evaluated_count=int(row.get("evaluated_count") or 0),
+            global_refusal=(str(row.get("global_refusal") or "")
+                            or None),
+            global_refusal_code=(
+                str(row.get("global_refusal_code") or "") or None),
+            notes_json=dumps(list(row.get("notes") or [])),
+            evaluated_json=dumps(list(row.get("evaluated") or [])),
+            alert_events_json=dumps(
+                list(row.get("alert_events") or [])),
+            generated_at=_opt_float(row.get("generated_at")) or 0.0,
+            source=str(row.get("source") or "evaluator_chain"),
+        )
+        self._session.merge(record)
+        self._session.commit()
+
+    def get_run(self, run_id: str) -> Optional[Dict]:
+        """One run record by its id, or None."""
+        row = self._session.get(
+            EvaluatorRunDB, str(run_id or ""))
+        return self._row_to_run(row) if row is not None else None
+
+    def list_for_account(
+            self, account_id: str, *, limit: int = 100) -> List[Dict]:
+        """One account's run records, newest first."""
+        rows = self._session.execute(
+            select(EvaluatorRunDB).where(
+                EvaluatorRunDB.account_id == str(account_id or "")
+            ).order_by(
+                EvaluatorRunDB.generated_at.desc()
+            ).limit(max(int(limit), 1))).scalars().all()
+        return [self._row_to_run(r) for r in rows]
+
+    def save_recommendation(
+            self, run_id: str, rec: Dict) -> None:
+        alert_id = str(rec.get("alert_id") or "")
+        if not alert_id:
+            raise ValueError("a recommendation needs alert_id")
+        record = EvaluatorRecommendationDB(
+            alert_id=alert_id,
+            run_id=str(run_id or ""),
+            account_id=str(rec.get("account") or ""),
+            venue=str(rec.get("venue") or ""),
+            server=str(rec.get("server") or ""),
+            strategy_id=str(rec.get("strategy_id") or ""),
+            symbol=str(rec.get("symbol") or ""),
+            direction=str(rec.get("direction") or ""),
+            entry=_opt_float(rec.get("entry")) or 0.0,
+            entry_range_json=dumps(
+                list(rec.get("entry_range") or [])),
+            entry_bar_time=str(rec.get("entry_bar_time") or ""),
+            expires_at=str(rec.get("expires_at") or ""),
+            stop_loss=_opt_float(rec.get("stop_loss")) or 0.0,
+            sl_distance=_opt_float(rec.get("sl_distance")) or 0.0,
+            sl_distance_usd_per_lot=_opt_float(
+                rec.get("sl_distance_usd_per_lot")) or 0.0,
+            risk_usd=_opt_float(rec.get("risk_usd")) or 0.0,
+            risk_pct_equity=_opt_float(
+                rec.get("risk_pct_equity")) or 0.0,
+            take_profit_1=_opt_float(rec.get("take_profit_1")),
+            take_profit_2=_opt_float(rec.get("take_profit_2")),
+            lots=_opt_float(rec.get("lots")) or 0.0,
+            volume_min=_opt_float(rec.get("volume_min")) or 0.0,
+            volume_max=_opt_float(rec.get("volume_max")) or 0.0,
+            volume_step=_opt_float(rec.get("volume_step")) or 0.0,
+            competition_max_lots=_opt_float(
+                rec.get("competition_max_lots")),
+            commission_usd=_opt_float(
+                rec.get("commission_usd")) or 0.0,
+            net_ev_usd=_opt_float(rec.get("net_ev_usd")) or 0.0,
+            reason_json=dumps(rec.get("reason") or {}),
+            invalidation=(str(rec.get("invalidation") or "")
+                          or None),
+            condition=(str(rec.get("condition") or "") or None),
+            issued_at=str(rec.get("issued_at") or ""),
+            bar_window_ref_json=dumps(
+                rec.get("bar_window_ref") or {}),
+            source=str(rec.get("source") or "evaluator_chain"),
+        )
+        self._session.merge(record)
+        self._session.commit()
+
+    def get_recommendation(self, alert_id: str) -> Optional[Dict]:
+        """One recommendation by its alert id, or None."""
+        row = self._session.get(
+            EvaluatorRecommendationDB, str(alert_id or ""))
+        return (self._row_to_recommendation(row)
+                if row is not None else None)
+
+    def list_recommendations_for_run(
+            self, run_id: str, *, limit: int = 100) -> List[Dict]:
+        """One run's recommendations, newest issued first."""
+        rows = self._session.execute(
+            select(EvaluatorRecommendationDB).where(
+                EvaluatorRecommendationDB.run_id == str(run_id or "")
+            ).order_by(
+                EvaluatorRecommendationDB.issued_at.desc()
+            ).limit(max(int(limit), 1))).scalars().all()
+        return [self._row_to_recommendation(r) for r in rows]
+
+    @staticmethod
+    def _row_to_run(row: EvaluatorRunDB) -> Dict:
+        return {
+            "run_id": row.run_id,
+            "account_id": row.account_id,
+            "profile_name": row.profile_name,
+            "venue": row.venue,
+            "server": row.server,
+            "mode": row.mode,
+            "verdict": row.verdict,
+            "cleared_seen": row.cleared_seen,
+            "recommendations_count": row.recommendations_count,
+            "evaluated_count": row.evaluated_count,
+            "global_refusal": row.global_refusal,
+            "global_refusal_code": row.global_refusal_code,
+            "notes": loads(row.notes_json or "[]"),
+            "evaluated": loads(row.evaluated_json or "[]"),
+            "alert_events": loads(row.alert_events_json or "[]"),
+            "generated_at": row.generated_at,
+            "source": row.source,
+        }
+
+    @staticmethod
+    def _row_to_recommendation(
+            row: EvaluatorRecommendationDB) -> Dict:
+        return {
+            "alert_id": row.alert_id,
+            "run_id": row.run_id,
+            "account": row.account_id,
+            "venue": row.venue,
+            "server": row.server,
+            "strategy_id": row.strategy_id,
+            "symbol": row.symbol,
+            "direction": row.direction,
+            "entry": row.entry,
+            "entry_range": loads(row.entry_range_json or "[]"),
+            "entry_bar_time": row.entry_bar_time,
+            "expires_at": row.expires_at,
+            "stop_loss": row.stop_loss,
+            "sl_distance": row.sl_distance,
+            "sl_distance_usd_per_lot": row.sl_distance_usd_per_lot,
+            "risk_usd": row.risk_usd,
+            "risk_pct_equity": row.risk_pct_equity,
+            "take_profit_1": row.take_profit_1,
+            "take_profit_2": row.take_profit_2,
+            "lots": row.lots,
+            "volume_min": row.volume_min,
+            "volume_max": row.volume_max,
+            "volume_step": row.volume_step,
+            "competition_max_lots": row.competition_max_lots,
+            "commission_usd": row.commission_usd,
+            "net_ev_usd": row.net_ev_usd,
+            "reason": loads(row.reason_json or "{}"),
+            "invalidation": row.invalidation,
+            "condition": row.condition,
+            "issued_at": row.issued_at,
+            "bar_window_ref": loads(row.bar_window_ref_json or "{}"),
+            "source": row.source,
         }

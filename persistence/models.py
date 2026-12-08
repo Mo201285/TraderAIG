@@ -840,3 +840,115 @@ class LiveGrantRequestDB(Base):
     requested_at: Mapped[float] = mapped_column(Float, default=0.0)
     resolved_at: Mapped[float | None] = mapped_column(Float, nullable=True)
     resolved_by: Mapped[str] = mapped_column(String(64), default="")
+
+
+class EvaluatorRunDB(Base):
+    """One durable row per evaluator-chain run -- the recorded
+    loop turn that produced (or refused) recommendations.
+
+    Integration-design step 10 (design §2/§3.3/§5/§6, joint م3):
+    the evaluator turns cleared strategies + venue bars into
+    recommendations. Every run writes one row, recommendations
+    or not, so the loop can answer "what did the evaluator see,
+    what did it refuse, and why?" -- the question the Dec 7
+    manual XAUUSD trade (no cleared strategy, no evaluator in
+    the loop, -$1,611) could never answer. `run_id` is a uuid;
+    a re-run is a new row, never an overwrite, because a re-run
+    is a second event. The per-strategy verdicts live in
+    `evaluated_json` (one row per cleared entry: signal, refusal
+    code, or recommendation key) and the issued recommendations
+    live in `evaluator_recommendations`, keyed by `alert_id`.
+    """
+
+    __tablename__ = "evaluator_runs"
+    __table_args__ = (
+        PrimaryKeyConstraint("run_id", name="pk_evaluator_runs"),
+    )
+
+    run_id: Mapped[str] = mapped_column(String(64))
+    account_id: Mapped[str] = mapped_column(String(64))
+    profile_name: Mapped[str] = mapped_column(String(128))
+    venue: Mapped[str] = mapped_column(String(64))
+    server: Mapped[str] = mapped_column(String(128))
+    mode: Mapped[str] = mapped_column(String(16))  # advisory / auto
+    verdict: Mapped[str] = mapped_column(
+        String(16))  # completed / auto / global_refusal
+    cleared_seen: Mapped[int] = mapped_column(Integer, default=0)
+    recommendations_count: Mapped[int] = mapped_column(
+        Integer, default=0)
+    evaluated_count: Mapped[int] = mapped_column(Integer, default=0)
+    global_refusal: Mapped[str | None] = mapped_column(
+        String(512), nullable=True)
+    global_refusal_code: Mapped[str | None] = mapped_column(
+        String(64), nullable=True)
+    notes_json: Mapped[str] = mapped_column(Text, default="[]")
+    evaluated_json: Mapped[str] = mapped_column(Text, default="[]")
+    alert_events_json: Mapped[str] = mapped_column(Text, default="[]")
+    generated_at: Mapped[float] = mapped_column(Float, default=0.0)
+    source: Mapped[str] = mapped_column(
+        String(64), default="evaluator_chain")
+
+
+class EvaluatorRecommendationDB(Base):
+    """One durable row per issued recommendation -- the alert
+    itself, keyed by its `alert_id`.
+
+    Integration-design step 10 (design §2/§3.3/§6 + chart-alerts
+    design §10): the recommendation is the chart alert's
+    identity. `alert_id` is the primary key: a re-issue of the
+    same alert (same strategy, direction, entry bar) is the same
+    recommendation, so it merges into the same row and the run
+    link moves to the latest run that issued it. The full trade
+    data lives in the row itself (entry range, SL/TP, lots, risk,
+    commission, net EV, reason, invalidation, bar window) so the
+    step-8 check, the chart layer, and the outcome job never need
+    a later re-derivation. The outcome (won/lost/expired/
+    indeterminate) is measured from the chart by step (c), not
+    stored here.
+    """
+
+    __tablename__ = "evaluator_recommendations"
+    __table_args__ = (
+        PrimaryKeyConstraint(
+            "alert_id", name="pk_evaluator_recommendations"),
+    )
+
+    alert_id: Mapped[str] = mapped_column(String(128))
+    run_id: Mapped[str] = mapped_column(String(64))
+    account_id: Mapped[str] = mapped_column(String(64))
+    venue: Mapped[str] = mapped_column(String(64))
+    server: Mapped[str] = mapped_column(String(128))
+    strategy_id: Mapped[str] = mapped_column(String(128))
+    symbol: Mapped[str] = mapped_column(String(32))
+    direction: Mapped[str] = mapped_column(String(16))
+    entry: Mapped[float] = mapped_column(Float)
+    entry_range_json: Mapped[str] = mapped_column(Text, default="[]")
+    entry_bar_time: Mapped[str] = mapped_column(String(64))
+    expires_at: Mapped[str] = mapped_column(String(64))
+    stop_loss: Mapped[float] = mapped_column(Float)
+    sl_distance: Mapped[float] = mapped_column(Float)
+    sl_distance_usd_per_lot: Mapped[float] = mapped_column(Float)
+    risk_usd: Mapped[float] = mapped_column(Float)
+    risk_pct_equity: Mapped[float] = mapped_column(Float)
+    take_profit_1: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+    take_profit_2: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+    lots: Mapped[float] = mapped_column(Float)
+    volume_min: Mapped[float] = mapped_column(Float)
+    volume_max: Mapped[float] = mapped_column(Float)
+    volume_step: Mapped[float] = mapped_column(Float)
+    competition_max_lots: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+    commission_usd: Mapped[float] = mapped_column(Float)
+    net_ev_usd: Mapped[float] = mapped_column(Float)
+    reason_json: Mapped[str] = mapped_column(Text, default="{}")
+    invalidation: Mapped[str | None] = mapped_column(
+        String(512), nullable=True)
+    condition: Mapped[str | None] = mapped_column(
+        Text, nullable=True)
+    issued_at: Mapped[str] = mapped_column(String(64))
+    bar_window_ref_json: Mapped[str] = mapped_column(
+        Text, default="{}")
+    source: Mapped[str] = mapped_column(
+        String(64), default="evaluator_chain")

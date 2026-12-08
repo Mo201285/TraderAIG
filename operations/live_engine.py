@@ -1294,7 +1294,7 @@ class LiveEngine:
         self._stop.set()
         # A stopped venue engine releases its pins: the next engine built
         # for these windows decides its own source.
-        for sym, tf in list(self._signal_source_preferences):
+        for sym, tf in list(getattr(self, '_signal_source_preferences', [])):
             try:
                 self._plane.clear_source_preference(sym, tf)
             except Exception:  # noqa: BLE001 - stop must never fail on this
@@ -1309,6 +1309,7 @@ class LiveEngine:
 
     # -- Status ---------------------------------------------------------
     def status(self) -> Dict:
+        plane = getattr(self, "_plane", None)
         base = self._adapter.status()
         base.update({
             "cycles": self._cycles,
@@ -1319,8 +1320,9 @@ class LiveEngine:
             "htf_timeframe": self._htf_timeframe,
             "paper": self._paper,
             "account_id": self._account_id,
-            "signal_source": self._signal_source,
-            "signal_source_preferences": self._plane.source_preferences(),
+            "signal_source": getattr(self, "_signal_source", "cloud"),
+            "signal_source_preferences": (
+                plane.source_preferences() if plane is not None else []),
             "errors": self._errors[-5:],
             "running": bool(self._thread and self._thread.is_alive()),
             "last_stop": self._last_stop or self._read_last_stop(),

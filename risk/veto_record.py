@@ -51,6 +51,11 @@ class VetoReasonCode(str, Enum):
     SYMBOL_EXPOSURE = "symbol_exposure"
     SIZE = "size"
     PRICE_QUALITY = "price_quality"
+    # Feed preconditions (integration-design build step 2): run first
+    # in veto_reason; wired into the writer at the step-1/step-2
+    # merge so their rows carry the real code, not "unspecified".
+    FEED_HEALTH = "feed_health"
+    VENUE_CLOUD_DIVERGENCE = "venue_cloud_divergence"
     STRATEGY_GATE = "strategy_gate"
     PORTFOLIO_ALLOCATION = "portfolio_allocation"
     CHALLENGE_POLICY = "challenge_policy"

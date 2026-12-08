@@ -213,6 +213,17 @@ class MarketState:
     volume_max: float = 0.0
     regime: Optional[RegimeSnapshot] = None
     candles: Dict[str, List[float]] = field(default_factory=dict)
+    # Wall-clock epoch (time.time()) when this quote was last accepted by
+    # MarketPlane.publish_quote; 0.0 when the quote never passed through
+    # the plane (backtest / paper / test fixtures build MarketState
+    # directly). The governor's live-only feed-health sub-checks key on
+    # this field: it is the only wall-clock timestamp on the quote.
+    # `last_tick_time` above is the VENUE's clock (MT5 server-local, e.g.
+    # UTC+1 on FTTrading, UTC+2 on FundedNext-Server3) and must never be
+    # compared with wall-clock time: a naive `time.time() -
+    # last_tick_time` reads ~0 for every live MT5 tick (the server runs
+    # ahead of UTC) and only fires after a stall longer than the offset.
+    published_at: float = 0.0
 
     def as_dict(self) -> Dict[str, Any]:
         return {k: v for k, v in self.__dict__.items()}

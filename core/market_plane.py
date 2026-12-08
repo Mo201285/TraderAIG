@@ -48,6 +48,11 @@ from core.state import MarketState, state
 
 log = get_logger("core.market_plane")
 
+# Quote-freshness rule: a quote is fresh while its age is at most this many
+# seconds. The Risk Governor's feed-health check reuses this exact rule
+# (it imports this constant) so the threshold is defined once, here.
+DEFAULT_STALE_QUOTE_SECONDS: float = 120.0
+
 # Timeframe -> bar duration in seconds. MT5 naming is the canonical internal
 # vocabulary; venue interval strings are normalized on ingest.
 TIMEFRAME_SECONDS: Dict[str, int] = {
@@ -333,7 +338,7 @@ class MarketPlane:
 
     def __init__(self, *, max_bars: int = 600, max_windows: int = 64,
                  max_shadow: int = 5, max_errors: int = 5,
-                 stale_quote_seconds: float = 120.0,
+                 stale_quote_seconds: float = DEFAULT_STALE_QUOTE_SECONDS,
                  min_pull_interval: float = 5.0) -> None:
         self._lock = threading.RLock()
         self._windows: Dict[Tuple[str, str, str], FeedWindow] = {}
@@ -430,9 +435,17 @@ class MarketPlane:
                     return self._quotes[key]
             quote.symbol = sym
             self._quotes[key] = quote
+            # Stamp the wall-clock publish time ON the quote itself, next
+            # to the meta copy below: the Risk Governor reads feed health
+            # from the MarketState alone (it holds no plane reference),
+            # and this is the only wall-clock timestamp on the quote --
+            # `last_tick_time` is the venue's (server-local) clock. A
+            # publish refused into `quote_shadow` above keeps the
+            # canonical quote's earlier stamp, which is the honest age.
+            quote.published_at = _now()
             self._quote_meta[key] = {
                 "source": src,
-                "published_at": _now(),
+                "published_at": quote.published_at,
                 "derived": bool(derived),
                 "tick_time": float(getattr(quote, "last_tick_time", 0.0) or 0.0),
             }

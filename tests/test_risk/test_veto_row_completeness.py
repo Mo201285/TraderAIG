@@ -122,7 +122,11 @@ GOVERNOR_CASES = [
     ("drawdown", {}, "drawdown", {"dd"}),
     ("symbol_exposure", {}, "symbol_exposure", {"current", "proposed", "max"}),
     ("size", {"size": 3.0}, "size", {"size", "max"}),
-    ("price_quality", {"stop_loss": 1900.0}, "price_quality",
+    # Spread-ratio shape: feed-health (step 2) refuses first -- it runs
+    # before price_quality on the same bound -- so the row code is
+    # feed_health; price_quality still runs and its detail stays in
+    # guard_values["price_quality"].
+    ("feed_health", {"stop_loss": 1900.0}, "feed_health",
      {"spread", "ratio", "limit"}),
     ("strategy_gate", {"strategy_stage": "research"}, "strategy_gate",
      {"strategy_id", "stage", "floor"}),
@@ -144,7 +148,7 @@ def _setup_case(name, s):
         s.risk.peak_equity = 100000.0
     elif name == "symbol_exposure":
         s.risk.exposure_by_symbol = {"XAUUSD": 6.0}
-    elif name == "price_quality":
+    elif name == "feed_health":
         s.upsert_market(MarketState(symbol="XAUUSD", bid=2000.0, ask=2010.0,
                                     spread=10.0, last_price=2000.25,
                                     last_tick_time=1.0, tick_size=0.01,
@@ -171,6 +175,10 @@ def test_governor_veto_writes_complete_row(name, overrides, code, guard_keys):
     failed = [c for c in row["checks"] if not c.get("passed", True)]
     assert failed and failed[0]["name"] == code
     assert guard_keys <= set(row["guard_values"][code].keys())
+    if name == "feed_health":
+        # The downstream price-quality guard still measured the same
+        # spread shape; feed-health is simply the first refusal.
+        assert "price_quality" in row["guard_values"]
 
 
 def test_governor_veto_uses_explicit_account_id():

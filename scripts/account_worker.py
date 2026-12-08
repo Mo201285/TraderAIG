@@ -207,6 +207,26 @@ def _validate_order_frame(payload: Any, account_id: str) -> Dict[str, Any]:
     }
 
 
+def signal_source_from_entry(entry: Any) -> str:
+    """The signal source for one managed entry; default cloud, fail closed.
+
+    The entry's ``signal_source`` is 'cloud' (today's behaviour) unless
+    it is explicitly 'venue', which pins the account's engine windows to
+    the terminal's bars (step 6). Anything else is a misconfiguration and
+    raises instead of silently choosing a source. The live cutover is a
+    governance decision, recorded in competitions.json, never a default.
+    """
+    raw = (entry or {}).get("signal_source")
+    if raw is None or str(raw).strip() == "":
+        return "cloud"
+    value = str(raw).strip().lower()
+    if value not in ("cloud", "venue"):
+        raise ValueError(
+            "account_worker: signal_source must be 'cloud' or 'venue', "
+            f"got {raw!r}")
+    return value
+
+
 class WorkerState:
     """The one fact this worker holds: a bound terminal for one account.
 
@@ -787,7 +807,8 @@ class WorkerState:
             self.account_id, adapter=adapter,
             login=entry["login"], server=entry["server"],
             symbols=list(symbols),
-            reconciliation_evidence=_WorkerSyncEvidence(self))
+            reconciliation_evidence=_WorkerSyncEvidence(self),
+            signal_source=signal_source_from_entry(entry))
         self._engine = engine
         return engine
 

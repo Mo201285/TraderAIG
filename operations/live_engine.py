@@ -14,7 +14,7 @@ import os
 import threading
 from pathlib import Path
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from core.config import settings
 from core.logging import get_logger
@@ -293,7 +293,8 @@ class LiveEngine:
                  stop_paper_engine_on_live: bool = True,
                  disconnect_on_stop: bool = True,
                  reconciliation_evidence: Optional[Any] = None,
-                 stop_record_name: Optional[str] = None) -> None:
+                 stop_record_name: Optional[str] = None,
+                 signal_source: str = "cloud") -> None:
         self._adapter = adapter or mt5_adapter
         # The configured universe: the operator's explicit list, or
         # MT5_SYMBOLS. It narrows the fixed pairs provider's ceiling, never
@@ -352,6 +353,19 @@ class LiveEngine:
         # legacy shared file, which is the singleton's behaviour.
         self._stop_record_name = (
             str(stop_record_name).strip() if stop_record_name else None)
+        # Signal-source migration (step 6): the venue path is available
+        # behind an explicit, default-off switch. "cloud" (the default)
+        # keeps today's behaviour exactly; "venue" pins this engine's
+        # windows to the terminal's bars. The live cutover is a
+        # governance decision, not a code default -- nothing here flips
+        # it. An unknown value fails fast at construction.
+        src = str(signal_source or "cloud").strip().lower()
+        if src not in ("cloud", "venue"):
+            raise ValueError(
+                f"signal_source must be 'cloud' or 'venue', "
+                f"got {signal_source!r}")
+        self._signal_source = src
+        self._signal_source_preferences: List[Tuple[str, str]] = []
         self._paper_seeded = False
         self._paper_desks: Dict[str, PaperExecutor] = {}
         # The engine's account: explicit when constructed for a named
@@ -378,7 +392,8 @@ class LiveEngine:
         # The cloud is the primary candle source: one shared Twelve Data
         # cache and budget on the cloud backend. When it raises (cloud
         # unreachable, no key, budget spent) the pull falls back to the
-        # direct Twelve Data feed below, then MT5, then OKX.
+        # direct Twelve Data feed below, then MT5, then OKX. (Unless the
+        # venue signal-source switch pins the window to MT5 -- step 6.)
         self._plane.register_feed("cloud", CloudFeed())
         # Twelve Data direct is the fallback when the cloud feed fails.
         # The plane tries its registered feeds in rank order, so when this
@@ -390,6 +405,22 @@ class LiveEngine:
         # and MT5 both fail. No strategy trades live on OKX bars until
         # re-validated on them through governance.
         self._plane.register_feed("cex", OKXFeed())
+        # Step 6: when the venue switch is on, pin this engine's windows
+        # to the terminal's bars. The pin is set at construction (and
+        # cleared at stop), so a venue engine never reads a cloud bar
+        # and a cloud engine is untouched by this switch.
+        if self._signal_source == "venue":
+            timeframes = [self._timeframe]
+            if self._htf_timeframe:
+                timeframes.append(self._htf_timeframe)
+            for sym in self._symbols:
+                for tf in timeframes:
+                    self._plane.set_source_preference(sym, tf, "mt5")
+                    self._signal_source_preferences.append((sym, tf))
+            log.warning(
+                "LiveEngine signal source VENUE for %s: windows pinned to "
+                "mt5 bars (governance cutover); the cloud path is not live",
+                ",".join(self._symbols))
         self._pos_manager = PositionManager(
             adapter=self._adapter, paper=paper,
             ledger_path=str(settings.logging.directory / ledger_name),
@@ -415,6 +446,11 @@ class LiveEngine:
     def account_id(self) -> str:
         """This engine's registry account id ("" when unknown)."""
         return self._account_id
+
+    @property
+    def signal_source(self) -> str:
+        """'cloud' (default) or 'venue': where this engine's bars come from."""
+        return self._signal_source
 
     @property
     def adapter(self) -> MT5Adapter:
@@ -1256,6 +1292,15 @@ class LiveEngine:
         self._record_stop(reason, caller,
                           bool(self._thread and self._thread.is_alive()))
         self._stop.set()
+        # A stopped venue engine releases its pins: the next engine built
+        # for these windows decides its own source.
+        for sym, tf in list(self._signal_source_preferences):
+            try:
+                self._plane.clear_source_preference(sym, tf)
+            except Exception:  # noqa: BLE001 - stop must never fail on this
+                log.warning("LiveEngine: could not clear source preference "
+                            "%s/%s", sym, tf)
+        self._signal_source_preferences = []
         if self._thread:
             self._thread.join(timeout=5)
         if getattr(self, "_disconnect_on_stop", True):
@@ -1274,6 +1319,8 @@ class LiveEngine:
             "htf_timeframe": self._htf_timeframe,
             "paper": self._paper,
             "account_id": self._account_id,
+            "signal_source": self._signal_source,
+            "signal_source_preferences": self._plane.source_preferences(),
             "errors": self._errors[-5:],
             "running": bool(self._thread and self._thread.is_alive()),
             "last_stop": self._last_stop or self._read_last_stop(),

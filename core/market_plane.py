@@ -347,6 +347,14 @@ class MarketPlane:
         self._quote_meta: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._quote_shadow: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
         self._feeds: Dict[Tuple[str, str], CandleFetcher] = {}
+        # Per-window source preference (step 6): a pinned window is
+        # pulled and published from one named source only, and never
+        # falls back. Keyed (account_scope, symbol, timeframe); empty
+        # until an engine pins its windows. A preference is a
+        # governance switch, not a fallback list: when the pinned feed
+        # is down, reads fail closed (empty) instead of serving
+        # another source's bars.
+        self._source_preferences: Dict[Tuple[str, str, str], str] = {}
         self._max_bars = max_bars
         self._max_windows = max_windows
         self._max_shadow = max_shadow
@@ -391,6 +399,61 @@ class MarketPlane:
         with self._lock:
             return sorted(source for feed_scope, source in self._feeds
                           if feed_scope == scope)
+
+    # -- source preference (step 6) ------------------------------------
+    def _preference_for(self, scope: str, symbol: str,
+                        timeframe: str) -> Optional[str]:
+        """The pinned source for one window, or None (no preference)."""
+        return self._source_preferences.get(
+            (scope, canonical_symbol(symbol),
+             canonical_timeframe(timeframe)))
+
+    def set_source_preference(self, symbol: str, timeframe: str,
+                              source: str, *,
+                              account_scope: str = "") -> None:
+        """Pin one window to one source (governance switch, step 6).
+
+        A pinned window is pulled and published from `source` only:
+        any other source's publish is shadowed and a pull from any
+        other feed is never attempted. When the pinned feed is
+        unavailable the read fails closed (empty) -- it never falls
+        back to another source. `source` is the feed name as
+        registered ("mt5" for venue bars).
+        """
+        scope = str(account_scope or "").strip()
+        src = str(source or "").strip().lower()
+        if not src:
+            raise ValueError("source preference needs a non-empty source")
+        key = (scope, canonical_symbol(symbol),
+               canonical_timeframe(timeframe))
+        with self._lock:
+            self._source_preferences[key] = src
+        log.info("market plane: %s/%s pinned to source %s",
+                 key[1], key[2], src)
+
+    def clear_source_preference(self, symbol: str, timeframe: str, *,
+                                account_scope: str = "") -> bool:
+        """Remove one window's source pin. Returns True if one existed."""
+        key = (str(account_scope or "").strip(),
+               canonical_symbol(symbol), canonical_timeframe(timeframe))
+        with self._lock:
+            return self._source_preferences.pop(key, None) is not None
+
+    def source_preference(self, symbol: str, timeframe: str, *,
+                          account_scope: str = "") -> Optional[str]:
+        """The pinned source for one window, or None."""
+        return self._preference_for(str(account_scope or "").strip(),
+                                    symbol, timeframe)
+
+    def source_preferences(self, *,
+                           account_scope: str = "") -> Dict[str, str]:
+        """All pins for one scope, as "SYMBOL/TIMEFRAME" -> source."""
+        scope = str(account_scope or "").strip()
+        with self._lock:
+            return {f"{sym}/{tf}": src
+                    for (item_scope, sym, tf), src
+                    in self._source_preferences.items()
+                    if item_scope == scope}
 
     # -- quotes (ticks) --------------------------------------------------
     def publish_quote(self, quote: MarketState, source: str = "mt5",
@@ -539,8 +602,23 @@ class MarketPlane:
             tf = canonical_timeframe(timeframe)
             key = (scope, sym, tf)
             win = self._existing(sym, tf, scope)
-            if not reown and win is not None and win.source and \
-                    source_rank(win.source) > source_rank(source):
+            pref = self._preference_for(scope, sym, tf)
+            if pref is not None and str(source or "").strip().lower() != pref:
+                # A pinned window takes bars from the pinned source only:
+                # any other source is shadowed, never merged and never
+                # a fallback. (Step 6: the venue pin.)
+                if win is not None:
+                    win.shadowed.append({"source": source, "at": _now(),
+                                         "bars": len(candles),
+                                         "why": f"window pinned to source {pref}"})
+                    del win.shadowed[:-self._max_shadow]
+                return None
+            # The pin is authoritative: the pinned source re-owns the
+            # window even when a higher-ranked source owned it, so the
+            # rank check below applies only to unpinned windows.
+            if (pref is None and not reown and win is not None
+                    and win.source
+                    and source_rank(win.source) > source_rank(source)):
                 win.shadowed.append({"source": source, "at": _now(),
                                      "bars": len(candles),
                                      "why": "lower priority than the window owner"})
@@ -583,8 +661,17 @@ class MarketPlane:
             tf = canonical_timeframe(timeframe)
             key = (scope, sym, tf)
             win = self._existing(sym, tf, scope)
-            if win is not None and win.source and \
-                    source_rank(win.source) > source_rank(source):
+            pref = self._preference_for(scope, sym, tf)
+            if pref is not None and str(source or "").strip().lower() != pref:
+                # A pinned window takes bars from the pinned source only.
+                if win is not None:
+                    win.shadowed.append({"source": source, "at": _now(),
+                                         "bars": len(bars),
+                                         "why": f"window pinned to source {pref}"})
+                    del win.shadowed[:-self._max_shadow]
+                return 0
+            if (pref is None and win is not None and win.source
+                    and source_rank(win.source) > source_rank(source)):
                 win.shadowed.append({"source": source, "at": _now(),
                                      "bars": len(bars),
                                      "why": "lower priority than the window owner"})
@@ -879,7 +966,13 @@ class MarketPlane:
             if last_pull and now - last_pull < self._min_pull_interval:
                 return False
             owner_registered = win.source in feeds if win is not None else False
+            pref = self._preference_for(account_scope, symbol, timeframe)
         if win is None or not win.bars:
+            return True
+        # A pinned window owned by another source must be re-pulled from
+        # the pinned feed: the pin, not the owner, decides the source.
+        if (pref is not None and win is not None and win.source
+                and win.source.lower() != pref):
             return True
         # A window owned by a publishing producer that is NOT a registered
         # feed (e.g. `bridge:file` appending frames) must still be able to yield
@@ -904,6 +997,10 @@ class MarketPlane:
               now: float, account_scope: str = "") -> Optional[FeedWindow]:
         """Pull from the highest-ranked registered feed for this symbol.
 
+        A source preference (step 6) overrides all of the above: the
+        pinned feed alone is tried, and when it is unavailable the pull
+        fails closed with no fallback to another feed.
+
         Preference: the source that already owns the window *if it is a
         registered feed*, else the highest priority registered feed. An owner
         that is not a registered feed (a publishing producer such as
@@ -927,16 +1024,40 @@ class MarketPlane:
         if not feeds:
             return None
         ranked = sorted(feeds, key=lambda s: (source_rank(s), s), reverse=True)
-        if owner in feeds:
+        pref = self._preference_for(account_scope, symbol, timeframe)
+        if pref is not None:
+            if pref not in feeds:
+                # Fail closed: the pinned feed is not registered, so
+                # there is nothing to pull from and no silent fallback.
+                log.warning("market plane: pinned feed %s is not registered "
+                            "for %s %s; refusing pull",
+                            pref, symbol, timeframe)
+                with self._lock:
+                    win = self._windows.get((account_scope, symbol,
+                                             timeframe))
+                    if win is None:
+                        win = FeedWindow(symbol=symbol, timeframe=timeframe)
+                        self._windows[(account_scope, symbol, timeframe)] = win
+                    win.errors.append(f"pinned feed {pref} is not registered")
+                    del win.errors[:-self._max_errors]
+                return None
+            # The pinned feed alone, and it re-owns the window when the
+            # owner is another source (the pin is the governance decision
+            # that this window now belongs to the pinned feed).
+            candidates = [pref]
+            reown_flags = [owner != pref]
+        elif owner in feeds:
             candidates = [owner] + [s for s in ranked if s != owner]
+            reown_flags = [False] + [True] * (len(candidates) - 1)
         else:
             # Highest rank wins; a rank tie resolves by name so the pull target
             # is never left to dict ordering.
             candidates = ranked
+            reown_flags = [False] + [True] * (len(candidates) - 1)
         for index, source in enumerate(candidates):
             window = self._fetch_into(
                 source, feeds[source], symbol, timeframe, count, now,
-                account_scope, reown=index > 0,
+                account_scope, reown=reown_flags[index],
             )
             if window is not None:
                 return window
@@ -984,6 +1105,13 @@ class MarketPlane:
         sym = canonical_symbol(symbol)
         tf = canonical_timeframe(timeframe)
         now = _now()
+        pref = self._preference_for(str(account_scope or "").strip(),
+                                    sym, tf)
+        if pref is not None and source and str(source).strip().lower() != pref:
+            log.warning("market plane: refresh asked for %s on %s %s, "
+                        "which is pinned to %s; refusing",
+                        source, sym, tf, pref)
+            return None
         if source:
             key = str(source).strip().lower()
             with self._lock:
@@ -1059,6 +1187,7 @@ class MarketPlane:
                 self._quotes.clear()
                 self._quote_meta.clear()
                 self._quote_shadow.clear()
+                self._source_preferences.clear()
                 return n
 
             sym = canonical_symbol(symbol) if symbol is not None else None
@@ -1079,6 +1208,18 @@ class MarketPlane:
             for key in window_keys:
                 self._windows.pop(key, None)
                 self._last_pull_at.pop(key, None)
+            # A reset of a window drops its pin too: a stale pin would
+            # otherwise re-source a window the operator just cleared.
+            pref_tf = (canonical_timeframe(timeframe)
+                       if timeframe is not None else None)
+            pref_keys = [
+                key for key in self._source_preferences
+                if (sym is None or key[1] == sym)
+                and (pref_tf is None or key[2] == pref_tf)
+                and (scope is None or key[0] == scope)
+            ]
+            for key in pref_keys:
+                self._source_preferences.pop(key, None)
 
             quote_keys = []
             if timeframe is None:
@@ -1160,6 +1301,11 @@ class MarketPlane:
             "windows": windows,
             "quotes": quotes,
             "counters": counters,
+            "source_preferences": {
+                f"{sym}/{tf}": src
+                for (item_scope, sym, tf), src
+                in self._source_preferences.items()
+                if item_scope == scope},
             "summary": {
                 "quotes_total": len(quotes),
                 "quotes_fresh": sum(1 for q in quotes.values()
@@ -1319,6 +1465,25 @@ class MarketPlaneScope:
 
     def snapshot(self) -> Dict[str, Any]:
         return self.plane.snapshot(account_scope=self.account_scope)
+
+    def set_source_preference(self, symbol: str, timeframe: str,
+                              source: str) -> None:
+        self.plane.set_source_preference(
+            symbol, timeframe, source, account_scope=self.account_scope)
+
+    def clear_source_preference(self, symbol: str,
+                                timeframe: str) -> bool:
+        return self.plane.clear_source_preference(
+            symbol, timeframe, account_scope=self.account_scope)
+
+    def source_preference(self, symbol: str,
+                          timeframe: str) -> Optional[str]:
+        return self.plane.source_preference(
+            symbol, timeframe, account_scope=self.account_scope)
+
+    def source_preferences(self) -> Dict[str, str]:
+        return self.plane.source_preferences(
+            account_scope=self.account_scope)
 
 
 # The live process-wide plane. Backtests/labs/tests instantiate their own.

@@ -29,6 +29,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from core.contracts import Candle  # noqa: E402
+from core.market_plane import (  # noqa: E402
+    canonical_timeframe, is_known_timeframe)
 from research.strategy_lab.contracts import (  # noqa: E402
     MATRIX_FAMILIES,
     DrawdownMode,
@@ -320,7 +322,8 @@ def generate_synthetic(symbol: str, count: int, seed: int = 42) -> List[Candle]:
 def load_candles(source: str, symbol: str, count: int,
                  csv_path: Optional[Path] = None,
                  start_pos: int = 0,
-                 interval: str = "1min") -> List[Candle]:
+                 interval: str = "1min",
+                 timeframe: str = "M1") -> List[Candle]:
     if source == "mt5":
         return load_mt5(symbol, "M1", count, start_pos=start_pos)
     if source == "csv":
@@ -328,7 +331,16 @@ def load_candles(source: str, symbol: str, count: int,
             raise ValueError("start_pos is supported only for source 'mt5'")
         if csv_path is None:
             raise ValueError("csv_path is required when source is 'csv'")
-        return load_csv(csv_path, symbol, "M1")
+        # The csv leg carries the caller's timeframe (the engine's M15
+        # for a venue revalidation); it used to hardcode M1, which
+        # silently evaluated a different bar series than the engine
+        # signals on. The mt5 leg stays M1 (its own terminal leg).
+        # Strict: canonical_timeframe is a normalizer (junk -> default),
+        # so an unknown spelling must fail here, never silently relabel
+        # the bars.
+        if not is_known_timeframe(timeframe):
+            raise ValueError(f"unknown timeframe {timeframe!r}")
+        return load_csv(csv_path, symbol, canonical_timeframe(timeframe))
     if source == "synthetic":
         return generate_synthetic(symbol, count)
     if source == "twelvedata":
@@ -435,7 +447,7 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
             assets: Optional[Sequence[str]] = None,
             interval: str = "1min",
             generation_guard: bool = False,
-            venue: str = "mt5") -> Dict:
+            venue: str = "mt5", timeframe: str = "M1") -> Dict:
     """Full pipeline across the selected assets (default: ASSETS).
 
     With ``generation_guard`` the run is an automated generation cycle:
@@ -470,7 +482,7 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
             progress_cb(f"Loading {sym} ({source}, {count} bars)...")
         try:
             candles = load_candles(source, sym, count, csv_path, start_pos,
-                                   interval=interval)
+                                   interval=interval, timeframe=timeframe)
         except (RuntimeError, ValueError) as exc:
             # A failed load skips this asset and is reported in the run
             # output; it never invents data and never aborts the others.
@@ -558,6 +570,7 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
         "ran_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "source": source,
         "count": count,
+        "timeframe": timeframe,
         "start_pos": start_pos,
         "cost_r": cost_r,
         "elapsed_seconds": elapsed,
@@ -640,6 +653,10 @@ def main(argv=None) -> int:
     ap.add_argument("--interval", type=str, default="1min",
                     help="Twelve Data interval (only for --source twelvedata; "
                     "default 1min = M1)")
+    ap.add_argument("--timeframe", type=str, default="M1",
+                    help="bar timeframe the csv leg labels its bars with "
+                    "(default M1; use M15 to revalidate the engine's "
+                    "signal bars on venue candles)")
     ap.add_argument("--count", type=int, default=3000,
                     help="number of M1 candles per asset (mt5: fetch count)")
     ap.add_argument("--start-pos", type=int, default=0,
@@ -663,6 +680,9 @@ def main(argv=None) -> int:
                     "feed fold is skipped")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args(argv)
+    if not is_known_timeframe(args.timeframe):
+        ap.error(f"--timeframe: unknown timeframe {args.timeframe!r}")
+    timeframe = canonical_timeframe(args.timeframe)
 
     def log(msg):
         if not args.quiet:
@@ -676,6 +696,7 @@ def main(argv=None) -> int:
         interval=args.interval,
         generation_guard=args.generation_guard,
         venue=args.venue,
+        timeframe=timeframe,
     )
     print_summary(summary)
     return 0

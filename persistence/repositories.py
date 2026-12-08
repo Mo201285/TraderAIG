@@ -39,6 +39,7 @@ from persistence.models import (
     EvaluatorRunDB,
     LearningEvidenceDB,
     LearningLessonDB,
+    LearningRecommendationOutcomeDB,
     LiveGrantRequestDB,
     LiveStateSnapshotDB,
     ManualPretradeCheckDB,
@@ -1068,6 +1069,157 @@ class LearningLessonRepository:
             "requires_governance": row.status in ("proposed", "watching"),
         }
 
+class LearningRecommendationOutcomeRepository:
+    """Persists/loads per-strategy per-day recommendation-outcome rows.
+
+    One row per (account_id, strategy_id, day), upserted by
+    `save_day`: a re-run rewrites the same row instead of duplicating
+    it, because the day's measurement is a revision, not a second
+    day. The session defaults to the live store (like
+    LearningEvidenceRepository): the learning ledger is a history
+    that must survive a restart, and a test-session default would
+    silently throw it away. Callers that need a test session pass one
+    in.
+    """
+
+    def __init__(self, session: Optional[Session] = None) -> None:
+        self._session = session or make_live_session()
+
+    def save_day(self, row: Dict) -> None:
+        account_id = str(row.get("account_id") or "")
+        strategy_id = str(row.get("strategy_id") or "")
+        day = str(row.get("day") or "")
+        if not account_id or not strategy_id or not day:
+            raise ValueError(
+                "a recommendation-outcome row needs account_id, "
+                "strategy_id and day")
+        record = LearningRecommendationOutcomeDB(
+            account_id=account_id,
+            strategy_id=strategy_id,
+            day=day,
+            venue=str(row.get("venue") or ""),
+            alerts_settled=_opt_int(row.get("alerts_settled")) or 0,
+            alerts_entered=_opt_int(row.get("alerts_entered")) or 0,
+            won=_opt_int(row.get("won")) or 0,
+            lost=_opt_int(row.get("lost")) or 0,
+            expired_open=_opt_int(row.get("expired_open")) or 0,
+            expired_untouched=_opt_int(row.get("expired_untouched")) or 0,
+            indeterminate=_opt_int(row.get("indeterminate")) or 0,
+            realised_r=_opt_float(row.get("realised_r")) or 0.0,
+            unrealised_r=_opt_float(row.get("unrealised_r")) or 0.0,
+            total_r=_opt_float(row.get("total_r")) or 0.0,
+            gross_win_r=_opt_float(row.get("gross_win_r")) or 0.0,
+            gross_loss_r=_opt_float(row.get("gross_loss_r")) or 0.0,
+            profit_factor_r=_opt_float(row.get("profit_factor_r")),
+            win_rate=_opt_float(row.get("win_rate")),
+            ev_per_entered_r=_opt_float(row.get("ev_per_entered_r")),
+            entry_rate=_opt_float(row.get("entry_rate")),
+            symbols_json=dumps(list(row.get("symbols") or [])),
+            alert_ids_json=dumps(list(row.get("alert_ids") or [])),
+            unknown_json=dumps(list(row.get("unknown") or [])),
+            source=str(row.get("source") or "recommendation_outcome"),
+        )
+        self._session.merge(record)
+        self._session.commit()
+
+    def get_day(self, account_id: str, strategy_id: str,
+                day: str) -> Optional[Dict]:
+        """One account's recommendation-outcome row for one day."""
+        row = self._session.get(
+            LearningRecommendationOutcomeDB,
+            (str(account_id or ""), str(strategy_id or ""),
+             str(day or "")))
+        return self._row_to_outcome(row) if row is not None else None
+
+    def list_for_day(self, day: str, *,
+                     account_id: Optional[str] = None) -> List[Dict]:
+        """Every account's recommendation-outcome rows for one UTC day."""
+        query = select(LearningRecommendationOutcomeDB).where(
+            LearningRecommendationOutcomeDB.day == str(day or ""))
+        if account_id:
+            query = query.where(
+                LearningRecommendationOutcomeDB.account_id
+                == str(account_id))
+        rows = self._session.execute(
+            query.order_by(LearningRecommendationOutcomeDB.account_id,
+                           LearningRecommendationOutcomeDB.strategy_id)
+            ).scalars().all()
+        return [self._row_to_outcome(r) for r in rows]
+
+    def list_for_strategy(self, strategy_id: str, *,
+                          start_day: str = "", end_day: str = "",
+                          account_id: Optional[str] = None) -> List[Dict]:
+        """One strategy's recommendation-outcome rows, oldest day first.
+
+        `start_day` / `end_day` are inclusive YYYY-MM-DD bounds;
+        empty means open-ended. The weekly verdict reads a strategy
+        here, never by mixing strategies.
+        """
+        query = select(LearningRecommendationOutcomeDB).where(
+            LearningRecommendationOutcomeDB.strategy_id
+            == str(strategy_id or ""))
+        if start_day:
+            query = query.where(
+                LearningRecommendationOutcomeDB.day >= str(start_day))
+        if end_day:
+            query = query.where(
+                LearningRecommendationOutcomeDB.day <= str(end_day))
+        if account_id:
+            query = query.where(
+                LearningRecommendationOutcomeDB.account_id
+                == str(account_id))
+        rows = self._session.execute(
+            query.order_by(LearningRecommendationOutcomeDB.day,
+                           LearningRecommendationOutcomeDB.account_id)
+            ).scalars().all()
+        return [self._row_to_outcome(r) for r in rows]
+
+    def list_for_window(self, start_day: str, end_day: str, *,
+                        account_id: Optional[str] = None) -> List[Dict]:
+        """All recommendation-outcome rows in an inclusive window."""
+        query = select(LearningRecommendationOutcomeDB).where(
+            LearningRecommendationOutcomeDB.day >= str(start_day),
+            LearningRecommendationOutcomeDB.day <= str(end_day))
+        if account_id:
+            query = query.where(
+                LearningRecommendationOutcomeDB.account_id
+                == str(account_id))
+        rows = self._session.execute(
+            query.order_by(LearningRecommendationOutcomeDB.day,
+                           LearningRecommendationOutcomeDB.account_id,
+                           LearningRecommendationOutcomeDB.strategy_id)
+            ).scalars().all()
+        return [self._row_to_outcome(r) for r in rows]
+
+    @staticmethod
+    def _row_to_outcome(row: LearningRecommendationOutcomeDB) -> Dict:
+        return {
+            "account_id": row.account_id,
+            "strategy_id": row.strategy_id,
+            "venue": row.venue,
+            "day": row.day,
+            "alerts_settled": row.alerts_settled,
+            "alerts_entered": row.alerts_entered,
+            "won": row.won,
+            "lost": row.lost,
+            "expired_open": row.expired_open,
+            "expired_untouched": row.expired_untouched,
+            "indeterminate": row.indeterminate,
+            "realised_r": row.realised_r,
+            "unrealised_r": row.unrealised_r,
+            "total_r": row.total_r,
+            "gross_win_r": row.gross_win_r,
+            "gross_loss_r": row.gross_loss_r,
+            "profit_factor_r": row.profit_factor_r,
+            "win_rate": row.win_rate,
+            "ev_per_entered_r": row.ev_per_entered_r,
+            "entry_rate": row.entry_rate,
+            "symbols": loads(row.symbols_json or "[]"),
+            "alert_ids": loads(row.alert_ids_json or "[]"),
+            "unknown": loads(row.unknown_json or "[]"),
+            "source": row.source,
+            "computed_at": row.computed_at,
+        }
 
 class EvaluationHaltRepository:
     """Persists/loads evaluation-halt rows (one row per halt)."""

@@ -538,6 +538,60 @@ class LearningLessonDB(Base):
     recorded_at: Mapped[float] = mapped_column(
         Float, default=lambda: datetime.now(timezone.utc).timestamp())
 
+class LearningRecommendationOutcomeDB(Base):
+    """One durable row per (account, strategy, day): the learning
+    core's `recommendation_outcome` evidence kind (chart-alerts
+    step (e), design §7/§8e).
+
+    Settled chart-alert outcomes, chart-measured in R, aggregated
+    per strategy per day: alerts settled, entered, won / lost /
+    expired / indeterminate, realised R, win rate, EV in R. This
+    is recommendation evidence, not money: it never enters the
+    growth ledger (step 4) or the proof-of-fire counters (step 3),
+    and it never promotes, demotes, revokes or clears a strategy --
+    the weekly verdict reads it and governance alone decides.
+    Alerts carry no regime label, so there is no regime column and
+    no regime in the key; `unknown_json` always carries "regime",
+    "independent_signals" and "sample_adequate" (alerts are not
+    certified as independent signals, and adequacy is never claimed
+    from an alert count -- same rule as the core's trip counts).
+    The day is the UTC day of the outcome's `decided_at`: the day
+    the outcome was measured, like round trips counted by
+    `closed_at`.
+    """
+
+    __tablename__ = "learning_recommendation_outcomes"
+    __table_args__ = (
+        PrimaryKeyConstraint("account_id", "strategy_id", "day",
+                             name="pk_learning_recommendation_outcomes"),
+    )
+
+    account_id: Mapped[str] = mapped_column(String(64))
+    strategy_id: Mapped[str] = mapped_column(String(128))
+    day: Mapped[str] = mapped_column(String(10))  # YYYY-MM-DD (UTC)
+    venue: Mapped[str] = mapped_column(String(32), default="")
+    alerts_settled: Mapped[int] = mapped_column(Integer, default=0)
+    alerts_entered: Mapped[int] = mapped_column(Integer, default=0)
+    won: Mapped[int] = mapped_column(Integer, default=0)
+    lost: Mapped[int] = mapped_column(Integer, default=0)
+    expired_open: Mapped[int] = mapped_column(Integer, default=0)
+    expired_untouched: Mapped[int] = mapped_column(Integer, default=0)
+    indeterminate: Mapped[int] = mapped_column(Integer, default=0)
+    realised_r: Mapped[float] = mapped_column(Float, default=0.0)
+    unrealised_r: Mapped[float] = mapped_column(Float, default=0.0)
+    total_r: Mapped[float] = mapped_column(Float, default=0.0)
+    gross_win_r: Mapped[float] = mapped_column(Float, default=0.0)
+    gross_loss_r: Mapped[float] = mapped_column(Float, default=0.0)
+    profit_factor_r: Mapped[float | None] = mapped_column(Float, nullable=True)
+    win_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ev_per_entered_r: Mapped[float | None] = mapped_column(Float, nullable=True)
+    entry_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    symbols_json: Mapped[str] = mapped_column(Text, default="[]")
+    alert_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    unknown_json: Mapped[str] = mapped_column(Text, default="[]")
+    source: Mapped[str] = mapped_column(String(64), default="recommendation_outcome")
+    computed_at: Mapped[float] = mapped_column(
+        Float, default=lambda: datetime.now(timezone.utc).timestamp())
 
 class ChallengeStateDB(Base):
     """Persisted challenge account states, so a HALTED account stays halted.

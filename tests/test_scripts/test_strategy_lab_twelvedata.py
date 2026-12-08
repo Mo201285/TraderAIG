@@ -123,7 +123,7 @@ def test_run_all_skips_a_failed_asset_and_continues(tmp_path, monkeypatch):
     real_load = slr.load_candles
 
     def fake_load(source, symbol, count, csv_path=None, start_pos=0,
-                  interval="1min"):
+                  interval="1min", timeframe="M1"):
         if symbol == "XAUUSD":
             raise RuntimeError("Twelve Data returned no candles for XAUUSD")
         return real_load("synthetic", symbol, count)

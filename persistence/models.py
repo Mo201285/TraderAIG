@@ -313,6 +313,54 @@ class AccountGrowthLedgerDB(Base):
         Float, default=lambda: datetime.now(timezone.utc).timestamp())
 
 
+class ManualPretradeCheckDB(Base):
+    """One durable row per manual pre-trade check run -- the recorded
+    step before a manual entry.
+
+    Integration-design step 8 (design §2/§5/§6, joint m7): on manual
+    venues the loop's output is a recommendation + a pre-trade
+    check, never an order. Every run writes one row, pass or fail,
+    so the loop can answer "was the check done? when? with what
+    verdict?" -- the question the Dec 7 manual XAUUSD trade (3 lots,
+    no SL, uncleared symbol, -$1,611) could never answer.
+
+    The recommendation itself is snapshotted in
+    `recommendation_json`: the verdict is evidence about THAT
+    recommendation, not a pointer to a file that may change. The
+    numbers the verdict was made on live in `guard_values_json`, so
+    the record never needs a later re-derivation. `check_id` is a
+    uuid; a re-run is a new row, never an overwrite, because a
+    re-check is a second event.
+    """
+
+    __tablename__ = "manual_pretrade_checks"
+    __table_args__ = (
+        PrimaryKeyConstraint("check_id",
+                             name="pk_manual_pretrade_checks"),
+    )
+
+    check_id: Mapped[str] = mapped_column(String(64))
+    account_id: Mapped[str] = mapped_column(String(64))
+    profile_name: Mapped[str] = mapped_column(String(128))
+    venue: Mapped[str] = mapped_column(String(64))
+    server: Mapped[str] = mapped_column(String(128))
+    symbol: Mapped[str] = mapped_column(String(32))
+    strategy_id: Mapped[str] = mapped_column(String(128))
+    direction: Mapped[str] = mapped_column(String(16))
+    recommendation_key: Mapped[str | None] = mapped_column(
+        String(128), nullable=True)
+    verdict: Mapped[str] = mapped_column(String(8))  # pass / fail
+    reason_codes_json: Mapped[str] = mapped_column(Text, default="[]")
+    reasons_json: Mapped[str] = mapped_column(Text, default="[]")
+    guard_values_json: Mapped[str] = mapped_column(Text, default="{}")
+    unknowns_json: Mapped[str] = mapped_column(Text, default="[]")
+    recommendation_json: Mapped[str] = mapped_column(
+        Text, default="{}")
+    checked_at: Mapped[float] = mapped_column(Float)
+    source: Mapped[str] = mapped_column(
+        String(64), default="manual_pretrade_check")
+
+
 class LearningEvidenceDB(Base):
     """One durable row per (account, strategy, regime, day): the
     shared learning core's evidence ledger.

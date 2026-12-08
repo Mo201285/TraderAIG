@@ -99,6 +99,7 @@ def _host(tmp_path, world, **seams):
     return HostSupervisor(
         settings=_settings(), accounts=_Accounts(), probe=world.probe,
         ensure=seams.pop("ensure", _Ensure()), state_dir=tmp_path,
+        competitions_file=tmp_path / "competitions.json",
         supervisor_factory=world.supervisor,
         sleep=lambda s: None, clock=lambda: NOW, **seams)
 

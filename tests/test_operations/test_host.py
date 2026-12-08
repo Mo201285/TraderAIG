@@ -74,6 +74,7 @@ def _host(tmp_path, *, probe, ensure, sup_log, clock=None, sup_fail=False,
     return HostSupervisor(
         settings=_settings(), accounts=_Accounts(), probe=probe,
         ensure=ensure, state_dir=tmp_path,
+        competitions_file=tmp_path / "competitions.json",
         supervisor_factory=lambda: _Supervisor(sup_log, fail=sup_fail),
         disconnect=disconnect, lock_owner=lock_owner,
         port_owner=port_owner if port_owner is not None

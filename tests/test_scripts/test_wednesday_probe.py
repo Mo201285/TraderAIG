@@ -175,6 +175,14 @@ def test_pg_check_never_raises(monkeypatch):
     def _boom(*args, **kwargs):
         raise RuntimeError("boom")
 
+    # The probe builds its DSN from POSTGRES_USER/POSTGRES_PASSWORD
+    # (loaded from the live .env on the device); without them the URL
+    # build raises KeyError before create_engine is ever called, so
+    # the engine-error path this test proves is never reached. Set
+    # them here so the test is hermetic in any environment (CI has
+    # neither a live .env nor these vars).
+    monkeypatch.setenv("POSTGRES_USER", "test-user")
+    monkeypatch.setenv("POSTGRES_PASSWORD", "test-password")
     monkeypatch.setattr(sqlalchemy, "create_engine", _boom)
     out = wp.pg_check("wed-uuid-1", "7777777")
     assert out["available"] is False

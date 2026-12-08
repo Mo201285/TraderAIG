@@ -36,6 +36,7 @@ from persistence.models import (
     EvaluationHaltRecord,
     LiveGrantRequestDB,
     LiveStateSnapshotDB,
+    ManagementProofEventDB,
     MirrorLabSummaryDB,
     MirrorVenueCandlesDB,
     OpsRunRecordDB,
@@ -354,6 +355,75 @@ class RiskVetoRepository:
             "proposed_size": row.proposed_size,
             "guard_values": loads(row.guard_values_json or "{}"),
             "recorded_at": row.recorded_at,
+        }
+
+
+class ManagementProofRepository:
+    """Persists/loads management proof events (idempotent by event_id)."""
+
+    def __init__(self, session: Optional[Session] = None) -> None:
+        self._session = session or bind_test_session()
+
+    def save(self, event: Dict) -> None:
+        row = ManagementProofEventDB(
+            event_id=str(event.get("event_id") or ""),
+            account_id=str(event.get("account_id") or ""),
+            symbol=str(event.get("symbol") or ""),
+            strategy_id=str(event.get("strategy_id") or "") or None,
+            position_id=str(event.get("position_id") or ""),
+            action=str(event.get("action") or ""),
+            kind=str(event.get("kind") or ""),
+            recorded_at=float(event.get("recorded_at") or 0.0) or None,
+            detail_json=dumps(event.get("detail") or {}),
+        )
+        self._session.merge(row)
+        self._session.commit()
+
+    def list_for_day(self, day_start: float, day_end: float, *,
+                     account_id: Optional[str] = None,
+                     limit: int = 5000) -> List[Dict]:
+        """All proof events in one UTC day, oldest first.
+
+        `account_id` filters to one account; with none given, all
+        accounts are read (the daily review covers both December
+        accounts).
+        """
+        query = select(ManagementProofEventDB).where(
+            ManagementProofEventDB.recorded_at >= float(day_start),
+            ManagementProofEventDB.recorded_at < float(day_end),
+        )
+        if account_id:
+            query = query.where(
+                ManagementProofEventDB.account_id == str(account_id))
+        rows = self._session.execute(
+            query.order_by(ManagementProofEventDB.recorded_at,
+                           ManagementProofEventDB.event_id).limit(limit)
+        ).scalars().all()
+        return [self._row_to_event(r) for r in rows]
+
+    def list_by_position(self, position_id: str,
+                         limit: int = 100) -> List[Dict]:
+        """All proof events for one position, oldest first."""
+        rows = self._session.execute(
+            select(ManagementProofEventDB).where(
+                ManagementProofEventDB.position_id == str(position_id or ""),
+            ).order_by(ManagementProofEventDB.recorded_at,
+                       ManagementProofEventDB.event_id).limit(limit)
+        ).scalars().all()
+        return [self._row_to_event(r) for r in rows]
+
+    @staticmethod
+    def _row_to_event(row: ManagementProofEventDB) -> Dict:
+        return {
+            "event_id": row.event_id,
+            "account_id": row.account_id,
+            "symbol": row.symbol,
+            "strategy_id": row.strategy_id,
+            "position_id": row.position_id,
+            "action": row.action,
+            "kind": row.kind,
+            "recorded_at": row.recorded_at,
+            "detail": loads(row.detail_json or "{}"),
         }
 
 

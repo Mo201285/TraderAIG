@@ -95,6 +95,32 @@ class VetoRecordDB(Base):
     guard_values_json: Mapped[str] = mapped_column(Text, default="{}")
 
 
+class ManagementProofEventDB(Base):
+    """Persisted management proof-of-fire events (idempotent by event_id).
+
+    One row per (position, action, kind): an opportunity is the manager
+    first seeing the condition hold, a fire is the action executing (or
+    observed done after a restart), an observation is a measurement note
+    (a position with no time-stop configured). Stop-loss hits are NOT
+    recorded here -- they are derived at read time from the deals
+    table's own close reason, so no second write path can disagree
+    with the venue about why a deal closed.
+    """
+
+    __tablename__ = "management_proof_events"
+
+    event_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    symbol: Mapped[str] = mapped_column(String(32), default="", index=True)
+    strategy_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    position_id: Mapped[str] = mapped_column(String(64), index=True)
+    action: Mapped[str] = mapped_column(String(32), index=True)
+    kind: Mapped[str] = mapped_column(String(16), index=True)
+    recorded_at: Mapped[float] = mapped_column(
+        Float, default=lambda: datetime.now(timezone.utc).timestamp())
+    detail_json: Mapped[str] = mapped_column(Text, default="{}")
+
+
 class EvaluationHaltRecord(Base):
     """One halted real account awaiting its comprehensive evaluation.
 

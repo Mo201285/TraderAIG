@@ -286,6 +286,8 @@ class TradeDealRepository(_ScopedRepository):
                 source=str(payload.get("source") or ""),
                 ingested_at=_ts(),
             )
+            if payload.get("close_reason") is not None:
+                row.close_reason = str(payload.get("close_reason") or "") or None
             for column in _DEAL_NUMERIC:
                 setattr(row, column, _opt_float(payload.get(column)))
             if payload.get("executed_at") is not None:
@@ -306,6 +308,31 @@ class TradeDealRepository(_ScopedRepository):
                 query = query.where(TradeDealRecord.deal_kind == str(deal_kind))
             if since is not None:
                 query = query.where(TradeDealRecord.executed_at >= float(since))
+            rows = session.execute(
+                query.order_by(TradeDealRecord.executed_at,
+                               TradeDealRecord.deal_id).limit(limit)
+            ).scalars().all()
+        return [self._row_to_dict(r) for r in rows]
+
+    def list_exits(self, day_start: float, day_end: float, *,
+                   account_id: Optional[str] = None,
+                   limit: int = 5000) -> List[Dict[str, Any]]:
+        """Exit-kind deals in one UTC day, oldest first.
+
+        The proof-of-fire reader's stop-loss-hit source: an exit deal
+        is a close of (some of) a position, and its `close_reason`
+        says why. `account_id` filters to one account; with none
+        given, all accounts are read.
+        """
+        query = select(TradeDealRecord).where(
+            TradeDealRecord.deal_kind.in_(("exit", "out_by", "inout")),
+            TradeDealRecord.executed_at >= float(day_start),
+            TradeDealRecord.executed_at < float(day_end),
+        )
+        if account_id:
+            query = query.where(
+                TradeDealRecord.account_id == str(account_id))
+        with self._db() as session:
             rows = session.execute(
                 query.order_by(TradeDealRecord.executed_at,
                                TradeDealRecord.deal_id).limit(limit)

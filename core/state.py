@@ -178,6 +178,11 @@ class RiskState:
     # Veto rows whose durable write failed (the row stays in memory and
     # the failure is loud: error log + risk.veto_persist_failed event).
     veto_persist_failures: int = 0
+    management_proof_events: List[Dict[str, Any]] = field(default_factory=list)
+    # Proof events whose durable write failed (the event stays in memory
+    # and the failure is loud: error log + risk.management_proof_persist_failed
+    # event) -- the same fail-closed rule as vetoes.
+    proof_persist_failures: int = 0
     breaches: List[Dict[str, Any]] = field(default_factory=list)
 
     def as_dict(self) -> Dict[str, Any]:
@@ -442,6 +447,56 @@ class CanonicalState:
                 ))
             except Exception:  # noqa: BLE001 - recording must never brick a refusal
                 log.exception("veto persist-failure event could not be emitted")
+
+    def record_management_event(self, event: Dict[str, Any]) -> None:
+        """Record one management proof event (step 3).
+
+        Same fail-closed rule as `record_veto`: the event stays in
+        memory either way; a storage failure is loud (error log + bus
+        event + counter) and never raises into the trading path.
+        """
+        with self._lock:
+            if "recorded_at" not in event:
+                event["recorded_at"] = time.time()
+            self.risk.management_proof_events.append(event)
+        if not self._persist_management_event(event):
+            with self._lock:
+                self.risk.proof_persist_failures += 1
+            log.error(f"Proof-event persistence FAILED for "
+                      f"{event.get('event_id', '?')}: "
+                      f"event kept in memory only; check the database")
+            try:
+                bus.emit(Event(
+                    type=EventType.MANAGEMENT_PROOF_PERSIST_FAILED,
+                    source="core.state",
+                    payload={"event_id": event.get("event_id"),
+                             "action": event.get("action")},
+                ))
+            except Exception:  # noqa: BLE001 - recording must never brick management
+                log.exception("proof persist-failure event could not be emitted")
+
+    @staticmethod
+    def _persist_management_event(event: Dict[str, Any]) -> bool:
+        """Persist one proof event. True when saved or persistence is off.
+
+        False only on a storage error (the session is still always
+        closed). Callers treat False as a loud failure, never a silent
+        skip.
+        """
+        try:
+            from persistence.db import make_live_session, persistence_enabled
+            from persistence.repositories import ManagementProofRepository
+
+            if not persistence_enabled():
+                return True
+            session = make_live_session()
+            try:
+                ManagementProofRepository(session).save(event)
+            finally:
+                session.close()
+            return True
+        except Exception:  # noqa: BLE001
+            return False
 
     @staticmethod
     def _persist_veto(veto: Dict[str, Any]) -> bool:

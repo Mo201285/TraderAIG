@@ -148,6 +148,12 @@ class TradeDealRecord(Base):
     symbol: Mapped[str] = mapped_column(String(64), index=True)
     side: Mapped[str] = mapped_column(String(16))
     deal_kind: Mapped[str] = mapped_column(String(16), index=True)
+    # The venue's own reason for the close (MT5 TradeDeal.reason):
+    # sl / so / tp / expert / manual / ... Nullable: a deal ingested
+    # before close_reason capture has no reason recorded, and
+    # inventing one would misclassify a historical close. The
+    # proof-of-fire reader reports those exits as "unknown reason".
+    close_reason: Mapped[str | None] = mapped_column(String(16), nullable=True)
     qty: Mapped[float | None] = mapped_column(Float, nullable=True)
     price: Mapped[float | None] = mapped_column(Float, nullable=True)
     fee: Mapped[float | None] = mapped_column(Float, nullable=True)

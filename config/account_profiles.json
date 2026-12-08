@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "profiles": {
+    "wednesday-2026-12-09": {
+      "venue": "mt5",
+      "server": "FTTrading-Server",
+      "login": "<login>",
+      "symbols_offered": null,
+      "execution_mode": "advisory",
+      "limits_provider": null,
+      "limits_owner": {
+        "per_trade_pct": 1.0,
+        "daily_pct": 3.0,
+        "trailing_dd_pct": 10.0
+      },
+      "sizing_base": {
+        "basis": "equity",
+        "risk_per_trade_pct": 1.0,
+        "nominal_cap_pct": 6.0
+      },
+      "cleared_file": null,
+      "session": {
+        "start": "2026-12-09T12:00:00Z",
+        "end": "2026-12-10T12:00:00Z",
+        "mode": "monitoring-only"
+      },
+      "competition_id": null
+    }
+  }
+}

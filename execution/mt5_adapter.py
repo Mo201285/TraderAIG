@@ -605,6 +605,13 @@ class MT5Adapter:
                 account_id=acct,
                 venue="mt5",
                 venue_position_ref=str(p.ticket),
+                # Step 9: preserve the entry volume across syncs
+                # (mirrors the realized_pnl merge above) -- a
+                # fresh initial_volume here would reset the slot
+                # weight to 1.0 after every TP2 halving.
+                initial_volume=(
+                    existing.initial_volume if existing
+                    and existing.initial_volume > 0 else p.volume),
             )
             setattr(pos, "origin", origin_meta["origin"])
             setattr(pos, "origin_magic", origin_meta["magic"])
@@ -2069,6 +2076,8 @@ class LiveMT5Executor:
             account_id=account_id,
             venue="mt5",
             venue_position_ref=position_id,
+            initial_volume=float(
+                row.get("initial_volume") or row.get("volume") or 0.0),
         )
 
     def sync_remote_accounts(self) -> List[Dict[str, Any]]:

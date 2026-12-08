@@ -361,6 +361,71 @@ class ManualPretradeCheckDB(Base):
         String(64), default="manual_pretrade_check")
 
 
+class SizingDecisionDB(Base):
+    """One durable row per sizing decision -- the recorded size
+    behind every trade the loop sizes.
+
+    Integration-design step 9 (design §2/§3.2/§5/§6, joint م2):
+    fractional slots + compounding sizing. Every decision writes
+    one row, sized or refused, so the loop can answer "which
+    slots, which equity base, which risk?" -- the question the
+    ledger (step 4) and the step-8 check need to verify a size
+    after the fact. `sizing_id` is a uuid; a re-size is a new
+    row, never an overwrite, because a re-size is a second event.
+
+    `mode` is "measure" (compute + record, do not apply -- the
+    only mode step 9 uses) or "live" (the same computation
+    applied, switched on only by a later governance decision).
+    The numbers the decision was made on live in the row itself
+    (`equity`, `equity_peak`, `target_risk_usd`,
+    `nominal_cap_lots`) and in `guard_values_json`, so the record
+    never needs a later re-derivation. A field the sizer could
+    not measure is NULL and is listed in `unknowns_json`, never
+    a guessed zero.
+    """
+
+    __tablename__ = "sizing_decisions"
+    __table_args__ = (
+        PrimaryKeyConstraint("sizing_id",
+                             name="pk_sizing_decisions"),
+    )
+
+    sizing_id: Mapped[str] = mapped_column(String(64))
+    account_id: Mapped[str] = mapped_column(String(64))
+    day: Mapped[str] = mapped_column(String(10))  # YYYY-MM-DD (UTC)
+    symbol: Mapped[str] = mapped_column(String(32))
+    strategy_id: Mapped[str] = mapped_column(String(128))
+    mode: Mapped[str] = mapped_column(String(16))  # measure / live
+    verdict: Mapped[str] = mapped_column(String(8))  # sized / refused
+    lots: Mapped[float] = mapped_column(Float, default=0.0)
+    risk_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    risk_multiplier: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+    trailing_dd_pct: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+    target_risk_usd: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+    nominal_cap_lots: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+    nominal_cap_exceeded: Mapped[bool] = mapped_column(
+        Boolean, default=False)
+    equity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    equity_peak: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+    sl_distance_usd_per_lot: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+    price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    contract_size: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+    reason_codes_json: Mapped[str] = mapped_column(Text, default="[]")
+    reasons_json: Mapped[str] = mapped_column(Text, default="[]")
+    guard_values_json: Mapped[str] = mapped_column(Text, default="{}")
+    unknowns_json: Mapped[str] = mapped_column(Text, default="[]")
+    decided_at: Mapped[float] = mapped_column(Float)
+    source: Mapped[str] = mapped_column(
+        String(64), default="position_sizing")
+
+
 class LearningEvidenceDB(Base):
     """One durable row per (account, strategy, regime, day): the
     shared learning core's evidence ledger.

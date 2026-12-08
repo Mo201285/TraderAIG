@@ -272,6 +272,8 @@ class RemoteAccountAdapter:
                 venue="mt5",
                 venue_position_ref=str(
                     row.get("venue_position_ref") or position_id),
+                initial_volume=old.initial_volume if old else _finite(
+                    row.get("volume"), "position volume"),
             )
             strategy_id = row.get("strategy_id")
             if strategy_id:

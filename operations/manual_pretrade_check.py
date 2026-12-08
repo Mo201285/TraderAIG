@@ -58,6 +58,8 @@ from operations.account_profile import (
     Reason,
     load_profile,
 )
+from operations.position_sizing import ladder_multiplier
+from risk.evaluation import trailing_drawdown_pct
 
 __all__ = [
     "PretradeReasonCode",
@@ -725,19 +727,42 @@ def check_recommendation(
                 f"the venue feed")
     equity = _opt_float(getattr(state, "equity", None))
     if equity is not None and equity > 0:
-        target = OWNER_PER_TRADE_PCT / 100.0 * equity
+        # Step 9: the target is the LADDER-ADJUSTED 1% -- the
+        # size a recommendation may carry shrinks as the trailing
+        # drawdown grows (1.0 below 5% DD, 0.5 at 5-7%, 0.25 at
+        # 7-10%, 0.0 at >= 10%). The ladder lives in
+        # operations.position_sizing (one definition, shared with
+        # the sizer). When the peak is unknown the full target
+        # stands and condition 8 refuses with peak_unknown, so no
+        # size passes on an assumed peak.
+        peak_for_ladder = _opt_float(getattr(state, "equity_peak", None))
+        multiplier = ladder_multiplier(equity, peak_for_ladder)
+        if multiplier is None:
+            multiplier = 1.0
+        dd_for_ladder = (
+            round(trailing_drawdown_pct(peak_for_ladder, equity), 6)
+            if peak_for_ladder is not None and peak_for_ladder > 0
+            else None)
+        target = multiplier * OWNER_PER_TRADE_PCT / 100.0 * equity
         guards["target_risk_usd"] = target
+        guards["risk_multiplier"] = multiplier
+        # trailing_dd_pct stays the section-8 guard (a percent);
+        # section 8 overwrites it, so section 6 does not write it.
+        dd_text = (
+            f"{dd_for_ladder * 100:.2f}% trailing DD"
+            if dd_for_ladder is not None else "unknown peak")
         if actual_risk > target + max(MONEY_EPSILON, 0.001 * target):
             refuse(
                 PretradeReasonCode.SIZE_ABOVE_RISK,
-                f"size risks ${actual_risk:.2f}, above 1% of equity "
-                f"(${target:.2f})")
+                f"size risks ${actual_risk:.2f}, above the "
+                f"ladder-adjusted target (${target:.2f}; "
+                f"multiplier {multiplier} at {dd_text})")
         elif actual_risk < SIZE_BELOW_FRACTION * target:
             refuse(
                 PretradeReasonCode.SIZE_BELOW_RISK,
-                f"size risks ${actual_risk:.2f}, below half the 1% "
-                f"target (${target:.2f}); the recommendation is "
-                f"stale or the size is wrong")
+                f"size risks ${actual_risk:.2f}, below half the "
+                f"ladder-adjusted target (${target:.2f}); the "
+                f"recommendation is stale or the size is wrong")
     # Equity unknown: the risk-line condition refuses with
     # equity_unknown below. The size test is skipped, never passed.
 

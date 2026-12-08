@@ -733,7 +733,12 @@ def test_trailing_dd_breach_refuses(tmp_path):
     rec = _rec(lots=50.0, risk_usd=750.0)
     result = _run(tmp_path, rec=rec, state=state, profile=profile)
     assert result.ok is False
-    assert result.codes() == ("trailing_dd_breach",)
+    # Step 9: at 11.11% trailing DD the ladder multiplier is 0.0,
+    # so the size rule also fires -- the $750 risk exceeds the
+    # ladder-adjusted target of $0.
+    assert result.codes() == ("size_above_risk", "trailing_dd_breach")
+    assert result.guard_values["risk_multiplier"] == 0.0
+    assert result.guard_values["target_risk_usd"] == 0.0
 
 
 def test_trailing_dd_would_breach_refuses(tmp_path):
@@ -747,7 +752,14 @@ def test_trailing_dd_would_breach_refuses(tmp_path):
     rec = _rec(lots=60.0, risk_usd=900.0)
     result = _run(tmp_path, rec=rec, state=state, profile=profile)
     assert result.ok is False
-    assert result.codes() == ("trailing_dd_would_breach",)
+    # Step 9: at 9.62% trailing DD the ladder multiplier is 0.25,
+    # so the $900 risk exceeds the ladder-adjusted target of
+    # $226.25 -- the size rule fires alongside the would-breach.
+    assert result.codes() == (
+        "size_above_risk", "trailing_dd_would_breach")
+    assert result.guard_values["risk_multiplier"] == 0.25
+    assert result.guard_values["target_risk_usd"] == pytest.approx(
+        226.25)
 
 
 def test_provider_daily_breach_refuses(tmp_path):
@@ -782,7 +794,14 @@ def test_provider_overall_breach_refuses(tmp_path):
     rec = _rec(lots=50.0, risk_usd=750.0)
     result = _run(tmp_path, rec=rec, state=state)
     assert result.ok is False
-    assert result.codes() == ("provider_overall_breach",)
+    # Step 9: at 5.79% trailing DD the ladder multiplier is 0.5,
+    # so the $750 risk exceeds the ladder-adjusted target of
+    # $447.50.
+    assert result.codes() == (
+        "size_above_risk", "provider_overall_breach")
+    assert result.guard_values["risk_multiplier"] == 0.5
+    assert result.guard_values["target_risk_usd"] == pytest.approx(
+        447.5)
 
 
 def test_provider_overall_would_breach_refuses(tmp_path):
@@ -999,3 +1018,51 @@ def test_cli_missing_state_file_exits_2(tmp_path, capsys):
         tmp_path / "nope.json")
     assert mpc.main(argv + ["--no-record"]) == 2
     assert "input error" in capsys.readouterr().err
+
+# ---------------------------------------------------------------------------
+# (k) step 9: the size rule validates against the LADDER-ADJUSTED
+# target, not the flat 1% -- a recommendation the sizer would
+# size at 0.5% must not be refused for being "below half the 1%"
+# ---------------------------------------------------------------------------
+
+def test_size_at_ladder_half_passes(tmp_path):
+    # 6% trailing DD: the ladder halves the target to $470, and
+    # this recommendation risks $469.95 -- a correctly
+    # ladder-sized trade passes.
+    state = _state(
+        equity=94000.0, equity_peak=100000.0,
+        day_start_equity=94000.0, start_equity=100000.0)
+    rec = _rec(lots=31.33, risk_usd=470.0)
+    result = _run(tmp_path, rec=rec, state=state)
+    assert result.ok is True
+    assert result.codes() == ()
+    assert result.guard_values["risk_multiplier"] == 0.5
+    assert result.guard_values["target_risk_usd"] == pytest.approx(
+        470.0)
+    assert result.guard_values["trailing_dd_pct"] == pytest.approx(
+        6.0)
+
+
+def test_size_at_full_risk_during_drawdown_refuses(tmp_path):
+    # Same 6% drawdown, but the recommendation still risks the
+    # full 1% ($940): above the ladder-adjusted $470 target.
+    state = _state(
+        equity=94000.0, equity_peak=100000.0,
+        day_start_equity=94000.0, start_equity=100000.0)
+    rec = _rec(lots=62.67, risk_usd=940.0)
+    result = _run(tmp_path, rec=rec, state=state)
+    assert result.ok is False
+    assert result.codes() == ("size_above_risk",)
+    assert result.guard_values["risk_multiplier"] == 0.5
+
+
+def test_size_below_half_ladder_target_refuses(tmp_path):
+    # 6% drawdown, recommendation risks $200 -- below half the
+    # ladder-adjusted $470 target: stale or wrongly sized.
+    state = _state(
+        equity=94000.0, equity_peak=100000.0,
+        day_start_equity=94000.0, start_equity=100000.0)
+    rec = _rec(lots=13.33, risk_usd=200.0)
+    result = _run(tmp_path, rec=rec, state=state)
+    assert result.ok is False
+    assert result.codes() == ("size_below_risk",)

@@ -127,6 +127,13 @@ class PositionState:
     account_id: str = ""
     venue: str = ""
     venue_position_ref: str = ""
+    # Step 9 (fractional slots): the volume the position OPENED
+    # with. `slot_weight` divides current by initial; 0.0 means
+    # unknown (a pre-step-9 position, or a first sight after a
+    # partial) and counts a full slot. Appended LAST so positional
+    # construction keeps working. Set at first sight by every
+    # construction site; the MT5 sync preserves it across syncs.
+    initial_volume: float = 0.0
 
     @property
     def risk(self) -> float:

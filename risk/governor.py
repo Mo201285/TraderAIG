@@ -25,6 +25,7 @@ from core.market_plane import DEFAULT_STALE_QUOTE_SECONDS
 from core.state import CanonicalState, state
 from decision.candidate import TradeCandidate
 from governance.identity import RiskPolicy
+from operations.position_sizing import slot_breakdown, total_slots
 from risk.evaluation import trailing_drawdown_pct
 from risk.veto_record import (guard_values_from_checks,
                             primary_reason_code, record_refusal)
@@ -649,12 +650,32 @@ class RiskGovernor:
                                if mk else None)}}
 
     def _check_open_positions(self, limit: Dict, reasons: List[str]) -> Dict:
-        open_pos = len(self._state.open_positions())
-        ok = open_pos < limit["max_open_positions"]
+        """Position-cap check, counted in fractional slots (step 9).
+
+        A position halved after TP2 counts 0.5 slots, so it frees
+        capacity while the operational cap -- 5 slots by default,
+        the same number as the old position count -- still bounds
+        the total. The cap is a slot budget, not a position count:
+        five halved positions (2.5 slots) still leave room for two
+        full new positions. The reason keeps the "too many open
+        positions" wording the existing tests assert.
+        """
+        positions = self._state.open_positions()
+        used = total_slots(positions)
+        max_slots = float(limit["max_open_positions"])
+        ok = used < max_slots
+        detail: Dict[str, Any] = {
+            "open": len(positions),
+            "slots_used": used,
+            "max": limit["max_open_positions"],
+            "slot_weights": slot_breakdown(positions),
+        }
         if not ok:
-            reasons.append(f"too many open positions ({open_pos})")
+            reasons.append(
+                f"too many open positions ({len(positions)} positions, "
+                f"{used:g} slots used; max {max_slots:g} slots)")
         return {"name": "position_count", "passed": ok,
-                "detail": {"open": open_pos, "max": limit["max_open_positions"]}}
+                "detail": detail}
 
     def _check_one_position(self, policy: Optional[RiskPolicy],
                             reasons: List[str]) -> Dict:

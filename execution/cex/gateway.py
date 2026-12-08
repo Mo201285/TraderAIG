@@ -425,6 +425,9 @@ class CexGateway:
             account_id=str(record.get("account_id") or ""),
             venue=str(record.get("venue") or ""),
             venue_position_ref=str(record.get("venue_position_ref") or ""),
+            initial_volume=float(
+                record.get("initial_volume")
+                or record.get("volume") or 0.0),
         )
     # -- Paper path (deterministic, mirror of ExecutionEngine) ----------
     def _paper_submit(self, order: OrderState) -> Any:
@@ -444,6 +447,7 @@ class CexGateway:
             symbol=order.symbol,
             direction=order.direction,
             volume=order.volume,
+            initial_volume=order.volume,
             entry_price=round(fill_price, 5),
             current_price=round(fill_price, 5),
             sl=order.sl,
@@ -544,6 +548,7 @@ class CexGateway:
             symbol=order.symbol,
             direction=order.direction,
             volume=filled,
+            initial_volume=filled,
             entry_price=round(fill_price, 5),
             current_price=round(fill_price, 5),
             sl=order.sl,

@@ -46,6 +46,7 @@ from persistence.models import (
     MirrorVenueCandlesDB,
     OpsRunRecordDB,
     ProductEntitlementDB,
+    SizingDecisionDB,
     UserRecord,
     VetoRecordDB,
     dumps,
@@ -654,6 +655,106 @@ class PretradeCheckRepository:
             "unknowns": loads(row.unknowns_json or "[]"),
             "recommendation": loads(row.recommendation_json or "{}"),
             "checked_at": row.checked_at,
+            "source": row.source,
+        }
+
+
+class SizingDecisionRepository:
+    """Persists/loads sizing decision records.
+
+    One row per sizing decision (sizing_id is a uuid): a re-size
+    is a second event, never an overwrite of the first row,
+    because the loop's question -- "which slots, which equity
+    base, which risk?" -- needs the whole history. The session
+    defaults to the live store (like ChallengeRepository and
+    the growth ledger): the sizing record is a governance record
+    that must survive a restart. Callers that need a test
+    session pass one in.
+    """
+
+    def __init__(self, session: Optional[Session] = None) -> None:
+        self._session = session or make_live_session()
+
+    def save_sizing(self, row: Dict) -> None:
+        sizing_id = str(row.get("sizing_id") or "")
+        if not sizing_id:
+            raise ValueError("a sizing record needs sizing_id")
+        record = SizingDecisionDB(
+            sizing_id=sizing_id,
+            account_id=str(row.get("account_id") or ""),
+            day=str(row.get("day") or ""),
+            symbol=str(row.get("symbol") or ""),
+            strategy_id=str(row.get("strategy_id") or ""),
+            mode=str(row.get("mode") or ""),
+            verdict=str(row.get("verdict") or ""),
+            lots=_opt_float(row.get("lots")) or 0.0,
+            risk_usd=_opt_float(row.get("risk_usd")) or 0.0,
+            risk_multiplier=_opt_float(row.get("risk_multiplier")),
+            trailing_dd_pct=_opt_float(row.get("trailing_dd_pct")),
+            target_risk_usd=_opt_float(row.get("target_risk_usd")),
+            nominal_cap_lots=_opt_float(row.get("nominal_cap_lots")),
+            nominal_cap_exceeded=bool(
+                row.get("nominal_cap_exceeded") or False),
+            equity=_opt_float(row.get("equity")),
+            equity_peak=_opt_float(row.get("equity_peak")),
+            sl_distance_usd_per_lot=_opt_float(
+                row.get("sl_distance_usd_per_lot")),
+            price=_opt_float(row.get("price")),
+            contract_size=_opt_float(row.get("contract_size")),
+            reason_codes_json=dumps(list(row.get("reason_codes") or [])),
+            reasons_json=dumps(list(row.get("reasons") or [])),
+            guard_values_json=dumps(row.get("guard_values") or {}),
+            unknowns_json=dumps(list(row.get("unknowns") or [])),
+            decided_at=_opt_float(row.get("decided_at")) or 0.0,
+            source=str(row.get("source") or "position_sizing"),
+        )
+        self._session.merge(record)
+        self._session.commit()
+
+    def get_sizing(self, sizing_id: str) -> Optional[Dict]:
+        """One sizing record by its id, or None."""
+        row = self._session.get(
+            SizingDecisionDB, str(sizing_id or ""))
+        return self._row_to_sizing(row) if row is not None else None
+
+    def list_for_account(
+            self, account_id: str, *, limit: int = 100) -> List[Dict]:
+        """One account's sizing records, newest first."""
+        rows = self._session.execute(
+            select(SizingDecisionDB).where(
+                SizingDecisionDB.account_id == str(account_id or "")
+            ).order_by(
+                SizingDecisionDB.decided_at.desc()
+            ).limit(max(int(limit), 1))).scalars().all()
+        return [self._row_to_sizing(r) for r in rows]
+
+    @staticmethod
+    def _row_to_sizing(row: SizingDecisionDB) -> Dict:
+        return {
+            "sizing_id": row.sizing_id,
+            "account_id": row.account_id,
+            "day": row.day,
+            "symbol": row.symbol,
+            "strategy_id": row.strategy_id,
+            "mode": row.mode,
+            "verdict": row.verdict,
+            "lots": row.lots,
+            "risk_usd": row.risk_usd,
+            "risk_multiplier": row.risk_multiplier,
+            "trailing_dd_pct": row.trailing_dd_pct,
+            "target_risk_usd": row.target_risk_usd,
+            "nominal_cap_lots": row.nominal_cap_lots,
+            "nominal_cap_exceeded": row.nominal_cap_exceeded,
+            "equity": row.equity,
+            "equity_peak": row.equity_peak,
+            "sl_distance_usd_per_lot": row.sl_distance_usd_per_lot,
+            "price": row.price,
+            "contract_size": row.contract_size,
+            "reason_codes": loads(row.reason_codes_json or "[]"),
+            "reasons": loads(row.reasons_json or "[]"),
+            "guard_values": loads(row.guard_values_json or "{}"),
+            "unknowns": loads(row.unknowns_json or "[]"),
+            "decided_at": row.decided_at,
             "source": row.source,
         }
 

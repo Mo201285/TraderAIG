@@ -8927,7 +8927,8 @@ def receive_mirror_venue_candles(request: Request, payload: Dict) -> Dict:
     try:
         MirrorRepository(session).save_venue_candles(
             str(inner.get("symbol") or ""), str(inner.get("timeframe") or ""),
-            inner, received_at=envelope["received_at"])
+            inner, received_at=envelope["received_at"],
+            venue=str(inner.get("venue") or "mt5"))
     finally:
         session.close()
     return {"ok": True, "state": envelope["state"],
@@ -8936,19 +8937,23 @@ def receive_mirror_venue_candles(request: Request, payload: Dict) -> Dict:
 
 @app.get("/mirror/venue-candles")
 def get_mirror_venue_candles(symbol: str = "",
-                             timeframe: str = "M15") -> Dict:
-    """Latest venue window for one symbol + timeframe (session-gated read).
+                             timeframe: str = "M15",
+                             venue: str = "mt5") -> Dict:
+    """Latest venue window for one venue + symbol + timeframe.
 
-    The venue stream is 2x-timeframe fresh (M15 -> 30 min), which is the
-    state rule applied here; the provenance line names the source and the
-    age so the site never shows venue bars as live when they are stale.
+    The venue stream is 2x-timeframe fresh (M1 -> 2 min, M15 -> 30 min),
+    which is the state rule applied here; the provenance line names the
+    source and the age so the site never shows venue bars as live when
+    they are stale. ``venue`` defaults to "mt5" so the existing site
+    call (symbol + timeframe only) keeps reading the December stream.
     """
-    from operations.mirror import MIRROR_VENUE_TIMEFRAME
+    from operations.mirror import MIRROR_VENUE_TIMEFRAME, timeframe_seconds
     from persistence.db import make_live_session, persistence_enabled
     from persistence.repositories import MirrorRepository
 
     symbol = str(symbol or "").strip().upper()
     timeframe = str(timeframe or "").strip().upper() or MIRROR_VENUE_TIMEFRAME
+    venue = str(venue or "").strip().lower() or "mt5"
     if not symbol:
         raise HTTPException(status_code=400, detail="symbol is required")
     if not persistence_enabled():
@@ -8958,18 +8963,126 @@ def get_mirror_venue_candles(symbol: str = "",
     session = make_live_session()
     try:
         entry = MirrorRepository(session).get_latest_venue_candles(
-            symbol, timeframe)
+            symbol, timeframe, venue=venue)
     finally:
         session.close()
     if entry is None:
         return {"ok": True, "payload": None, "received_at": None,
                 "state": "missing",
                 "provenance": "no venue candles published yet"}
-    seconds = {"M1": 60, "M5": 300, "M15": 900, "M30": 1800,
-               "H1": 3600, "H4": 14400, "D1": 86400}.get(timeframe, 900)
     age = max(0.0, time.time() - float(entry["received_at"]))
-    freshness = "fresh" if age <= 2 * seconds else "stale"
+    freshness = "fresh" if age <= 2 * timeframe_seconds(timeframe) else "stale"
     return {"ok": True, "payload": entry["payload"],
+            "received_at": entry["received_at"], "state": freshness,
+            "provenance": _mirror_provenance(entry)}
+
+
+@app.post("/mirror/alert-window")
+def receive_mirror_alert_window(request: Request, payload: Dict) -> Dict:
+    """Store one alert's evaluation bar window (design §2.2, device auth).
+
+    The window is the alert's own bars, written with the alert: the
+    single source of truth for the chart-measured outcome. The alert
+    record itself is emitted by the evaluator in step (b); this route
+    stores bars only, never a decision.
+    """
+    from operations.mirror import validate_alert_window
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import MirrorRepository
+
+    envelope = _mirror_envelope(request, payload)
+    inner = envelope["payload"]
+    error = validate_alert_window(inner)
+    if error is not None:
+        raise HTTPException(status_code=400, detail=error)
+    if not persistence_enabled():
+        raise HTTPException(status_code=503,
+                            detail="persistence is unavailable")
+    session = make_live_session()
+    try:
+        MirrorRepository(session).save_alert_window(
+            str(inner.get("alert_id") or ""),
+            inner, received_at=envelope["received_at"])
+    finally:
+        session.close()
+    return {"ok": True, "state": envelope["state"],
+            "received_at": envelope["received_at"]}
+
+
+@app.post("/mirror/alert-window/append")
+def append_mirror_alert_window(request: Request, payload: Dict) -> Dict:
+    """Append post-issue bars to a stored alert window (design §2.2).
+
+    The outcome job (step c) calls this as new venue bars arrive. It
+    never creates a window: 404 when the alert has none — the evaluator
+    must write the window first.
+    """
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import MirrorRepository
+
+    envelope = _mirror_envelope(request, payload)
+    inner = envelope["payload"]
+    alert_id = str(inner.get("alert_id") or "").strip()
+    if not alert_id:
+        raise HTTPException(status_code=400, detail="alert_id is required")
+    bars = inner.get("bars")
+    if not isinstance(bars, list) or not bars:
+        raise HTTPException(status_code=400,
+                            detail="bars must be a non-empty list")
+    if not persistence_enabled():
+        raise HTTPException(status_code=503,
+                            detail="persistence is unavailable")
+    session = make_live_session()
+    try:
+        try:
+            entry = MirrorRepository(session).append_alert_bars(
+                alert_id, bars, received_at=envelope["received_at"])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        session.close()
+    if entry is None:
+        raise HTTPException(status_code=404,
+                            detail="no stored window for alert_id")
+    return {"ok": True,
+            "bars": len(entry["payload"].get("bars") or []),
+            "last_bar_time": entry["payload"].get("last_bar_time"),
+            "state": envelope["state"],
+            "received_at": envelope["received_at"]}
+
+
+@app.get("/mirror/alert-window")
+def get_mirror_alert_window(alert_id: str = "") -> Dict:
+    """One alert's stored evaluation window, with bar freshness.
+
+    Freshness is bar recency (2x the window's timeframe): a window
+    whose last bar is older than that has gone stale and measurement
+    stops — the site shows the state line, never a silent number.
+    """
+    from operations.mirror import alert_window_state
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import MirrorRepository
+
+    alert_id = str(alert_id or "").strip()
+    if not alert_id:
+        raise HTTPException(status_code=400, detail="alert_id is required")
+    if not persistence_enabled():
+        return {"ok": True, "payload": None, "received_at": None,
+                "state": "missing",
+                "provenance": "no alert window published yet"}
+    session = make_live_session()
+    try:
+        entry = MirrorRepository(session).get_alert_window(alert_id)
+    finally:
+        session.close()
+    if entry is None:
+        return {"ok": True, "payload": None, "received_at": None,
+                "state": "missing",
+                "provenance": "no alert window published yet"}
+    payload = entry["payload"]
+    freshness = alert_window_state(payload.get("last_bar_time"),
+                                   str(payload.get("timeframe") or ""))
+    return {"ok": True, "payload": payload,
             "received_at": entry["received_at"], "state": freshness,
             "provenance": _mirror_provenance(entry)}
 

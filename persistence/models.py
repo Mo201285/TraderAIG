@@ -652,17 +652,45 @@ class MirrorLabSummaryDB(Base):
 class MirrorVenueCandlesDB(Base):
     """Latest device-pushed venue-candle windows (cloud mirror, design §3.2b).
 
-    Display-only: one row per symbol + timeframe. The cloud never governs
-    from this table, and these bars are never mixed into the canonical
-    plane (Twelve Data bars own the plane; venue bars live here only).
+    Display-only: one row per venue + symbol + timeframe. The cloud
+    never governs from this table, and these bars are never mixed into
+    the canonical plane (Twelve Data bars own the plane; venue bars
+    live here only).
     """
 
     __tablename__ = "mirror_venue_candles"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    venue: Mapped[str] = mapped_column(String(32), default="mt5")
     symbol: Mapped[str] = mapped_column(String(16), default="")
     timeframe: Mapped[str] = mapped_column(String(8), default="")
     payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    content_hash: Mapped[str] = mapped_column(String(64), default="")
+    collected_at: Mapped[float] = mapped_column(Float, default=0.0)
+    received_at: Mapped[float] = mapped_column(Float, default=0.0)
+    source: Mapped[str] = mapped_column(String(32), default="device")
+    published_by: Mapped[str] = mapped_column(String(64), default="")
+
+
+class MirrorAlertWindowDB(Base):
+    """One alert's evaluation bar window (chart-alerts design §2.2).
+
+    Display + measurement only: the window is the single source of truth
+    for the alert's chart-measured outcome. One row per alert_id; the
+    window is never pruned — a finished alert's window is evidence and
+    stays (register retention, design §10.1). The cloud never governs
+    from this table.
+    """
+
+    __tablename__ = "mirror_alert_windows"
+
+    alert_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    venue: Mapped[str] = mapped_column(String(32), default="")
+    symbol: Mapped[str] = mapped_column(String(16), default="")
+    timeframe: Mapped[str] = mapped_column(String(8), default="")
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    window_start: Mapped[float] = mapped_column(Float, default=0.0)
+    window_end: Mapped[float] = mapped_column(Float, default=0.0)
     content_hash: Mapped[str] = mapped_column(String(64), default="")
     collected_at: Mapped[float] = mapped_column(Float, default=0.0)
     received_at: Mapped[float] = mapped_column(Float, default=0.0)

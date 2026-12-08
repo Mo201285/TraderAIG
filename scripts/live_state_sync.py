@@ -318,7 +318,8 @@ def _cmd_push_venue_candles(_args: argparse.Namespace) -> int:
                     published_by="TAIG-LiveState-Push-Venue",
                     collected_at=_time.time(),
                     fetched_at=response.get("fetched_at"),
-                    served_from=str(response.get("served_from") or "mt5-cache"))
+                    served_from=str(response.get("served_from") or "mt5-cache"),
+                    venue="mt5")
             except Exception as exc:  # noqa: BLE001 - bad bars, skip
                 print(f"venue candles skipped for {account_id} {symbol}: "
                       f"{exc}", file=sys.stderr)

@@ -40,6 +40,7 @@ from persistence.models import (
     LiveGrantRequestDB,
     LiveStateSnapshotDB,
     ManagementProofEventDB,
+    MirrorAlertWindowDB,
     MirrorLabSummaryDB,
     MirrorVenueCandlesDB,
     OpsRunRecordDB,
@@ -1657,8 +1658,11 @@ class MirrorRepository:
 
     def save_venue_candles(self, symbol: str, timeframe: str,
                            payload: Dict[str, Any], *,
-                           received_at: float) -> Dict[str, Any]:
+                           received_at: float,
+                           venue: Optional[str] = None) -> Dict[str, Any]:
+        venue = str(venue or payload.get("venue") or "mt5").strip().lower()
         row = MirrorVenueCandlesDB(
+            venue=venue,
             symbol=str(symbol or "").upper(),
             timeframe=str(timeframe or "").upper(),
             payload_json=dumps(payload),
@@ -1670,25 +1674,83 @@ class MirrorRepository:
         )
         self._session.add(row)
         self._session.commit()
-        self._prune(MirrorVenueCandlesDB, symbol=row.symbol,
-                    timeframe=row.timeframe)
+        self._prune(MirrorVenueCandlesDB, venue=row.venue,
+                    symbol=row.symbol, timeframe=row.timeframe)
         return self._row_to_entry(row)
 
     def get_latest_venue_candles(self, symbol: str,
-                                 timeframe: str) -> Optional[Dict[str, Any]]:
+                                 timeframe: str,
+                                 venue: str = "mt5") -> Optional[Dict[str, Any]]:
+        venue = str(venue or "mt5").strip().lower()
         row = self._session.execute(
             select(MirrorVenueCandlesDB)
+            .where(MirrorVenueCandlesDB.venue == venue)
             .where(MirrorVenueCandlesDB.symbol == str(symbol).upper())
             .where(MirrorVenueCandlesDB.timeframe == str(timeframe).upper())
             .order_by(MirrorVenueCandlesDB.id.desc())).scalars().first()
         return self._row_to_entry(row) if row is not None else None
 
-    def _prune(self, model, *, symbol: Optional[str] = None,
+    def save_alert_window(self, alert_id: str, payload: Dict[str, Any], *,
+                          received_at: float) -> Dict[str, Any]:
+        """Upsert one alert's evaluation window, keyed by alert_id.
+
+        No pruning: a finished alert's window is evidence and stays
+        (design §10.1). Re-saving the same alert_id replaces the row
+        whole — the window is one payload, never a partial merge.
+        """
+        alert_id = str(alert_id or "").strip()
+        row = MirrorAlertWindowDB(
+            alert_id=alert_id,
+            venue=str(payload.get("venue") or "").strip().lower(),
+            symbol=str(payload.get("symbol") or "").upper(),
+            timeframe=str(payload.get("timeframe") or "").upper(),
+            payload_json=dumps(payload),
+            window_start=float(payload.get("window_start") or 0.0),
+            window_end=float(payload.get("window_end") or 0.0),
+            content_hash=str(payload.get("content_hash") or ""),
+            collected_at=float(payload.get("collected_at") or 0.0),
+            received_at=float(received_at),
+            source=str(payload.get("source") or "device"),
+            published_by=str(payload.get("published_by") or ""),
+        )
+        self._session.merge(row)
+        self._session.commit()
+        return self._row_to_entry(row)
+
+    def get_alert_window(self, alert_id: str) -> Optional[Dict[str, Any]]:
+        row = self._session.execute(
+            select(MirrorAlertWindowDB)
+            .where(MirrorAlertWindowDB.alert_id
+                   == str(alert_id or "").strip())
+        ).scalars().first()
+        return self._row_to_entry(row) if row is not None else None
+
+    def append_alert_bars(self, alert_id: str, bars, *,
+                          received_at: float) -> Optional[Dict[str, Any]]:
+        """Append post-issue bars to a stored window (design §2.2).
+
+        Returns None when no window exists for the alert: the evaluator
+        must write the window first (step b) — an append never creates
+        one. Otherwise the merged window is saved whole and returned.
+        """
+        from operations.mirror import append_alert_bars as _append_bars
+
+        entry = self.get_alert_window(alert_id)
+        if entry is None:
+            return None
+        merged = _append_bars(entry["payload"], bars)
+        return self.save_alert_window(alert_id, merged,
+                                      received_at=received_at)
+
+    def _prune(self, model, *, venue: Optional[str] = None,
+               symbol: Optional[str] = None,
                timeframe: Optional[str] = None) -> None:
         """Keep only the newest MIRROR_MAX_SNAPSHOTS rows per stream."""
         from operations.mirror import MIRROR_MAX_SNAPSHOTS
 
         stmt = select(model.id).order_by(model.id.desc())
+        if venue is not None:
+            stmt = stmt.where(model.venue == venue)
         if symbol is not None:
             stmt = stmt.where(model.symbol == symbol)
         if timeframe is not None:
@@ -1711,8 +1773,16 @@ class MirrorRepository:
             "published_by": row.published_by,
         }
         if isinstance(row, MirrorVenueCandlesDB):
+            entry["venue"] = row.venue
             entry["symbol"] = row.symbol
             entry["timeframe"] = row.timeframe
+        if isinstance(row, MirrorAlertWindowDB):
+            entry["alert_id"] = row.alert_id
+            entry["venue"] = row.venue
+            entry["symbol"] = row.symbol
+            entry["timeframe"] = row.timeframe
+            entry["window_start"] = row.window_start
+            entry["window_end"] = row.window_end
         return entry
 
 

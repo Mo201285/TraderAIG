@@ -42,6 +42,18 @@ PAPER_VALIDATION_KEYS = (
 MIRROR_VENUE_SYMBOLS = ("BTCUSD", "USDCAD")
 MIRROR_VENUE_TIMEFRAME = "M15"
 MIRROR_VENUE_COUNT = 300
+# Venue keys for the venue-candles stream (chart-alerts design §2):
+# the stream key is (venue, symbol, timeframe). "mt5" is the December
+# FTTrading terminals; "match-trader" is FundingPips (Match-Trader);
+# "fundednext-mt5" is the FundedNext MT5 terminal (FundedNext-Server3).
+# The venue names the bars' source terminal, not the account: the
+# FundedNext account is reached over MCP (fundednext-mcp), but its bars
+# come from the MT5 terminal, so the bar venue is fundednext-mt5.
+MIRROR_VENUES = ("mt5", "match-trader", "fundednext-mt5")
+# Largest alert window the mirror stores: 300 evaluation bars plus the
+# post-issue bars until expiry (about 60 M1 bars for a one-hour window).
+# An append past this is refused, never silently truncated.
+MIRROR_ALERT_WINDOW_MAX_BARS = 1000
 
 _TIMEFRAME_SECONDS = {
     "M1": 60,
@@ -121,6 +133,15 @@ def _canonical_symbol(symbol: str) -> str:
 
 def _canonical_timeframe(timeframe: str) -> str:
     return str(timeframe or "").strip().upper()
+
+
+def _canonical_venue(venue: str) -> str:
+    return str(venue or "").strip().lower()
+
+
+def timeframe_seconds(timeframe: str) -> int:
+    """Seconds per bar for a timeframe (M15 -> 900 when unknown)."""
+    return _TIMEFRAME_SECONDS.get(_canonical_timeframe(timeframe), 900)
 
 
 # ---------------------------------------------------------------------------
@@ -242,18 +263,24 @@ def build_venue_candles(symbol: str, timeframe: str, candles,
                         *, published_by: str,
                         collected_at: Optional[float] = None,
                         fetched_at: Optional[float] = None,
-                        served_from: str = "mt5-cache") -> Dict[str, Any]:
+                        served_from: str = "mt5-cache",
+                        venue: str = "mt5") -> Dict[str, Any]:
     """Package one venue window for display (design §3.2b).
 
     ``candles`` is the worker's ``/worker/candles`` output: the venue
     MT5 bars, already served from the worker's cache. No second MT5
-    attach happens anywhere in this path.
+    attach happens anywhere in this path. ``venue`` names the source
+    terminal (chart-alerts design §2); it defaults to "mt5" for the
+    December push and the existing callers.
     """
     collected = time.time() if collected_at is None else float(collected_at)
     symbol = _canonical_symbol(symbol)
     timeframe = _canonical_timeframe(timeframe)
+    venue = _canonical_venue(venue)
+    if venue not in MIRROR_VENUES:
+        raise ValueError(f"unsupported venue: {venue}")
     bars = [_bar_to_dict(bar) for bar in (candles or [])]
-    step = _TIMEFRAME_SECONDS.get(timeframe, 900)
+    step = timeframe_seconds(timeframe)
     payload: Dict[str, Any] = {
         "schema": MIRROR_SCHEMA,
         "kind": "venue-candles",
@@ -263,7 +290,7 @@ def build_venue_candles(symbol: str, timeframe: str, candles,
         "content_hash": "",
         "symbol": symbol,
         "timeframe": timeframe,
-        "venue": "mt5",
+        "venue": venue,
         "served_from": served_from,
         "fetched_at": fetched_at if fetched_at is not None else collected,
         "bars": bars,
@@ -281,15 +308,22 @@ def validate_venue_candles(payload: Any) -> Optional[str]:
     error = _validate_envelope(payload, "venue-candles")
     if error is not None:
         return error
-    if payload.get("venue") != "mt5":
-        return "venue must be mt5"
+    venue = _canonical_venue(payload.get("venue") or "")
+    if venue not in MIRROR_VENUES:
+        return f"unsupported venue: {venue}"
     symbol = _canonical_symbol(payload.get("symbol") or "")
     if not symbol:
         return "symbol is required"
     timeframe = _canonical_timeframe(payload.get("timeframe") or "")
     if timeframe not in _TIMEFRAME_SECONDS:
         return f"unsupported timeframe: {timeframe}"
-    bars = payload.get("bars")
+    error = _validate_bar_list(payload.get("bars"))
+    if error is not None:
+        return error
+    return None
+
+def _validate_bar_list(bars: Any) -> Optional[str]:
+    """Shared bar-shape check: non-empty, strictly increasing times."""
     if not isinstance(bars, list) or not bars:
         return "bars must be a non-empty list"
     previous_time = None
@@ -307,3 +341,154 @@ def validate_venue_candles(payload: Any) -> Optional[str]:
             return "bar times must be strictly increasing"
         previous_time = bar_time
     return None
+
+
+# ---------------------------------------------------------------------------
+# Alert bar windows (chart-alerts design §2.2)
+# ---------------------------------------------------------------------------
+
+
+def build_alert_window(alert_id: str, venue: str, symbol: str,
+                       timeframe: str, bars,
+                       *, issued_at: float, published_by: str,
+                       collected_at: Optional[float] = None) -> Dict[str, Any]:
+    """Package one alert's evaluation bar window (design §2.2).
+
+    The window is the last 300 bars the evaluator evaluated the signal
+    on, written to the mirror WITH the alert: the alert carries its bars
+    with it. The stored window is the single source of truth for the
+    outcome measurement (§3); the general 5-minute venue push is slower
+    than M1 and never serves as that source. The alert record itself
+    (entry range, SL, TPs) is emitted by the evaluator in step (b) and
+    references this window by alert_id; this function stores bars only.
+    """
+    collected = time.time() if collected_at is None else float(collected_at)
+    alert_id = str(alert_id or "").strip()
+    if not alert_id:
+        raise ValueError("alert_id is required")
+    venue = _canonical_venue(venue)
+    if venue not in MIRROR_VENUES:
+        raise ValueError(f"unsupported venue: {venue}")
+    symbol = _canonical_symbol(symbol)
+    timeframe = _canonical_timeframe(timeframe)
+    if timeframe not in _TIMEFRAME_SECONDS:
+        raise ValueError(f"unsupported timeframe: {timeframe}")
+    bars = [_bar_to_dict(bar) for bar in (bars or [])]
+    error = _validate_bar_list(bars)
+    if error is not None:
+        raise ValueError(error)
+    if len(bars) > MIRROR_ALERT_WINDOW_MAX_BARS:
+        raise ValueError(
+            f"alert window exceeds {MIRROR_ALERT_WINDOW_MAX_BARS} bars")
+    step = timeframe_seconds(timeframe)
+    payload: Dict[str, Any] = {
+        "schema": MIRROR_SCHEMA,
+        "kind": "alert-window",
+        "source": "device",
+        "published_by": published_by,
+        "collected_at": collected,
+        "content_hash": "",
+        "alert_id": alert_id,
+        "venue": venue,
+        "symbol": symbol,
+        "timeframe": timeframe,
+        "issued_at": float(issued_at),
+        "bars": bars,
+        "window_start": bars[0]["time"],
+        "window_end": bars[-1]["time"],
+        "last_bar_time": bars[-1]["time"],
+        "last_close": bars[-1]["close"],
+        # 2x timeframe rule (design §3.2b), from the last stored bar:
+        # no new bar within two steps means the window has gone stale
+        # and measurement stops (fail-closed, design §5).
+        "fresh_until": float(bars[-1]["time"]) + 2 * step,
+    }
+    payload["content_hash"] = content_hash(payload)
+    return payload
+
+
+def validate_alert_window(payload: Any) -> Optional[str]:
+    """Return an error string, or None when the window is acceptable."""
+    error = _validate_envelope(payload, "alert-window")
+    if error is not None:
+        return error
+    if not str(payload.get("alert_id") or "").strip():
+        return "alert_id is required"
+    venue = _canonical_venue(payload.get("venue") or "")
+    if venue not in MIRROR_VENUES:
+        return f"unsupported venue: {venue}"
+    symbol = _canonical_symbol(payload.get("symbol") or "")
+    if not symbol:
+        return "symbol is required"
+    timeframe = _canonical_timeframe(payload.get("timeframe") or "")
+    if timeframe not in _TIMEFRAME_SECONDS:
+        return f"unsupported timeframe: {timeframe}"
+    if not isinstance(payload.get("issued_at"), (int, float)):
+        return "issued_at must be an epoch number"
+    bars = payload.get("bars")
+    error = _validate_bar_list(bars)
+    if error is not None:
+        return error
+    if len(bars) > MIRROR_ALERT_WINDOW_MAX_BARS:
+        return f"alert window exceeds {MIRROR_ALERT_WINDOW_MAX_BARS} bars"
+    if payload.get("window_start") != bars[0]["time"]:
+        return "window_start must be the first bar time"
+    if payload.get("window_end") != bars[-1]["time"]:
+        return "window_end must be the last bar time"
+    return None
+
+
+def append_alert_bars(window: Dict[str, Any], new_bars) -> Dict[str, Any]:
+    """Append post-issue bars to a stored alert window (design §2.2).
+
+    Pure: returns a new payload, the stored one untouched. Bars at or
+    before the last stored bar time are dropped (idempotent re-append:
+    the outcome job may re-fetch the last bar). New bars must be
+    strictly increasing among themselves; an append past the cap is
+    refused, never silently truncated. The hash, last bar and
+    fresh_until are recomputed; every other field is carried unchanged.
+    """
+    if not isinstance(window, dict) or window.get("kind") != "alert-window":
+        raise ValueError("window must be an alert-window payload")
+    timeframe = _canonical_timeframe(window.get("timeframe") or "")
+    step = _TIMEFRAME_SECONDS.get(timeframe)
+    if step is None:
+        raise ValueError(f"unsupported timeframe: {timeframe}")
+    bars = [_bar_to_dict(bar) for bar in (new_bars or [])]
+    error = _validate_bar_list(bars) if bars else None
+    if error is not None:
+        raise ValueError(error)
+    stored = list(window.get("bars") or [])
+    last_time = float(stored[-1]["time"]) if stored else float("-inf")
+    fresh = [bar for bar in bars if float(bar["time"]) > last_time]
+    if not fresh:
+        return dict(window)
+    merged = stored + fresh
+    if len(merged) > MIRROR_ALERT_WINDOW_MAX_BARS:
+        raise ValueError(
+            f"alert window exceeds {MIRROR_ALERT_WINDOW_MAX_BARS} bars")
+    out = dict(window)
+    out["bars"] = merged
+    out["window_end"] = merged[-1]["time"]
+    out["last_bar_time"] = merged[-1]["time"]
+    out["last_close"] = merged[-1]["close"]
+    out["fresh_until"] = float(merged[-1]["time"]) + 2 * step
+    out["content_hash"] = ""
+    out["content_hash"] = content_hash(out)
+    return out
+
+
+def alert_window_state(last_bar_time: Optional[float], timeframe: str, *,
+                       now: Optional[float] = None) -> str:
+    """fresh | stale | missing for a stored alert window.
+
+    Bar recency, not receipt recency: the bars are the measurement
+    input, so a window is fresh while its last bar is within 2x the
+    timeframe, stale after that, missing when it holds no bar at all.
+    """
+    if last_bar_time is None:
+        return "missing"
+    step = timeframe_seconds(timeframe)
+    moment = time.time() if now is None else float(now)
+    return "fresh" if moment - float(last_bar_time) <= 2 * step else "stale"
+

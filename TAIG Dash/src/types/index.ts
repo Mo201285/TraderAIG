@@ -1084,6 +1084,147 @@ export interface ResearchPartnersSummary {
   trade_authority?: string;
 }
 
+// ---------------------------------------------------------------- alerts
+// Chart-alert register (design section 10, step (d)). The mirror is the
+// sole outcome source of truth; the dashboard only displays what the
+// mirror returns. The outcome block exists on settled records only.
+// Field shapes follow operations/mirror.py (build_alert_record,
+// build_alert_window, _check_outcome_block) and the chain's
+// Recommendation.reason — the record carries strategy_id (never
+// strategy_name), risk_usd (never risk_amount), and bar_window_ref
+// as an object (never a window_ref string).
+
+export type AlertStatus =
+  | "open"
+  | "entered"
+  | "won"
+  | "lost"
+  | "expired_open"
+  | "expired_untouched"
+  | "indeterminate";
+
+export interface AlertReason {
+  strategy?: string;
+  family?: string;
+  decision?: string | null;
+  expected_value_r?: number | null;
+  profit_factor?: number | null;
+  trades?: number | null;
+  oos_ev_r?: number | null;
+  walkforward?: string | null;
+  survival?: number | null;
+  gates_passed?: number | null;
+  sensitivity_ev_r?: number | null;
+  sensitivity_pf?: number | null;
+  verdicts_file?: string | null;
+  window_utc?: string | null;
+}
+
+export interface AlertBarWindowRef {
+  venue: string;
+  symbol: string;
+  timeframe: string;
+  from: string | null;
+  to: string | null;
+  bars: number;
+}
+
+export interface AlertOutcome {
+  status: AlertStatus;
+  r: number | null;
+  realised_r: number | null;
+  unrealised_r: number | null;
+  entry_price: number | null;
+  exit_price: number | null;
+  entry_bar: number | null;
+  exit_bar: number | null;
+  path: string[];
+  gap_entry: boolean;
+  no_tp: boolean;
+  measured_from: {
+    venue: string;
+    symbol: string;
+    timeframe: string;
+    bars: number;
+  };
+  decided_at: string;
+}
+
+export interface AlertRecord {
+  alert_id: string;
+  strategy_id: string;
+  symbol: string;
+  venue: string;
+  account: string;
+  timeframe: string;
+  direction: "long" | "short";
+  entry: number;
+  entry_range: [number, number];
+  entry_bar_time: string;
+  issued_at: string;
+  expires_at: string;
+  stop_loss: number;
+  sl_distance: number;
+  take_profit_1: number;
+  take_profit_2: number;
+  lots: number;
+  risk_usd: number;
+  reason: AlertReason;
+  invalidation: string;
+  condition?: string | null;
+  bar_window_ref: AlertBarWindowRef;
+  status: AlertStatus;
+  outcome?: AlertOutcome | null;
+  schema?: number;
+  kind?: string;
+  source?: string;
+  published_by?: string;
+  collected_at?: number;
+  content_hash?: string;
+}
+
+export interface AlertRegisterEntry {
+  alert_id: string;
+  payload: AlertRecord;
+  content_hash?: string;
+  collected_at?: number;
+  received_at?: number;
+  source?: string;
+  published_by?: string;
+}
+
+export interface AlertWindowBar {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume?: number;
+  tick_volume?: number;
+}
+
+export interface AlertWindowPayload {
+  alert_id: string;
+  venue: string;
+  symbol: string;
+  timeframe: string;
+  issued_at: number;
+  bars: AlertWindowBar[];
+  window_start: number;
+  window_end: number;
+  last_bar_time: number;
+  last_close: number;
+  fresh_until: number;
+  schema?: number;
+  kind?: string;
+  source?: string;
+  published_by?: string;
+  collected_at?: number;
+  content_hash?: string;
+}
+
+export type AlertWindowState = "fresh" | "stale" | "missing";
+
 export interface ResearchQueueItem {
   item_id: string;
   problem: string;

@@ -2,6 +2,10 @@
 // directly. Swap `live` on for a real FastAPI backend (operations/api.py):
 //   api.setBaseUrl("http://127.0.0.1:8000"); api.live = true;
 import type {
+  AlertRecord,
+  AlertRegisterEntry,
+  AlertWindowPayload,
+  AlertWindowState,
   AuditEntry,
   AuthSessionView,
   AccountRow,
@@ -1415,6 +1419,122 @@ export const api = {
       return { ok: true, data: (await res.json()) as ChartStrategy[], source: "live" };
     } catch (e) {
       return { ok: false, data: [], source: "mock", error: String(e) };
+    }
+  },
+  // ---------------------------------------------------------------- alerts
+  // Chart-alert register (design section 10, step (d)). The mirror is
+  // the sole outcome source of truth; the dashboard only displays what
+  // the mirror returns, never orders and never recomputes an outcome.
+  // A failed read is an error, never a silent empty register and never
+  // mock data: when the backend is unreachable these methods return
+  // ok:false, and the register page shows the error instead of cards.
+  async getAlerts(params: {
+    status?: string;
+    venue?: string;
+    symbol?: string;
+    limit?: number;
+  } = {}): Promise<Envelope<{ alerts: AlertRegisterEntry[]; count: number }>> {
+    const empty = { alerts: [], count: 0 };
+    if (!health.live) {
+      return { ok: false, data: empty, source: "mock", error: "backend not reachable" };
+    }
+    try {
+      const query = new URLSearchParams();
+      if (params.status) query.set("status", params.status);
+      if (params.venue) query.set("venue", params.venue);
+      if (params.symbol) query.set("symbol", params.symbol);
+      if (params.limit !== undefined) query.set("limit", String(params.limit));
+      const qs = query.toString();
+      const res = await authorizedFetch(`/mirror/alerts${qs ? `?${qs}` : ""}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const body = (await res.json()) as Record<string, any>;
+      if (body.ok !== true || !Array.isArray(body.alerts)) {
+        throw new Error("invalid mirror alerts response");
+      }
+      const alerts: AlertRegisterEntry[] = [];
+      for (const row of body.alerts) {
+        if (
+          !row ||
+          typeof row !== "object" ||
+          !row.payload ||
+          typeof row.payload !== "object" ||
+          typeof row.payload.alert_id !== "string" ||
+          !row.payload.alert_id.trim()
+        ) {
+          throw new Error("invalid mirror alert entry");
+        }
+        alerts.push(row as AlertRegisterEntry);
+      }
+      return {
+        ok: true,
+        data: {
+          alerts,
+          count: typeof body.count === "number" ? body.count : alerts.length,
+        },
+        source: "live",
+      };
+    } catch (e) {
+      return { ok: false, data: empty, source: "mock", error: String(e) };
+    }
+  },
+  async getAlert(alertId: string): Promise<
+    Envelope<{ payload: AlertRecord | null; state: string }>
+  > {
+    const empty = { payload: null, state: "missing" };
+    if (!health.live) {
+      return { ok: false, data: empty, source: "mock", error: "backend not reachable" };
+    }
+    try {
+      const res = await authorizedFetch(
+        `/mirror/alert?alert_id=${encodeURIComponent(alertId)}`,
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const body = (await res.json()) as Record<string, any>;
+      if (body.ok !== true || !("payload" in body)) {
+        throw new Error("invalid mirror alert response");
+      }
+      return {
+        ok: true,
+        data: {
+          payload: (body.payload ?? null) as AlertRecord | null,
+          state: typeof body.state === "string" ? body.state : "missing",
+        },
+        source: "live",
+      };
+    } catch (e) {
+      return { ok: false, data: empty, source: "mock", error: String(e) };
+    }
+  },
+  async getAlertWindow(alertId: string): Promise<
+    Envelope<{ payload: AlertWindowPayload | null; state: AlertWindowState }>
+  > {
+    const empty = { payload: null, state: "missing" as AlertWindowState };
+    if (!health.live) {
+      return { ok: false, data: empty, source: "mock", error: "backend not reachable" };
+    }
+    try {
+      const res = await authorizedFetch(
+        `/mirror/alert-window?alert_id=${encodeURIComponent(alertId)}`,
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const body = (await res.json()) as Record<string, any>;
+      if (body.ok !== true || !("payload" in body)) {
+        throw new Error("invalid mirror alert-window response");
+      }
+      const state =
+        body.state === "fresh" || body.state === "stale" || body.state === "missing"
+          ? body.state
+          : "missing";
+      return {
+        ok: true,
+        data: {
+          payload: (body.payload ?? null) as AlertWindowPayload | null,
+          state,
+        },
+        source: "live",
+      };
+    } catch (e) {
+      return { ok: false, data: empty, source: "mock", error: String(e) };
     }
   },
   async getHealth(): Promise<Envelope<HealthView>> {

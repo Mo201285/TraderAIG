@@ -8,6 +8,7 @@ import Dashboard from "./Dashboard";
 import { LoadingState } from "../design";
 
 const ChartPage = lazy(() => import("./pages/ChartPage"));
+const AlertsPage = lazy(() => import("./pages/AlertsPage"));
 const ResearchPage = lazy(() => import("./pages/ResearchPage"));
 const IntelligencePage = lazy(() => import("./pages/IntelligencePage"));
 const StrategyLabPage = lazy(() => import("./pages/StrategyLabPage"));
@@ -35,11 +36,12 @@ interface Props {
   onLogout: () => void;
 }
 
-type Page = "dashboard" | "chart" | "research" | "intelligence" | "strategy-lab" | "builder" | "paper" | "risk" | "execution" | "learning" | "subscriber" | "governance" | "ops" | "system" | "developer" | "economy" | "accounts" | "services" | "offers" | "referrals" | "rea";
+type Page = "dashboard" | "chart" | "alerts" | "research" | "intelligence" | "strategy-lab" | "builder" | "paper" | "risk" | "execution" | "learning" | "subscriber" | "governance" | "ops" | "system" | "developer" | "economy" | "accounts" | "services" | "offers" | "referrals" | "rea";
 
 const NAV_EN = [
   { id: "dashboard", label: "Command Center", icon: GridIcon },
   { id: "chart", label: "Chart", icon: ChartIcon },
+  { id: "alerts", label: "Recommendations", icon: BellIcon },
   { id: "research", label: "Research", icon: SearchIcon },
   { id: "intelligence", label: "Intelligence", icon: RadarIcon },
   { id: "strategy-lab", label: "Strategy Lab", icon: FlaskIcon },
@@ -64,6 +66,7 @@ const NAV_EN = [
 const NAV_AR = [
   { id: "dashboard", label: "مركز القيادة" },
   { id: "chart", label: "الشارت" },
+  { id: "alerts", label: "التوصيات" },
   { id: "research", label: "البحث" },
   { id: "intelligence", label: "الذكاء" },
   { id: "strategy-lab", label: "مختبر الاستراتيجيات" },
@@ -92,7 +95,7 @@ const NAV_AR = [
 // stay reachable but visually quiet at the bottom.
 const NAV_GROUPS = [
   { id: "command", labelEn: "Command", labelAr: "القيادة", muted: false,
-    items: ["dashboard", "chart"] },
+    items: ["dashboard", "chart", "alerts"] },
   { id: "trading", labelEn: "Trading", labelAr: "التداول", muted: false,
     items: ["accounts", "execution", "paper", "ops"] },
   { id: "strategies", labelEn: "Strategies", labelAr: "الاستراتيجيات", muted: false,
@@ -139,6 +142,9 @@ function StarIcon() {
 }
 function ChartIcon() {
   return <svg width="15" height="15" viewBox="0 0 15 15" fill="none"><path d="M1 13H14" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round"/><path d="M3 10V7M6.5 10V4.5M10 10V6M13 10V2.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round"/></svg>;
+}
+function BellIcon() {
+  return <svg width="15" height="15" viewBox="0 0 15 15" fill="none"><path d="M7.5 2a4.5 4.5 0 00-4.5 4.5c0 3-1 4-1 4h11s-1-1-1-4A4.5 4.5 0 007.5 2Z" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round"/><path d="M6 12.5a1.5 1.5 0 003 0" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round"/></svg>;
 }
 function ActivityIcon() {
   return <svg width="15" height="15" viewBox="0 0 15 15" fill="none"><path d="M1 7.5H3.5L5.5 2.5L8.5 12.5L11 6L12.5 7.5H14" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round"/></svg>;
@@ -526,7 +532,8 @@ export default function AppShell({ user, lang, onLangToggle, onLogout }: Props) 
             }
           >
             {page === "dashboard" && <Dashboard lang={lang} user={user} />}
-            {page === "chart" && <ChartPage lang={lang} />}
+            {page === "chart" && <ChartPage lang={lang} onOpenAlerts={() => setPage("alerts")} />}
+            {page === "alerts" && <AlertsPage lang={lang} />}
             {page === "research" && <ResearchPage lang={lang} />}
             {page === "intelligence" && <IntelligencePage lang={lang} />}
             {page === "strategy-lab" && <StrategyLabPage lang={lang} />}

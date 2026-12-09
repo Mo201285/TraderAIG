@@ -254,3 +254,55 @@ def test_registry_stage_resolver_tracks_mid_cycle_quarantine(tmp_path):
 
     assert resolve(SimpleNamespace(strategy_id="unknown")) is None
     assert resolve(SimpleNamespace(strategy_id=None)) is None
+
+
+# ------------------------------------------------------------ venue (CEX leg)
+
+def _venue_entry(strategy_id, asset, venue, stage, ev=0.2):
+    entry = _entry(strategy_id, stage, ev=ev)
+    entry["asset"] = asset
+    entry["instrument_type"] = "crypto"
+    entry["venue"] = venue
+    return entry
+
+
+def test_lookup_venue_isolation(tmp_path):
+    path = _dump_entries(tmp_path, [
+        _venue_entry("s:mt5", "BTCUSD", "mt5", PromotionStage.PAPER),
+        _venue_entry("s:cex", "BTCUSDT", "cex", PromotionStage.PAPER),
+    ])
+    p = PriorProvider(path)
+    assert p.load() == 2
+    assert {x.strategy_id for x in p.lookup(venue="mt5")} == {"s:mt5"}
+    assert {x.strategy_id for x in p.lookup(venue="cex")} == {"s:cex"}
+    assert len(p.lookup()) == 2
+    assert p.lookup(asset="BTCUSDT", venue="mt5") == []
+
+
+def test_best_for_venue_isolation(tmp_path):
+    path = _dump_entries(tmp_path, [
+        _venue_entry("s:mt5", "BTCUSD", "mt5", PromotionStage.PAPER),
+        _venue_entry("s:cex", "BTCUSDT", "cex", PromotionStage.PAPER),
+    ])
+    p = PriorProvider(path)
+    assert p.load() == 2
+    assert p.best_for(asset="BTCUSDT", venue="cex").strategy_id == "s:cex"
+    assert p.best_for(asset="BTCUSDT", venue="mt5") is None
+    assert p.best_for(asset="BTCUSD", venue="mt5").strategy_id == "s:mt5"
+
+
+def test_unknown_venue_live_stage_downgraded_by_lens(tmp_path):
+    from types import SimpleNamespace
+
+    from research.strategy_lab import priors as priors_mod
+
+    _dump_entries(tmp_path, [
+        _venue_entry("s:unknown", "BTCUSD", "bogus", PromotionStage.PAPER),
+    ])
+    try:
+        resolver = priors_mod.registry_stage_resolver(str(tmp_path))
+        candidate = SimpleNamespace(strategy_id="s:unknown")
+        assert resolver(candidate) == "research_only"
+    finally:
+        priors_mod._lens_current = None
+        priors_mod._lens_path = None

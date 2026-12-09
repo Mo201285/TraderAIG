@@ -420,7 +420,8 @@ def test_run_all_writes_registry_once_per_asset(tmp_path):
                            side_effect=_counting_write(calls)):
         summary = run_all(source="csv", count=3000,
                           csv_path=tmp_path / "ethusd.csv",
-                          output_dir=tmp_path, assets=["ethusd"])
+                          output_dir=tmp_path, assets=["ethusd"],
+                          generation_guard=True)
     assert summary["assets"]["ethusd"]["variant_count"] == 40
     registry_calls = [c for c in calls if c.endswith("registry.json")]
     assert len(registry_calls) == 1

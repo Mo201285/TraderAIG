@@ -37,6 +37,7 @@ from learning.experience import (
 )
 from governance.identity import RiskPolicy
 from risk.governor import RiskDecision, RiskDecisionKind, risk_governor
+from risk.veto_record import record_refusal
 from schools.board import Deliberation, school_board
 from schools.base import Suggestion
 
@@ -261,10 +262,22 @@ class TradingLoop:
                 decision = self._governor.veto_reason(
                     candidate,
                     policy=self._policy_for(context),
-                    spread_ratio_limit=self._spread_ratio_limit)
+                    spread_ratio_limit=self._spread_ratio_limit,
+                    account_id=self.account_id)
             except Exception as exc:  # noqa: BLE001 - never brick a bar
                 log.warning(f"{self.symbol}: approved opportunity {opp.opportunity_id} "
                             f"re-check failed ({exc}); keeping pending")
+                # A governor that cannot decide is a refusal, not a silent
+                # skip: the opportunity stays pending AND the failure is
+                # recorded as a veto row.
+                record_refusal(
+                    self._state, candidate, kind="refused",
+                    reason=f"risk re-check failed: {exc}",
+                    reason_code="governor_error",
+                    account_id=self.account_id,
+                    guard_values={"opportunity_id": opp.opportunity_id,
+                                  "error": f"{type(exc).__name__}: {exc}"},
+                )
                 continue
 
             if decision.kind != RiskDecisionKind.APPROVED:
@@ -310,10 +323,32 @@ class TradingLoop:
         if delib.blocked or delib.selected is None:
             if delib.selected is not None:
                 self._ledger.record(self._school_record(delib, f"schools:{delib.blocked_by} {delib.blocked_reason}"))
+                # A blocked deliberation is a refusal: record the veto row
+                # (no candidate exists yet, so strategy/size stay None).
+                record_refusal(
+                    self._state, None, kind="refused",
+                    reason=f"schools:{delib.blocked_by} {delib.blocked_reason}",
+                    reason_code="school_blocked",
+                    account_id=self.account_id, symbol=self.symbol,
+                    guard_values={"school_id": delib.selected.school_id,
+                                  "pattern": delib.selected.pattern,
+                                  "regime_key": delib.regime_key,
+                                  "blocked_by": delib.blocked_by,
+                                  "blocked_reason": delib.blocked_reason},
+                )
             return
 
         if not self._school_live_allowed(delib):
             self._ledger.record(self._school_record(delib, "schools:policy live execution disabled for this school/confluence"))
+            record_refusal(
+                self._state, None, kind="refused",
+                reason="schools:policy live execution disabled for this school/confluence",
+                reason_code="school_live_not_allowed",
+                account_id=self.account_id, symbol=self.symbol,
+                guard_values={"school_id": delib.selected.school_id,
+                              "pattern": delib.selected.pattern,
+                              "regime_key": delib.regime_key},
+            )
             return
 
         # 2b) family cost gate: spread vs target distance (SMC is stricter)
@@ -322,6 +357,16 @@ class TradingLoop:
             delib.blocked_by = "schools:cost"
             delib.blocked_reason = gate_reason
             self._ledger.record(self._school_record(delib, gate_reason))
+            record_refusal(
+                self._state, None, kind="refused",
+                reason=gate_reason,
+                reason_code="school_cost_gate",
+                account_id=self.account_id, symbol=self.symbol,
+                guard_values={"school_id": delib.selected.school_id,
+                              "pattern": delib.selected.pattern,
+                              "regime_key": delib.regime_key,
+                              "blocked_by": delib.blocked_by},
+            )
             return
 
         thesis = suggestion_to_thesis(delib.selected, candles, self.symbol)
@@ -339,7 +384,8 @@ class TradingLoop:
 
         decision = self._governor.veto_reason(candidate,
                                              policy=self._policy_for(context),
-                                             spread_ratio_limit=self._spread_ratio_limit)
+                                             spread_ratio_limit=self._spread_ratio_limit,
+                                             account_id=self.account_id)
         if decision.kind != RiskDecisionKind.APPROVED:
             # A vetoed setup is still an opportunity the operator must be able
             # to see with the real reason (28.11), so it is screened as
@@ -356,7 +402,8 @@ class TradingLoop:
         self._resolve_position_size(candidate, delib)
         decision = self._governor.veto_reason(candidate,
                                              policy=self._policy_for(context),
-                                             spread_ratio_limit=self._spread_ratio_limit)
+                                             spread_ratio_limit=self._spread_ratio_limit,
+                                             account_id=self.account_id)
         if decision.kind != RiskDecisionKind.APPROVED:
             # Late veto (post-sizing): surface it as REJECTED with the true
             # reason instead of a silent skip.
@@ -461,9 +508,11 @@ class TradingLoop:
                 symbol, regime=regime, session=session)
         try:
             from research.strategy_lab.priors import default_provider
+            from research.strategy_lab.contracts import classify_venue
             prior = default_provider().best_for(
                 asset=symbol, regime=regime, session=session,
-                live_only=True, min_edge=0.0)
+                live_only=True, min_edge=0.0,
+                venue=classify_venue(symbol))
             if prior is not None:
                 log.info(f"{symbol}: resolved validated prior "
                          f"{prior.strategy_id} ({prior.stage}) edge="
@@ -733,7 +782,8 @@ class TradingLoop:
         # 4) Risk
         decision = self._governor.veto_reason(
             candidate, policy=self._policy_for(context),
-            spread_ratio_limit=self._spread_ratio_limit)
+            spread_ratio_limit=self._spread_ratio_limit,
+            account_id=self.account_id)
         if decision.kind != RiskDecisionKind.APPROVED:
             # Surface the vetoed setup as REJECTED with the real reason (28.11)
             # instead of dropping it silently.

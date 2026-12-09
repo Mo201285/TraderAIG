@@ -24,7 +24,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 # A snapshot older than this is "stale": the site shows "unavailable",
 # never the last known authorization. The site mirrors this constant
@@ -281,6 +281,91 @@ class LiveStateClient:
             "account_id": snapshot.get("account_id"),
             "payload": snapshot,
             "received_at": snapshot.get("collected_at"),
+            "source": "device",
+        })
+
+    def push_lab_summary(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Push a lab summary to the cloud mirror (design §3.1).
+
+        Envelope matches POST /live-state/snapshots: the payload, a
+        received_at stamped from the payload's own collected_at, and
+        source device. The cloud verifies the content_hash before
+        storing anything.
+        """
+        return self._request("POST", "/mirror/lab-summary", {
+            "payload": payload,
+            "received_at": payload.get("collected_at"),
+            "source": "device",
+        })
+
+    def push_venue_candles(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Push a venue window to the cloud mirror (design §3.2b)."""
+        return self._request("POST", "/mirror/venue-candles", {
+            "payload": payload,
+            "received_at": payload.get("collected_at"),
+            "source": "device",
+        })
+
+    def push_alert_window(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Push one alert's evaluation bar window to the cloud mirror
+        (chart-alerts §2.2, step (b)). The window is the alert's own
+        bars, written with the alert."""
+        return self._request("POST", "/mirror/alert-window", {
+            "payload": payload,
+            "received_at": payload.get("collected_at"),
+            "source": "device",
+        })
+
+    def push_alert_record(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Push one alert event to the cloud mirror register
+        (chart-alerts §1/§10, step (b)). The record is the
+        recommendation as issued, status open."""
+        return self._request("POST", "/mirror/alert", {
+            "payload": payload,
+            "received_at": payload.get("collected_at"),
+            "source": "device",
+        })
+
+    def fetch_alerts(self, *, statuses: Optional[Sequence[str]] = None
+                     ) -> Dict[str, Any]:
+        """Fetch alert records from the cloud mirror register
+        (chart-alerts §10, step (c)). ``statuses`` filters the
+        register (e.g. ("open", "entered") for the outcome job);
+        without it the register returns every alert."""
+        path = "/mirror/alerts"
+        if statuses:
+            path += "?status=" + ",".join(statuses)
+        return self._request("GET", path)
+
+    def fetch_alert_window(self, alert_id: str) -> Dict[str, Any]:
+        """Fetch one alert's stored evaluation window (chart-alerts
+        §2.2, step (c)). The window is the alert's own bars plus
+        the post-issue bars appended since; a missing window is
+        ``{"state": "missing"}``, never an exception."""
+        return self._request(
+            "GET", f"/mirror/alert-window?alert_id={alert_id}")
+
+    def append_alert_window(self, alert_id: str,
+                            bars: Sequence[Dict[str, Any]]
+                            ) -> Dict[str, Any]:
+        """Append post-issue venue bars to an alert's stored window
+        (chart-alerts §2.2, step (c)). The append is idempotent
+        and refuses past 1000 bars, never truncates."""
+        return self._request("POST", "/mirror/alert-window/append", {
+            "alert_id": alert_id,
+            "bars": list(bars),
+            "source": "device",
+        })
+
+    def push_alert_outcome(self, payload: Dict[str, Any]
+                           ) -> Dict[str, Any]:
+        """Push a settled alert record to the cloud mirror register
+        (chart-alerts §10, step (c)). The record carries the
+        measured outcome; the cloud refuses a re-settle (409) and
+        a tampered identity (400)."""
+        return self._request("POST", "/mirror/alert/outcome", {
+            "payload": payload,
+            "received_at": payload.get("collected_at"),
             "source": "device",
         })
 

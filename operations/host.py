@@ -1159,9 +1159,13 @@ class HostSupervisor:
             if ok:
                 # Rails are best-effort: the MT5 rail is refused by
                 # design while a worker owns the terminal, and that is
-                # not a Host failure.
-                for rail in ("start_mt5_rail", "start_paper_watch",
-                             "start_cex_paper"):
+                # not a Host failure. The paper watch is NOT a rail:
+                # auto-start resurrected it after the operator stopped
+                # it, and its simulated fills leaked into a live
+                # account's positions (Dec 9, 1556265). Start it
+                # explicitly via POST /paper/engine/start when the
+                # learning loop needs a paper feed.
+                for rail in ("start_mt5_rail", "start_cex_paper"):
                     fn = getattr(ensure, rail, None)
                     if callable(fn):
                         try:

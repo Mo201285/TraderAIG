@@ -220,6 +220,50 @@ def test_assets_include_the_seven_forex_majors():
                 "nzdusd"):
         assert sym in slr.ASSETS
     assert slr.ASSETS[:2] == ("xauusd", "btcusd")  # original universe kept
+    # The provider adds the two remaining majors the old hardcoded list
+    # never had.
+    assert "usdcnh" in slr.ASSETS
+    assert "usdsek" in slr.ASSETS
+
+
+def test_assets_include_the_terminal_verified_indices_and_cryptos():
+    """Indices joined the provider 2026-12-01 (standing owner rule):
+    the lab researches them, after the historical universe, plus the
+    terminal-verified cryptos beyond BTCUSD."""
+    for sym in ("us30", "us100", "us500", "ger30", "uk100", "aus200",
+                "eu50", "fra40"):
+        assert sym in slr.ASSETS
+    for sym in ("ethusd", "xrpusd", "solusd", "bnbusd"):
+        assert sym in slr.ASSETS
+    # Indices run last, after metal, crypto and forex.
+    assert slr.ASSETS[-8:] == ("us30", "us100", "us500", "ger30", "uk100",
+                               "aus200", "eu50", "fra40")
+
+
+def test_assets_equal_the_provider_universe():
+    """The lab researches exactly the provider's pairs -- no hardcoded
+    stragglers, no missing provider pair."""
+    from operations.pairs_provider import provider_symbols
+    expected = {s.lower() for s in provider_symbols()}
+    assert set(slr.ASSETS) == expected
+    assert len(slr.ASSETS) == len(expected)  # no duplicates
+
+
+def test_default_assets_follows_the_provider(monkeypatch):
+    """A versioned change to pairs.yaml reaches the lab with no code
+    change: _default_assets() re-reads the provider per call."""
+    def fake_pairs_by_class(cls):
+        return {"metal": ["XAUUSD"], "crypto": ["BTCUSD"],
+                "forex": ["EURUSD", "EURUSD", " GBPUSD "]}.get(cls, [])
+    monkeypatch.setattr(slr, "pairs_by_class", fake_pairs_by_class)
+    assert slr._default_assets() == ("xauusd", "btcusd", "eurusd", "gbpusd")
+
+
+def test_default_assets_fail_closed_on_unreadable_provider(monkeypatch):
+    """An unreadable provider yields no assets; run_all then refuses
+    instead of running on a guessed universe."""
+    monkeypatch.setattr(slr, "pairs_by_class", lambda cls: [])
+    assert slr._default_assets() == ()
 
 
 def test_run_all_accepts_an_asset_subset(tmp_path):

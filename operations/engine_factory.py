@@ -75,6 +75,20 @@ def _clean_login(value: Any) -> int:
     return login
 
 
+def _clean_signal_source(value: Any) -> str:
+    """'cloud' (default) or 'venue'; anything else fails fast.
+
+    The signal source decides where the engine's bars come from.
+    'venue' pins the engine's windows to the terminal's bars (step 6);
+    the live cutover is a governance decision, never a default.
+    """
+    src = str(value or "cloud").strip().lower()
+    if src not in ("cloud", "venue"):
+        raise ValueError(
+            "engine factory: signal_source must be 'cloud' or 'venue'")
+    return src
+
+
 def _symbols_from(value: Any) -> Optional[List[str]]:
     """A symbol list from a string (``"BTCUSD,XAUUSD"``) or a list."""
     if value is None:
@@ -90,7 +104,8 @@ def build_engine_for_account(
         terminal_path: str, symbols: Optional[Sequence[str]] = None,
         paper: bool = False, password: Optional[str] = None,
         risk_policy_resolver: Optional[Callable[[str], RiskPolicy]] = None,
-        ledger_name: Optional[str] = None) -> LiveEngine:
+        ledger_name: Optional[str] = None,
+        signal_source: str = "cloud") -> LiveEngine:
     """Build (or return the existing) live engine for one account.
 
     Fail closed: an empty account id, a non-numeric login, an empty
@@ -98,14 +113,27 @@ def build_engine_for_account(
     per-account engine without its own terminal is a misconfiguration,
     never a silent fall back to the shared terminal. An engine already
     registered for the account is returned unchanged (building twice
-    must not fork the registry).
+    must not fork the registry). A registered engine built with a
+    different ``signal_source`` is a mismatch, not a reuse: it raises
+    instead of silently serving the wrong source.
     """
     account_id = _clean(account_id, "account_id")
     login = _clean_login(login)
     server = _clean(server, "server")
     terminal_path = _clean(terminal_path, "terminal_path")
+    signal_source = _clean_signal_source(signal_source)
     existing = get_engine(account_id)
     if existing is not None:
+        # A registered engine built with a different signal source is a
+        # mismatch, not a reuse: serving the wrong source silently
+        # would trade on bars the operator did not choose.
+        existing_source = getattr(existing, "_signal_source", "cloud")
+        if existing_source != signal_source:
+            raise ValueError(
+                "engine factory: an engine is already registered for "
+                f"{account_id} with signal_source "
+                f"{existing_source!r}, not {signal_source!r}; "
+                "rebuild it instead of reusing it")
         return existing
     adapter = MT5Adapter(
         login=login, server=server,
@@ -124,14 +152,16 @@ def build_engine_for_account(
         risk_policy_resolver=risk_policy_resolver or policy_for_account,
         ledger_name=ledger,
         plane=market_plane.scope(account_id),
-        paper=paper)
+        paper=paper,
+        signal_source=signal_source)
     return register_engine(engine)
 
 
 def build_engine_for_managed_account(
         entry: Mapping[str, Any], *, symbols: Optional[Sequence[str]] = None,
         paper: bool = False,
-        risk_policy_resolver: Optional[Callable[[str], RiskPolicy]] = None
+        risk_policy_resolver: Optional[Callable[[str], RiskPolicy]] = None,
+        signal_source: str = "cloud"
         ) -> LiveEngine:
     """Build the engine for one ``competitions.json`` entry.
 
@@ -147,11 +177,13 @@ def build_engine_for_managed_account(
         login=entry.get("login"), server=str(entry.get("server") or ""),
         terminal_path=str(entry.get("terminal_path") or ""),
         symbols=(list(symbols) if symbols is not None else entry_symbols),
-        paper=paper, risk_policy_resolver=risk_policy_resolver)
+        paper=paper, risk_policy_resolver=risk_policy_resolver,
+        signal_source=signal_source)
 
 
 def _is_worker_engine(engine: Any, account_id: str,
-                      symbols: Sequence[str]) -> bool:
+                      symbols: Sequence[str],
+                      signal_source: str = "cloud") -> bool:
     """True only for an engine this factory built for this worker.
 
     The module-level singleton registers itself under whatever account
@@ -169,6 +201,8 @@ def _is_worker_engine(engine: Any, account_id: str,
         return False
     if getattr(engine, "_disconnect_on_stop", True) is not False:
         return False
+    if getattr(engine, "_signal_source", "cloud") != signal_source:
+        return False
     configured = list(getattr(engine, "_configured_symbols", []) or [])
     return configured == list(symbols)
 
@@ -177,7 +211,8 @@ def build_engine_for_worker(
         account_id: str, *, adapter: Any, login: Any, server: str,
         symbols: Sequence[str],
         reconciliation_evidence: Any = None,
-        risk_policy_resolver: Optional[Callable[[str], RiskPolicy]] = None
+        risk_policy_resolver: Optional[Callable[[str], RiskPolicy]] = None,
+        signal_source: str = "cloud"
         ) -> LiveEngine:
     """Build the engine for one account inside its own worker process.
 
@@ -197,11 +232,15 @@ def build_engine_for_worker(
     is never built. The engine never disconnects the shared adapter
     (``disconnect_on_stop=False``) and records its stops per account,
     so stopping it cannot kill the worker's terminal session or
-    contaminate another engine's stop record.
+    contaminate another engine's stop record. ``signal_source`` is
+    'cloud' by default; 'venue' pins the engine's windows to the
+    terminal's bars (step 6) -- the live cutover is a governance
+    decision, never a default.
     """
     account_id = _clean(account_id, "account_id")
     login = _clean_login(login)
     server = _clean(server, "server")
+    signal_source = _clean_signal_source(signal_source)
     if adapter is None:
         raise ValueError(
             "engine factory: a worker engine needs the worker's adapter")
@@ -218,7 +257,7 @@ def build_engine_for_worker(
             "engine factory: symbols is required for a worker engine")
     existing = get_engine(account_id)
     if existing is not None and _is_worker_engine(
-            existing, account_id, symbols):
+            existing, account_id, symbols, signal_source):
         return existing
     engine = LiveEngine(
         symbols=list(symbols),
@@ -229,7 +268,8 @@ def build_engine_for_worker(
         paper=False,
         disconnect_on_stop=False,
         reconciliation_evidence=reconciliation_evidence,
-        stop_record_name=account_id[:8])
+        stop_record_name=account_id[:8],
+        signal_source=signal_source)
     return register_engine(engine)
 
 

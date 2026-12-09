@@ -20,6 +20,7 @@ from .contracts import (
 from .logging import get_logger
 
 from core.rejection import RejectionClass, RejectionReason
+from core.events import Event, EventType, bus
 
 
 log = get_logger("core.state")
@@ -126,6 +127,13 @@ class PositionState:
     account_id: str = ""
     venue: str = ""
     venue_position_ref: str = ""
+    # Step 9 (fractional slots): the volume the position OPENED
+    # with. `slot_weight` divides current by initial; 0.0 means
+    # unknown (a pre-step-9 position, or a first sight after a
+    # partial) and counts a full slot. Appended LAST so positional
+    # construction keeps working. Set at first sight by every
+    # construction site; the MT5 sync preserves it across syncs.
+    initial_volume: float = 0.0
 
     @property
     def risk(self) -> float:
@@ -174,6 +182,23 @@ class RiskState:
     last_risk_check: float = field(default_factory=time.time)
     risk_score: float = 0.0
     vetoes: List[Dict[str, Any]] = field(default_factory=list)
+    # Veto rows whose durable write failed (the row stays in memory and
+    # the failure is loud: error log + risk.veto_persist_failed event).
+    veto_persist_failures: int = 0
+    management_proof_events: List[Dict[str, Any]] = field(default_factory=list)
+    # Proof events whose durable write failed (the event stays in memory
+    # and the failure is loud: error log + risk.management_proof_persist_failed
+    # event) -- the same fail-closed rule as vetoes.
+    proof_persist_failures: int = 0
+    # Lessons the shared learning core recorded (step 5, design §5).
+    # Same shape as vetoes / proof events: complete-by-construction
+    # dicts (operations.learning_core.build_lesson), kept in memory
+    # either way; a durable-write failure is loud, never silent.
+    learning_lessons: List[Dict[str, Any]] = field(default_factory=list)
+    # Lessons whose durable write failed (the lesson stays in memory
+    # and the failure is loud: error log + learning.core_persist_failed
+    # event) -- the same fail-closed rule as vetoes and proof events.
+    learning_core_persist_failures: int = 0
     breaches: List[Dict[str, Any]] = field(default_factory=list)
 
     def as_dict(self) -> Dict[str, Any]:
@@ -209,6 +234,17 @@ class MarketState:
     volume_max: float = 0.0
     regime: Optional[RegimeSnapshot] = None
     candles: Dict[str, List[float]] = field(default_factory=dict)
+    # Wall-clock epoch (time.time()) when this quote was last accepted by
+    # MarketPlane.publish_quote; 0.0 when the quote never passed through
+    # the plane (backtest / paper / test fixtures build MarketState
+    # directly). The governor's live-only feed-health sub-checks key on
+    # this field: it is the only wall-clock timestamp on the quote.
+    # `last_tick_time` above is the VENUE's clock (MT5 server-local, e.g.
+    # UTC+1 on FTTrading, UTC+2 on FundedNext-Server3) and must never be
+    # compared with wall-clock time: a naive `time.time() -
+    # last_tick_time` reads ~0 for every live MT5 tick (the server runs
+    # ahead of UTC) and only fires after a stall longer than the offset.
+    published_at: float = 0.0
 
     def as_dict(self) -> Dict[str, Any]:
         return {k: v for k, v in self.__dict__.items()}
@@ -413,16 +449,142 @@ class CanonicalState:
             if "recorded_at" not in veto:
                 veto["recorded_at"] = time.time()
             self.risk.vetoes.append(veto)
-        self._persist_veto(veto)
+        if not self._persist_veto(veto):
+            # Fail CLOSED on a storage error: the row stays in memory,
+            # and the loss is loud (error log + bus event + counter)
+            # instead of the old debug-only swallow. Never raises into
+            # the trading path.
+            with self._lock:
+                self.risk.veto_persist_failures += 1
+            log.error(f"Veto persistence FAILED for {veto.get('decision_id', '?')}: "
+                      f"row kept in memory only; check the database")
+            try:
+                bus.emit(Event(
+                    type=EventType.RISK_VETO_PERSIST_FAILED,
+                    source="core.state",
+                    payload={"decision_id": veto.get("decision_id"),
+                             "reason": veto.get("reason")},
+                ))
+            except Exception:  # noqa: BLE001 - recording must never brick a refusal
+                log.exception("veto persist-failure event could not be emitted")
+
+    def record_management_event(self, event: Dict[str, Any]) -> None:
+        """Record one management proof event (step 3).
+
+        Same fail-closed rule as `record_veto`: the event stays in
+        memory either way; a storage failure is loud (error log + bus
+        event + counter) and never raises into the trading path.
+        """
+        with self._lock:
+            if "recorded_at" not in event:
+                event["recorded_at"] = time.time()
+            self.risk.management_proof_events.append(event)
+        if not self._persist_management_event(event):
+            with self._lock:
+                self.risk.proof_persist_failures += 1
+            log.error(f"Proof-event persistence FAILED for "
+                      f"{event.get('event_id', '?')}: "
+                      f"event kept in memory only; check the database")
+            try:
+                bus.emit(Event(
+                    type=EventType.MANAGEMENT_PROOF_PERSIST_FAILED,
+                    source="core.state",
+                    payload={"event_id": event.get("event_id"),
+                             "action": event.get("action")},
+                ))
+            except Exception:  # noqa: BLE001 - recording must never brick management
+                log.exception("proof persist-failure event could not be emitted")
+
+    def record_learning_lesson(self, lesson: Dict[str, Any]) -> None:
+        """Record one learning-core lesson (step 5).
+
+        Same fail-closed rule as `record_veto` and
+        `record_management_event`: the lesson stays in memory either
+        way; a storage failure is loud (error log + bus event +
+        counter) and never raises into the trading path. Recording a
+        lesson is not acting on it -- lessons are proposals until
+        governance decides (design §7).
+        """
+        with self._lock:
+            if "recorded_at" not in lesson:
+                lesson["recorded_at"] = time.time()
+            self.risk.learning_lessons.append(lesson)
+        if not self._persist_learning_lesson(lesson):
+            with self._lock:
+                self.risk.learning_core_persist_failures += 1
+            log.error(f"Learning-lesson persistence FAILED for "
+                      f"{lesson.get('lesson_id', '?')}: "
+                      f"lesson kept in memory only; check the database")
+            try:
+                bus.emit(Event(
+                    type=EventType.LEARNING_CORE_PERSIST_FAILED,
+                    source="core.state",
+                    payload={"lesson_id": lesson.get("lesson_id"),
+                             "strategy_id": lesson.get("strategy_id")},
+                ))
+            except Exception:  # noqa: BLE001 - recording must never brick learning
+                log.exception("lesson persist-failure event could not be emitted")
 
     @staticmethod
-    def _persist_veto(veto: Dict[str, Any]) -> None:
+    def _persist_learning_lesson(lesson: Dict[str, Any]) -> bool:
+        """Persist one lesson. True when saved or persistence is off.
+
+        False only on a storage error (the session is still always
+        closed). Callers treat False as a loud failure, never a silent
+        skip.
+        """
+        try:
+            from persistence.db import make_live_session, persistence_enabled
+            from persistence.repositories import LearningLessonRepository
+
+            if not persistence_enabled():
+                return True
+            session = make_live_session()
+            try:
+                LearningLessonRepository(session).save(lesson)
+            finally:
+                session.close()
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    @staticmethod
+    def _persist_management_event(event: Dict[str, Any]) -> bool:
+        """Persist one proof event. True when saved or persistence is off.
+
+        False only on a storage error (the session is still always
+        closed). Callers treat False as a loud failure, never a silent
+        skip.
+        """
+        try:
+            from persistence.db import make_live_session, persistence_enabled
+            from persistence.repositories import ManagementProofRepository
+
+            if not persistence_enabled():
+                return True
+            session = make_live_session()
+            try:
+                ManagementProofRepository(session).save(event)
+            finally:
+                session.close()
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    @staticmethod
+    def _persist_veto(veto: Dict[str, Any]) -> bool:
+        """Persist one veto row. True when saved or persistence is off.
+
+        False only on a storage error (the session is still always
+        closed). Callers treat False as a loud failure, never a silent
+        skip.
+        """
         try:
             from persistence.db import make_live_session, persistence_enabled
             from persistence.repositories import RiskVetoRepository
 
             if not persistence_enabled():
-                return
+                return True
             session = make_live_session()
             try:
                 RiskVetoRepository(session).save(veto)
@@ -430,8 +592,9 @@ class CanonicalState:
                 # Each veto created a fresh session that was never closed; the
                 # pool exhausted and unrelated DB lookups timed out (§98).
                 session.close()
+            return True
         except Exception:  # noqa: BLE001
-            log.debug(f"Veto persistence skipped for {veto.get('decision_id', '?')}")
+            return False
 
     def hydrate_risk_vetoes(self, limit: int = 300) -> int:
         """Load persisted vetoes into memory once (no-op if already populated).

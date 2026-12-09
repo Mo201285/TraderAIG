@@ -742,14 +742,25 @@ def _health_full_for(request: Request) -> bool:
     host = (getattr(client, "host", "") if client else "") or ""
     return host in ("127.0.0.1", "::1")
 
+# Display names for the persistence backends /system/health can report.
+# The key is SQLAlchemy's backend name, from the bound engine's URL --
+# "postgresql" on the device, "sqlite" on the cloud -- never a
+# deployment name, so no deployment has to be named here to be right.
+_PERSISTENCE_LABELS = {"postgresql": "PostgreSQL", "sqlite": "SQLite"}
+
 
 @app.get("/system/health")
 def system_health(request: Request) -> Dict:
     """Aggregate system health across the UPDATE.md IIOS layers.
 
     Read-only; never imports dspy in-process and never raises. Each component
-    is ``{status, ok, detail}`` with status in Healthy/Degraded/Disconnected/
-    Error, so the dashboard can render the §50 "System Health" screen.
+    is ``{status, ok, detail, mode}`` with status in
+    Healthy/Degraded/Disconnected/Error, so the dashboard can render the
+    §50 "System Health" screen. ``mode`` is "active" for a live component
+    and "by-design-off" for a component that is absent BY DESIGN on this
+    deployment (execution/ai/dspy on the cloud); the overall rollup counts
+    only active-mode components, so a by-design absence never drags the
+    badge to Degraded (cloud mirror, design §3.3).
     """
     import datetime as _dt
     from core.config import settings
@@ -757,20 +768,31 @@ def system_health(request: Request) -> Dict:
     components: Dict[str, Dict] = {}
 
     def _comp(label: str, ok: bool, detail: str,
-              status: Optional[str] = None) -> None:
+              status: Optional[str] = None,
+              mode: str = "active") -> None:
         if status is None:
             status = ("Healthy" if ok else "Disconnected")
-        components[label] = {"status": status, "ok": bool(ok), "detail": detail}
+        components[label] = {"status": status, "ok": bool(ok),
+                             "detail": detail, "mode": mode}
 
     _comp("api", True, f"{settings.api.host}:{settings.api.port} (v1.0.0)")
 
     try:
-        from persistence.db import persistence_enabled
+        from persistence.db import (
+            persistence_backend_name, persistence_enabled)
         pers = persistence_enabled()
+        backend = persistence_backend_name()
     except Exception:
         pers = False
-    _comp("database", pers, "SQLite persistence active" if pers
-          else "memory-only (persistence layer off)")
+        backend = "sqlite"
+    # The label names the store that is actually live on THIS deployment:
+    # PostgreSQL on the device, SQLite on the cloud. The signal is the
+    # bound engine's URL backend, not a hardcoded string (the old label
+    # said SQLite everywhere, which was false on the device after the
+    # 2026-12-01 PostgreSQL cutover).
+    _comp("database", pers,
+          f"{_PERSISTENCE_LABELS.get(backend, backend)} persistence active"
+          if pers else "memory-only (persistence layer off)")
 
     # Market data reports the *real* feed state read from the canonical plane:
     # which sources are registered, which windows/quotes are fresh, and how old
@@ -809,8 +831,10 @@ def system_health(request: Request) -> Dict:
         reason = disabled_reason()
         enabled = not reason
         _comp("ai", enabled,
-              f"dspy {dspy_version()} ({reason or 'enabled'})",
-              "Healthy" if enabled else "Degraded")
+              (f"dspy {dspy_version()} (enabled)" if enabled
+               else f"by design: dspy gated off ({reason})"),
+              "Healthy" if enabled else "Degraded",
+              mode="active" if enabled else "by-design-off")
     except Exception as exc:
         _comp("ai", False, f"probe failed: {exc}")
 
@@ -819,7 +843,11 @@ def system_health(request: Request) -> Dict:
         reg = ProgramRegistry().as_dict()
         count = int(reg.get("count", 0))
         _comp("dspy", count > 0,
-              f"registry candidates: {count}", "Healthy" if count else "Degraded")
+              (f"registry candidates: {count}" if count
+               else "by design: no DSPy programs on the cloud "
+                    "(registry candidates: 0)"),
+              "Healthy" if count else "Degraded",
+              mode="active" if count else "by-design-off")
     except Exception as exc:
         _comp("dspy", False, f"registry probe failed: {exc}")
 
@@ -831,8 +859,12 @@ def system_health(request: Request) -> Dict:
         from execution.mt5_adapter import mt5_adapter
         live = bool(getattr(mt5_adapter, "available", False))
         _comp("execution", live,
-              f"MT5 venue available={live} (paper/backtest otherwise)",
-              "Healthy" if live else "Disconnected")
+              (f"MT5 venue available={live} (paper/backtest otherwise)"
+               if live else
+               "by design: execution lives on the device "
+               "(MT5 venue available=False; paper/backtest otherwise)"),
+              "Healthy" if live else "Disconnected",
+              mode="active" if live else "by-design-off")
     except Exception as exc:
         _comp("execution", False, f"probe failed: {exc}")
 
@@ -873,7 +905,12 @@ def system_health(request: Request) -> Dict:
 
     _comp("storage", True, "registry JSON + strategy-lab data on local disk")
 
-    statuses = [c["status"] for c in components.values()]
+    # The rollup counts only active-mode components: a by-design-off
+    # component is a fact about the deployment shape, not a failure, and
+    # must not drag the overall badge to Degraded. Its mode is reported
+    # so the site can render "by design" instead of a red badge.
+    statuses = [c["status"] for c in components.values()
+                if c.get("mode", "active") == "active"]
     overall = ("Healthy" if all(s == "Healthy" for s in statuses)
                else "Degraded" if any(s in ("Degraded",) for s in statuses)
                else "Degraded" if any(s in ("Disconnected", "Error")
@@ -888,6 +925,7 @@ def system_health(request: Request) -> Dict:
                       "-> governance -> promotion (never learning -> production)",
         "tenancy": _tenancy_report(),
         "auth": auth.status(),
+        "mirror": _mirror_health_line(),
         "mt5_history_sync": _mt5_history_sync_status(),
     }
     if _health_full_for(request):
@@ -911,6 +949,39 @@ def _mt5_history_sync_status() -> Dict[str, Any]:
         return mt5_history_sync.status()
     except Exception as exc:  # noqa: BLE001
         return {"enabled": False, "state": "error", "last_error": type(exc).__name__}
+
+
+def _mirror_health_line() -> Dict[str, Any]:
+    """Newest device snapshot the cloud has received (cloud mirror §3.3).
+
+    Never raises: a missing table, an empty store or a read error all
+    degrade to "missing" with null timestamps. The mirror line reads
+    the live-state snapshots table -- the newest device push of any
+    stream -- because the mirror is the device's publication channel.
+    """
+    line = {"last_device_snapshot_at": None, "age_seconds": None,
+            "state": "missing"}
+    try:
+        from operations.live_state import SNAPSHOT_MAX_AGE_SECONDS
+        from persistence.db import make_live_session, persistence_enabled
+        from persistence.repositories import LiveStateRepository
+        if not persistence_enabled():
+            return line
+        session = make_live_session()
+        try:
+            latest = LiveStateRepository(session).latest_received_at()
+        finally:
+            session.close()
+        if latest is None:
+            return line
+        age = max(0.0, time.time() - float(latest))
+        line = {"last_device_snapshot_at": float(latest),
+                "age_seconds": round(age, 1),
+                "state": ("fresh" if age <= SNAPSHOT_MAX_AGE_SECONDS
+                          else "stale")}
+    except Exception:  # noqa: BLE001
+        pass
+    return line
 
 
 @app.get("/system/routes")
@@ -1909,6 +1980,165 @@ def reset_account_risk_policy(account_id: str,
             }}
 
 
+@app.get("/accounts/{account_id}/evaluation-halts")
+def list_account_evaluation_halts(account_id: str) -> Dict:
+    """Halt/evaluation log for an owned account; newest first."""
+    from accounts.evaluation import AccountEvaluationService
+
+    principal, access = _account_risk_policy_access(account_id)
+    del principal
+    halts = AccountEvaluationService().list_halts(account_id)
+    return {"account_id": account_id, "halts": halts,
+            "isolation": {
+                "caller_authenticated": access["caller_authenticated"],
+                "ownership_verified": access["ownership_verified"],
+            }}
+
+
+@app.get("/accounts/{account_id}/evaluation-halts/{halt_id}")
+def get_account_evaluation_halt(account_id: str, halt_id: str) -> Dict:
+    """One halt with its facts brief, judgements, proposals, and decision."""
+    from accounts.evaluation import AccountEvaluationService, EvaluationError
+
+    principal, access = _account_risk_policy_access(account_id)
+    del principal
+    try:
+        halt = AccountEvaluationService().get_halt(account_id, halt_id)
+    except EvaluationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    return {**halt,
+            "isolation": {
+                "caller_authenticated": access["caller_authenticated"],
+                "ownership_verified": access["ownership_verified"],
+            }}
+
+
+@app.post("/accounts/{account_id}/evaluation-halts/{halt_id}/facts-brief")
+def generate_account_evaluation_facts_brief(account_id: str, halt_id: str) -> Dict:
+    """Generate the system facts brief for an open halt, from evidence."""
+    from accounts.evaluation import AccountEvaluationService, EvaluationError
+
+    principal, access = _account_risk_policy_access(account_id)
+    _guard(Entitlement.CAN_MANAGE_RISK, owner_user_id=principal)
+    try:
+        brief = AccountEvaluationService().generate_facts_brief(
+            account_id, halt_id, decided_by=principal)
+    except EvaluationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    identity.record_audit(
+        principal, "account.evaluation.facts_brief.generate", "Account",
+        account_id, {"halt_id": halt_id}, account_id=account_id)
+    return {"account_id": account_id, "halt_id": halt_id, "facts_brief": brief,
+            "isolation": {
+                "caller_authenticated": access["caller_authenticated"],
+                "ownership_verified": access["ownership_verified"],
+            }}
+
+
+@app.post("/accounts/{account_id}/evaluation-halts/{halt_id}/judgements")
+def record_account_evaluation_judgements(account_id: str, halt_id: str,
+                                         payload: Dict) -> Dict:
+    """Record the operator's judgements for an open halt (never auto-generated)."""
+    from accounts.evaluation import AccountEvaluationService, EvaluationError
+
+    principal, access = _account_risk_policy_access(account_id)
+    _guard(Entitlement.CAN_MANAGE_RISK, owner_user_id=principal)
+    try:
+        halt = AccountEvaluationService().record_judgements(
+            account_id, halt_id, payload.get("judgements"),
+            decided_by=principal)
+    except EvaluationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    identity.record_audit(
+        principal, "account.evaluation.judgements.record", "Account",
+        account_id, {"halt_id": halt_id}, account_id=account_id)
+    return {**halt,
+            "isolation": {
+                "caller_authenticated": access["caller_authenticated"],
+                "ownership_verified": access["ownership_verified"],
+            }}
+
+
+@app.post("/accounts/{account_id}/evaluation-halts/{halt_id}/learning-proposals")
+def generate_account_evaluation_learning_proposals(account_id: str,
+                                                   halt_id: str) -> Dict:
+    """Propose learning actions from the halt's facts brief (proposals only)."""
+    from accounts.evaluation import AccountEvaluationService, EvaluationError
+
+    principal, access = _account_risk_policy_access(account_id)
+    _guard(Entitlement.CAN_MANAGE_RISK, owner_user_id=principal)
+    try:
+        proposals = AccountEvaluationService().generate_learning_proposals(
+            account_id, halt_id, decided_by=principal)
+    except EvaluationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    identity.record_audit(
+        principal, "account.evaluation.learning_proposals.generate", "Account",
+        account_id, {"halt_id": halt_id}, account_id=account_id)
+    return {"account_id": account_id, "halt_id": halt_id,
+            "proposals": proposals,
+            "isolation": {
+                "caller_authenticated": access["caller_authenticated"],
+                "ownership_verified": access["ownership_verified"],
+            }}
+
+
+@app.post("/accounts/{account_id}/evaluation-halts/{halt_id}/resume")
+def resume_account_evaluation_halt(account_id: str, halt_id: str,
+                                   payload: Dict) -> Dict:
+    """Explicit operator resume of an open halt, with recorded conditions."""
+    from accounts.evaluation import AccountEvaluationService, EvaluationError
+
+    principal, access = _account_risk_policy_access(account_id)
+    _guard(Entitlement.CAN_MANAGE_RISK, owner_user_id=principal)
+    try:
+        halt = AccountEvaluationService().resume(
+            account_id, halt_id, payload.get("conditions"),
+            decided_by=principal)
+    except EvaluationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    identity.record_audit(
+        principal, "account.evaluation.resume", "Account",
+        account_id, {"halt_id": halt_id,
+                     "conditions": halt.get("resume_conditions")},
+        account_id=account_id)
+    return {**halt,
+            "isolation": {
+                "caller_authenticated": access["caller_authenticated"],
+                "ownership_verified": access["ownership_verified"],
+            }}
+
+
+@app.post("/accounts/{account_id}/evaluation-halts/{halt_id}/refuse")
+def refuse_account_evaluation_halt(account_id: str, halt_id: str,
+                                   payload: Dict) -> Dict:
+    """Record a governance refusal; the account stays halted."""
+    from accounts.evaluation import AccountEvaluationService, EvaluationError
+
+    principal, access = _account_risk_policy_access(account_id)
+    _guard(Entitlement.CAN_MANAGE_RISK, owner_user_id=principal)
+    try:
+        halt = AccountEvaluationService().refuse(
+            account_id, halt_id, payload.get("reason"),
+            decided_by=principal)
+    except EvaluationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    identity.record_audit(
+        principal, "account.evaluation.refuse", "Account",
+        account_id, {"halt_id": halt_id}, account_id=account_id)
+    return {**halt,
+            "isolation": {
+                "caller_authenticated": access["caller_authenticated"],
+                "ownership_verified": access["ownership_verified"],
+            }}
+
+
 def _require_account_registration_access(principal: Optional[str],
                                         *, action: str) -> None:
     if not principal:
@@ -1986,6 +2216,96 @@ def register_account(payload: Dict) -> Dict:
          "account_kind": result["account_kind"],
          "provider_product_type": account.get("provider_product_type") or "",
          "verification": result["verification"]})
+    return result
+
+
+@app.post("/accounts/mt5/register")
+def register_mt5_account_route(payload: Dict) -> Dict:
+    """Register an MT5 competition account in one orchestrated call.
+
+    The website form's single entry point: the browser sends only
+    ``{login, password, competition_type, effective_from,
+    effective_until}`` and the server performs the whole registration
+    -- policy from the server-side template, registry upsert (plain
+    kind first), vault credential enrolment with the MT5 identity
+    probe, program binding, challenge state ACTIVE, and the Host's
+    managed list -- reusing the same services the operator script and
+    the individual routes use.
+
+    Gates are the union of the individual routes' gates, so this route
+    cannot become a privilege-escalation bypass: the registration
+    access check (subscription + CAN_TRADE), CAN_MANAGE_RISK, and the
+    `challenge_management` gate all apply. The owner is always the
+    session principal; server, provider, program, policy version and
+    size are derived server-side, and a caller that supplies them is
+    refused rather than silently ignored.
+
+    The password is never logged, audited, or returned. The response
+    carries field names and verification flags only. This route never
+    grants live consent, binds or promotes a strategy, or starts an
+    engine, a runtime, or a worker: a registered account stays
+    monitoring-only until those separate, governed steps happen.
+    """
+    from accounts.live_authorization import LiveAuthorizationError
+    from accounts.mt5_registration import (
+        register_mt5_account as _register_mt5_account,
+    )
+    from accounts.risk_profiles import AccountRiskProfileError
+
+    payload = payload or {}
+    principal = owner_scope() or identity.principal_user_id()
+    _require_account_registration_access(
+        principal, action="account.mt5.register")
+    _guard(Entitlement.CAN_MANAGE_RISK, owner_user_id=principal)
+    _guard_challenge()
+
+    forbidden = {"server", "venue_server", "provider", "program",
+                 "policy_version", "account_size", "policy"}
+    supplied = sorted(forbidden & set(payload))
+    if supplied:
+        raise HTTPException(status_code=400, detail={
+            "code": "mt5_registration_overrides_rejected",
+            "fields": supplied,
+            "message": "server, provider, program, policy and size are "
+                       "derived server-side and are not accepted from the "
+                       "browser"})
+    login = str(payload.get("login") or payload.get("venue_login")
+                or "").strip()
+    password = payload.get("password") or ""
+    competition_type = str(
+        payload.get("competition_type") or "monthly").strip().lower()
+    effective_from = payload.get("effective_from")
+    effective_until = payload.get("effective_until")
+    if not login or not str(password or ""):
+        raise HTTPException(
+            status_code=400, detail="login and password are required")
+    try:
+        result = _register_mt5_account(
+            login=login, password=str(password),
+            competition_type=competition_type,
+            effective_from=(str(effective_from)
+                            if effective_from is not None else None),
+            effective_until=(str(effective_until)
+                             if effective_until is not None else None),
+            owner_user_id=principal)
+    except LiveAuthorizationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    except AccountRiskProfileError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    identity.record_audit(
+        principal, "account.mt5.register", "Account",
+        result.get("account_id") or "",
+        {"login": login, "competition_type": competition_type,
+         "program": result.get("program"),
+         "verification": result.get("verification"),
+         "server_status": (result.get("server") or {}).get("status")},
+        account_id=result.get("account_id") or "")
     return result
 
 
@@ -3441,6 +3761,154 @@ def issue_referral(payload: Dict) -> Dict:
             "error": str(exc)})
     return {"ok": True, "referral": referral, "action": "issued",
             "is_authorisation": False,
+            "trade_authority": "risk/governor.py"}
+
+
+# ---------------------------------------------------------------------------
+# Referral tracking (referral-tracking bundle, §6 Phase 2): read-only funnel,
+# per-code journey, and the operator alert check. No writes, no grants, no
+# verification -- the funnel is a read over the attribution/event/checker
+# stores. This block is registered BEFORE `GET /referrals/{referral_id}` so
+# the literal "tracking" is not swallowed by the `{referral_id}` path
+# parameter.
+# ---------------------------------------------------------------------------
+
+
+@app.get("/referrals/tracking")
+def get_referral_tracking(provider_id: str = "", since: str = "",
+                          until: str = "") -> Dict:
+    """The operator funnel: issued/attributed/verified/rewarded/declined,
+    orphaned events, and the click-only aggregate kept separate.
+
+    Operator/primary-owner only: the funnel aggregates every sponsor's codes,
+    so it is not a per-owner read. `since`/`until` are inclusive YYYY-MM-DD
+    days on the creation date; `provider_id` narrows to one provider.
+    """
+    from accounts.referral_tracking import ReferralTracking
+
+    actor = _acting_actor()
+    if actor is None:
+        return JSONResponse(status_code=409, content={
+            "ok": False, "reason": "no_principal",
+            "detail": "an acting principal is required to read referral "
+                      "tracking"})
+    if not identity.is_primary_owner(actor):
+        raise HTTPException(status_code=403, detail="primary owner required")
+    _guard(Entitlement.API_ACCESS, actor)
+    try:
+        funnel = ReferralTracking().funnel(provider_id=provider_id,
+                                           since=since, until=until)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_tracking",
+            "detail": str(exc)})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "store_unavailable",
+            "detail": "the referral tracking could not be read",
+            "error": str(exc)})
+    return {"ok": True, "tracking": funnel, "read_only": True,
+            "is_authorisation": False, "trade_authority": "risk/governor.py"}
+
+
+@app.get("/users/{user_id}/referrals/tracking")
+def get_user_referral_tracking(user_id: str, provider_id: str = "",
+                               since: str = "", until: str = "") -> Dict:
+    """The acting principal's own funnel, or a 403.
+
+    `_own(user_id)` is the accounts-family ownership rule; the funnel is
+    scoped to that principal's codes (owner_user_id), so a sponsor sees only
+    their own programme.
+    """
+    from accounts.referral_tracking import ReferralTracking
+
+    _own(user_id, action="read the referral tracking of")
+    try:
+        funnel = ReferralTracking().funnel(owner_user_id=user_id,
+                                           provider_id=provider_id,
+                                           since=since, until=until)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "reason": "invalid_tracking",
+            "detail": str(exc)})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "store_unavailable",
+            "detail": "the referral tracking could not be read",
+            "error": str(exc)})
+    return {"ok": True, "user_id": user_id, "tracking": funnel,
+            "read_only": True, "is_authorisation": False,
+            "trade_authority": "risk/governor.py"}
+
+
+@app.get("/referrals/{referral_code}/journey")
+def get_referral_journey(referral_code: str, provider_id: str) -> Dict:
+    """One code's journey: clicks -> event -> referral -> reward, with gaps.
+
+    `provider_id` is a required query parameter: a code is only unique
+    within its provider's programme, so a bare code cannot identify a
+    referral. The sponsor of the code, or the primary owner, may read it.
+    """
+    from accounts.referral_tracking import ReferralTracking
+
+    actor = _acting_actor()
+    if actor is None:
+        return JSONResponse(status_code=409, content={
+            "ok": False, "reason": "no_principal",
+            "detail": "an acting principal is required to read a referral "
+                      "journey"})
+    try:
+        journey = ReferralTracking().journey(provider_id=provider_id,
+                                             referral_code=referral_code)
+    except ValueError as exc:
+        return JSONResponse(status_code=404, content={
+            "ok": False, "referral_code": referral_code,
+            "reason": "unknown_referral",
+            "detail": str(exc)})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "store_unavailable",
+            "detail": "the referral journey could not be read",
+            "error": str(exc)})
+    referral = journey.get("referral") or {}
+    if (actor != referral.get("owner_user_id")
+            and not identity.is_primary_owner(actor)):
+        return JSONResponse(status_code=403, content={
+            "ok": False, "reason": "not_owner",
+            "detail": "this referral code belongs to another user's "
+                      "programme"})
+    return {"ok": True, "journey": journey, "read_only": True,
+            "is_authorisation": False, "trade_authority": "risk/governor.py"}
+
+
+@app.post("/referrals/tracking/check-alerts")
+def check_referral_tracking_alerts(payload: Optional[Dict] = None) -> Dict:
+    """Evaluate the referral-tracking alert state and alert once per day.
+
+    Operator/primary-owner only. A breach (5+ orphaned events in a day, or
+    3+ webhook failures in 24h) sends one alert via the existing
+    monitoring/alerts pattern and records the day in a watermark, so a
+    persisting breach does not repeat the alert until the next day.
+    """
+    from accounts.referral_tracking import ReferralTracking
+
+    actor = _acting_actor()
+    if actor is None:
+        return JSONResponse(status_code=409, content={
+            "ok": False, "reason": "no_principal",
+            "detail": "an acting principal is required to check referral "
+                      "tracking alerts"})
+    if not identity.is_primary_owner(actor):
+        raise HTTPException(status_code=403, detail="primary owner required")
+    _guard(Entitlement.API_ACCESS, actor)
+    try:
+        state = ReferralTracking().check_and_alert()
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(status_code=503, content={
+            "ok": False, "reason": "store_unavailable",
+            "detail": "the referral tracking alerts could not be checked",
+            "error": str(exc)})
+    return {"ok": True, "alerts": state, "is_authorisation": False,
             "trade_authority": "risk/governor.py"}
 
 
@@ -7559,6 +8027,32 @@ def risk_vetoes(limit: int = 200) -> List[Dict]:
     return rows[-max(1, limit):]
 
 
+@app.get("/risk/vetoes/by-strategy")
+def risk_vetoes_by_strategy() -> List[Dict]:
+    """Per-strategy veto counts by reason code (the linkage view).
+
+    One entry per (strategy_id, reason_code) with its count, most
+    refused first. Rows with no strategy are grouped under
+    strategy_id "" (unattributed). Rows written before the complete-row
+    fix carry no reason_code; their code is re-derived from the first
+    failed check, or "unspecified" when there is none.
+    """
+    s = _caller_state()
+    s.hydrate_risk_vetoes()  # lazy: refill from persistence after a restart
+    counts: Dict[tuple, int] = {}
+    for row in s.risk.vetoes:
+        code = str(row.get("reason_code") or "")
+        if not code:
+            failed = [c for c in (row.get("checks") or [])
+                      if not c.get("passed", True)]
+            code = str(failed[0].get("name")) if failed else "unspecified"
+        key = (str(row.get("strategy_id") or ""), code)
+        counts[key] = counts.get(key, 0) + 1
+    return [{"strategy_id": strategy_id, "reason_code": code, "count": n}
+            for (strategy_id, code), n in
+            sorted(counts.items(), key=lambda kv: -kv[1])]
+
+
 # ---------------------------------------------------------------------------
 # Portfolio Intelligence (Phase A)
 # ---------------------------------------------------------------------------
@@ -8198,6 +8692,503 @@ def resolve_live_grant_request(request: Request, request_id: str,
     finally:
         session.close()
     return result
+
+
+# ---------------------------------------------------------------------------
+# Cloud mirror (design §3): display-only snapshots the device publishes.
+#
+# One-way only. The cloud NEVER governs from these snapshots: no step_down,
+# no evaluation module, no ReviewLoop, no stage change reads them. POSTs
+# are device-authenticated with the bridge token (same as the live-state
+# POSTs); GETs are session-gated reads like any other read. There is no
+# write path from the cloud back to the device anywhere in this section.
+# ---------------------------------------------------------------------------
+
+
+def _mirror_envelope(request: Request, payload: Dict) -> Dict:
+    """Validate the mirror envelope and stamp received_at (device auth)."""
+    from operations.live_state import snapshot_state
+
+    _live_state_device_token(request)
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="payload must be an object")
+    if payload.get("source") != "device":
+        raise HTTPException(status_code=400,
+                            detail="source must be device")
+    if not isinstance(payload.get("payload"), dict):
+        raise HTTPException(status_code=400, detail="payload is required")
+    received_at = float((payload or {}).get("received_at") or time.time())
+    return {"payload": payload["payload"], "received_at": received_at,
+            "state": snapshot_state({"received_at": received_at})}
+
+
+@app.post("/mirror/lab-summary")
+def receive_mirror_lab_summary(request: Request, payload: Dict) -> Dict:
+    """Store a device-pushed lab summary (design §3.1, device auth only).
+
+    The summary is counts per stage/asset + the paper list + the registry
+    hash -- the full 245-entry registry is never carried and never stored.
+    The content_hash is verified before the row is written; a mismatch is
+    refused and never stored.
+    """
+    from operations.mirror import validate_lab_summary
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import MirrorRepository
+
+    envelope = _mirror_envelope(request, payload)
+    inner = envelope["payload"]
+    error = validate_lab_summary(inner)
+    if error is not None:
+        raise HTTPException(status_code=400, detail=error)
+    if not persistence_enabled():
+        raise HTTPException(status_code=503,
+                            detail="persistence is unavailable")
+    session = make_live_session()
+    try:
+        MirrorRepository(session).save_lab_summary(
+            inner, received_at=envelope["received_at"])
+    finally:
+        session.close()
+    return {"ok": True, "state": envelope["state"],
+            "received_at": envelope["received_at"]}
+
+
+@app.get("/mirror/lab-summary")
+def get_mirror_lab_summary() -> Dict:
+    """Latest lab summary, with provenance (session-gated read).
+
+    When nothing has ever been published the payload is null and the
+    state is "missing": the site renders the provenance line, never a
+    silent zero.
+    """
+    from operations.live_state import snapshot_state
+    from operations.mirror import MIRROR_MAX_AGE_SECONDS
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import MirrorRepository
+
+    if not persistence_enabled():
+        return {"ok": True, "payload": None, "received_at": None,
+                "state": "missing",
+                "provenance": "no lab summary published yet"}
+    session = make_live_session()
+    try:
+        entry = MirrorRepository(session).get_latest_lab_summary()
+    finally:
+        session.close()
+    if entry is None:
+        return {"ok": True, "payload": None, "received_at": None,
+                "state": "missing",
+                "provenance": "no lab summary published yet"}
+    freshness = snapshot_state({"received_at": entry["received_at"]},
+                               max_age_seconds=MIRROR_MAX_AGE_SECONDS)
+    return {"ok": True, "payload": entry["payload"],
+            "received_at": entry["received_at"], "state": freshness,
+            "provenance": _mirror_provenance(entry)}
+
+
+@app.post("/mirror/venue-candles")
+def receive_mirror_venue_candles(request: Request, payload: Dict) -> Dict:
+    """Store a device-pushed venue window (design §3.2b, device auth only).
+
+    Venue MT5 bars are stored here and ONLY here: they are never mixed
+    into the canonical plane and never served by /market/candles.
+    """
+    from operations.mirror import validate_venue_candles
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import MirrorRepository
+
+    envelope = _mirror_envelope(request, payload)
+    inner = envelope["payload"]
+    error = validate_venue_candles(inner)
+    if error is not None:
+        raise HTTPException(status_code=400, detail=error)
+    if not persistence_enabled():
+        raise HTTPException(status_code=503,
+                            detail="persistence is unavailable")
+    session = make_live_session()
+    try:
+        MirrorRepository(session).save_venue_candles(
+            str(inner.get("symbol") or ""), str(inner.get("timeframe") or ""),
+            inner, received_at=envelope["received_at"],
+            venue=str(inner.get("venue") or "mt5"))
+    finally:
+        session.close()
+    return {"ok": True, "state": envelope["state"],
+            "received_at": envelope["received_at"]}
+
+
+@app.get("/mirror/venue-candles")
+def get_mirror_venue_candles(symbol: str = "",
+                             timeframe: str = "M15",
+                             venue: str = "mt5") -> Dict:
+    """Latest venue window for one venue + symbol + timeframe.
+
+    The venue stream is 2x-timeframe fresh (M1 -> 2 min, M15 -> 30 min),
+    which is the state rule applied here; the provenance line names the
+    source and the age so the site never shows venue bars as live when
+    they are stale. ``venue`` defaults to "mt5" so the existing site
+    call (symbol + timeframe only) keeps reading the December stream.
+    """
+    from operations.mirror import MIRROR_VENUE_TIMEFRAME, timeframe_seconds
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import MirrorRepository
+
+    symbol = str(symbol or "").strip().upper()
+    timeframe = str(timeframe or "").strip().upper() or MIRROR_VENUE_TIMEFRAME
+    venue = str(venue or "").strip().lower() or "mt5"
+    if not symbol:
+        raise HTTPException(status_code=400, detail="symbol is required")
+    if not persistence_enabled():
+        return {"ok": True, "payload": None, "received_at": None,
+                "state": "missing",
+                "provenance": "no venue candles published yet"}
+    session = make_live_session()
+    try:
+        entry = MirrorRepository(session).get_latest_venue_candles(
+            symbol, timeframe, venue=venue)
+    finally:
+        session.close()
+    if entry is None:
+        return {"ok": True, "payload": None, "received_at": None,
+                "state": "missing",
+                "provenance": "no venue candles published yet"}
+    age = max(0.0, time.time() - float(entry["received_at"]))
+    freshness = "fresh" if age <= 2 * timeframe_seconds(timeframe) else "stale"
+    return {"ok": True, "payload": entry["payload"],
+            "received_at": entry["received_at"], "state": freshness,
+            "provenance": _mirror_provenance(entry)}
+
+
+@app.post("/mirror/alert-window")
+def receive_mirror_alert_window(request: Request, payload: Dict) -> Dict:
+    """Store one alert's evaluation bar window (design §2.2, device auth).
+
+    The window is the alert's own bars, written with the alert: the
+    single source of truth for the chart-measured outcome. The alert
+    record itself is emitted by the evaluator in step (b); this route
+    stores bars only, never a decision.
+    """
+    from operations.mirror import validate_alert_window
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import MirrorRepository
+
+    envelope = _mirror_envelope(request, payload)
+    inner = envelope["payload"]
+    error = validate_alert_window(inner)
+    if error is not None:
+        raise HTTPException(status_code=400, detail=error)
+    if not persistence_enabled():
+        raise HTTPException(status_code=503,
+                            detail="persistence is unavailable")
+    session = make_live_session()
+    try:
+        MirrorRepository(session).save_alert_window(
+            str(inner.get("alert_id") or ""),
+            inner, received_at=envelope["received_at"])
+    finally:
+        session.close()
+    return {"ok": True, "state": envelope["state"],
+            "received_at": envelope["received_at"]}
+
+
+@app.post("/mirror/alert-window/append")
+def append_mirror_alert_window(request: Request, payload: Dict) -> Dict:
+    """Append post-issue bars to a stored alert window (design §2.2).
+
+    The outcome job (step c) calls this as new venue bars arrive. It
+    never creates a window: 404 when the alert has none — the evaluator
+    must write the window first.
+    """
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import MirrorRepository
+
+    envelope = _mirror_envelope(request, payload)
+    inner = envelope["payload"]
+    alert_id = str(inner.get("alert_id") or "").strip()
+    if not alert_id:
+        raise HTTPException(status_code=400, detail="alert_id is required")
+    bars = inner.get("bars")
+    if not isinstance(bars, list) or not bars:
+        raise HTTPException(status_code=400,
+                            detail="bars must be a non-empty list")
+    if not persistence_enabled():
+        raise HTTPException(status_code=503,
+                            detail="persistence is unavailable")
+    session = make_live_session()
+    try:
+        try:
+            entry = MirrorRepository(session).append_alert_bars(
+                alert_id, bars, received_at=envelope["received_at"])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+    finally:
+        session.close()
+    if entry is None:
+        raise HTTPException(status_code=404,
+                            detail="no stored window for alert_id")
+    return {"ok": True,
+            "bars": len(entry["payload"].get("bars") or []),
+            "last_bar_time": entry["payload"].get("last_bar_time"),
+            "state": envelope["state"],
+            "received_at": envelope["received_at"]}
+
+
+@app.get("/mirror/alert-window")
+def get_mirror_alert_window(alert_id: str = "") -> Dict:
+    """One alert's stored evaluation window, with bar freshness.
+
+    Freshness is bar recency (2x the window's timeframe): a window
+    whose last bar is older than that has gone stale and measurement
+    stops — the site shows the state line, never a silent number.
+    """
+    from operations.mirror import alert_window_state
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import MirrorRepository
+
+    alert_id = str(alert_id or "").strip()
+    if not alert_id:
+        raise HTTPException(status_code=400, detail="alert_id is required")
+    if not persistence_enabled():
+        return {"ok": True, "payload": None, "received_at": None,
+                "state": "missing",
+                "provenance": "no alert window published yet"}
+    session = make_live_session()
+    try:
+        entry = MirrorRepository(session).get_alert_window(alert_id)
+    finally:
+        session.close()
+    if entry is None:
+        return {"ok": True, "payload": None, "received_at": None,
+                "state": "missing",
+                "provenance": "no alert window published yet"}
+    payload = entry["payload"]
+    freshness = alert_window_state(payload.get("last_bar_time"),
+                                   str(payload.get("timeframe") or ""))
+    return {"ok": True, "payload": payload,
+            "received_at": entry["received_at"], "state": freshness,
+            "provenance": _mirror_provenance(entry)}
+
+
+@app.post("/mirror/alert")
+def receive_mirror_alert(request: Request, payload: Dict) -> Dict:
+    """Store one alert event in the register (design §1/§10, device auth).
+
+    The record is the recommendation as issued (status ``open``); its
+    evaluation bars live in the window (POST /mirror/alert-window), never
+    here. The pusher writes the window first: a record without its window
+    is unmeasurable (design §5), so a record is never stored alone.
+    """
+    from operations.mirror import validate_alert_record
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import MirrorRepository
+
+    envelope = _mirror_envelope(request, payload)
+    inner = envelope["payload"]
+    error = validate_alert_record(inner)
+    if error is not None:
+        raise HTTPException(status_code=400, detail=error)
+    if not persistence_enabled():
+        raise HTTPException(status_code=503,
+                            detail="persistence is unavailable")
+    session = make_live_session()
+    try:
+        MirrorRepository(session).save_alert_record(
+            str(inner.get("alert_id") or ""),
+            inner, received_at=envelope["received_at"])
+    finally:
+        session.close()
+    return {"ok": True, "state": envelope["state"],
+            "received_at": envelope["received_at"]}
+
+
+@app.post("/mirror/alert/outcome")
+def receive_mirror_alert_outcome(request: Request, payload: Dict) -> Dict:
+    """Settle one alert with its measured outcome (design §10, step (c)).
+
+    Device auth. The record must already exist (404); a settled
+    record is final (409); a tampered identity or a bad outcome
+    block is refused (400). The outcome never rewrites the
+    recommendation -- only the status and the outcome block move.
+    """
+    from operations.mirror import validate_settled_alert_record
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import MirrorRepository
+
+    envelope = _mirror_envelope(request, payload)
+    inner = envelope["payload"]
+    alert_id = str(inner.get("alert_id") or "").strip()
+    if not alert_id:
+        raise HTTPException(status_code=400, detail="alert_id is required")
+    if not persistence_enabled():
+        raise HTTPException(status_code=503,
+                            detail="persistence is unavailable")
+    session = make_live_session()
+    try:
+        repo = MirrorRepository(session)
+        entry = repo.get_alert_record(alert_id)
+        if entry is None:
+            raise HTTPException(status_code=404,
+                                detail="unknown alert: %s" % alert_id)
+        stored = entry["payload"]
+        stored_status = str(stored.get("status") or "")
+        error = validate_settled_alert_record(
+            inner, stored_status=stored_status, stored=stored)
+        if error is not None:
+            if "already settled" in error:
+                raise HTTPException(status_code=409, detail=error)
+            raise HTTPException(status_code=400, detail=error)
+        repo.save_alert_record(alert_id, inner,
+                               received_at=envelope["received_at"])
+    finally:
+        session.close()
+    return {"ok": True, "state": envelope["state"],
+            "received_at": envelope["received_at"]}
+
+
+@app.get("/mirror/alert")
+def get_mirror_alert(alert_id: str = "") -> Dict:
+    """One alert record by id, with its register status.
+
+    The record is the recommendation as issued; the outcome (step (c))
+    moves the status from ``open``. The bars are read from the window
+    (GET /mirror/alert-window), never from this record.
+    """
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import MirrorRepository
+
+    alert_id = str(alert_id or "").strip()
+    if not alert_id:
+        raise HTTPException(status_code=400, detail="alert_id is required")
+    if not persistence_enabled():
+        return {"ok": True, "payload": None, "received_at": None,
+                "state": "missing",
+                "provenance": "no alert published yet"}
+    session = make_live_session()
+    try:
+        entry = MirrorRepository(session).get_alert_record(alert_id)
+    finally:
+        session.close()
+    if entry is None:
+        return {"ok": True, "payload": None, "received_at": None,
+                "state": "missing",
+                "provenance": "no alert published yet"}
+    return {"ok": True, "payload": entry["payload"],
+            "received_at": entry["received_at"],
+            "state": str(entry["payload"].get("status") or "open"),
+            "provenance": _mirror_provenance(entry)}
+
+
+@app.get("/mirror/alerts")
+def list_mirror_alerts(status: str = "", venue: str = "",
+                       symbol: str = "", limit: int = 100) -> Dict:
+    """The register list (design §10.1): newest first, never pruned.
+
+    ``status`` is a comma-separated list: ``open,entered`` is the NEW
+    group, the settled statuses are FINISHED. An empty status lists
+    every record. The chart layer (step (d)) reads this list; the
+    outcome job (step (c)) moves the statuses.
+    """
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import MirrorRepository
+
+    statuses = [part.strip() for part in str(status or "").split(",")
+                if part.strip()]
+    venue = str(venue or "").strip().lower()
+    symbol = str(symbol or "").strip().upper()
+    if not persistence_enabled():
+        return {"ok": True, "alerts": [], "count": 0,
+                "provenance": "no alert published yet"}
+    session = make_live_session()
+    try:
+        entries = MirrorRepository(session).list_alert_records(
+            statuses=statuses or None,
+            venue=venue or None, symbol=symbol or None, limit=limit)
+    finally:
+        session.close()
+    return {"ok": True, "alerts": entries, "count": len(entries),
+            "provenance": "mirror register"}
+
+
+def _mirror_provenance(entry: Dict) -> str:
+    """Provenance line for a stored mirror snapshot (§5)."""
+    import datetime as _dt
+
+    payload = entry.get("payload") or {}
+    collected = payload.get("collected_at")
+    when = (_dt.datetime.fromtimestamp(
+        float(collected), tz=_dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        if isinstance(collected, (int, float)) else "unknown time")
+    return (f"published by {entry.get('published_by') or 'device'} "
+            f"from the device at {when} "
+            f"(source: {entry.get('source') or 'device'})")
+
+
+@app.get("/market/candles")
+def get_market_candles(request: Request, symbol: str = "",
+                       timeframe: str = "M15", count: int = 300) -> Dict:
+    """Twelve Data candles, served by the cloud (device auth only).
+
+    The device's market plane pulls its primary feed from here; the
+    cloud is the one place that spends Twelve Data credits, behind a
+    shared TTL cache and a daily budget guard. The device authenticates
+    with the same bridge token as the live-state routes (503
+    unconfigured, 401 invalid). Symbols are the canonical TraderAIG
+    spellings (EURUSD); the service maps them to Twelve Data.
+    """
+    from operations.cloud_candles import (
+        CloudCandlesError, get_cloud_candle_service)
+
+    _live_state_device_token(request)
+    try:
+        result = get_cloud_candle_service().candles(
+            symbol, timeframe=timeframe, count=count)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except CloudCandlesError as exc:
+        raise HTTPException(
+            status_code=exc.http_status, detail=str(exc)) from exc
+    _publish_candles_to_plane(symbol, timeframe, result)
+    return {"ok": True, "source": "twelvedata", "served_by": "cloud",
+            **result}
+
+
+def _publish_candles_to_plane(symbol: str, timeframe: str,
+                              result: Dict) -> None:
+    """Publish a fetched Twelve Data window into the canonical plane.
+
+    Design §3.2a: the fetch already happened (cached or fresh), so this
+    costs zero extra Twelve Data credits -- it reuses the bars the
+    response already carries. The plane is the Twelve Data window only;
+    venue MT5 bars never enter it (they live in /mirror/venue-candles).
+    A publish failure never breaks the candles response.
+    """
+    try:
+        from core.contracts import Candle
+        from core.market_plane import market_plane
+
+        bars = result.get("candles") or []
+        if not bars:
+            return
+        candles = []
+        for bar in bars:
+            candles.append(Candle(
+                symbol=str(symbol).upper(),
+                timeframe=str(timeframe).upper(),
+                time=float(bar["time"]),
+                open=float(bar["open"]),
+                high=float(bar["high"]),
+                low=float(bar["low"]),
+                close=float(bar["close"]),
+                volume=float(bar.get("volume") or 0.0),
+                # Twelve Data reports traded volume only; there is no
+                # tick volume in its bars.
+                tick_volume=0.0,
+            ))
+        market_plane.publish_candles(symbol, timeframe, candles,
+                                     source="twelvedata")
+    except Exception as exc:  # noqa: BLE001
+        log.debug("plane publish skipped for %s %s: %s", symbol, timeframe,
+                  exc)
 
 
 def _start_managed_engine(account_id: str, managed: Dict,
@@ -9322,7 +10313,7 @@ def _lab_registry() -> "StrategyRegistry":
 def _lab_apply_guarded(kind: str, strategy_id: str, reason: str) -> Dict:
     """Share the M9.5 engine-safety guard with the research endpoints.
 
-    promote/quarantine/revalidate mutate the same durable registry state
+    promote/quarantine/demote/revalidate mutate the same durable registry state
     machine as /ops/review/apply, so they must run under the same ReviewLoop
     guard: a running engine defers the transition (retryable) instead of a
     mid-cycle registry mutation destabilizing the live loop.
@@ -10658,15 +11649,16 @@ def review_apply(payload: Dict) -> Dict:
     Mutations are deferred (409) while a LIVE/CEX engine is actively running
     the affected asset's loop, so the review loop never destabilizes live
     execution. Quarantine stays a governance act: it still goes through the
-    registry's demote() transition with an audit history line.
+    registry's demote() transition with an audit history line. Demote
+    steps one stage down through the registry's step_down() transition.
     """
     kind = payload.get("kind", "")
     strategy_id = payload.get("strategy_id", "")
     reason = payload.get("reason", "")
     _guard(Entitlement.CAN_MANAGE_RISK)
-    if kind not in ("promote", "quarantine"):
+    if kind not in ("promote", "quarantine", "demote"):
         raise HTTPException(status_code=400,
-                            detail="kind must be 'promote' or 'quarantine'")
+                            detail="kind must be 'promote', 'quarantine' or 'demote'")
 
     with _lab_lock:
         from operations.quality import ReviewLoop
@@ -10818,7 +11810,7 @@ def change_request_submit(payload: Dict) -> Dict:
     target = payload.get("target", "")
     reason = payload.get("reason", "")
     requested_by = actor or str(payload.get("requested_by", "") or "operator")
-    if kind not in ("promote", "quarantine", "config"):
+    if kind not in ("promote", "quarantine", "demote", "config"):
         raise HTTPException(status_code=400, detail="unknown change kind")
     try:
         cr = _cr_store().submit(kind=kind, target=target, reason=reason,
@@ -10837,7 +11829,8 @@ def change_request_submit(payload: Dict) -> Dict:
 
 @app.post("/governance/change-requests/{cr_id}/approve")
 def change_request_approve(cr_id: str, payload: Dict) -> Dict:
-    """Approve a pending change. Promote/quarantine are applied under the
+    """Approve a pending change. Promote/quarantine/demote are applied under
+    the
     engine-safety guard; a running engine defers the request (request stays
     pending, 409) instead of destabilizing live execution."""
     _guard(Entitlement.CAN_MANAGE_RISK)
@@ -11472,9 +12465,11 @@ def _guard_challenge() -> Dict:
 
     `_guard(CAN_MANAGE_RISK)` is not a substitute. That entitlement answers "may
     this operator change risk policy"; `challenge_management` answers "is anyone
-    paying for the challenge service at all". An institutional operator has both
-    and has paid nothing for the $9.99 product, and §34.15 makes the second
-    question the one that governs execution.
+    paying for the challenge service at all". Since 2026-12-01 (unified model)
+    the institutional plan includes challenge management for every user on it,
+    so an institutional operator has both by plan; a non-institutional operator
+    has the second only through a $9.99 product record. §34.15 makes the
+    second question the one that governs execution.
 
     Reads stay ungated, and deliberately: a panel that cannot show WHY an account
     is unprotected is how an operator finds out about it from a halted trade.

@@ -87,6 +87,27 @@ def _candidate(**kwargs) -> TradeCandidate:
     base.update(kwargs)
     return TradeCandidate(**base)
 
+def _publish_market():
+    """Mirror the fake terminal's tick into canonical state.
+
+    The adapter's local gate re-checks every candidate, and the
+    feed-health precondition (build step 2) refuses a decision with no
+    market data at all -- so a `place_position` test must publish the
+    market the fake terminal would have synced, not just the account.
+    The quote mirrors the fake tick (bid 1999.9 / ask 2000.1) and is
+    stamped fresh, so the gate's live-only sub-checks pass.
+    """
+    import time
+
+    from core.state import MarketState
+    state.upsert_market(MarketState(
+        symbol="XAUUSD", bid=1999.9, ask=2000.1, spread=0.2,
+        last_price=2000.0, last_tick_time=1000,
+        tick_size=0.01, tick_value=1.0, published_at=time.time(),
+        volume_min=0.01, volume_step=0.01, volume_max=100.0))
+
+
+
 
 @pytest.fixture
 def adapter():
@@ -131,7 +152,12 @@ def test_credential_connect_uses_configured_terminal_path(monkeypatch, adapter):
     fake = _make_fake_mt5()
     calls = []
     fake.initialize = lambda **kwargs: calls.append(kwargs) or True
+    fake.account_info = lambda: SimpleNamespace(
+        login=123456, server="Broker-Demo")
     monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    # No running terminal: credentials are the only method, so the
+    # session-first order cannot pre-empt this path.
+    monkeypatch.setattr(adapter, "_terminal_running", lambda: False)
 
     assert adapter.connect() is True
     assert adapter.attach_mode is False
@@ -368,6 +394,34 @@ def test_positions_sync_and_reconcile(monkeypatch, adapter):
     closed = state.get_position("9001")
     assert closed is not None
     assert closed.unrealized_pnl == 0.0
+
+
+def test_sync_does_not_close_paper_positions_as_mt5(monkeypatch, adapter):
+    """Paper/simulated positions never exist at the venue: a sync with an
+    empty remote must not close them and must not re-persist them as mt5
+    (Dec 9: paper fills for 1556265 were closed by this loop and stored
+    as venue mt5 with no ticket, -$52.55 of fake PnL)."""
+    import uuid
+
+    _live_creds(monkeypatch)
+    fake = _make_fake_mt5()
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    fake.positions_get = lambda: []
+    paper = PositionState(
+        position_id=str(uuid.uuid4()), symbol="BTCUSD",
+        direction=TradeDirection.LONG, volume=0.12,
+        entry_price=50000.0, current_price=50000.0, venue="paper")
+    state.add_position(paper)
+    persisted = []
+    monkeypatch.setattr(
+        "execution.trade_persistence.persist_position",
+        lambda pos, account_id="", venue="mt5": persisted.append(
+            (pos.position_id, venue)) or True)
+    adapter.sync_positions()
+    still_open = state.get_position(paper.position_id)
+    assert still_open is not None
+    assert still_open.status.value == "open"
+    assert all(pid != paper.position_id for pid, _ in persisted)
 
 
 def test_positions_sync_converts_server_open_time_to_utc(
@@ -666,6 +720,7 @@ def test_place_position_fills_when_approved_and_connected(monkeypatch, adapter):
     state.set_account(AccountState(login=123, balance=10_000.0,
                                    equity=10_000.0, leverage=100))
     state.risk.daily_pnl = 0.0
+    _publish_market()
 
     fake.order_send = lambda req: SimpleNamespace(
         retcode=10009, order=777, price=2000.1, comment="done")
@@ -705,6 +760,7 @@ def test_the_fill_log_reports_the_booked_price_not_zero(monkeypatch, adapter):
     state.set_account(AccountState(login=123, balance=10_000.0,
                                    equity=10_000.0, leverage=100))
     state.risk.daily_pnl = 0.0
+    _publish_market()
 
     fake.order_send = lambda req: SimpleNamespace(
         retcode=10009, order=778, price=0.0, comment="done")
@@ -751,6 +807,7 @@ def test_place_position_falls_back_across_filling_modes(monkeypatch, adapter):
     state.set_account(AccountState(login=123, balance=10_000.0,
                                    equity=10_000.0, leverage=100))
     state.risk.daily_pnl = 0.0
+    _publish_market()
 
     filled = {"done": False}
     fake.positions_get = lambda: ([SimpleNamespace(
@@ -1079,3 +1136,121 @@ def test_sync_market_warns_once_per_symbol_on_no_tick(monkeypatch, adapter):
     warnings = [m for lvl, m in lines
                 if lvl == logging.WARNING and "no_tick" in m]
     assert len(warnings) == 2
+
+def _matching_account(fake, login=123456, server="Broker-Demo"):
+    """Point the fake terminal at the expected account."""
+    fake.account_info = lambda: SimpleNamespace(login=login, server=server)
+
+
+def test_session_attach_preferred_over_credentials(monkeypatch, adapter):
+    """With a terminal running, the saved session wins over credentials.
+
+    A credentials attempt with a stale vault password disconnects the
+    terminal and destroys the session (Wednesday Dec 9 poisoning), so
+    session-attach is tried first and the vault is never touched when
+    the terminal already holds the expected account.
+    """
+    _live_creds(monkeypatch)
+    fake = _make_fake_mt5()
+    calls = []
+    fake.initialize = lambda **kwargs: calls.append(kwargs) or True
+    _matching_account(fake)
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    monkeypatch.setattr(adapter, "_terminal_running", lambda: True)
+
+    assert adapter.connect() is True
+    assert adapter.attach_mode is True
+    assert calls == [{"path": "D:\\One\\mt5-portable\\terminal64.exe",
+                      "timeout": 15000}]
+
+
+def test_session_attach_mismatch_falls_back_to_credentials(monkeypatch, adapter):
+    """A session bound to the wrong account is shut down, not adopted.
+
+    Regression case for the December worker that attached to the
+    Wednesday terminal (1900722) while serving the December account.
+    """
+    _live_creds(monkeypatch)
+    fake = _make_fake_mt5()
+    calls = []
+    shutdowns = []
+    fake.initialize = lambda **kwargs: calls.append(kwargs) or True
+    fake.shutdown = lambda: shutdowns.append(True)
+    accounts = iter([
+        SimpleNamespace(login=1900722, server="FTTrading-Server"),
+        SimpleNamespace(login=123456, server="Broker-Demo"),
+    ])
+    fake.account_info = lambda: next(accounts)
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    monkeypatch.setattr(adapter, "_terminal_running", lambda: True)
+
+    assert adapter.connect() is True
+    assert adapter.attach_mode is False
+    assert shutdowns == [True]
+    assert calls == [
+        {"path": "D:\\One\\mt5-portable\\terminal64.exe", "timeout": 15000},
+        {"login": 123456, "password": "secret", "server": "Broker-Demo",
+         "path": "D:\\One\\mt5-portable\\terminal64.exe"},
+    ]
+
+
+def test_session_attach_failure_falls_back_to_credentials(monkeypatch, adapter):
+    """A failed session-attach initialize falls through to credentials."""
+    _live_creds(monkeypatch)
+    fake = _make_fake_mt5()
+    calls = []
+
+    def _init(**kwargs):
+        calls.append(kwargs)
+        return len(calls) > 1  # first (session-attach) fails, second succeeds
+
+    fake.initialize = _init
+    _matching_account(fake)
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    monkeypatch.setattr(adapter, "_terminal_running", lambda: True)
+
+    assert adapter.connect() is True
+    assert adapter.attach_mode is False
+    assert len(calls) == 2
+    assert calls[0] == {"path": "D:\\One\\mt5-portable\\terminal64.exe",
+                        "timeout": 15000}
+
+
+def test_connect_fails_when_both_methods_fail(monkeypatch, adapter):
+    """Both methods failing is a closed failure, not a silent attach."""
+    _live_creds(monkeypatch)
+    fake = _make_fake_mt5()
+    fake.initialize = lambda **kwargs: False
+    fake.last_error = lambda: (-6, "Terminal: Authorization failed")
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    monkeypatch.setattr(adapter, "_terminal_running", lambda: True)
+
+    assert adapter.connect() is False
+    assert "Authorization failed" in adapter.status()["last_error"]
+
+
+def test_credentials_mismatch_fails_closed(monkeypatch, adapter):
+    """Credentials binding the wrong account fail closed with no fallback."""
+    _live_creds(monkeypatch)
+    fake = _make_fake_mt5()
+    fake.account_info = lambda: SimpleNamespace(
+        login=1900722, server="FTTrading-Server")
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    monkeypatch.setattr(adapter, "_terminal_running", lambda: False)
+
+    assert adapter.connect() is False
+    assert "MT5_ACCOUNT_MISMATCH" in adapter.status()["last_error"]
+
+
+def test_session_attach_skips_verification_without_expected_identity(monkeypatch, adapter):
+    """With no expected identity the backend binds whatever the terminal holds."""
+    _no_creds(monkeypatch)
+    adapter_mod.settings.mt5.terminal_path = "D:\\One\\mt5-portable\\terminal64.exe"
+    fake = _make_fake_mt5()
+    fake.account_info = lambda: SimpleNamespace(
+        login=1900722, server="FTTrading-Server")
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    monkeypatch.setattr(adapter, "_terminal_running", lambda: True)
+
+    assert adapter.connect() is True
+    assert adapter.attach_mode is True

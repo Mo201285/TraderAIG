@@ -14,7 +14,7 @@ import os
 import threading
 from pathlib import Path
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from core.config import settings
 from core.logging import get_logger
@@ -29,8 +29,10 @@ from operations.backtest import PaperExecutor
 from operations.macro_feed import macro_updater
 from operations.cloud_feed import CloudFeed
 from operations.okx_feed import OKXFeed
+from operations.pairs_provider import provider_symbols
 from operations.position_manager import PositionManager, _MANAGEMENT_META_KEYS
 from operations.twelvedata_feed import TwelveDataFeed
+from research.strategy_lab.contracts import classify_venue
 from schools.board import school_board
 
 
@@ -81,22 +83,33 @@ def _load_registry_entries() -> List[Dict[str, Any]]:
         return []
 
 
-def _is_order_eligible(entry: Dict[str, Any]) -> bool:
+def _is_order_eligible(entry: Dict[str, Any],
+                         venue: str = "mt5") -> bool:
     """Whether one registry entry is a promotion-cleared strategy.
 
     The same predicate the governor's strategy floor applies: stage `paper`
     or `production`, and an instrument type that is actually classified (an
     `unknown` or tokenized-equity type is not a strategy the desk can grade,
-    so it never counts as cleared).
+    so it never counts as cleared). The entry must also belong to the
+    asking venue: a CEX entry never clears for the MT5 engine and vice
+    versa. A missing venue is derived from the asset (the engine reads
+    the raw registry file, so legacy rows stored before the ``venue``
+    field existed carry no key); a stored-but-invalid venue never
+    clears for any venue.
     """
     stage = str(entry.get("stage") or "").strip().lower()
     instrument_type = str(
         entry.get("instrument_type") or "unknown").strip().lower()
+    venue_raw = str(entry.get("venue") or "").strip().lower()
+    if not venue_raw:
+        venue_raw = classify_venue(str(entry.get("asset") or ""))
+    if venue_raw != str(venue or "mt5").strip().lower():
+        return False
     return (stage in ORDER_ELIGIBLE_STAGES
             and instrument_type not in ("", "unknown", "tokenized_equity"))
 
 
-def promotion_cleared_strategies() -> List[str]:
+def promotion_cleared_strategies(venue: str = "mt5") -> List[str]:
     """Strategy ids the governor would let reach an order right now.
 
     Reads the same persisted registry file, and the same stage vocabulary, that
@@ -108,12 +121,12 @@ def promotion_cleared_strategies() -> List[str]:
     out: List[str] = []
     for entry in _load_registry_entries():
         sid = str(entry.get("strategy_id") or "").strip()
-        if sid and _is_order_eligible(entry):
+        if sid and _is_order_eligible(entry, venue=venue):
             out.append(sid)
     return out
 
 
-def promotion_cleared_symbols() -> List[str]:
+def promotion_cleared_symbols(venue: str = "mt5") -> List[str]:
     """Symbols with at least one promotion-cleared strategy.
 
     The symbol comes from the registry entry's explicit `asset` field (e.g.
@@ -124,7 +137,7 @@ def promotion_cleared_symbols() -> List[str]:
     """
     out: List[str] = []
     for entry in _load_registry_entries():
-        if not _is_order_eligible(entry):
+        if not _is_order_eligible(entry, venue=venue):
             continue
         asset = str(entry.get("asset") or "").strip().upper()
         if asset and asset not in out:
@@ -133,12 +146,17 @@ def promotion_cleared_symbols() -> List[str]:
 
 
 def derive_active_symbols(configured: Sequence[str],
-                          state_ref: Optional[Any] = None) -> List[str]:
-    """The engine's active symbols: configured ∩ cleared ∩ policy-allowed.
+                          state_ref: Optional[Any] = None,
+                          venue: str = "mt5") -> List[str]:
+    """The engine's active symbols: provider ∩ configured ∩ cleared ∩ policy-allowed.
 
-    - `configured` is the operator's universe/ceiling (``MT5_SYMBOLS`` for the
-      singleton, the per-account ``symbols`` for a managed engine). A symbol
-      outside it is never considered, however cleared it is.
+    - `provider` is the fixed pairs provider's universe (``operations/
+      pairs.yaml``: forex + crypto + metals), the same for every account.
+      A symbol outside it is never considered, however cleared it is. An
+      unreadable provider yields no symbols at all (fail-closed).
+    - `configured` is the per-account ceiling (``MT5_SYMBOLS`` for the
+      singleton, the per-account ``symbols`` for a managed engine). It can
+      only narrow the provider, never widen it.
     - `cleared` is the set of symbols with at least one promotion-cleared
       strategy, from the registry's explicit `asset` field.
     - `policy` is the governing challenge policy's instruments, read through
@@ -147,17 +165,25 @@ def derive_active_symbols(configured: Sequence[str],
       means no policy filter. A governing policy that cannot be resolved
       means no symbols at all (fail-closed).
 
-    Never raises and never guesses: an unreadable registry, an empty cleared
-    set, or an unresolvable governing policy all yield [] (the engine idles).
+    Never raises and never guesses: an unreadable provider or registry, an
+    empty cleared set, or an unresolvable governing policy all yield []
+    (the engine idles).
     """
-    universe: List[str] = []
+    provider = provider_symbols()
+    if not provider:
+        log.warning("derive_active_symbols: pairs provider unreadable; "
+                    "no symbols")
+        return []
+    configured_set = set()
     for value in configured or []:
         sym = str(value or "").strip().upper()
-        if sym and sym not in universe:
-            universe.append(sym)
+        if sym:
+            configured_set.add(sym)
+    # Provider order is the canonical desk order; configured only narrows.
+    universe = [sym for sym in provider if sym in configured_set]
     if not universe:
         return []
-    cleared = set(promotion_cleared_symbols())
+    cleared = set(promotion_cleared_symbols(venue=venue))
     if not cleared:
         return []
     candidates = [sym for sym in universe if sym in cleared]
@@ -267,10 +293,12 @@ class LiveEngine:
                  stop_paper_engine_on_live: bool = True,
                  disconnect_on_stop: bool = True,
                  reconciliation_evidence: Optional[Any] = None,
-                 stop_record_name: Optional[str] = None) -> None:
+                 stop_record_name: Optional[str] = None,
+                 signal_source: str = "cloud") -> None:
         self._adapter = adapter or mt5_adapter
-        # The configured universe/ceiling: the operator's explicit list, or
-        # MT5_SYMBOLS. The ACTIVE set is derived from it (see
+        # The configured universe: the operator's explicit list, or
+        # MT5_SYMBOLS. It narrows the fixed pairs provider's ceiling, never
+        # widens it. The ACTIVE set is derived from both (see
         # `_refresh_symbols`) and is what `self._symbols` holds once the
         # engine runs; at construction the two are the same, so a
         # directly-driven engine keeps its configured symbols.
@@ -325,6 +353,19 @@ class LiveEngine:
         # legacy shared file, which is the singleton's behaviour.
         self._stop_record_name = (
             str(stop_record_name).strip() if stop_record_name else None)
+        # Signal-source migration (step 6): the venue path is available
+        # behind an explicit, default-off switch. "cloud" (the default)
+        # keeps today's behaviour exactly; "venue" pins this engine's
+        # windows to the terminal's bars. The live cutover is a
+        # governance decision, not a code default -- nothing here flips
+        # it. An unknown value fails fast at construction.
+        src = str(signal_source or "cloud").strip().lower()
+        if src not in ("cloud", "venue"):
+            raise ValueError(
+                f"signal_source must be 'cloud' or 'venue', "
+                f"got {signal_source!r}")
+        self._signal_source = src
+        self._signal_source_preferences: List[Tuple[str, str]] = []
         self._paper_seeded = False
         self._paper_desks: Dict[str, PaperExecutor] = {}
         # The engine's account: explicit when constructed for a named
@@ -351,7 +392,8 @@ class LiveEngine:
         # The cloud is the primary candle source: one shared Twelve Data
         # cache and budget on the cloud backend. When it raises (cloud
         # unreachable, no key, budget spent) the pull falls back to the
-        # direct Twelve Data feed below, then MT5, then OKX.
+        # direct Twelve Data feed below, then MT5, then OKX. (Unless the
+        # venue signal-source switch pins the window to MT5 -- step 6.)
         self._plane.register_feed("cloud", CloudFeed())
         # Twelve Data direct is the fallback when the cloud feed fails.
         # The plane tries its registered feeds in rank order, so when this
@@ -363,6 +405,22 @@ class LiveEngine:
         # and MT5 both fail. No strategy trades live on OKX bars until
         # re-validated on them through governance.
         self._plane.register_feed("cex", OKXFeed())
+        # Step 6: when the venue switch is on, pin this engine's windows
+        # to the terminal's bars. The pin is set at construction (and
+        # cleared at stop), so a venue engine never reads a cloud bar
+        # and a cloud engine is untouched by this switch.
+        if self._signal_source == "venue":
+            timeframes = [self._timeframe]
+            if self._htf_timeframe:
+                timeframes.append(self._htf_timeframe)
+            for sym in self._symbols:
+                for tf in timeframes:
+                    self._plane.set_source_preference(sym, tf, "mt5")
+                    self._signal_source_preferences.append((sym, tf))
+            log.warning(
+                "LiveEngine signal source VENUE for %s: windows pinned to "
+                "mt5 bars (governance cutover); the cloud path is not live",
+                ",".join(self._symbols))
         self._pos_manager = PositionManager(
             adapter=self._adapter, paper=paper,
             ledger_path=str(settings.logging.directory / ledger_name),
@@ -388,6 +446,11 @@ class LiveEngine:
     def account_id(self) -> str:
         """This engine's registry account id ("" when unknown)."""
         return self._account_id
+
+    @property
+    def signal_source(self) -> str:
+        """'cloud' (default) or 'venue': where this engine's bars come from."""
+        return self._signal_source
 
     @property
     def adapter(self) -> MT5Adapter:
@@ -436,14 +499,15 @@ class LiveEngine:
         """Replace the configured symbol universe while stopped.
 
         The route uses this only after the engine is stopped, and it validates
-        every symbol before rebuilding a loop. `symbols` is the operator's
-        universe/ceiling -- the most the engine may ever consider -- and is
-        what is returned here. It is NOT the active set: the active set is
-        derived from this universe (cleared strategies, intersected with the
-        governing policy's allow-list) when the engine starts and on every
-        cycle after that (`_refresh_symbols`), so a stopped engine still
-        reports the configured set. An empty derived set is valid (the engine
-        idles); only an empty *configured* universe is refused.
+        every symbol before rebuilding a loop. `symbols` is the per-account
+        ceiling -- the most the engine may ever consider *within* the fixed
+        pairs provider's universe -- and is what is returned here. It is NOT
+        the active set: the active set is derived from the provider, narrowed
+        by this ceiling (cleared strategies, intersected with the governing
+        policy's allow-list) when the engine starts and on every cycle after
+        that (`_refresh_symbols`), so a stopped engine still reports the
+        configured set. An empty derived set is valid (the engine idles);
+        only an empty *configured* universe is refused.
         """
         if self._thread and self._thread.is_alive():
             raise RuntimeError("stop the live engine before changing symbols")
@@ -478,9 +542,10 @@ class LiveEngine:
 
         Loops for symbols that stay active are kept as-is (their in-memory
         state survives); only added symbols get a new loop and removed
-        symbols lose theirs. Fail-closed: an unreadable registry or an
-        unresolvable governing policy yields no active symbols, and the
-        engine idles (and logs it) rather than polling the full universe.
+        symbols lose theirs. Fail-closed: an unreadable pairs provider or
+        registry, or an unresolvable governing policy, yields no active
+        symbols, and the engine idles (and logs it) rather than polling the
+        full universe.
         """
         if self._paper:
             # The paper desk's per-symbol PaperExecutor loops are structural:
@@ -500,7 +565,7 @@ class LiveEngine:
             return
         try:
             active = derive_active_symbols(self._configured_symbols,
-                                           self._state)
+                                           self._state, venue="mt5")
         except Exception as exc:  # noqa: BLE001 - derive is total; never kill the loop
             log.error("LiveEngine symbol refresh failed: %s", exc)
             return
@@ -809,7 +874,29 @@ class LiveEngine:
     def _eligible_strategies(self) -> List[str]:
         if self._eligible_strategies_provider is not None:
             return self._eligible_strategies_provider()
-        return promotion_cleared_strategies()
+        return promotion_cleared_strategies(venue="mt5")
+
+    def _launch_check_kwargs(self) -> Dict[str, Any]:
+        """The per-account identity + evidence for this engine's gate.
+
+        The launch checks grade THIS engine's account (its adapter's
+        login/server), never the configured account -- for the
+        singleton the two are the same, so its behaviour is unchanged.
+        The reconciliation evidence is the worker's own sync evidence
+        for a worker engine, else None (the process-global engine).
+        An engine without an adapter (a hand-built test double) falls
+        back to the configured account, as before.
+        """
+        from core.config import settings as _settings
+
+        try:
+            login, server = self._adapter_login_server(_settings)
+        except Exception:  # noqa: BLE001 - no adapter, grade the configured account
+            login = str(getattr(_settings.mt5, "login", 0) or "").strip()
+            server = str(getattr(_settings.mt5, "server", "") or "").strip()
+        return {"login": login, "server": server,
+                "reconciliation": getattr(
+                    self, "_reconciliation_evidence", None)}
 
     def _launch_check_kwargs(self) -> Dict[str, Any]:
         """The per-account identity + evidence for this engine's gate.
@@ -1227,6 +1314,15 @@ class LiveEngine:
         self._record_stop(reason, caller,
                           bool(self._thread and self._thread.is_alive()))
         self._stop.set()
+        # A stopped venue engine releases its pins: the next engine built
+        # for these windows decides its own source.
+        for sym, tf in list(getattr(self, '_signal_source_preferences', [])):
+            try:
+                self._plane.clear_source_preference(sym, tf)
+            except Exception:  # noqa: BLE001 - stop must never fail on this
+                log.warning("LiveEngine: could not clear source preference "
+                            "%s/%s", sym, tf)
+        self._signal_source_preferences = []
         if self._thread:
             self._thread.join(timeout=5)
         if getattr(self, "_disconnect_on_stop", True):
@@ -1235,6 +1331,7 @@ class LiveEngine:
 
     # -- Status ---------------------------------------------------------
     def status(self) -> Dict:
+        plane = getattr(self, "_plane", None)
         base = self._adapter.status()
         base.update({
             "cycles": self._cycles,
@@ -1245,6 +1342,9 @@ class LiveEngine:
             "htf_timeframe": self._htf_timeframe,
             "paper": self._paper,
             "account_id": self._account_id,
+            "signal_source": getattr(self, "_signal_source", "cloud"),
+            "signal_source_preferences": (
+                plane.source_preferences() if plane is not None else []),
             "errors": self._errors[-5:],
             "running": bool(self._thread and self._thread.is_alive()),
             "last_stop": self._last_stop or self._read_last_stop(),
@@ -1407,7 +1507,7 @@ def _worker_engine_readiness(account_id: str,
     login = str(row.get("venue_login") or "").strip()
     server = str(row.get("venue_server") or "").strip()
     armed = mt5_live_armed()
-    cleared = promotion_cleared_strategies()
+    cleared = promotion_cleared_strategies(venue="mt5")
     quarantined = quarantined_strategies()
     from accounts.live_authorization import account_live_authorizations
 
@@ -1485,7 +1585,7 @@ def live_engine_readiness_for_engine(
     from accounts.live_authorization import account_live_authorizations
     from operations.launch import collect_mt5_runtime_checks
 
-    cleared = promotion_cleared_strategies()
+    cleared = promotion_cleared_strategies(venue="mt5")
     quarantined = quarantined_strategies()
     armed = mt5_live_armed()
     # No terminal adapter (cloud): the engine has no MT5 identity to

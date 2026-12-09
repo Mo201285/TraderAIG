@@ -273,3 +273,85 @@ def test_reconciliation_health_reports_the_last_pass_honestly(client, monkeypatc
         recon_engine._checks = saved[1]
         recon_engine._last_ok = saved[2]
         recon_engine._last_at = saved[3]
+
+
+# ---------------------------------------------------------------------------
+# database must name the store that is actually live (review C6)
+# ---------------------------------------------------------------------------
+
+
+def test_database_health_names_the_live_sqlite_store(monkeypatch, client):
+    """Persistence on + the harness SQLite engine: the label says SQLite.
+
+    The harness runs with TRADERAIG_PERSIST=0 (tests/conftest.py), so
+    the test turns persistence on for this call; the engine stays the
+    harness's SQLite one.
+    """
+    monkeypatch.setenv("TRADERAIG_PERSIST", "1")
+    comp = client.get("/system/health").json()["components"]["database"]
+    assert comp["ok"] is True
+    assert comp["detail"] == "SQLite persistence active"
+
+
+def test_database_health_names_postgresql_when_the_backend_is_postgresql(monkeypatch, client):
+    """Same endpoint, PostgreSQL backend name: the label follows the backend.
+
+    The device cut over to PostgreSQL on 2026-12-01; the old hardcoded
+    "SQLite persistence active" was false there. The backend name is
+    patched on the helper -- the engine itself is never stubbed, because
+    conftest's teardown calls engine.begin() on it.
+    """
+    import persistence.db as db
+
+    def _postgresql_backend():
+        return "postgresql"
+
+    monkeypatch.setenv("TRADERAIG_PERSIST", "1")
+    monkeypatch.setattr(db, "persistence_backend_name", _postgresql_backend)
+    comp = client.get("/system/health").json()["components"]["database"]
+    assert comp["ok"] is True
+    assert comp["detail"] == "PostgreSQL persistence active"
+
+
+def test_persistence_backend_name_reads_the_bound_engine():
+    """The signal itself: the harness binds SQLite, so the helper says so."""
+    from persistence.db import persistence_backend_name
+
+    assert persistence_backend_name() == "sqlite"
+
+
+def test_database_health_is_memory_only_when_persistence_off(client):
+    """The harness runs with TRADERAIG_PERSIST=0: the old memory-only wording."""
+    comp = client.get("/system/health").json()["components"]["database"]
+    assert comp["ok"] is False
+    assert comp["detail"] == "memory-only (persistence layer off)"
+# ---------------------------------------------------------------------------
+# Cloud mirror (§3.3): by-design-off components carry a mode, and the rollup
+# counts only active-mode components
+# ---------------------------------------------------------------------------
+
+
+def test_system_health_components_carry_a_mode(client):
+    """Every component reports its mode: active, or by-design-off."""
+    body = client.get("/system/health").json()
+    for label, comp in body["components"].items():
+        assert comp["mode"] in ("active", "by-design-off"), label
+
+
+def test_system_health_by_design_components_say_so(client):
+    """On the cloud, execution/ai/dspy are absent BY DESIGN, not broken."""
+    body = client.get("/system/health").json()
+    comps = body["components"]
+    for label in ("ai", "dspy", "execution"):
+        assert comps[label]["mode"] == "by-design-off", label
+        assert "by design" in comps[label]["detail"], label
+    assert comps["market_data"]["mode"] == "active"
+
+
+def test_system_health_mirror_line_is_present(client):
+    """The health response carries the mirror line (§3.3)."""
+    body = client.get("/system/health").json()
+    mirror = body["mirror"]
+    assert mirror["state"] in ("fresh", "stale", "missing")
+    assert "last_device_snapshot_at" in mirror
+    assert "age_seconds" in mirror

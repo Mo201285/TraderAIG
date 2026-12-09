@@ -56,7 +56,7 @@ Governance is the control-plane authority for identity, sessions, entitlements, 
 - `products.py::ProductService` — `catalog`, `get`, `entitlements_for`, `has`, `status`, `grant`, `revoke`, `suspend`, `reinstate`, `check_expirations`.
 
 ### Change approval — `governance/change_requests.py`
-- `change_requests.py::ALLOWED_KINDS` (`promote`, `quarantine`, `config`), `change_requests.py::TRANSITIONS` (`approved`, `denied`, `cancelled`).
+- `change_requests.py::ALLOWED_KINDS` (`promote`, `quarantine`, `demote`, `config`), `change_requests.py::TRANSITIONS` (`approved`, `denied`, `cancelled`).
 - `change_requests.py::ChangeRequest` — `id`, `kind`, `target`, `reason`, `status`, `payload`, `requested_by`, `decided_by`, `created_at`, `decided_at`, `history`; `as_dict`.
 - `change_requests.py::ChangeRequestStore` — `submit`, `get`, `list`, `approve`, `deny`, `cancel`.
 

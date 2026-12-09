@@ -46,6 +46,7 @@ from operations.live_state import (  # noqa: E402
     LiveStateClient,
     LiveStateError,
     build_snapshot,
+    live_state_log_path,
     process_pending_grant_requests,
     record_poll_outcome,
     record_push_outcome,
@@ -122,6 +123,10 @@ def _all_push_account_ids() -> List[str]:
 
 
 def _cmd_push(args: argparse.Namespace) -> int:
+    if getattr(args, "lab_summary", False):
+        return _cmd_push_lab_summary(args)
+    if getattr(args, "venue_candles", False):
+        return _cmd_push_venue_candles(args)
     if getattr(args, "all_managed", False):
         return _cmd_push_all(args)
     if not str(getattr(args, "account_id", "") or "").strip():
@@ -192,6 +197,151 @@ def _cmd_push_all(_args: argparse.Namespace) -> int:
             outcome="ok", received_at=result.get("received_at"))
         print(f"pushed snapshot for {account_id} "
               f"(received_at={result.get('received_at')})")
+    # Mirror streams (design §8a): the lab summary once, then the venue
+    # windows. Best-effort: a mirror failure adds to the failure count
+    # but never aborts the account snapshots above, and never masks them.
+    if _cmd_push_lab_summary(_args) != 0:
+        failures += 1
+    if _cmd_push_venue_candles(_args) != 0:
+        failures += 1
+    return 1 if failures else 0
+
+
+def _record_mirror_outcome(*, account_id: str, outcome: str,
+                           error: str = "", received_at=None) -> None:
+    """Record a mirror push outcome in the mirror log, not the push log.
+
+    The account push log (live_state_push.jsonl) keeps its exact contract
+    -- one line per account snapshot -- so the mirror streams never add
+    lines to it. Mirror observability lives in live_state_mirror.jsonl.
+    """
+    record_push_outcome(
+        account_id=account_id, outcome=outcome, error=error,
+        received_at=received_at,
+        log_path=live_state_log_path("live_state_mirror.jsonl"))
+
+
+def _cmd_push_lab_summary(_args: argparse.Namespace) -> int:
+    """Push the lab summary once (design §3.1)."""
+    from pathlib import Path
+
+    from operations.mirror import build_lab_summary
+
+    client = _client()
+    registry_path = Path(REPO_ROOT) / "research" / "strategy_lab" / "data" / "registry.json"
+    try:
+        payload = build_lab_summary(
+            registry_path, published_by="TAIG-LiveState-Push-Lab")
+    except Exception as exc:  # noqa: BLE001 - no summary, nothing is sent
+        print(f"lab summary build failed: {exc}", file=sys.stderr)
+        _record_mirror_outcome(account_id="lab-summary", outcome="failed",
+                               error=str(exc))
+        return 1
+    try:
+        result = client.push_lab_summary(payload)
+    except Exception as exc:  # noqa: BLE001 - best-effort, never aborts
+        print(f"lab summary push failed: {exc}", file=sys.stderr)
+        _record_mirror_outcome(account_id="lab-summary", outcome="failed",
+                               error=str(exc))
+        return 1
+    _record_mirror_outcome(account_id="lab-summary", outcome="ok",
+                           received_at=result.get("received_at"))
+    print(f"pushed lab summary "
+          f"({payload['registry']['entries']} entries, "
+          f"sha256={payload['registry']['sha256'][:12]}..., "
+          f"received_at={result.get('received_at')})")
+    return 0
+
+
+def _cmd_push_venue_candles(_args: argparse.Namespace) -> int:
+    """Push venue windows for the December symbols (design §3.2b).
+
+    Reads the running December workers' /worker/candles endpoints --
+    the workers hold the terminal-ownership lock, so a pusher-side MT5
+    attach would fail closed. A worker that is down or stale is skipped
+    (recorded failed); it never aborts the other symbol.
+    """
+    import time as _time
+
+    from execution.worker_client import WorkerClient, endpoint_for
+    from operations.mirror import (MIRROR_VENUE_COUNT, MIRROR_VENUE_SYMBOLS,
+                                   MIRROR_VENUE_TIMEFRAME,
+                                   build_venue_candles)
+
+    client = _client()
+    account_ids = _all_push_account_ids()
+    if not account_ids:
+        print("no accounts to push venue candles for", file=sys.stderr)
+        return 1
+    failures = 0
+    for account_id in account_ids:
+        endpoint = endpoint_for(account_id)
+        if endpoint is None:
+            print(f"venue candles skipped for {account_id}: "
+                  "no worker recorded", file=sys.stderr)
+            _record_mirror_outcome(account_id=f"venue-{account_id}",
+                                outcome="failed",
+                                error="no worker recorded")
+            failures += 1
+            continue
+        for symbol in MIRROR_VENUE_SYMBOLS:
+            try:
+                response = WorkerClient(endpoint).candles(
+                    symbol, MIRROR_VENUE_TIMEFRAME, MIRROR_VENUE_COUNT)
+            except Exception as exc:  # noqa: BLE001 - worker down, skip
+                print(f"venue candles skipped for {account_id} {symbol}: "
+                      f"{exc}", file=sys.stderr)
+                _record_mirror_outcome(account_id=f"venue-{account_id}",
+                                    outcome="failed", error=str(exc))
+                failures += 1
+                continue
+            if not isinstance(response, dict) or not response.get("ok"):
+                error = (str(response.get("error") or "worker refused")
+                         if isinstance(response, dict) else "bad response")
+                print(f"venue candles skipped for {account_id} {symbol}: "
+                      f"{error}", file=sys.stderr)
+                _record_mirror_outcome(account_id=f"venue-{account_id}",
+                                    outcome="failed", error=error)
+                failures += 1
+                continue
+            candles = response.get("candles") or []
+            if not candles:
+                print(f"venue candles skipped for {account_id} {symbol}: "
+                      "no candles", file=sys.stderr)
+                _record_mirror_outcome(account_id=f"venue-{account_id}",
+                                    outcome="failed", error="no candles")
+                failures += 1
+                continue
+            try:
+                payload = build_venue_candles(
+                    symbol, MIRROR_VENUE_TIMEFRAME, candles,
+                    published_by="TAIG-LiveState-Push-Venue",
+                    collected_at=_time.time(),
+                    fetched_at=response.get("fetched_at"),
+                    served_from=str(response.get("served_from") or "mt5-cache"),
+                    venue="mt5")
+            except Exception as exc:  # noqa: BLE001 - bad bars, skip
+                print(f"venue candles skipped for {account_id} {symbol}: "
+                      f"{exc}", file=sys.stderr)
+                _record_mirror_outcome(account_id=f"venue-{account_id}",
+                                    outcome="failed", error=str(exc))
+                failures += 1
+                continue
+            try:
+                result = client.push_venue_candles(payload)
+            except Exception as exc:  # noqa: BLE001 - best-effort, never aborts
+                print(f"venue candles push failed for {account_id} {symbol}: "
+                      f"{exc}", file=sys.stderr)
+                _record_mirror_outcome(account_id=f"venue-{account_id}",
+                                       outcome="failed", error=str(exc))
+                failures += 1
+                continue
+            _record_mirror_outcome(account_id=f"venue-{account_id}",
+                                outcome="ok",
+                                received_at=result.get("received_at"))
+            print(f"pushed venue candles for {account_id} {symbol} "
+                  f"({len(candles)} bars, "
+                  f"received_at={result.get('received_at')})")
     return 1 if failures else 0
 
 
@@ -228,6 +378,10 @@ def main(argv=None) -> int:
     push.add_argument("--account-id", default="")
     push.add_argument("--all-managed", action="store_true",
                       help="push the configured account plus every managed account")
+    push.add_argument("--lab-summary", action="store_true",
+                      help="push the lab summary once (mirror, design §3.1)")
+    push.add_argument("--venue-candles", action="store_true",
+                      help="push venue candle windows (mirror, design §3.2b)")
     push.set_defaults(func=_cmd_push)
 
     poll = sub.add_parser(

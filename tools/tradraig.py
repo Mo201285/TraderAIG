@@ -2154,7 +2154,8 @@ def _parser() -> argparse.ArgumentParser:
         p.add_argument("--reason", default="")
 
     cst = cha.add_parser("submit", help="submit a change request (registry never mutates here)")
-    cst.add_argument("--kind", required=True, choices=("promote", "quarantine", "config"))
+    cst.add_argument("--kind", required=True,
+                     choices=("promote", "quarantine", "demote", "config"))
     cst.add_argument("--target", required=True, help="strategy_id (or config key)")
     cst.add_argument("--reason", required=True)
     cst.set_defaults(fn=cmd_change)
@@ -2163,7 +2164,7 @@ def _parser() -> argparse.ArgumentParser:
     cli.add_argument("--status", default="", choices=("", "pending", "approved", "denied", "cancelled"))
     cli.set_defaults(fn=cmd_change)
 
-    cap = cha.add_parser("approve", help="approve a pending change (applies promote/quarantine under engine guard)")
+    cap = cha.add_parser("approve", help="approve a pending change (applies promote/quarantine/demote under engine guard)")
     cap.add_argument("id")
     _ch_common(cap)
     cap.set_defaults(fn=cmd_change)

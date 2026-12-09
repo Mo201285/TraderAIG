@@ -97,11 +97,10 @@ def _settings():
 def _host(tmp_path, world, **seams):
     seams.setdefault("port_owner", lambda port: None)
     # No managed list in these tests: see test_host.py.
-    seams.setdefault("competitions_file",
-                     tmp_path / "no-such-competitions.json")
     return HostSupervisor(
         settings=_settings(), accounts=_Accounts(), probe=world.probe,
         ensure=seams.pop("ensure", _Ensure()), state_dir=tmp_path,
+        competitions_file=tmp_path / "competitions.json",
         supervisor_factory=world.supervisor,
         sleep=lambda s: None, clock=lambda: NOW, **seams)
 

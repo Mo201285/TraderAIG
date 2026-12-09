@@ -88,7 +88,7 @@ def _api_guards(monkeypatch):
         lambda *args, **kwargs: None,
     )
     monkeypatch.setattr("operations.live_engine.promotion_cleared_strategies",
-                        lambda: ["s1"])
+                        lambda venue="mt5": ["s1"])
     monkeypatch.setattr("operations.live_engine.quarantined_strategies",
                         lambda: [])
     monkeypatch.setenv("MT5_LIVE_TRADING", "1")

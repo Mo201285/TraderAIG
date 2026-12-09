@@ -1,4 +1,4 @@
-﻿"""Tests for per-user risk policy enforcement."""
+"""Tests for per-user risk policy enforcement."""
 
 import sys
 from pathlib import Path

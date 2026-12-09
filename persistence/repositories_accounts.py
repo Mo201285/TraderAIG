@@ -293,6 +293,31 @@ class AccountRegistryRepository:
             session.commit()
             return True
 
+    def update_pending_server(self, account_id: str, server: str) -> bool:
+        """Resolve the server of a server-pending account row, in place.
+
+        Only a row whose venue_server is still empty -- a The5ers account
+        stored while its Hub credentials were unknown -- may move. The
+        server is part of the account's identity, so a row that already
+        has one is never rewritten here: silently re-homing an account
+        would let one login's history attach to another terminal.
+        Returns False when the row does not exist or already has a
+        server; the caller then takes the normal upsert path instead.
+        """
+        server = str(server or "").strip()
+        if not server:
+            return False
+        with self._db() as session:
+            row = session.get(AccountRecord, str(account_id or ""))
+            if row is None:
+                return False
+            if str(row.venue_server or "").strip():
+                return False
+            row.venue_server = server
+            row.updated_at = datetime.now(timezone.utc).isoformat()
+            session.commit()
+            return True
+
     def get_risk_policy(self, account_id: str) -> Optional[Dict[str, Any]]:
         with self._db() as session:
             row = session.get(AccountRecord, str(account_id or ""))

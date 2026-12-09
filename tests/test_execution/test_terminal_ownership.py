@@ -149,6 +149,12 @@ def _fake_mt5_with_calls():
         def last_error(self):
             return (0, "ok")
 
+        def account_info(self):
+            # The session-first connect() verifies the bound account after
+            # initialize(); the fake must report the expected account or
+            # verification fails closed (MT5_ACCOUNT_MISMATCH).
+            return SimpleNamespace(login=123456, server="Broker-Demo")
+
         def terminal_info(self):
             return SimpleNamespace(name="fake", trade_allowed=True, connected=True)
 

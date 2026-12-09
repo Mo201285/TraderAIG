@@ -40,8 +40,10 @@ from core.state import (
 from decision.candidate import TradeCandidate
 from execution import terminal_ownership
 from governance.identity import RiskPolicy
+from risk.evaluation import EvaluationHaltStore
 from risk.governor import (
     RiskDecision, RiskDecisionKind, RiskGovernor, live_stage_resolver)
+from risk.veto_record import record_refusal
 
 
 log = get_logger("execution.mt5")
@@ -90,10 +92,14 @@ class MT5Adapter:
     """Single facade over the live MT5 terminal.
 
     Two connection paths, in order of preference:
-      1. Explicit credentials (MT5_LOGIN / MT5_PASSWORD / MT5_SERVER).
-      2. Session attach: a running terminal (portable install on this
+      1. Session attach: a running terminal (portable install on this
          machine) is adopted through its data directory, reusing the
-         already-authorized demo account *(no password needed)*.
+         already-authorized demo account *(no password needed)*. First,
+         because a credentials attempt with a stale vault password
+         disconnects the terminal and destroys the saved session a
+         later fallback would need (Wednesday Dec 9 poisoning).
+      2. Explicit credentials (MT5_LOGIN / MT5_PASSWORD / MT5_SERVER),
+         when the terminal holds no usable session.
 
     One adapter serves one account. By default (no arguments) it serves
     the configured account from ``settings.mt5`` -- the global singleton
@@ -182,9 +188,15 @@ class MT5Adapter:
         # candidate sails through the gate on the way to the broker. Every
         # other check here can be satisfied by a good-looking signal; this one
         # can only be satisfied by a strategy that actually earned its stage.
+        # Real-account evaluation cycle, defense in depth behind
+        # the desk's wiring: the terminal's own trade_mode says
+        # whether this account is real. The resolver is lazy --
+        # it reads the live terminal per candidate.
         self._gate = RiskGovernor(stage_resolver=live_stage_resolver,
                                   require_strategy_linkage=True,
-                                  live_execution=True)
+                                  live_execution=True,
+                                  evaluation_scope_resolver=self._evaluation_scope,
+                                  evaluation_halt_store=EvaluationHaltStore())
 
     # ------------------------------------------------------------------
     # Identity (per-account overrides fall back to the configured account)
@@ -301,14 +313,47 @@ class MT5Adapter:
         except Exception:  # noqa: BLE001
             return False
 
-    def connect(self) -> bool:
-        """Connect using credentials if set, else attach to a running terminal.
+    def _verify_attached_account(self, mt5) -> bool:
+        """True when the attached terminal matches the expected identity.
 
-        Arbitration happens BEFORE initialize(): that call binds this whole
-        process to one terminal/login, so two processes (backend and a worker)
-        doing it on one profile is the race documented in acceptance report
-        §112. The lock is held until disconnect() or process exit. Contenders
-        fail closed instead of silently competing for the same terminal.
+        Only enforced when an expected (login, server) is configured; an
+        adapter with no expected identity keeps the pre-existing
+        session-attach behaviour (bind whatever the terminal holds).
+        """
+        expected_login = int(self.login or 0)
+        expected_server = str(self.server or "")
+        if expected_login <= 0 and not expected_server:
+            return True
+        try:
+            info = mt5.account_info()
+        except Exception:  # noqa: BLE001
+            return False
+        if info is None:
+            return False
+        try:
+            login = int(getattr(info, "login", 0) or 0)
+        except (TypeError, ValueError):
+            return False
+        server = str(getattr(info, "server", "") or "")
+        return login == expected_login and server == expected_server
+
+    def connect(self) -> bool:
+        """Connect to the terminal, preferring its own authorized session.
+
+        Attempts, in order:
+        1. session-attach -- initialize(path) only, using the running
+           terminal's saved session. Preferred because a credentials
+           attempt with a stale vault password disconnects the terminal
+           and overwrites its saved password, destroying the very session
+           a later fallback would need.
+        2. credentials -- initialize(login, password, server, path) from
+           the vault/settings, when available.
+
+        After each successful initialize the bound account is verified
+        against the expected (login, server) when one is configured; a
+        mismatch shuts the session down and tries the next method. The
+        lock is held until disconnect() or process exit; contenders fail
+        closed instead of silently competing for the same terminal.
         """
         mt5 = _mt5()
         if self._initialized and self.connected:
@@ -320,31 +365,60 @@ class MT5Adapter:
             log.error(f"{self._last_error}; refusing mt5.initialize()")
             return False
 
+        methods = []
+        if self._terminal_running() and self.terminal_path:
+            methods.append("session-attach")
         if self.available:
-            args = {
-                "login": self.login,
-                "password": self.password,
-                "server": self.server,
-            }
-            if self.terminal_path:
-                args["path"] = self.terminal_path
-            ok = mt5.initialize(**args)
-            mode = "credentials"
-        elif self._terminal_running() and self.terminal_path:
-            # Attach to the already-running portable terminal (authorized
-            # demo session) without touching credentials.
-            ok = mt5.initialize(path=self.terminal_path, timeout=15000)
-            mode = "session-attach"
-        else:
+            methods.append("credentials")
+        if not methods:
             terminal_ownership.release(self.terminal_path)
             self._last_error = ("MT5_LOCKED: no credentials (MT5_LOGIN/MT5_PASSWORD/"
                                 "MT5_SERVER) and no running terminal to attach to")
             log.warning(self._last_error)
             return False
 
+        ok = False
+        mode = ""
+        last_error = ""
+        for index, mode in enumerate(methods):
+            if mode == "session-attach":
+                ok = mt5.initialize(path=self.terminal_path, timeout=15000)
+            else:
+                args = {
+                    "login": self.login,
+                    "password": self.password,
+                    "server": self.server,
+                }
+                if self.terminal_path:
+                    args["path"] = self.terminal_path
+                ok = mt5.initialize(**args)
+            if not ok:
+                last_error = str(mt5.last_error())
+                suffix = (
+                    "; trying next method"
+                    if index + 1 < len(methods) else ""
+                )
+                log.warning(f"MT5 initialize failed ({mode}): {last_error}{suffix}")
+                continue
+            if self._verify_attached_account(mt5):
+                break
+            log.error(
+                f"MT5 {mode} bound a different account than "
+                f"({self.login}, {self.server}); trying next method"
+            )
+            try:
+                mt5.shutdown()
+            except Exception:  # noqa: BLE001
+                pass
+            last_error = (
+                "MT5_ACCOUNT_MISMATCH: attached account is not the expected "
+                f"({self.login}, {self.server})"
+            )
+            ok = False
+
         if not ok:
             terminal_ownership.release(self.terminal_path)
-            self._last_error = str(mt5.last_error())
+            self._last_error = last_error or "MT5 initialize failed"
             log.error(f"MT5 initialize failed ({mode}): {self._last_error}")
             return False
 
@@ -521,6 +595,37 @@ class MT5Adapter:
                                  if measured is not None else 0.0)
         return self._server_offset_s
 
+    def _durable_realized_pnl(self, ticket: str, *, repo=None) -> float:
+        """Durable realized PnL for one ticket, or 0.0 when unknown.
+
+        The durable position row is the memory of partials already
+        banked: the terminal reports only unrealised profit, so after
+        a restart the in-memory value is 0.0 for a position that
+        already took a TP2 (61489176 banked +121.93, then read back
+        as 0.0). `sync_positions` takes the max of this and the
+        in-memory value. Fail-closed: any read failure keeps today's
+        0.0, and a missing row is 0.0 -- a failed read can only ever
+        leave the in-memory value standing, never invent one. `repo`
+        is a seam for tests (a repository bound to the test session);
+        production passes none and reads the live store.
+        """
+        try:
+            from persistence.repositories_trades import (
+                TradePositionRepository,
+            )
+
+            repository = (repo if repo is not None
+                          else TradePositionRepository())
+            row = repository.get_position(str(ticket))
+        except Exception:  # noqa: BLE001 - durability is best-effort here
+            return 0.0
+        if not row:
+            return 0.0
+        try:
+            return float(row.get("realized_pnl") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
     def sync_positions(self) -> List[PositionState]:
         """Mirror broker positions into canonical store."""
         mt5 = _mt5()
@@ -537,6 +642,17 @@ class MT5Adapter:
             # separate financing-cost field (E4) instead of mislabeling it
             # realized PnL.
             existing = state.get_position(str(p.ticket))
+            # A restart rebuilds memory from the terminal, which reports
+            # only unrealised profit: a partial already banked (61489176's
+            # TP2 +121.93) would come back as 0.0 and the next persist
+            # would clobber the durable row. The durable row is the memory
+            # of partials -- the CEX gateway restores the same way -- so
+            # the merge takes the higher of the two. A durable value is
+            # only ever lowered by an evidence-backed settle
+            # (operations.growth_ledger), never by a sync.
+            realized = max(
+                float(existing.realized_pnl or 0.0) if existing else 0.0,
+                self._durable_realized_pnl(str(p.ticket)))
             pos = PositionState(
                 position_id=str(p.ticket),
                 symbol=p.symbol,
@@ -550,11 +666,18 @@ class MT5Adapter:
                 # UTC+1 here; canonical open_time is a UTC epoch.
                 open_time=p.time - self._server_utc_offset_seconds(),
                 unrealized_pnl=p.profit,
-                realized_pnl=existing.realized_pnl if existing else 0.0,
+                realized_pnl=realized,
                 swap=float(p.swap or 0.0),
                 account_id=acct,
                 venue="mt5",
                 venue_position_ref=str(p.ticket),
+                # Step 9: preserve the entry volume across syncs
+                # (mirrors the realized_pnl merge above) -- a
+                # fresh initial_volume here would reset the slot
+                # weight to 1.0 after every TP2 halving.
+                initial_volume=(
+                    existing.initial_volume if existing
+                    and existing.initial_volume > 0 else p.volume),
             )
             setattr(pos, "origin", origin_meta["origin"])
             setattr(pos, "origin_magic", origin_meta["magic"])
@@ -579,6 +702,16 @@ class MT5Adapter:
             if local.account_id and acct and local.account_id != acct:
                 continue
             if local.position_id not in remote:
+                # Simulated/paper positions never exist at the venue, so
+                # "no longer present remotely" does not apply to them:
+                # closing one here books a fake exit and re-persists it
+                # as venue mt5 (Dec 9: paper fills for 1556265 were
+                # closed by this loop and stored as mt5 with no ticket).
+                # The paper desk owns their lifecycle; leave them alone.
+                # Untagged ("") stays legacy behaviour: an untagged
+                # position is single-account state treated as ours.
+                if str(getattr(local, "venue", "") or "") not in ("", "mt5"):
+                    continue
                 venue_pnl = self._venue_realized_pnl(local.position_id)
                 if venue_pnl is not None:
                     state.close_position(local.position_id,
@@ -600,6 +733,29 @@ class MT5Adapter:
     # ------------------------------------------------------------------
     # Execution
     # ------------------------------------------------------------------
+    def _record_refusal(self, candidate: TradeCandidate) -> None:
+        """Write the veto row for the refusal stored in `_last_rejection`.
+
+        Recording only: never raises into the trading path (a storage
+        error is surfaced by the writer itself as a loud log + event).
+        The local hard gate is the one refusal NOT recorded here --
+        `veto_reason` already wrote its row inside `_gate_enable`.
+        """
+        rejection = getattr(self, "_last_rejection", None)
+        if rejection is None:
+            return
+        try:
+            record_refusal(
+                state, candidate, kind="refused",
+                reason=rejection.reason or "order refused",
+                reason_code=rejection.code or "unspecified",
+                account_id=self._scoped_account_id(),
+                guard_values={"rejection_class": rejection.rejection_class.value},
+            )
+        except Exception:  # noqa: BLE001 - recording must never brick a refusal
+            log.exception("veto row write failed for refused candidate "
+                          f"{candidate.candidate_id[:8]}")
+
     def place_position(self, candidate: TradeCandidate,
                        decision_kind: RiskDecisionKind,
                        policy: Optional[RiskPolicy] = None) -> Optional[PositionState]:
@@ -613,12 +769,14 @@ class MT5Adapter:
             self._last_rejection = RejectionReason.governance(
                 "candidate was not approved by the risk gate",
                 code="not_approved")
+            self._record_refusal(candidate)
             return None
 
         if not self.connected:
             log.warning("place_position skipped: MT5 not connected")
             self._last_rejection = RejectionReason.transport(
                 "MT5 not connected", code="not_connected")
+            self._record_refusal(candidate)
             return None
 
         # Local hard gate (mirror of governor; independent of Python policy).
@@ -633,6 +791,7 @@ class MT5Adapter:
             log.error(f"unknown symbol {candidate.symbol}")
             self._last_rejection = RejectionReason.transport(
                 f"unknown symbol {candidate.symbol}", code="unknown_symbol")
+            self._record_refusal(candidate)
             return None
 
         # Filling mode: some brokers advertise one mode but only accept
@@ -643,6 +802,7 @@ class MT5Adapter:
             log.error(f"no tick for {candidate.symbol}")
             self._last_rejection = RejectionReason.transport(
                 f"no tick for {candidate.symbol}", code="no_tick")
+            self._record_refusal(candidate)
             return None
 
         request = {
@@ -668,6 +828,7 @@ class MT5Adapter:
                     and self._last_rejection.rejection_class
                     == RejectionClass.GOVERNANCE):
                 self._record_execution(candidate, self._last_rejection.reason)
+                self._record_refusal(candidate)
                 bus.emit(Event(
                     type=EventType.ORDER_REJECTED,
                     source="execution.mt5",
@@ -685,6 +846,7 @@ class MT5Adapter:
             self._last_rejection = RejectionReason.venue_send(
                 str(err), code=classify_venue_error(str(err)).value)
             self._record_execution(candidate, err)
+            self._record_refusal(candidate)
             bus.emit(Event(
                 type=EventType.ORDER_REJECTED,
                 source="execution.mt5",
@@ -1475,6 +1637,32 @@ class MT5Adapter:
         except Exception:  # noqa: BLE001
             return None
 
+    def _evaluation_scope(self) -> Optional[Dict[str, Any]]:
+        """The account scope for the evaluation-halt gate, read live.
+
+        Defense in depth behind the desk's wiring: the terminal's own
+        `trade_mode` says whether this account is real (2). When the
+        terminal is not connected `live_identity()` returns None and the
+        scope is None -- the halt check stays inert rather than guessing.
+        The constant is imported lazily: `accounts.onboarding` sits above
+        `execution` in the import graph.
+        """
+        identity = self.live_identity()
+        if identity is None:
+            return None
+        try:
+            from accounts.onboarding import MT5_TRADE_MODE_REAL
+        except Exception:  # noqa: BLE001 - unknown constant, no scope
+            return None
+        try:
+            account_id = self.account_id()
+        except Exception:  # noqa: BLE001 - unknown account, no scope
+            return None
+        if not account_id:
+            return None
+        return {"account_id": account_id,
+                "is_real": identity.get("trade_mode") == MT5_TRADE_MODE_REAL}
+
     def live_identity(self) -> Optional[Dict[str, Any]]:
         """Return the connected MT5 identity used to authorize each order."""
         if not self.connected:
@@ -1573,6 +1761,31 @@ class LiveMT5Executor:
             from execution.worker_client import endpoint_for as resolver
         return resolver(account_id)
 
+    def _record_refusal(self, candidate: TradeCandidate,
+                        decision: Any, reason_code: str, reason: str,
+                        guard_values: Optional[Dict[str, Any]] = None) -> None:
+        """Write the veto row for an executor-level refusal.
+
+        The executor writes the refusal the governor never saw (a
+        non-approved decision handed to it, a linkage abstention, a
+        worker/transport failure). The adapter's own refusals are
+        recorded inside `place_position` and are NOT repeated here.
+        A worker-rail refusal is recorded twice by design -- once by
+        the worker's adapter on the terminal, once here -- with the
+        governor decision id linking this row to the approval.
+        """
+        try:
+            record_refusal(
+                self._state, candidate, kind="refused",
+                reason=reason, reason_code=reason_code,
+                account_id=self.account_id(),
+                guard_values={**(guard_values or {}),
+                              "governor_decision_id": str(getattr(decision, "decision_id", "") or "")},
+            )
+        except Exception:  # noqa: BLE001 - recording must never brick a refusal
+            log.exception("veto row write failed for refused candidate "
+                          f"{candidate.candidate_id[:8]}")
+
     def execute(self, candidate: TradeCandidate,
                 decision: RiskDecision) -> Optional[Any]:
         from execution.engine import ExecutionStatus, OrderTicket
@@ -1580,6 +1793,9 @@ class LiveMT5Executor:
         if decision.kind != RiskDecisionKind.APPROVED:
             log.warning("LiveMT5Executor.execute() with non-approved decision "
                         f"({decision.kind.value}); abort")
+            self._record_refusal(candidate, decision, "not_approved",
+                                 f"execute() called with non-approved decision ({decision.kind.value})",
+                                 {"governor_kind": decision.kind.value})
             return None
 
         if not str(getattr(candidate, "strategy_id", "") or "").strip():
@@ -1604,6 +1820,9 @@ class LiveMT5Executor:
             log.info(
                 f"MT5 execution abstained for {candidate.candidate_id[:8]} "
                 f"({candidate.symbol}): no live strategy linkage")
+            self._record_refusal(candidate, decision,
+                                 "no_live_strategy_linkage", rejection.reason,
+                                 {"strategy_id": getattr(candidate, "strategy_id", None)})
             return ticket
 
         order = OrderState(
@@ -1644,6 +1863,9 @@ class LiveMT5Executor:
             self._finish(order, ticket, filled=False,
                          rejection=RejectionReason.transport(
                              note, code="worker_lookup_failed"))
+            self._record_refusal(candidate, decision,
+                                 "worker_lookup_failed", note,
+                                 {"error_type": type(exc).__name__})
             log.error(f"MT5 order refused: {note}")
             return ticket
         if endpoint is not None:
@@ -1655,6 +1877,8 @@ class LiveMT5Executor:
             self._finish(order, ticket, filled=False,
                          rejection=RejectionReason.transport(
                              note, code="worker_missing"))
+            self._record_refusal(candidate, decision,
+                                 "worker_missing", note)
             return ticket
 
         if not self._adapter._lazy_connect_if_possible():
@@ -1665,6 +1889,9 @@ class LiveMT5Executor:
                          rejection=RejectionReason.transport(
                              "MT5 terminal not reachable",
                              code="terminal_unreachable"))
+            self._record_refusal(candidate, decision,
+                                 "terminal_unreachable",
+                                 "MT5 terminal not reachable")
             return ticket
 
         pos = self._adapter.place_position(candidate, decision.kind)
@@ -1761,6 +1988,9 @@ class LiveMT5Executor:
                 self._finish(order, ticket, filled=False,
                              rejection=RejectionReason.transport(
                                  str(exc), code="worker_unreachable"))
+                self._record_refusal(candidate, decision,
+                                     "worker_unreachable", str(exc),
+                                     {"worker_account_id": endpoint.account_id})
                 log.error(f"worker order failed for {candidate.symbol}: {exc}")
                 return ticket
 
@@ -1771,6 +2001,10 @@ class LiveMT5Executor:
             self._finish(order, ticket, filled=False,
                          rejection=RejectionReason.venue_send(
                              note, code=classify_venue_error(note).value))
+            self._record_refusal(candidate, decision,
+                                 classify_venue_error(note).value, note,
+                                 {"rail": "worker",
+                                  "worker_account_id": endpoint.account_id})
             log.warning(f"worker rejected {candidate.candidate_id[:8]}: {note}")
             return ticket
 
@@ -1785,6 +2019,10 @@ class LiveMT5Executor:
                          rejection=RejectionReason.transport(
                              "worker reported a fill with no ticket",
                              code="worker_inconsistent_reply"))
+            self._record_refusal(candidate, decision,
+                                 "worker_inconsistent_reply",
+                                 "worker reported a fill with no ticket",
+                                 {"worker_account_id": endpoint.account_id})
             return ticket
 
         existing = self._state.get_position(pos.position_id)
@@ -1914,6 +2152,8 @@ class LiveMT5Executor:
             account_id=account_id,
             venue="mt5",
             venue_position_ref=position_id,
+            initial_volume=float(
+                row.get("initial_volume") or row.get("volume") or 0.0),
         )
 
     def sync_remote_accounts(self) -> List[Dict[str, Any]]:

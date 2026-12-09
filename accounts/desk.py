@@ -25,6 +25,7 @@ from governance.identity import RiskPolicy, identity
 from learning.experience import ExperienceLedger
 from operations.launch import collect_mt5_runtime_checks
 from operations.live_engine import LiveEngine, ORDER_ELIGIBLE_STAGES
+from risk.evaluation import EvaluationHaltStore, resolve_account_is_real
 from risk.governor import RiskGovernor, live_stage_resolver
 from schools.board import SchoolBoard
 
@@ -205,11 +206,21 @@ class AccountDecisionDeskManager:
             opportunity_engine = OpportunityEngine(board=board)
             schools = SchoolBoard(timeframe=timeframe)
             reconciliation = ReconciliationEngine(state_ref)
+            # Real-account evaluation cycle: resolve once at desk
+            # start from the stored live-authorization record
+            # (verified at grant time), so the governor's halt
+            # scope never depends on a per-candidate lookup. A
+            # demo/competition account gets is_real=False and the
+            # halt check stays inert for it.
+            is_real = resolve_account_is_real(account_id)
             governor = RiskGovernor(
                 state_ref,
                 stage_resolver=self._stage_resolver(account_id),
                 require_strategy_linkage=True,
                 live_execution=True,
+                evaluation_scope_resolver=lambda: {
+                    "account_id": account_id, "is_real": is_real},
+                evaluation_halt_store=EvaluationHaltStore(),
             )
 
             def launch_checks(engine, include_operational: bool):

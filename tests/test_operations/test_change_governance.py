@@ -268,3 +268,45 @@ def test_default_board_is_shared_singleton(cr_reset):
     # config-flavored requests are the no-op case, and the board must not raise
     cr = change_board.submit("config", "k", "r")
     assert change_board.approve(cr.id, decided_by="op")["ok"] is True
+
+
+# ---------------------------------------------------------------------------
+# demote change requests
+# ---------------------------------------------------------------------------
+
+def test_approve_demote_applies_registry(cr_reset, real_registry):
+    store = ChangeRequestStore()
+    reg = real_registry
+    cr = store.submit("demote", "s0", "retest failed on fresh window")
+    out = store.approve(cr.id, decided_by="admin", registry=reg,
+                        engine_guard=lambda asset: False)
+    assert out["ok"] is True
+    assert out["to_stage"] == "validated"
+    assert out["from_stage"] == "paper"
+    assert store.get(cr.id).status == "approved"
+    assert reg.get("s0").stage.value == "validated"
+    assert any("demote#validated" in h for h in reg.get("s0").history)
+
+
+def test_approve_demote_defers_while_engine_running(cr_reset, real_registry):
+    store = ChangeRequestStore()
+    reg = real_registry
+    cr = store.submit("demote", "s0", "retest failed")
+    out = store.approve(cr.id, decided_by="admin", registry=reg,
+                        engine_guard=lambda asset: True)
+    assert out["ok"] is False
+    assert out["reason"] == "engine_running"
+    assert store.get(cr.id).status == "pending"  # stays pending, not lost
+    assert reg.get("s0").stage.value == "paper"  # nothing mutated
+
+
+def test_api_submit_and_approve_demote(lab_env, cr_reset):
+    out = api.change_request_submit({"kind": "demote",
+                                     "target": strategy_v0,
+                                     "reason": "retest failed"})
+    assert out["ok"] is True
+    cr_id = out["request"]["id"]
+    got = api.change_request_approve(cr_id, {"decided_by": "admin"})
+    assert got["ok"] is True and got["to_stage"] == "validated"
+    rows = {e["strategy_id"]: e for e in api.lab_strategies()}
+    assert rows[strategy_v0]["stage"] == "validated"

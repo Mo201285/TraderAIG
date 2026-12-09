@@ -543,6 +543,15 @@ def persist_mt5_deal(deal: Any, *, account_id: str = "",
         venue_order_ref = _s(order_ref) if order_ref else ""
         venue_position_ref = _s(position_ref) if position_ref else ""
         executed_at = _safe_float(getattr(deal, "time", None))
+        # The venue's own reason for the close (MT5 TradeDeal.reason):
+        # 2 = SL, 4 = SO, 3 = TP, 0 = expert, 1 = manual. Captured
+        # here so the proof-of-fire reader can count stop-loss hits
+        # from the venue's word, not from a close price near the stop.
+        # None stays NULL: a deal with no reason is "unknown", never
+        # a guessed reason.
+        from operations.management_proof import deal_close_reason
+
+        close_reason = deal_close_reason(getattr(deal, "reason", None))
         pnl = _safe_float(getattr(deal, "profit", None))
 
         resolved_strategy = _s(strategy_id)
@@ -577,6 +586,7 @@ def persist_mt5_deal(deal: Any, *, account_id: str = "",
             "symbol": _s(getattr(deal, "symbol", "")),
             "side": side,
             "deal_kind": deal_kind,
+            "close_reason": close_reason,
             "qty": _safe_float(getattr(deal, "volume", None)),
             "price": _safe_float(getattr(deal, "price", None)),
             "fee": _safe_float(getattr(deal, "commission", None)),

@@ -137,11 +137,6 @@ def _required_schema() -> dict[str, dict[str, str]]:
         # no peak, and inventing one here would be a fabricated limit wearing a
         # column name.
         "challenge_baselines": {"equity_peak": "FLOAT"},
-        # Phase 4 tenant isolation: risk_vetoes is partitioned by the state
-        # that recorded the veto ("" = default/operator state). Nullable +
-        # DEFAULT '' so the ALTER is additive and no existing row is
-        # rewritten; rows written before the partition read back as "".
-        "risk_vetoes": {"owner_user_id": "VARCHAR(64) DEFAULT ''"},
         # Account-scoped audit trail. Nullable and additive so existing rows are
         # untouched; a row written before accounts existed has no account to name,
         # and inventing one from `object_type` would attribute a historical
@@ -190,6 +185,25 @@ def _required_schema() -> dict[str, dict[str, str]]:
         # engine ran has no process to name, and a fresh CREATE still has them.
         "account_connections": {"pid": "INTEGER", "port": "INTEGER",
                                 "instance": "TEXT"},
+        # Phase 4 tenant isolation: risk_vetoes is partitioned by the state
+        # that recorded the veto ("" = default/operator state). Nullable +
+        # DEFAULT '' so the ALTER is additive and no existing row is
+        # rewritten; rows written before the partition read back as "".
+        # Complete veto rows (veto-row fix, 2026-12-07): strategy, account,
+        # symbol, signal, reason code, proposed size, guard values. All
+        # nullable/additive: pre-fix rows stay unattributed rather than
+        # gaining a fabricated strategy or account.
+        "risk_vetoes": {
+            "owner_user_id": "VARCHAR(64) DEFAULT ''",
+            "strategy_id": "VARCHAR(128)",
+            "strategy_stage": "VARCHAR(32)",
+            "account_id": "VARCHAR(64)",
+            "symbol": "VARCHAR(32)",
+            "thesis_id": "VARCHAR(64)",
+            "reason_code": "VARCHAR(64)",
+            "proposed_size": "FLOAT",
+            "guard_values_json": "TEXT DEFAULT '{}'",
+        },
     }
 
 
@@ -415,3 +429,16 @@ def make_live_session() -> Session:
 def persistence_enabled() -> bool:
     """True when the persist-to-DB hook is on (default: on for live runs)."""
     return os.getenv("TRADERAIG_PERSIST", "1") not in ("0", "false", "no")
+
+
+def persistence_backend_name() -> str:
+    """Backend name of the live store, from the bound engine.
+
+    The label /system/health reports must name the store that is
+    actually live: PostgreSQL on the device (cut over 2026-12-01),
+    SQLite on the cloud. The bound engine's URL is the one signal both
+    deployments already share -- `_engine_url()` builds it from
+    POSTGRES_HOST -- so the name comes from the engine, never from a
+    deployment flag or a new env var.
+    """
+    return engine.url.get_backend_name()

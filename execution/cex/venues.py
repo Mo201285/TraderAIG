@@ -289,6 +289,21 @@ class VenueAdapter:
     def fetch_ticker(self, symbol: str) -> Dict[str, Any]:
         raise NotImplementedError
 
+    def fetch_instruments(self) -> list:
+        """Public instrument list (venue-native specs: id, base/quote,
+        min/lot/tick sizes). The registry bind's discovery source:
+        symbols are discovered from the exchange, never stored.
+        Subclasses implement; the base refuses."""
+        raise NotImplementedError
+
+    def fetch_trade_fee(self, symbol: str) -> Dict[str, Any]:
+        """Maker/taker fee tier for one instrument. Returns
+        ``{"ok": True, "symbol", "maker", "taker"}`` or
+        ``{"ok": False, "error", "symbol"}`` — a missing fee is
+        unknown, never defaulted. Subclasses implement; the base
+        refuses."""
+        raise NotImplementedError
+
     def fetch_candles(self, symbol: str, timeframe: str = "M15",
                       count: int = 300) -> list:
         """Public klines mapped to canonical Candle rows.
@@ -336,10 +351,15 @@ class BinanceVenue(VenueAdapter):
     def __init__(self, mode: Optional[str] = None,
                  api_key: str = "", api_secret: str = "",
                  account_id: str = "") -> None:
-        key_slot = ("cex.binance.api_key" if mode == self.LIVE
-                    else "cex.binance.testnet_key")
-        secret_slot = ("cex.binance.api_secret" if mode == self.LIVE
-                       else "cex.binance.testnet_secret")
+        # Paper mirrors the production account for reads (balance seed):
+        # it calls the production base and never places real orders
+        # (guarded), while a testnet key does not exist on production --
+        # resolving the testnet slot in paper mode 401s every balance
+        # seed (2026-12-09). Only testnet mode uses testnet credentials.
+        key_slot = ("cex.binance.testnet_key" if mode == self.TESTNET
+                    else "cex.binance.api_key")
+        secret_slot = ("cex.binance.testnet_secret" if mode == self.TESTNET
+                       else "cex.binance.api_secret")
         key = api_key or _secret(key_slot, account_id=account_id,
                                  venue=self.name, field="api_key")
         secret = api_secret or _secret(secret_slot, account_id=account_id,
@@ -510,6 +530,62 @@ class OKXVenue(VenueAdapter):
     def _base(self) -> str:
         return self.BASE_MAIN
 
+    def fetch_instruments(self) -> list:
+        """Public spot instrument list (no keys needed).
+
+        GET /api/v5/public/instruments?instType=SPOT — the discovery
+        source for the registry bind. Returns a list of ``{instId,
+        baseCcy, quoteCcy, minSz, tickSz, lotSz}``; ``[]`` on any error
+        (fail-closed: the bound engine idles, it never invents a
+        symbol)."""
+        data = self._request(
+            "GET", f"{self._base}/api/v5/public/instruments?instType=SPOT")
+        if "error" in data or data.get("code") != "0":
+            return []
+        out = []
+        for row in data.get("data") or []:
+            if not isinstance(row, dict) or not row.get("instId"):
+                continue
+            out.append({
+                "instId": str(row["instId"]),
+                "baseCcy": row.get("baseCcy"),
+                "quoteCcy": row.get("quoteCcy"),
+                "minSz": row.get("minSz"),
+                "tickSz": row.get("tickSz"),
+                "lotSz": row.get("lotSz"),
+            })
+        return out
+
+    def fetch_trade_fee(self, symbol: str) -> Dict[str, Any]:
+        """Maker/taker fee tier for one instrument (authenticated).
+
+        GET /api/v5/account/trade-fee — needs keys; paper mode has no
+        account fee tier, so it reports unknown rather than inventing
+        one. Returns ``{"ok": True, "symbol", "maker", "taker"}`` or
+        ``{"ok": False, "error", "symbol"}``."""
+        if self._mode == self.PAPER:
+            return {"ok": False,
+                    "error": "paper mode has no account fee tier",
+                    "symbol": symbol}
+        path = (f"/api/v5/account/trade-fee?instType=SPOT"
+                f"&instId={symbol}")
+        data = self._request("GET", f"{self._base}{path}",
+                             headers=self._headers("GET", path, ""))
+        if ("error" in data or data.get("code") != "0"
+                or not data.get("data")):
+            return {"ok": False,
+                    "error": data.get("error",
+                                      f"okx code {data.get('code')}"),
+                    "symbol": symbol}
+        row = data["data"][0]
+        try:
+            return {"ok": True, "symbol": symbol,
+                    "maker": float(row.get("maker", 0.0)),
+                    "taker": float(row.get("taker", 0.0))}
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "okx fee row unparsable",
+                    "symbol": symbol}
+
     def _headers(self, method: str, path: str, body: Optional[str]) -> Dict[str, str]:
         # OKX requires the timestamp as ISO-8601 UTC (millisecond precision);
         # epoch-milliseconds parses as garbage and is rejected 50102 wholesale.
@@ -634,6 +710,36 @@ class OKXVenue(VenueAdapter):
         bar = _TF_INTERVAL_OKX.get(timeframe, "15m")
         path = (f"/api/v5/market/candles?instId={symbol}"
                 f"&bar={bar}&limit={count}")
+        data = self._request("GET", f"{self._base}{path}")
+        rows = data.get("data") or []
+        if "error" in data or not rows:
+            return []
+        rows = list(reversed(rows))  # OKX returns newest first
+        return self._mk_candles(symbol=symbol, timeframe=timeframe, rows=[
+            (float(r[0]) / 1000.0, r[1], r[2], r[3], r[4], r[5]) for r in rows
+        ])
+
+    def fetch_history_candles(self, symbol: str, timeframe: str = "M1",
+                              count: int = 300,
+                              before_ms: Optional[int] = None) -> list:
+        """Public history candles for the lab's CEX leg (no keys needed).
+
+        Reads ``/api/v5/market/history-candles`` -- the endpoint that
+        serves older bars (``/market/candles`` caps at the latest 1,440).
+        OKX returns newest first; rows are flipped to oldest first, like
+        :meth:`fetch_candles`. ``before_ms`` is a cursor in
+        milliseconds: it is sent as the ``after`` query parameter -- OKX's
+        ``after`` walks BACKWARD in time (``before`` walks forward), so
+        the lab pages by passing the oldest timestamp seen so far.
+        ``count`` is clamped to OKX's 1..300 per call; callers page for
+        more.
+        """
+        count = max(1, min(int(count), 300))
+        bar = _TF_INTERVAL_OKX.get(timeframe, "1m")
+        path = (f"/api/v5/market/history-candles?instId={symbol}"
+                f"&bar={bar}&limit={count}")
+        if before_ms is not None:
+            path += f"&after={int(before_ms)}"
         data = self._request("GET", f"{self._base}{path}")
         rows = data.get("data") or []
         if "error" in data or not rows:
@@ -813,9 +919,10 @@ _VENUES = {
 
 
 def build_venue(name: str, mode: Optional[str] = None,
-                account_id: str = "") -> VenueAdapter:
+                account_id: str = "", **kwargs) -> VenueAdapter:
     """Build a venue adapter or fail loudly on unknown venues."""
     cls = _VENUES.get((name or "").lower())
     if cls is None:
         raise ValueError(f"unknown CEX venue: {name}")
-    return cls(mode=mode or settings.cex.mode, account_id=account_id)
+    return cls(mode=mode or settings.cex.mode, account_id=account_id,
+               **kwargs)

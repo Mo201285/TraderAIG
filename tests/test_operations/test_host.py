@@ -77,7 +77,7 @@ def _host(tmp_path, *, probe, ensure, sup_log, clock=None, sup_fail=False,
     return HostSupervisor(
         settings=_settings(), accounts=_Accounts(), probe=probe,
         ensure=ensure, state_dir=tmp_path,
-        competitions_file=tmp_path / 'no-such-competitions.json',
+        competitions_file=tmp_path / "competitions.json",
         supervisor_factory=lambda: _Supervisor(sup_log, fail=sup_fail),
         disconnect=disconnect, lock_owner=lock_owner,
         port_owner=port_owner if port_owner is not None
@@ -161,8 +161,11 @@ def test_an_unhealthy_backend_is_started_with_its_rails(tmp_path):
 
     snapshot = host.run_once()
 
+    # No "paper" rail: the paper watch is manual-only since Dec 9, when
+    # its auto-start let simulated fills leak into a live account's
+    # positions (1556265). Start it explicitly via POST /paper/engine/start.
     assert ensure.calls == ["healthy?", "healthy?", "start_backend",
-                            "wait_healthy", "rail", "paper", "cex"]
+                            "wait_healthy", "rail", "cex"]
     backend = snapshot["services"][-1]
     assert backend["healthy"] is True
     assert backend["action"] == "started pid=4321; healthy=True"

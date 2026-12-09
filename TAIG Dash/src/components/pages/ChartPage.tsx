@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type {
+  AlertRecord,
+  AlertWindowPayload,
   ChartCandle,
   ChartContextResponse,
   ChartExternalEvidenceResponse,
@@ -10,9 +12,17 @@ import type {
   ChartTimelineEvent,
   ChartZone,
   EvidenceRow,
+  ExecutionTruthView,
   Language,
   MarketContext,
 } from "../../types";
+import {
+  alertChartLines,
+  computeDisplayReadiness,
+  formatCountdown,
+  isAlertForChart,
+  type ChartLine,
+} from "../../lib/alertDisplay";
 import { toneColors } from "../../design/tokens";
 import { api } from "../../lib/useData";
 import {
@@ -68,6 +78,15 @@ const T = {
     externalEvidence: "External market evidence",
     externalEvidenceSub: "Source-reported macro and sentiment data from the Evidence Plane; no composite or impact is inferred.",
     readOnlyEvidence: "Read-only · source-reported",
+    alertBannerTitle: "Open alerts on this chart",
+    alertViewRegister: "Open the register",
+    alertEntryRange: "Entry range",
+    alertExpiresIn: "expires in",
+    alertReady: "Ready",
+    alertNotReady: "Not ready",
+    alertUnknown: "Unknown",
+    alertEntered: "Entered",
+    alertReadiness: "Entry readiness",
     macroEvidence: "Economic events",
     sentimentEvidence: "Market sentiment",
     noExternalEvidence: "No macro or sentiment evidence is recorded for this market.",
@@ -153,6 +172,15 @@ const T = {
     externalEvidence: "أدلة السوق الخارجية",
     externalEvidenceSub: "بيانات الاقتصاد والمشاعر كما وردت في مساحة الأدلة؛ لا يُشتق منها مؤشر مركب أو أثر.",
     readOnlyEvidence: "قراءة فقط · من المصدر",
+    alertBannerTitle: "تنبيهات مفتوحة على هذا الشارت",
+    alertViewRegister: "افتح السجل",
+    alertEntryRange: "نطاق الدخول",
+    alertExpiresIn: "ينتهي خلال",
+    alertReady: "جاهز",
+    alertNotReady: "غير جاهز",
+    alertUnknown: "غير معروف",
+    alertEntered: "دخل",
+    alertReadiness: "جاهزية الدخول",
     macroEvidence: "الأحداث الاقتصادية",
     sentimentEvidence: "مشاعر السوق",
     noExternalEvidence: "لا توجد أدلة مسجلة عن الاقتصاد أو المشاعر لهذا السوق.",
@@ -256,6 +284,17 @@ function chartTime(c: ChartCandle, timeframe: string): UTCTimestamp | string {
   return c.time as UTCTimestamp;
 }
 
+// Alert line colours (design §10, step (d)): entry range neutral,
+// stop red, targets green — the same palette the register's window
+// chart uses, so one alert reads the same on both charts.
+const ALERT_LINE_COLOR: Record<ChartLine["kind"], string> = {
+  entry_low: "#64748b",
+  entry_high: "#64748b",
+  stop_loss: "#ef4444",
+  take_profit_1: "#22c55e",
+  take_profit_2: "#22c55e",
+};
+
 function ChartCanvas({
   candles,
   sup,
@@ -263,6 +302,7 @@ function ChartCanvas({
   buyLiq,
   sellLiq,
   poi,
+  alertLines,
   timeframe,
   rtl,
   resetKey,
@@ -273,6 +313,7 @@ function ChartCanvas({
   buyLiq: ChartLiquidity[];
   sellLiq: ChartLiquidity[];
   poi: { top: number; bottom: number; type: string; side: string } | null;
+  alertLines: ChartLine[];
   timeframe: string;
   rtl: boolean;
   resetKey: string;
@@ -380,6 +421,30 @@ function ChartCanvas({
     }
   }, [sup, res, buyLiq, sellLiq, poi, rtl, timeframe]);
 
+  // Alert price lines (design §10, step (d)): the open alerts for this
+  // symbol/timeframe, drawn on this chart as display only. They live in
+  // their own ref so the zones effect never removes them — and they
+  // never touch the zones.
+  const alertLinesRef = useRef<IPriceLine[]>([]);
+  useEffect(() => {
+    const series = seriesRef.current;
+    if (!series) return;
+    for (const line of alertLinesRef.current) series.removePriceLine(line);
+    alertLinesRef.current = [];
+    for (const line of alertLines) {
+      alertLinesRef.current.push(
+        series.createPriceLine({
+          price: line.price,
+          color: ALERT_LINE_COLOR[line.kind],
+          lineWidth: 1,
+          lineStyle: line.style === "dashed" ? LineStyle.Dashed : LineStyle.Solid,
+          title: line.title,
+          axisLabelVisible: true,
+        }),
+      );
+    }
+  }, [alertLines, rtl, timeframe]);
+
   return (
     <div
       ref={hostRef}
@@ -392,7 +457,7 @@ function ChartCanvas({
 
 // ---------------------------------------------------------------- page
 
-export default function ChartPage({ lang }: { lang: Language }) {
+export default function ChartPage({ lang, onOpenAlerts }: { lang: Language; onOpenAlerts?: () => void }) {
   const rtl = isRtl(lang);
   const t = T[lang];
 
@@ -433,6 +498,19 @@ export default function ChartPage({ lang }: { lang: Language }) {
       strategy_id?: string;
     }>
   >([]);
+
+  // Chart alerts (design §10, step (d)): the register's open alerts for
+  // this symbol/timeframe, drawn as price lines on this chart with a
+  // readiness banner. An alert lives on its own symbol/timeframe only;
+  // a failed register read clears the banner rather than leaving a
+  // stale one on screen. The chart itself is never the measurement —
+  // the outcome is measured on the alert's stored window (see the
+  // register), so these lines are display only.
+  const [chartAlerts, setChartAlerts] = useState<AlertRecord[]>([]);
+  const [chartAlertWindows, setChartAlertWindows] = useState<Record<string, AlertWindowPayload | null>>({});
+  const [chartAlertTruth, setChartAlertTruth] = useState<ExecutionTruthView | null>(null);
+  const [chartAlertRiskBreaches, setChartAlertRiskBreaches] = useState<number | null>(null);
+  const [alertNowSec, setAlertNowSec] = useState(() => Math.floor(Date.now() / 1000));
 
   const applyCex = (cex: ChartContextResponse["cex_status"]) => {
     if (!cex) return;
@@ -493,6 +571,59 @@ export default function ChartPage({ lang }: { lang: Language }) {
       if (timer) window.clearInterval(timer);
     };
   }, [symbol]);
+
+  // Chart alerts for this symbol/timeframe (design §10, step (d)). The
+  // register is read on the same poll as the candles; a failed read
+  // clears the banner rather than leaving a stale alert on screen. The
+  // window bars are the readiness input (conditions 1 and 3); they are
+  // fetched for the alerts on this chart only.
+  useEffect(() => {
+    let cancelled = false;
+    const loadAlerts = async () => {
+      const [alerts, truthRes, riskRes] = await Promise.all([
+        api.getAlerts({ status: "open,entered", symbol, limit: 50 }),
+        api.getExecutionTruth(),
+        api.getRiskState(),
+      ]);
+      if (cancelled) return;
+      if (!alerts.ok) {
+        setChartAlerts([]);
+        setChartAlertWindows({});
+        setChartAlertTruth(null);
+        setChartAlertRiskBreaches(null);
+        return;
+      }
+      const mine = (alerts.data.alerts ?? [])
+        .map((entry) => entry.payload)
+        .filter((a) => a && isAlertForChart(a, symbol, timeframe));
+      setChartAlerts(mine);
+      setChartAlertTruth(truthRes.ok && truthRes.source === "live" ? truthRes.data : null);
+      setChartAlertRiskBreaches(riskRes.ok ? riskRes.data.breaches.length : null);
+      const next: Record<string, AlertWindowPayload | null> = {};
+      await Promise.all(
+        mine.map(async (a) => {
+          const w = await api.getAlertWindow(a.alert_id);
+          if (!cancelled && w.ok) next[a.alert_id] = w.data.payload;
+        }),
+      );
+      if (!cancelled) setChartAlertWindows(next);
+    };
+    void loadAlerts();
+    const id = window.setInterval(() => {
+      if (!document.hidden) void loadAlerts();
+    }, CHART_POLL_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [symbol, timeframe]);
+
+  // The banner countdown ticks locally every second — the register
+  // polls only every 30s, so a ticking banner costs no traffic.
+  useEffect(() => {
+    const id = window.setInterval(() => setAlertNowSec(Math.floor(Date.now() / 1000)), 1000);
+    return () => window.clearInterval(id);
+  }, []);
 
   // Candles + context live on a light poll so the page is a live read rather
   // than a snapshot the operator has to refresh by hand. The first load (or a
@@ -708,6 +839,10 @@ export default function ChartPage({ lang }: { lang: Language }) {
   const pdPct = Math.round(pd * 100);
   const pdTone = pd >= 0.3 ? "#f87171" : pd <= -0.3 ? "#22c55e" : "#64748b";
 
+  // Alert price lines for this chart (display only — the outcome is
+  // measured on the alert's stored window, never on this plane chart).
+  const chartAlertLines: ChartLine[] = chartAlerts.flatMap((a) => alertChartLines(a));
+
   const trendRow = (label: string, v: string) => (
     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
       <span style={{ fontSize: "0.72rem", color: "var(--muted-foreground)", fontFamily: ff(lang) }}>{label}</span>
@@ -800,6 +935,7 @@ export default function ChartPage({ lang }: { lang: Language }) {
               timeframe={timeframe}
               rtl={rtl}
               resetKey={`${symbol}|${timeframe}`}
+              alertLines={chartAlertLines}
             />
             {ctx && (
               <div style={{ display: "flex", flexWrap: "wrap", gap: 6, padding: "0.35rem 0.6rem", borderTop: "1px solid var(--border)", textAlign: "center", justifyContent: rtl ? "right" : "left" }}>
@@ -808,6 +944,13 @@ export default function ChartPage({ lang }: { lang: Language }) {
                 <ZoneLegend color={BUY_LIQ} label={t.bb} />
                 <ZoneLegend color={SELL_LIQ} label={t.sb} />
                 {ctx.htf_poi && <ZoneLegend color={POI} label={t.poi} />}
+                {chartAlerts.length > 0 && (
+                  <>
+                    <ZoneLegend color="#64748b" label={rtl ? "نطاق الدخول" : "entry range"} />
+                    <ZoneLegend color="#ef4444" label="SL" />
+                    <ZoneLegend color="#22c55e" label="TP1 / TP2" />
+                  </>
+                )}
               </div>
             )}
           </Card>
@@ -841,6 +984,77 @@ export default function ChartPage({ lang }: { lang: Language }) {
                     </div>
                   ))}
                 </div>
+              </Card>
+            )}
+            {chartAlerts.length > 0 && (
+              <Card>
+                <SectionLabel lang={lang}>{t.alertBannerTitle}</SectionLabel>
+                <div style={{ display: "grid", gap: 8, marginTop: 8 }}>
+                  {chartAlerts.map((alert) => {
+                    const bars = chartAlertWindows[alert.alert_id]?.bars ?? [];
+                    const covered =
+                      chartAlertTruth !== null &&
+                      String(chartAlertTruth.account.login) === (alert.account ?? "").trim();
+                    const positionOpen = covered
+                      ? chartAlertTruth.positions.some(
+                          (p) => p.symbol.toUpperCase() === alert.symbol.toUpperCase(),
+                        )
+                      : null;
+                    const readiness =
+                      alert.status === "open"
+                        ? computeDisplayReadiness(alert, bars, {
+                            now: alertNowSec,
+                            accountCovered: covered,
+                            riskBreaches: chartAlertRiskBreaches,
+                            positionOpen,
+                          })
+                        : null;
+                    const countdown = formatCountdown(alert.expires_at, alertNowSec);
+                    const overallLabel =
+                      alert.status !== "open"
+                        ? t.alertEntered
+                        : readiness === null
+                          ? t.alertUnknown
+                          : readiness.overall === "ready"
+                            ? t.alertReady
+                            : readiness.overall === "not_ready"
+                              ? t.alertNotReady
+                              : t.alertUnknown;
+                    const overallColor =
+                      readiness?.overall === "ready"
+                        ? "#22c55e"
+                        : readiness?.overall === "not_ready"
+                          ? "#ef4444"
+                          : "#64748b";
+                    return (
+                      <div
+                        key={alert.alert_id}
+                        style={{ display: "grid", gap: 4, fontSize: "0.72rem", fontFamily: ff(lang) }}
+                      >
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                          <b>
+                            {alert.symbol} {alert.strategy_id}{" "}
+                            {alert.direction === "long" ? (rtl ? "شراء" : "Long") : (rtl ? "بيع" : "Short")}
+                          </b>
+                          <StateChip label={overallLabel} color={overallColor} />
+                        </div>
+                        <div style={{ color: "var(--muted-foreground)" }}>
+                          {t.alertEntryRange}: {alert.entry_range[0]}–{alert.entry_range[1]} · SL{" "}
+                          {alert.stop_loss} · TP1 {alert.take_profit_1} · TP2 {alert.take_profit_2}
+                        </div>
+                        <div style={{ color: "var(--muted-foreground)" }}>
+                          {t.alertExpiresIn}: {countdown.text}
+                          {readiness && ` · ${t.alertReadiness}: ${overallLabel}`}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                {onOpenAlerts && (
+                  <button type="button" onClick={onOpenAlerts} style={{ ...refreshStyle, marginTop: 10 }}>
+                    {t.alertViewRegister} →
+                  </button>
+                )}
               </Card>
             )}
             {ctx && (

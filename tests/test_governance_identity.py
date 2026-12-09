@@ -225,12 +225,7 @@ def test_configured_owner_with_active_subscription_passes_by_plan(monkeypatch):
     assert svc.effective_entitlements(owner.user_id) == (
         identity_mod.PLAN_ENTITLEMENTS[SubscriptionPlan.INSTITUTIONAL])
     assert svc.can(owner.user_id, Entitlement.CAN_TRADE) is True
-    # Live-branch drift (not step 8): PLAN_ENTITLEMENTS[INSTITUTIONAL]
-    # still excludes CHALLENGE_MANAGEMENT here -- the unified-model
-    # port (main 4304055) never landed on this branch, so an active
-    # institutional owner cannot challenge-manage through identity.
-    # Main asserts True for the same user.
-    assert svc.can(owner.user_id, Entitlement.CHALLENGE_MANAGEMENT) is False
+    assert svc.can(owner.user_id, Entitlement.CHALLENGE_MANAGEMENT) is True
 
 
 def test_revoke_removes_the_primary_owners_authority(monkeypatch):

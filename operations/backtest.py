@@ -105,6 +105,7 @@ class PaperExecutor(ExecutionEngine):
             symbol=order.symbol,
             direction=order.direction,
             volume=order.volume,
+            initial_volume=order.volume,
             entry_price=round(fill_price, 5),
             current_price=round(fill_price, 5),
             sl=order.sl,

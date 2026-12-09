@@ -31,12 +31,17 @@ class CexGateway:
     """
 
     def __init__(self, venue: Optional[VenueAdapter] = None,
-                 account_id: str = "") -> None:
+                 account_id: str = "", venue_factory=None) -> None:
         self.account_id = str(
             account_id or getattr(settings.cex, "account_id", "") or
             getattr(venue, "account_id", "") or "").strip()
         self._venue = venue or build_venue(
             settings.cex.venue, settings.cex.mode, account_id=self.account_id)
+        # Registry bind (joint م8): when present, refresh() rebuilds
+        # the venue through this factory (profile-bound venue, keys
+        # re-resolved from the vault ref) instead of the
+        # settings-driven build_venue. None keeps the old behaviour.
+        self._venue_factory = venue_factory
         self._tickets: Dict[str, Any] = {}
         self._last_error: str = ""
 
@@ -46,9 +51,12 @@ class CexGateway:
         in-flight ticket registry; only the credential-bound venue is rebuilt."""
         old = self._venue
         try:
-            self._venue = build_venue(
-                settings.cex.venue, settings.cex.mode,
-                account_id=self.account_id)
+            if self._venue_factory is not None:
+                self._venue = self._venue_factory()
+            else:
+                self._venue = build_venue(
+                    settings.cex.venue, settings.cex.mode,
+                    account_id=self.account_id)
         except Exception:  # noqa: BLE001
             self._venue = old
             log.warning("CEX gateway refresh failed; keeping previous venue")
@@ -425,6 +433,9 @@ class CexGateway:
             account_id=str(record.get("account_id") or ""),
             venue=str(record.get("venue") or ""),
             venue_position_ref=str(record.get("venue_position_ref") or ""),
+            initial_volume=float(
+                record.get("initial_volume")
+                or record.get("volume") or 0.0),
         )
     # -- Paper path (deterministic, mirror of ExecutionEngine) ----------
     def _paper_submit(self, order: OrderState) -> Any:
@@ -444,6 +455,7 @@ class CexGateway:
             symbol=order.symbol,
             direction=order.direction,
             volume=order.volume,
+            initial_volume=order.volume,
             entry_price=round(fill_price, 5),
             current_price=round(fill_price, 5),
             sl=order.sl,
@@ -544,6 +556,7 @@ class CexGateway:
             symbol=order.symbol,
             direction=order.direction,
             volume=filled,
+            initial_volume=filled,
             entry_price=round(fill_price, 5),
             current_price=round(fill_price, 5),
             sl=order.sl,

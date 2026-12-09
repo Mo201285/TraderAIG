@@ -26,7 +26,12 @@
 # BNBUSD). The registry's own assets (BTCUSD, EURUSD, XAUUSD -- 80
 # entries, 2026-11-29) are all inside it. Crypto on the CEX rail
 # (BTCUSDT, ETHUSDT) is a separate rail and out of scope for this MT5 file.
-version: 2
+# Crosses added 2026-12-07 (lab-universe expansion Phase 1,
+# user-approved): EURGBP, EURJPY, GBPJPY, AUDJPY, CADJPY, CHFJPY,
+# EURAUD, GBPAUD -- each verified by a live worker /quotes probe
+# + /candles M1 x3000 (fresh last bar) on both December terminals
+# (:8100, :8101), 2026-12-07 ~01:03 EET.
+version: 3
 forex:
   - EURUSD
   - GBPUSD
@@ -37,6 +42,14 @@ forex:
   - USDCHF
   - USDCNH
   - USDSEK
+  - EURGBP
+  - EURJPY
+  - GBPJPY
+  - AUDJPY
+  - CADJPY
+  - CHFJPY
+  - EURAUD
+  - GBPAUD
 crypto:
   - BTCUSD
   - ETHUSD

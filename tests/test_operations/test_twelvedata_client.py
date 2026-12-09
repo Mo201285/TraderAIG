@@ -324,11 +324,11 @@ class TestIndexSymbolMap(unittest.TestCase):
     def test_index_map_is_complete(self):
         self.assertEqual(INDEX_SYMBOL_MAP, self.EXPECTED_INDICES)
 
-    def test_universe_map_covers_all_23_provider_symbols(self):
+    def test_universe_map_covers_all_31_provider_symbols(self):
         from operations.pairs_provider import provider_symbols
 
         symbols = provider_symbols()
-        self.assertEqual(len(symbols), 23)
+        self.assertEqual(len(symbols), 31)
         mapped = provider_universe_map()
         self.assertEqual(sorted(mapped), sorted(symbols))
         for symbol in symbols:

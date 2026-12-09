@@ -70,26 +70,44 @@ def test_approves_normal_distance(monkeypatch):
     assert _sl_check(d)["passed"] is True
 
 
-def test_tick_backstop_applies_when_spread_missing(monkeypatch):
-    """No spread read: the tick term alone is the floor (10×0.01 = 0.1)."""
+def test_spread_missing_is_vetoed_by_feed_health(monkeypatch):
+    """No spread read: the feed-health precondition refuses the decision
+    before the SL guard is evaluated (spread unreadable -- the Dec 5
+    shape). The tick term's arithmetic is unchanged: the SL-distance row
+    still shows floor 10×0.01 = 0.1, and a clearly-distanced SL still
+    passes the guard's own row -- the refusal comes from feed health,
+    not from the guard."""
     monkeypatch.setenv("TRADERAIG_MIN_SL_DISTANCE_SPREADS", "2.0")
     monkeypatch.setenv("TRADERAIG_MIN_SL_DISTANCE_TICKS", "10")
     g = _governor(spread=0.0, tick_size=0.01, symbol="XAUUSD", price=3635.68)
     near = _candidate(symbol="XAUUSD", entry=3635.68, stop_loss=3635.63)
-    assert g.veto_reason(near).kind == RiskDecisionKind.VETOED
+    d_near = g.veto_reason(near)
+    assert d_near.kind == RiskDecisionKind.VETOED
+    assert "spread unreadable" in d_near.reason
+    assert "sl distance below floor" in d_near.reason
     clear = _candidate(symbol="XAUUSD", entry=3635.68, stop_loss=3635.0)
-    assert g.veto_reason(clear).kind == RiskDecisionKind.APPROVED
+    d_clear = g.veto_reason(clear)
+    assert d_clear.kind == RiskDecisionKind.VETOED
+    assert "spread unreadable" in d_clear.reason
+    assert "sl distance below floor" not in d_clear.reason
+    check = _sl_check(d_clear)
+    assert check["passed"] is True
+    assert check["detail"]["floor"] == pytest.approx(0.1)
 
 
-def test_passes_when_floor_unmeasurable(monkeypatch):
-    """Neither spread nor tick size is measurable: fail-open, like the
-    price-quality check — the market data itself is absent."""
+def test_unmeasurable_floor_is_vetoed_by_feed_health(monkeypatch):
+    """Neither spread nor tick size is measurable: the SL guard's own
+    arithmetic is still fail-open (floor 0.0, its row passes), but the
+    decision is refused by the feed-health precondition -- the market
+    data itself is absent, so no guard downstream may pass the trade."""
     monkeypatch.setenv("TRADERAIG_MIN_SL_DISTANCE_SPREADS", "2.0")
     monkeypatch.setenv("TRADERAIG_MIN_SL_DISTANCE_TICKS", "10")
     g = _governor(spread=0.0, tick_size=0.0)
     d = g.veto_reason(_candidate(entry=60177.8, stop_loss=60177.75))
-    assert d.kind == RiskDecisionKind.APPROVED
+    assert d.kind == RiskDecisionKind.VETOED
+    assert "spread unreadable" in d.reason
     assert _sl_check(d)["detail"]["floor"] == 0.0
+    assert _sl_check(d)["passed"] is True
 
 
 def test_zero_distance_is_vetoed(monkeypatch):

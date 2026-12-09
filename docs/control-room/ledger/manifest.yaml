@@ -7,7 +7,7 @@ imported_against:
   repository: Mo201285/TraderAIG
   commit: 85aea07f16e4ce6a35431b98d6f829d93c4e5e6e
   worktree_was_dirty: true
-snapshot_file_count: 38
+snapshot_file_count: 39
 freshness: historical_unverified
 notes:
   - Source files were copied without edits from the operator-provided DocoTradeAIG folder.

@@ -553,7 +553,8 @@ def test_approved_opportunity_executes_via_pipeline_hook(board, monkeypatch):
                                 enable_execution=True, executor=stub,
                                 use_school_board=True)
 
-    def _approved(candidate, policy=None, spread_ratio_limit=None):
+    def _approved(candidate, policy=None, spread_ratio_limit=None,
+                  account_id=None):
         return _decision()
 
     monkeypatch.setattr(pipeline.risk_governor, "veto_reason", _approved)
@@ -591,7 +592,8 @@ def test_pipeline_hook_fresh_veto_rejects_pending(board, monkeypatch):
     loop = pipeline.TradingLoop(symbol="XAUUSD", enable_execution=True,
                                 executor=stub, use_school_board=True)
 
-    def _vetoed(candidate, policy=None, spread_ratio_limit=None):
+    def _vetoed(candidate, policy=None, spread_ratio_limit=None,
+                account_id=None):
         return _decision(kind=RiskDecisionKind.VETOED)
 
     monkeypatch.setattr(pipeline.risk_governor, "veto_reason", _vetoed)
@@ -696,7 +698,8 @@ def test_pipeline_risk_veto_is_surfaced_as_rejected(board, monkeypatch):
     real reason (28.11) — not a silent skip."""
     monkeypatch.setenv("TRADERAIG_OPPORTUNITY_GATE", "0")
 
-    def _vetoed(candidate, policy=None, spread_ratio_limit=None):
+    def _vetoed(candidate, policy=None, spread_ratio_limit=None,
+                account_id=None):
         return _decision(kind=RiskDecisionKind.VETOED)
 
     monkeypatch.setattr(pipeline.risk_governor, "veto_reason", _vetoed)

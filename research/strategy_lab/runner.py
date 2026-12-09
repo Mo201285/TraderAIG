@@ -96,6 +96,7 @@ class _Position:
             entry_price=round(self.entry, 6),
             exit_price=round(exit_price, 6),
             direction=self.direction,
+            sl_dist=round(self.sl_dist, 6),
         )
 
 

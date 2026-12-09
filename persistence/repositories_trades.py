@@ -286,6 +286,8 @@ class TradeDealRepository(_ScopedRepository):
                 source=str(payload.get("source") or ""),
                 ingested_at=_ts(),
             )
+            if payload.get("close_reason") is not None:
+                row.close_reason = str(payload.get("close_reason") or "") or None
             for column in _DEAL_NUMERIC:
                 setattr(row, column, _opt_float(payload.get(column)))
             if payload.get("executed_at") is not None:
@@ -312,6 +314,52 @@ class TradeDealRepository(_ScopedRepository):
             ).scalars().all()
         return [self._row_to_dict(r) for r in rows]
 
+    def list_exits(self, day_start: float, day_end: float, *,
+                   account_id: Optional[str] = None,
+                   limit: int = 5000) -> List[Dict[str, Any]]:
+        """Exit-kind deals in one UTC day, oldest first.
+
+        The proof-of-fire reader's stop-loss-hit source: an exit deal
+        is a close of (some of) a position, and its `close_reason`
+        says why. `account_id` filters to one account; with none
+        given, all accounts are read.
+        """
+        query = select(TradeDealRecord).where(
+            TradeDealRecord.deal_kind.in_(("exit", "out_by", "inout")),
+            TradeDealRecord.executed_at >= float(day_start),
+            TradeDealRecord.executed_at < float(day_end),
+        )
+        if account_id:
+            query = query.where(
+                TradeDealRecord.account_id == str(account_id))
+        with self._db() as session:
+            rows = session.execute(
+                query.order_by(TradeDealRecord.executed_at,
+                               TradeDealRecord.deal_id).limit(limit)
+            ).scalars().all()
+        return [self._row_to_dict(r) for r in rows]
+
+    def list_for_position(self, position_id: str,
+                          limit: int = 500) -> List[Dict[str, Any]]:
+        """All deals for one position ticket, oldest first.
+
+        The settle's evidence source: a position's realised PnL is
+        the sum of (pnl + fee + swap) over its exit deals, and the
+        deals are keyed to the position by `venue_position_ref` (the
+        MT5 ticket). `account_id` is deliberately not a filter here:
+        a position belongs to exactly one account, and the ticket is
+        the key the venue itself uses.
+        """
+        with self._db() as session:
+            rows = session.execute(
+                select(TradeDealRecord).where(
+                    TradeDealRecord.venue_position_ref
+                    == str(position_id or ""),
+                ).order_by(TradeDealRecord.executed_at,
+                           TradeDealRecord.deal_id).limit(limit)
+            ).scalars().all()
+        return [self._row_to_dict(r) for r in rows]
+
     @staticmethod
     def _row_to_dict(row: TradeDealRecord) -> Dict[str, Any]:
         return {c.name: getattr(row, c.name) for c in row.__table__.columns}
@@ -326,6 +374,14 @@ class TradePositionRepository(_ScopedRepository):
     partial-close regression. The repository's rule is narrower and firmer -- it
     refuses to write a position row with no account, which is what a
     position belonging to no account would look like.
+
+    The MT5 sync is the caller that must not regress: it merges the
+    durable row's realized_pnl with the in-memory value
+    (execution/mt5_adapter.py) before persisting, so a restart that
+    rebuilds memory from the terminal -- which reports only unrealised
+    profit -- cannot clobber a partial already banked. A downward
+    correction is only ever evidence-backed, through settle
+    (operations/growth_ledger.py).
     """
 
     def save_position(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -364,6 +420,19 @@ class TradePositionRepository(_ScopedRepository):
             row.updated_at = _ts()
             session.commit()
             return self._row_to_dict(row)
+
+    def get_position(self, position_id: str) -> Optional[Dict[str, Any]]:
+        """One position row by ticket, or None.
+
+        The durable side of the MT5 sync's realized-PnL restore: a
+        restart rebuilds memory from the terminal, which reports only
+        unrealised profit, so the sync reads the durable row to keep
+        a partial already banked (61489176's TP2 +121.93) from coming
+        back as 0.0.
+        """
+        with self._db() as session:
+            row = session.get(TradePositionRecord, str(position_id or ""))
+            return self._row_to_dict(row) if row is not None else None
 
     def list_positions(self, account_id: str, *, status: str = "",
                        limit: int = 200) -> List[Dict[str, Any]]:

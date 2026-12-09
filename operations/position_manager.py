@@ -22,6 +22,7 @@ from core.contracts import TradeDirection
 from core.logging import get_logger
 from core.state import CanonicalState, PositionState, state
 from execution.mt5_adapter import MT5Adapter
+from operations.management_proof import record_proof_event
 
 log = get_logger("position_manager")
 
@@ -87,9 +88,17 @@ class PositionManager:
                     and not state_.get("tp2_done"):
                 state_["tp2_done"] = True
                 self._dirty = True
+                self._record_proof(pos, meta, "tp2", "opportunity",
+                                   {"observed": True})
+                self._record_proof(pos, meta, "tp2", "fire",
+                                   {"outcome": "observed"})
             if self._breakeven_applied(pos) and not state_.get("be_done"):
                 state_["be_done"] = True
                 self._dirty = True
+                self._record_proof(pos, meta, "breakeven", "opportunity",
+                                   {"observed": True})
+                self._record_proof(pos, meta, "breakeven", "fire",
+                                   {"outcome": "observed"})
 
             self._apply_breakeven(pos, state_, meta, candle)
             self._apply_ladder_tp2(pos, state_, meta, candle)
@@ -108,10 +117,24 @@ class PositionManager:
             return
         tss = meta.get("time_stop_seconds")
         if not tss:
+            # No time-stop configured for this position: no opportunity
+            # exists to count, but the gap itself is measured once
+            # per position.
+            if not state_.get("ts_noconfig"):
+                state_["ts_noconfig"] = True
+                self._dirty = True
+                self._record_proof(pos, meta, "time_stop", "observation",
+                                   {"configured": False})
             return
         elapsed = candle.time - pos.open_time
         if elapsed < tss:
             return
+        if not state_.get("ts_opp"):
+            state_["ts_opp"] = True
+            self._dirty = True
+            self._record_proof(pos, meta, "time_stop", "opportunity",
+                               {"elapsed": elapsed,
+                                "time_stop_seconds": tss})
         state_["time_stopped"] = True
         self._dirty = True
         price = candle.close if candle is not None else pos.current_price
@@ -120,6 +143,9 @@ class PositionManager:
             log.info(f"Live {pos.symbol}: time stop after {elapsed:.0f}s @ {price}")
         else:
             log.warning(f"Live {pos.symbol}: time-stop close rejected")
+        self._record_proof(pos, meta, "time_stop", "fire",
+                           {"outcome": "ok" if ok else "failed",
+                            "elapsed": elapsed})
 
     @staticmethod
     def _breakeven_applied(pos: PositionState) -> bool:
@@ -192,6 +218,20 @@ class PositionManager:
             log.warning(f"Could not persist manager ledger: {exc}")
         self._commit_attribution()
 
+    def _record_proof(self, pos: PositionState, meta: Dict,
+                      action: str, kind: str,
+                      detail: Optional[Dict[str, Any]] = None) -> None:
+        """Record one proof event. Fail-closed: never raises into the
+        management path (see operations/management_proof)."""
+        record_proof_event(
+            self._state,
+            account_id=getattr(pos, "account_id", "") or "",
+            symbol=pos.symbol,
+            strategy_id=meta.get("strategy_id"),
+            position_id=pos.position_id,
+            action=action, kind=kind, detail=detail or {},
+        )
+
     # -- Breakeven lock ----------------------------------------------------
     def _modify_position(self, position_id: str, **kwargs) -> bool:
         """Adapter guard: not every venue adapter implements SLTP modify.
@@ -230,6 +270,12 @@ class PositionManager:
             reached = candle.close <= pos.entry_price - risk
         if not reached:
             return
+        if not state_.get("be_opp"):
+            state_["be_opp"] = True
+            self._dirty = True
+            self._record_proof(pos, meta, "breakeven", "opportunity",
+                               {"trigger_price": candle.close,
+                                "risk": risk})
 
         state_["be_done"] = True
         self._dirty = True
@@ -238,12 +284,16 @@ class PositionManager:
         if self._paper:
             self._state.update_position(pos)
             log.info(f"Paper {pos.symbol}: stop moved to breakeven ({new_sl})")
+            outcome = "ok"
         else:
             ok = self._modify_position(pos.position_id, new_sl=new_sl)
             if ok:
                 log.info(f"Live {pos.symbol}: stop moved to breakeven ({new_sl})")
             else:
                 log.warning(f"Live {pos.symbol}: breakeven modify failed")
+            outcome = "ok" if ok else "failed"
+        self._record_proof(pos, meta, "breakeven", "fire",
+                           {"outcome": outcome, "new_sl": new_sl})
 
     # -- Ladder TP2 partial close -----------------------------------------
     def _apply_ladder_tp2(self, pos: PositionState, state_: Dict,
@@ -263,10 +313,18 @@ class PositionManager:
                 candle.low <= tp2_price))
         if not hit:
             return
+        if not state_.get("tp2_opp"):
+            state_["tp2_opp"] = True
+            self._dirty = True
+            self._record_proof(pos, meta, "tp2", "opportunity",
+                               {"tp2_price": tp2_price})
         state_["tp2_done"] = True
         self._dirty = True
         half_vol = round(pos.volume * 0.5, 2)
         if half_vol < 0.01:
+            self._record_proof(pos, meta, "tp2", "fire",
+                               {"outcome": "skipped_volume_too_small",
+                                "half_vol": half_vol})
             return
         if self._paper:
             remaining = round(pos.volume - half_vol, 2)
@@ -281,6 +339,7 @@ class PositionManager:
             else:
                 self._state.update_position(pos)
             log.info(f"Paper {pos.symbol}: partial TP2 close {half_vol} @ {tp2_price}")
+            outcome = "ok"
         else:
             ok = self._close_partial(pos.position_id, half_vol)
             if ok:
@@ -288,6 +347,10 @@ class PositionManager:
             # Move SL to TP1 after partial (best-effort on the adapter).
             tp1_price = ladder[0]["price"]
             self._modify_position(pos.position_id, new_sl=tp1_price)
+            outcome = "ok" if ok else "failed"
+        self._record_proof(pos, meta, "tp2", "fire",
+                           {"outcome": outcome, "half_vol": half_vol,
+                            "tp2_price": tp2_price})
 
     # -- Reset (for tests) -------------------------------------------------
     def reset(self) -> None:

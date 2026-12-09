@@ -9,6 +9,7 @@ from sqlalchemy import (
     Boolean,
     Float,
     Integer,
+    PrimaryKeyConstraint,
     String,
     Text,
     UniqueConstraint,
@@ -84,6 +85,104 @@ class VetoRecordDB(Base):
     owner_user_id: Mapped[str] = mapped_column(String(64), default="",
                                                index=True)
 
+    # Complete-row fields (veto-row fix, 2026-12-07): the strategy the
+    # refusal belongs to, the account/symbol/signal it was for, the
+    # proposed size, the reason CODE, and the guard values at decision
+    # time. All nullable: a row written before the fix has no strategy
+    # to name, and inventing one would attribute a historical refusal
+    # to a strategy it never touched.
+    strategy_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    strategy_stage: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    account_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    symbol: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    thesis_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    reason_code: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    proposed_size: Mapped[float | None] = mapped_column(Float, nullable=True)
+    guard_values_json: Mapped[str] = mapped_column(Text, default="{}")
+
+
+class ManagementProofEventDB(Base):
+    """Persisted management proof-of-fire events (idempotent by event_id).
+
+    One row per (position, action, kind): an opportunity is the manager
+    first seeing the condition hold, a fire is the action executing (or
+    observed done after a restart), an observation is a measurement note
+    (a position with no time-stop configured). Stop-loss hits are NOT
+    recorded here -- they are derived at read time from the deals
+    table's own close reason, so no second write path can disagree
+    with the venue about why a deal closed.
+    """
+
+    __tablename__ = "management_proof_events"
+
+    event_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    symbol: Mapped[str] = mapped_column(String(32), default="", index=True)
+    strategy_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    position_id: Mapped[str] = mapped_column(String(64), index=True)
+    action: Mapped[str] = mapped_column(String(32), index=True)
+    kind: Mapped[str] = mapped_column(String(16), index=True)
+    recorded_at: Mapped[float] = mapped_column(
+        Float, default=lambda: datetime.now(timezone.utc).timestamp())
+    detail_json: Mapped[str] = mapped_column(Text, default="{}")
+
+
+class EvaluationHaltRecord(Base):
+    """One halted real account awaiting its comprehensive evaluation.
+
+    One row per halt (bundle §3.3, §5.2): the time, the trigger, the
+    figures at the halt, the generated facts brief, the operator's
+    judgements, the learning proposals, and the resume decision with its
+    conditions. The live halted state derives from this table: an open halt
+    is a row with status "open" (no resume decision). It is not a
+    subscription status and never touches `SubscriptionStatus`.
+    """
+
+    __tablename__ = "evaluation_halts"
+
+    halt_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(String(64), index=True)
+    trigger: Mapped[str] = mapped_column(String(32), default="")
+    status: Mapped[str] = mapped_column(String(16), default="open", index=True)
+    halted_at: Mapped[float] = mapped_column(
+        Float, default=lambda: datetime.now(timezone.utc).timestamp())
+    daily_pnl_at_halt: Mapped[float | None] = mapped_column(Float, nullable=True)
+    peak_equity_at_halt: Mapped[float | None] = mapped_column(Float, nullable=True)
+    current_equity_at_halt: Mapped[float | None] = mapped_column(Float, nullable=True)
+    drawdown_pct_at_halt: Mapped[float | None] = mapped_column(Float, nullable=True)
+    open_positions_at_halt: Mapped[int] = mapped_column(Integer, default=0)
+    open_symbols_at_halt_json: Mapped[str] = mapped_column(Text, default="[]")
+    facts_brief_json: Mapped[str] = mapped_column(Text, default="{}")
+    operator_judgements_json: Mapped[str] = mapped_column(Text, default="[]")
+    learning_proposals_json: Mapped[str] = mapped_column(Text, default="[]")
+    resume_decision: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    resume_conditions_json: Mapped[str] = mapped_column(Text, default="{}")
+    decided_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    decided_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
+
+
+class EvaluationEvidenceRecord(Base):
+    """One durable reconciliation/health evidence row for an evaluation halt.
+
+    One row per snapshot (bundle §4 item 5, decided 2026-11-30): the halt
+    it belongs to, the evidence kind, when it was recorded, and a
+    structured payload. The facts brief reads these rows instead of
+    parsing logs -- a row that does not exist is evidence that does not
+    exist, and the brief says so rather than inventing it.
+    """
+
+    __tablename__ = "evaluation_evidence"
+
+    evidence_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    halt_id: Mapped[str] = mapped_column(String(64), index=True)
+    account_id: Mapped[str] = mapped_column(String(64), index=True)
+    kind: Mapped[str] = mapped_column(String(32), default="")
+    recorded_at: Mapped[float] = mapped_column(
+        Float, default=lambda: datetime.now(timezone.utc).timestamp())
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
+
 
 class OpsRunRecordDB(Base):
     """Persisted summary of the last in-process exercise run (singleton row)."""
@@ -141,9 +240,363 @@ class ChallengeBaselineDB(Base):
     origin: Mapped[str] = mapped_column(String(32), default="observed")
     source: Mapped[str | None] = mapped_column(Text, nullable=True)
     seeded_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # `onupdate` is the baseline fix (integration-design step 4):
+    # without it a merge-save that changed the equity figures left
+    # `updated_at` at the seed time, because merge copies only the
+    # attributes the transient object carries and `updated_at` is never
+    # one of them. The stamp now advances on every real update, so a
+    # frozen stamp means "no update since seed" instead of lying about
+    # it. No migration: the column is unchanged, only the write rule.
     updated_at: Mapped[float] = mapped_column(
+        Float, default=lambda: datetime.now(timezone.utc).timestamp(),
+        onupdate=lambda: datetime.now(timezone.utc).timestamp())
+
+
+class AccountGrowthLedgerDB(Base):
+    """One durable row per account per UTC day: the growth ledger.
+
+    Integration-design step 4 (design §4/§5/§6): the loop's
+    measurement joint. Growth is measured per account instead of
+    only per day, so the 500% mandate (6x the declared start equity)
+    can be tracked as compounding on each account -- December's
+    1556265 and 1848210 today, any future account (manual or
+    advisory) tomorrow, with the same shape.
+
+    `start_equity` is the account's declared opening equity (the
+    growth base, e.g. 100,000); `equity_start` is the equity at the
+    start of *this* day. Milestones and the target are measured
+    against `start_equity`; the day's own P&L is measured against
+    `equity_start`. They are different numbers and must not be
+    confused.
+
+    A field the evidence does not establish is NULL, never a guessed
+    zero, and is listed in `unknown_json`: a day with no closed trips
+    is an honest empty day (trips 0, profit_factor NULL), and the
+    three design fields with no counter to read yet (independent
+    signals, feed health, evaluator coverage) stay unknown rather
+    than fabricated. `milestone_reached` / `milestone_next` are
+    labels ("+50%", "+100%", "+200%", "+350%", "+500%") or NULL.
+
+    `target_ratio` is 6.0 (500% = 6x) by default; an account whose
+    growth target differs carries its own ratio, so the ledger never
+    assumes every account chases the same multiple.
+    """
+
+    __tablename__ = "account_growth_ledger"
+    __table_args__ = (
+        PrimaryKeyConstraint("account_id", "day",
+                             name="pk_account_growth_ledger"),
+    )
+
+    account_id: Mapped[str] = mapped_column(String(64))
+    day: Mapped[str] = mapped_column(String(10))  # YYYY-MM-DD (UTC)
+    start_equity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    equity_start: Mapped[float | None] = mapped_column(Float, nullable=True)
+    equity_end: Mapped[float | None] = mapped_column(Float, nullable=True)
+    equity_peak: Mapped[float | None] = mapped_column(Float, nullable=True)
+    realised_pnl_day: Mapped[float | None] = mapped_column(Float, nullable=True)
+    unrealised_pnl_day: Mapped[float | None] = mapped_column(Float, nullable=True)
+    trips: Mapped[int] = mapped_column(Integer, default=0)
+    wins: Mapped[int] = mapped_column(Integer, default=0)
+    losses: Mapped[int] = mapped_column(Integer, default=0)
+    breakevens: Mapped[int] = mapped_column(Integer, default=0)
+    profit_factor: Mapped[float | None] = mapped_column(Float, nullable=True)
+    trailing_dd_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    static_dd_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    trailing_dd_budget_pct: Mapped[float] = mapped_column(Float, default=10.0)
+    target_ratio: Mapped[float] = mapped_column(Float, default=6.0)
+    target_progress_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    milestone_reached: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    milestone_next: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    independent_signals: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    feed_health_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    evaluator_coverage_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    per_strategy_json: Mapped[str] = mapped_column(Text, default="{}")
+    unknown_json: Mapped[str] = mapped_column(Text, default="[]")
+    source: Mapped[str] = mapped_column(String(64), default="growth_ledger")
+    computed_at: Mapped[float] = mapped_column(
         Float, default=lambda: datetime.now(timezone.utc).timestamp())
 
+
+class ManualPretradeCheckDB(Base):
+    """One durable row per manual pre-trade check run -- the recorded
+    step before a manual entry.
+
+    Integration-design step 8 (design §2/§5/§6, joint m7): on manual
+    venues the loop's output is a recommendation + a pre-trade
+    check, never an order. Every run writes one row, pass or fail,
+    so the loop can answer "was the check done? when? with what
+    verdict?" -- the question the Dec 7 manual XAUUSD trade (3 lots,
+    no SL, uncleared symbol, -$1,611) could never answer.
+
+    The recommendation itself is snapshotted in
+    `recommendation_json`: the verdict is evidence about THAT
+    recommendation, not a pointer to a file that may change. The
+    numbers the verdict was made on live in `guard_values_json`, so
+    the record never needs a later re-derivation. `check_id` is a
+    uuid; a re-run is a new row, never an overwrite, because a
+    re-check is a second event.
+    """
+
+    __tablename__ = "manual_pretrade_checks"
+    __table_args__ = (
+        PrimaryKeyConstraint("check_id",
+                             name="pk_manual_pretrade_checks"),
+    )
+
+    check_id: Mapped[str] = mapped_column(String(64))
+    account_id: Mapped[str] = mapped_column(String(64))
+    profile_name: Mapped[str] = mapped_column(String(128))
+    venue: Mapped[str] = mapped_column(String(64))
+    server: Mapped[str] = mapped_column(String(128))
+    symbol: Mapped[str] = mapped_column(String(32))
+    strategy_id: Mapped[str] = mapped_column(String(128))
+    direction: Mapped[str] = mapped_column(String(16))
+    recommendation_key: Mapped[str | None] = mapped_column(
+        String(128), nullable=True)
+    verdict: Mapped[str] = mapped_column(String(8))  # pass / fail
+    reason_codes_json: Mapped[str] = mapped_column(Text, default="[]")
+    reasons_json: Mapped[str] = mapped_column(Text, default="[]")
+    guard_values_json: Mapped[str] = mapped_column(Text, default="{}")
+    unknowns_json: Mapped[str] = mapped_column(Text, default="[]")
+    recommendation_json: Mapped[str] = mapped_column(
+        Text, default="{}")
+    checked_at: Mapped[float] = mapped_column(Float)
+    source: Mapped[str] = mapped_column(
+        String(64), default="manual_pretrade_check")
+
+
+class SizingDecisionDB(Base):
+    """One durable row per sizing decision -- the recorded size
+    behind every trade the loop sizes.
+
+    Integration-design step 9 (design §2/§3.2/§5/§6, joint م2):
+    fractional slots + compounding sizing. Every decision writes
+    one row, sized or refused, so the loop can answer "which
+    slots, which equity base, which risk?" -- the question the
+    ledger (step 4) and the step-8 check need to verify a size
+    after the fact. `sizing_id` is a uuid; a re-size is a new
+    row, never an overwrite, because a re-size is a second event.
+
+    `mode` is "measure" (compute + record, do not apply -- the
+    only mode step 9 uses) or "live" (the same computation
+    applied, switched on only by a later governance decision).
+    The numbers the decision was made on live in the row itself
+    (`equity`, `equity_peak`, `target_risk_usd`,
+    `nominal_cap_lots`) and in `guard_values_json`, so the record
+    never needs a later re-derivation. A field the sizer could
+    not measure is NULL and is listed in `unknowns_json`, never
+    a guessed zero.
+    """
+
+    __tablename__ = "sizing_decisions"
+    __table_args__ = (
+        PrimaryKeyConstraint("sizing_id",
+                             name="pk_sizing_decisions"),
+    )
+
+    sizing_id: Mapped[str] = mapped_column(String(64))
+    account_id: Mapped[str] = mapped_column(String(64))
+    day: Mapped[str] = mapped_column(String(10))  # YYYY-MM-DD (UTC)
+    symbol: Mapped[str] = mapped_column(String(32))
+    strategy_id: Mapped[str] = mapped_column(String(128))
+    mode: Mapped[str] = mapped_column(String(16))  # measure / live
+    verdict: Mapped[str] = mapped_column(String(8))  # sized / refused
+    lots: Mapped[float] = mapped_column(Float, default=0.0)
+    risk_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    risk_multiplier: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+    trailing_dd_pct: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+    target_risk_usd: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+    nominal_cap_lots: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+    nominal_cap_exceeded: Mapped[bool] = mapped_column(
+        Boolean, default=False)
+    equity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    equity_peak: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+    sl_distance_usd_per_lot: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+    price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    contract_size: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+    reason_codes_json: Mapped[str] = mapped_column(Text, default="[]")
+    reasons_json: Mapped[str] = mapped_column(Text, default="[]")
+    guard_values_json: Mapped[str] = mapped_column(Text, default="{}")
+    unknowns_json: Mapped[str] = mapped_column(Text, default="[]")
+    decided_at: Mapped[float] = mapped_column(Float)
+    source: Mapped[str] = mapped_column(
+        String(64), default="position_sizing")
+
+
+class LearningEvidenceDB(Base):
+    """One durable row per (account, strategy, regime, day): the
+    shared learning core's evidence ledger.
+
+    Integration-design step 5 (design §1/§3.2/§5 joint م1, §6 step 5):
+    the loop's learning joint. Every account's measured evidence --
+    growth ledger rows (step 4), management proof-of-fire counters
+    (step 3), veto/refusal rows (step 1), exit deals and round trips
+    -- is aggregated here (operations.learning_core) into a live
+    ledger per strategy per regime, attributable to its account.
+    The fleet view is computed on read (rollup_window), never by
+    blending rows.
+
+    `regime` is stored verbatim ("" when no label was supplied --
+    the core never invents one) and is part of the key because the
+    same strategy's evidence splits by regime. `bar_source` is
+    "cloud" today (verified 2026-12-06) and "venue" after step 6.
+    A field the evidence does not establish is NULL and is listed in
+    `unknown_json`, never a guessed zero: `independent_signals`,
+    `feed_health_pct`, `evaluator_coverage_pct` and `ev_per_trip_r`
+    have no counter to read yet, and `profit_factor` is undefined
+    without losses.
+    """
+
+    __tablename__ = "learning_evidence"
+    __table_args__ = (
+        PrimaryKeyConstraint("account_id", "strategy_id", "regime", "day",
+                             name="pk_learning_evidence"),
+    )
+
+    account_id: Mapped[str] = mapped_column(String(64))
+    strategy_id: Mapped[str] = mapped_column(String(128))
+    regime: Mapped[str] = mapped_column(String(64), default="")
+    day: Mapped[str] = mapped_column(String(10))  # YYYY-MM-DD (UTC)
+    bar_source: Mapped[str] = mapped_column(String(16), default="cloud")
+    trips: Mapped[int] = mapped_column(Integer, default=0)
+    wins: Mapped[int] = mapped_column(Integer, default=0)
+    losses: Mapped[int] = mapped_column(Integer, default=0)
+    breakevens: Mapped[int] = mapped_column(Integer, default=0)
+    net_pnl: Mapped[float] = mapped_column(Float, default=0.0)
+    gross_win: Mapped[float] = mapped_column(Float, default=0.0)
+    gross_loss: Mapped[float] = mapped_column(Float, default=0.0)
+    profit_factor: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ev_per_trip_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ev_per_trip_r: Mapped[float | None] = mapped_column(Float, nullable=True)
+    independent_signals: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    vetoes_total: Mapped[int] = mapped_column(Integer, default=0)
+    vetoes_by_reason_json: Mapped[str] = mapped_column(Text, default="{}")
+    tp2_opportunities: Mapped[int] = mapped_column(Integer, default=0)
+    tp2_fires: Mapped[int] = mapped_column(Integer, default=0)
+    tp2_missed: Mapped[int] = mapped_column(Integer, default=0)
+    tp2_fire_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    time_stop_opportunities: Mapped[int] = mapped_column(Integer, default=0)
+    time_stop_fires: Mapped[int] = mapped_column(Integer, default=0)
+    time_stop_missed: Mapped[int] = mapped_column(Integer, default=0)
+    time_stop_fire_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    breakeven_opportunities: Mapped[int] = mapped_column(Integer, default=0)
+    breakeven_fires: Mapped[int] = mapped_column(Integer, default=0)
+    breakeven_missed: Mapped[int] = mapped_column(Integer, default=0)
+    breakeven_fire_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    stop_hits: Mapped[int] = mapped_column(Integer, default=0)
+    stop_hits_after_tp2: Mapped[int] = mapped_column(Integer, default=0)
+    stop_hits_after_breakeven: Mapped[int] = mapped_column(Integer, default=0)
+    stop_hits_after_time_stop: Mapped[int] = mapped_column(Integer, default=0)
+    stop_hits_nothing_fired: Mapped[int] = mapped_column(Integer, default=0)
+    stop_hit_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    unknown_reason_exits: Mapped[int] = mapped_column(Integer, default=0)
+    equity_end: Mapped[float | None] = mapped_column(Float, nullable=True)
+    trailing_dd_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    target_progress_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    feed_health_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    evaluator_coverage_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    symbols_json: Mapped[str] = mapped_column(Text, default="[]")
+    unknown_json: Mapped[str] = mapped_column(Text, default="[]")
+    source: Mapped[str] = mapped_column(String(64), default="learning_core")
+    computed_at: Mapped[float] = mapped_column(
+        Float, default=lambda: datetime.now(timezone.utc).timestamp())
+
+
+class LearningLessonDB(Base):
+    """One durable lesson in the sprint-ledger shape (step 5).
+
+    A lesson is a proposal until governance decides: `status` is
+    "proposed" at record time and only governance moves it (via
+    `record_lesson_status`, which records the verdict -- it never
+    performs the change the lesson proposes). `account_id` "" means
+    the lesson generalises across accounts (the shared ledger); a
+    per-account lesson names its account. `what_changed` stays NULL
+    until the lesson is acted on or documented as "watch another
+    week" (status "watching" + `review_by`).
+    """
+
+    __tablename__ = "learning_lessons"
+
+    lesson_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    day: Mapped[str] = mapped_column(String(10), index=True)
+    account_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    strategy_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    regime: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    statement: Mapped[str] = mapped_column(Text, default="")
+    evidence_refs_json: Mapped[str] = mapped_column(Text, default="{}")
+    what_changed: Mapped[str | None] = mapped_column(Text, nullable=True)
+    pending_decision: Mapped[str | None] = mapped_column(Text, nullable=True)
+    owner: Mapped[str] = mapped_column(String(64), default="")
+    review_by: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="proposed", index=True)
+    source: Mapped[str] = mapped_column(String(32), default="daily_review")
+    decided_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    decided_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    recorded_at: Mapped[float] = mapped_column(
+        Float, default=lambda: datetime.now(timezone.utc).timestamp())
+
+class LearningRecommendationOutcomeDB(Base):
+    """One durable row per (account, strategy, day): the learning
+    core's `recommendation_outcome` evidence kind (chart-alerts
+    step (e), design §7/§8e).
+
+    Settled chart-alert outcomes, chart-measured in R, aggregated
+    per strategy per day: alerts settled, entered, won / lost /
+    expired / indeterminate, realised R, win rate, EV in R. This
+    is recommendation evidence, not money: it never enters the
+    growth ledger (step 4) or the proof-of-fire counters (step 3),
+    and it never promotes, demotes, revokes or clears a strategy --
+    the weekly verdict reads it and governance alone decides.
+    Alerts carry no regime label, so there is no regime column and
+    no regime in the key; `unknown_json` always carries "regime",
+    "independent_signals" and "sample_adequate" (alerts are not
+    certified as independent signals, and adequacy is never claimed
+    from an alert count -- same rule as the core's trip counts).
+    The day is the UTC day of the outcome's `decided_at`: the day
+    the outcome was measured, like round trips counted by
+    `closed_at`.
+    """
+
+    __tablename__ = "learning_recommendation_outcomes"
+    __table_args__ = (
+        PrimaryKeyConstraint("account_id", "strategy_id", "day",
+                             name="pk_learning_recommendation_outcomes"),
+    )
+
+    account_id: Mapped[str] = mapped_column(String(64))
+    strategy_id: Mapped[str] = mapped_column(String(128))
+    day: Mapped[str] = mapped_column(String(10))  # YYYY-MM-DD (UTC)
+    venue: Mapped[str] = mapped_column(String(32), default="")
+    alerts_settled: Mapped[int] = mapped_column(Integer, default=0)
+    alerts_entered: Mapped[int] = mapped_column(Integer, default=0)
+    won: Mapped[int] = mapped_column(Integer, default=0)
+    lost: Mapped[int] = mapped_column(Integer, default=0)
+    expired_open: Mapped[int] = mapped_column(Integer, default=0)
+    expired_untouched: Mapped[int] = mapped_column(Integer, default=0)
+    indeterminate: Mapped[int] = mapped_column(Integer, default=0)
+    realised_r: Mapped[float] = mapped_column(Float, default=0.0)
+    unrealised_r: Mapped[float] = mapped_column(Float, default=0.0)
+    total_r: Mapped[float] = mapped_column(Float, default=0.0)
+    gross_win_r: Mapped[float] = mapped_column(Float, default=0.0)
+    gross_loss_r: Mapped[float] = mapped_column(Float, default=0.0)
+    profit_factor_r: Mapped[float | None] = mapped_column(Float, nullable=True)
+    win_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ev_per_entered_r: Mapped[float | None] = mapped_column(Float, nullable=True)
+    entry_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    symbols_json: Mapped[str] = mapped_column(Text, default="[]")
+    alert_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    unknown_json: Mapped[str] = mapped_column(Text, default="[]")
+    source: Mapped[str] = mapped_column(String(64), default="recommendation_outcome")
+    computed_at: Mapped[float] = mapped_column(
+        Float, default=lambda: datetime.now(timezone.utc).timestamp())
 
 class ChallengeStateDB(Base):
     """Persisted challenge account states, so a HALTED account stays halted.
@@ -350,6 +803,100 @@ class LiveStateSnapshotDB(Base):
         Float, default=lambda: datetime.now(timezone.utc).timestamp())
 
 
+class MirrorLabSummaryDB(Base):
+    """Latest device-pushed lab-summary snapshots (cloud mirror, design §3.1).
+
+    Display-only: counts per stage/asset + the paper list + the registry
+    hash. The cloud never governs from this table.
+    """
+
+    __tablename__ = "mirror_lab_summaries"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    content_hash: Mapped[str] = mapped_column(String(64), default="")
+    collected_at: Mapped[float] = mapped_column(Float, default=0.0)
+    received_at: Mapped[float] = mapped_column(Float, default=0.0)
+    source: Mapped[str] = mapped_column(String(32), default="device")
+    published_by: Mapped[str] = mapped_column(String(64), default="")
+
+
+class MirrorVenueCandlesDB(Base):
+    """Latest device-pushed venue-candle windows (cloud mirror, design §3.2b).
+
+    Display-only: one row per venue + symbol + timeframe. The cloud
+    never governs from this table, and these bars are never mixed into
+    the canonical plane (Twelve Data bars own the plane; venue bars
+    live here only).
+    """
+
+    __tablename__ = "mirror_venue_candles"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    venue: Mapped[str] = mapped_column(String(32), default="mt5")
+    symbol: Mapped[str] = mapped_column(String(16), default="")
+    timeframe: Mapped[str] = mapped_column(String(8), default="")
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    content_hash: Mapped[str] = mapped_column(String(64), default="")
+    collected_at: Mapped[float] = mapped_column(Float, default=0.0)
+    received_at: Mapped[float] = mapped_column(Float, default=0.0)
+    source: Mapped[str] = mapped_column(String(32), default="device")
+    published_by: Mapped[str] = mapped_column(String(64), default="")
+
+
+class MirrorAlertWindowDB(Base):
+    """One alert's evaluation bar window (chart-alerts design §2.2).
+
+    Display + measurement only: the window is the single source of truth
+    for the alert's chart-measured outcome. One row per alert_id; the
+    window is never pruned — a finished alert's window is evidence and
+    stays (register retention, design §10.1). The cloud never governs
+    from this table.
+    """
+
+    __tablename__ = "mirror_alert_windows"
+
+    alert_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    venue: Mapped[str] = mapped_column(String(32), default="")
+    symbol: Mapped[str] = mapped_column(String(16), default="")
+    timeframe: Mapped[str] = mapped_column(String(8), default="")
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    window_start: Mapped[float] = mapped_column(Float, default=0.0)
+    window_end: Mapped[float] = mapped_column(Float, default=0.0)
+    content_hash: Mapped[str] = mapped_column(String(64), default="")
+    collected_at: Mapped[float] = mapped_column(Float, default=0.0)
+    received_at: Mapped[float] = mapped_column(Float, default=0.0)
+    source: Mapped[str] = mapped_column(String(32), default="device")
+    published_by: Mapped[str] = mapped_column(String(64), default="")
+
+
+class MirrorAlertDB(Base):
+    """One alert event in the mirror register (chart-alerts design §1/§10).
+
+    Display only: the recommendation as issued (status ``open``), keyed
+    by alert_id. The record references its evaluation window by the same
+    alert_id; the bars live in ``mirror_alert_windows``, never here. One
+    row per alert_id, never pruned — the register is permanent (design
+    §10.1). The cloud never governs from this table; the outcome job
+    (step (c)) moves the status from here.
+    """
+
+    __tablename__ = "mirror_alerts"
+
+    alert_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    venue: Mapped[str] = mapped_column(String(32), default="")
+    symbol: Mapped[str] = mapped_column(String(16), default="")
+    timeframe: Mapped[str] = mapped_column(String(8), default="")
+    status: Mapped[str] = mapped_column(String(32), default="open")
+    account: Mapped[str] = mapped_column(String(64), default="")
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    content_hash: Mapped[str] = mapped_column(String(64), default="")
+    collected_at: Mapped[float] = mapped_column(Float, default=0.0)
+    received_at: Mapped[float] = mapped_column(Float, default=0.0)
+    source: Mapped[str] = mapped_column(String(32), default="device")
+    published_by: Mapped[str] = mapped_column(String(64), default="")
+
+
 class LiveGrantRequestDB(Base):
     """Deferred live-authorization request (bundle §5.3).
 
@@ -379,3 +926,115 @@ class LiveGrantRequestDB(Base):
     requested_at: Mapped[float] = mapped_column(Float, default=0.0)
     resolved_at: Mapped[float | None] = mapped_column(Float, nullable=True)
     resolved_by: Mapped[str] = mapped_column(String(64), default="")
+
+
+class EvaluatorRunDB(Base):
+    """One durable row per evaluator-chain run -- the recorded
+    loop turn that produced (or refused) recommendations.
+
+    Integration-design step 10 (design §2/§3.3/§5/§6, joint م3):
+    the evaluator turns cleared strategies + venue bars into
+    recommendations. Every run writes one row, recommendations
+    or not, so the loop can answer "what did the evaluator see,
+    what did it refuse, and why?" -- the question the Dec 7
+    manual XAUUSD trade (no cleared strategy, no evaluator in
+    the loop, -$1,611) could never answer. `run_id` is a uuid;
+    a re-run is a new row, never an overwrite, because a re-run
+    is a second event. The per-strategy verdicts live in
+    `evaluated_json` (one row per cleared entry: signal, refusal
+    code, or recommendation key) and the issued recommendations
+    live in `evaluator_recommendations`, keyed by `alert_id`.
+    """
+
+    __tablename__ = "evaluator_runs"
+    __table_args__ = (
+        PrimaryKeyConstraint("run_id", name="pk_evaluator_runs"),
+    )
+
+    run_id: Mapped[str] = mapped_column(String(64))
+    account_id: Mapped[str] = mapped_column(String(64))
+    profile_name: Mapped[str] = mapped_column(String(128))
+    venue: Mapped[str] = mapped_column(String(64))
+    server: Mapped[str] = mapped_column(String(128))
+    mode: Mapped[str] = mapped_column(String(16))  # advisory / auto
+    verdict: Mapped[str] = mapped_column(
+        String(16))  # completed / auto / global_refusal
+    cleared_seen: Mapped[int] = mapped_column(Integer, default=0)
+    recommendations_count: Mapped[int] = mapped_column(
+        Integer, default=0)
+    evaluated_count: Mapped[int] = mapped_column(Integer, default=0)
+    global_refusal: Mapped[str | None] = mapped_column(
+        String(512), nullable=True)
+    global_refusal_code: Mapped[str | None] = mapped_column(
+        String(64), nullable=True)
+    notes_json: Mapped[str] = mapped_column(Text, default="[]")
+    evaluated_json: Mapped[str] = mapped_column(Text, default="[]")
+    alert_events_json: Mapped[str] = mapped_column(Text, default="[]")
+    generated_at: Mapped[float] = mapped_column(Float, default=0.0)
+    source: Mapped[str] = mapped_column(
+        String(64), default="evaluator_chain")
+
+
+class EvaluatorRecommendationDB(Base):
+    """One durable row per issued recommendation -- the alert
+    itself, keyed by its `alert_id`.
+
+    Integration-design step 10 (design §2/§3.3/§6 + chart-alerts
+    design §10): the recommendation is the chart alert's
+    identity. `alert_id` is the primary key: a re-issue of the
+    same alert (same strategy, direction, entry bar) is the same
+    recommendation, so it merges into the same row and the run
+    link moves to the latest run that issued it. The full trade
+    data lives in the row itself (entry range, SL/TP, lots, risk,
+    commission, net EV, reason, invalidation, bar window) so the
+    step-8 check, the chart layer, and the outcome job never need
+    a later re-derivation. The outcome (won/lost/expired/
+    indeterminate) is measured from the chart by step (c), not
+    stored here.
+    """
+
+    __tablename__ = "evaluator_recommendations"
+    __table_args__ = (
+        PrimaryKeyConstraint(
+            "alert_id", name="pk_evaluator_recommendations"),
+    )
+
+    alert_id: Mapped[str] = mapped_column(String(128))
+    run_id: Mapped[str] = mapped_column(String(64))
+    account_id: Mapped[str] = mapped_column(String(64))
+    venue: Mapped[str] = mapped_column(String(64))
+    server: Mapped[str] = mapped_column(String(128))
+    strategy_id: Mapped[str] = mapped_column(String(128))
+    symbol: Mapped[str] = mapped_column(String(32))
+    direction: Mapped[str] = mapped_column(String(16))
+    entry: Mapped[float] = mapped_column(Float)
+    entry_range_json: Mapped[str] = mapped_column(Text, default="[]")
+    entry_bar_time: Mapped[str] = mapped_column(String(64))
+    expires_at: Mapped[str] = mapped_column(String(64))
+    stop_loss: Mapped[float] = mapped_column(Float)
+    sl_distance: Mapped[float] = mapped_column(Float)
+    sl_distance_usd_per_lot: Mapped[float] = mapped_column(Float)
+    risk_usd: Mapped[float] = mapped_column(Float)
+    risk_pct_equity: Mapped[float] = mapped_column(Float)
+    take_profit_1: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+    take_profit_2: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+    lots: Mapped[float] = mapped_column(Float)
+    volume_min: Mapped[float] = mapped_column(Float)
+    volume_max: Mapped[float] = mapped_column(Float)
+    volume_step: Mapped[float] = mapped_column(Float)
+    competition_max_lots: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+    commission_usd: Mapped[float] = mapped_column(Float)
+    net_ev_usd: Mapped[float] = mapped_column(Float)
+    reason_json: Mapped[str] = mapped_column(Text, default="{}")
+    invalidation: Mapped[str | None] = mapped_column(
+        String(512), nullable=True)
+    condition: Mapped[str | None] = mapped_column(
+        Text, nullable=True)
+    issued_at: Mapped[str] = mapped_column(String(64))
+    bar_window_ref_json: Mapped[str] = mapped_column(
+        Text, default="{}")
+    source: Mapped[str] = mapped_column(
+        String(64), default="evaluator_chain")

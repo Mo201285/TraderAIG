@@ -7,10 +7,13 @@ Sources:
   mt5       – live terminal (25k M1 candles per asset)
   csv       – cached CSV files (same format as scripts/backtest.py)
   synthetic – deterministic random-walk for dry-run testing
+  twelvedata – Twelve Data API (OHLCV for the provider's pairs; needs
+               TWELVEDATA_API_KEY in the environment)
 
 Usage:
     python scripts/strategy_lab_run.py --source synthetic --count 3000
     python scripts/strategy_lab_run.py --source mt5 --count 25000
+    python scripts/strategy_lab_run.py --source twelvedata --count 3000
 """
 
 from __future__ import annotations
@@ -26,6 +29,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from core.contracts import Candle  # noqa: E402
+from core.market_plane import (  # noqa: E402
+    canonical_timeframe, is_known_timeframe)
 from research.strategy_lab.contracts import (  # noqa: E402
     MATRIX_FAMILIES,
     DrawdownMode,
@@ -35,6 +40,7 @@ from research.strategy_lab.contracts import (  # noqa: E402
     StrategyFamily,
     TradeObservation,
     ValidationReport,
+    classify_venue,
 )
 from research.strategy_lab.features import extract_features  # noqa: E402
 from research.strategy_lab.genome import matrix_variants  # noqa: E402
@@ -44,13 +50,36 @@ from research.strategy_lab.ranking import rank_strategies  # noqa: E402
 from research.strategy_lab.registry import StrategyRegistry  # noqa: E402
 from research.strategy_lab.runner import StrategyRunner  # noqa: E402
 from research.strategy_lab.validation import ValidationLab  # noqa: E402
+from operations.pairs_provider import pairs_by_class  # noqa: E402
 
-# Research universe. BTCUSD/XAUUSD are the original pair; the seven forex
-# majors are the standard majors, likeliest to be in the The5ers allow-list
-# (the allow-list itself is unknown -- behind Hub "More Details" -- and is
-# never invented here; the lab researches the majors regardless of it).
-ASSETS = ("xauusd", "btcusd", "eurusd", "gbpusd", "usdjpy", "audusd",
-          "usdcad", "usdchf", "nzdusd")
+
+def _default_assets() -> tuple:
+    """The lab's research universe, from the fixed pairs provider.
+
+    The set is the provider's universe (forex + crypto + metal +
+    indices), never hardcoded here, so a versioned change to
+    ``operations/pairs.yaml`` reaches the lab without a code change.
+    The order is the lab's historical convention (metal, crypto,
+    forex, indices) so the original xauusd/btcusd pair still runs
+    first. An unreadable provider yields no assets (fail-closed);
+    ``run_all`` then refuses with "no assets selected".
+    """
+    assets: list = []
+    for cls in ("metal", "crypto", "forex", "indices"):
+        for sym in pairs_by_class(cls):
+            low = str(sym).strip().lower()
+            if low and low not in assets:
+                assets.append(low)
+    return tuple(assets)
+
+
+# Research universe, from the fixed pairs provider (see _default_assets).
+# The provider's pairs are the standard majors plus BTCUSD/XAUUSD, the
+# terminal-verified indices and the terminal-verified cryptos; the
+# The5ers allow-list itself is unknown -- behind Hub "More Details" -- and
+# is never invented here; the lab researches the provider's pairs
+# regardless of it.
+ASSETS = _default_assets()
 DATA_DIR = ROOT / "research" / "strategy_lab" / "data"
 
 
@@ -74,21 +103,63 @@ def _resolve_drawdown_policy(out_dir: Path) -> DrawdownPolicy:
     return governance_drawdown_policy()
 
 
+#: Stages an automated generation run must never touch. A validated, paper
+#: or production entry is governed: only ReviewLoop moves it, and only an
+#: explicit governed reinstate brings a quarantined entry back.
+_GENERATION_PROTECTED_STAGES = (
+    PromotionStage.VALIDATED,
+    PromotionStage.PAPER,
+    PromotionStage.PRODUCTION,
+    PromotionStage.QUARANTINED,
+)
+
+
 def _sync_registry_entry(registry: StrategyRegistry, sid: str,
                          variant_hash: str, family: StrategyFamily,
-                         asset: str, report: ValidationReport) -> None:
+                         asset: str, report: ValidationReport,
+                         generation_guard: bool = False,
+                         venue: str = "mt5") -> None:
     """Register/refresh a strategy's entry from the current run's evidence.
 
     Always attaches the latest validation so the registry never carries a
     stale (earlier-run) report. Passing evidence may advance research and
     candidate entries to validated; paper and production transitions remain
     explicit operator actions.
+
+    With ``generation_guard`` (the automated generation loop only), the
+    run may write research/candidate stages and nothing else:
+
+    * a governed entry (validated / paper / production / quarantined)
+      is left completely untouched -- in particular a failing report
+      can never quarantine a live paper strategy from an automated run;
+    * a candidate entry gets its evidence refreshed but never advances
+      past CANDIDATE -- VALIDATED and above are ReviewLoop's alone;
+    * a research entry may advance to CANDIDATE on a passing report,
+      which is the generation semantic itself (a passing new strategy
+      is a candidate by definition), not a governed promotion.
+
+    All mutations batch into a single registry write per call (see
+    StrategyRegistry.batch_saves); the per-asset loop in run_all
+    batches further to one write per asset. The entry is tagged
+    with ``venue`` (``mt5`` or ``cex``); an asset whose derived
+    venue (USDT suffix -> cex, else mt5) does not match ``venue``
+    raises ValueError before any registry write.
     """
+    expected_venue = classify_venue(asset)
+    if str(venue or "mt5").strip().lower() != expected_venue:
+        raise ValueError(
+            "asset %s belongs to venue %s, not %s"
+            % (asset, expected_venue, venue))
     # One write per variant: register + attach_validation + promote
     # used to cost up to three full registry rewrites each.
     with registry.batch_saves():
-        if registry.get(sid) is None:
-            registry.register(sid, variant_hash, family, asset)
+        existing = registry.get(sid)
+        if (generation_guard and existing is not None
+                and existing.stage in _GENERATION_PROTECTED_STAGES):
+            return
+        if existing is None:
+            registry.register(sid, variant_hash, family, asset,
+                               venue=venue)
         else:
             # Pre-existing rows were registered before the classifier
             # existed (or before it could read their asset), so their
@@ -98,11 +169,16 @@ def _sync_registry_entry(registry: StrategyRegistry, sid: str,
             # from paper/production on a stale label. Typed rows are
             # untouched; the change is a label only, never a stage.
             registry.refresh_instrument_type(sid)
+            registry.refresh_venue(sid)
         registry.attach_validation(sid, report)
         entry = registry.get(sid)
-        if report.passed and entry and entry.stage in (
-                PromotionStage.RESEARCH, PromotionStage.CANDIDATE):
-            registry.promote(sid, report)
+        if report.passed and entry:
+            if generation_guard:
+                if entry.stage is PromotionStage.RESEARCH:
+                    registry.promote(sid, report)
+            elif entry.stage in (
+                    PromotionStage.RESEARCH, PromotionStage.CANDIDATE):
+                registry.promote(sid, report)
 
 
 # ---------------------------------------------------------------------------
@@ -139,6 +215,80 @@ def load_mt5(symbol: str, timeframe: str, count: int,
     return candles
 
 
+#: Twelve Data interval -> lab timeframe label.
+_TWELVEDATA_TIMEFRAMES = {
+    "1min": "M1", "5min": "M5", "15min": "M15", "30min": "M30",
+    "45min": "M45", "1h": "H1", "2h": "H2", "4h": "H4", "8h": "H8",
+    "1day": "D1", "1week": "W1", "1month": "MN1",
+}
+
+
+def _twelvedata_bar_time(value: str) -> float:
+    """Parse a Twelve Data bar datetime to epoch seconds (UTC).
+
+    Intraday bars carry "YYYY-MM-DD HH:MM:SS"; daily+ bars carry
+    "YYYY-MM-DD".
+    """
+    from datetime import datetime, timezone
+
+    text = str(value or "").strip()
+    parsed = None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            parsed = datetime.strptime(text, fmt)
+            break
+        except ValueError:
+            continue
+    if parsed is None:
+        raise ValueError("unparseable Twelve Data bar time %r" % (value,))
+    return parsed.replace(tzinfo=timezone.utc).timestamp()
+
+
+def load_twelvedata(symbol: str, count: int,
+                    interval: str = "1min") -> List[Candle]:
+    """OHLCV bars for one pair from the Twelve Data API.
+
+    The client reads its key from ``TWELVEDATA_API_KEY``; a missing key,
+    an API error, or an empty series raises ``RuntimeError`` -- the caller
+    records the asset as skipped and the run continues with the other
+    pairs. Nothing is ever invented here: no data means no candles.
+    Twelve Data returns newest-first; the lab pipeline wants
+    chronological order, so the bars are reversed.
+    """
+    from operations.twelvedata_client import TwelveDataClient, TwelveDataError
+
+    if interval not in _TWELVEDATA_TIMEFRAMES:
+        raise ValueError(
+            "unsupported Twelve Data interval %r; supported: %s"
+            % (interval, ", ".join(_TWELVEDATA_TIMEFRAMES)))
+    client = TwelveDataClient()
+    try:
+        bars = client.time_series(symbol, interval=interval, outputsize=count)
+    except TwelveDataError as exc:
+        raise RuntimeError(
+            "Twelve Data returned no candles for %s: %s" % (symbol, exc)
+        ) from exc
+    if not bars:
+        raise RuntimeError("Twelve Data returned no candles for %s" % symbol)
+    timeframe = _TWELVEDATA_TIMEFRAMES[interval]
+    candles: List[Candle] = []
+    try:
+        for bar in reversed(bars):
+            candles.append(Candle(
+                symbol=symbol, timeframe=timeframe,
+                time=_twelvedata_bar_time(bar.get("datetime")),
+                open=float(bar["open"]), high=float(bar["high"]),
+                low=float(bar["low"]), close=float(bar["close"]),
+                volume=float(bar.get("volume") or 1.0),
+                tick_volume=float(bar.get("volume") or 1.0),
+            ))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError(
+            "Twelve Data returned a malformed bar for %s: %s" % (symbol, exc)
+        ) from exc
+    return candles
+
+
 def generate_synthetic(symbol: str, count: int, seed: int = 42) -> List[Candle]:
     """Deterministic mean-reverting random walk."""
     rng = random.Random(seed)
@@ -171,7 +321,9 @@ def generate_synthetic(symbol: str, count: int, seed: int = 42) -> List[Candle]:
 
 def load_candles(source: str, symbol: str, count: int,
                  csv_path: Optional[Path] = None,
-                 start_pos: int = 0) -> List[Candle]:
+                 start_pos: int = 0,
+                 interval: str = "1min",
+                 timeframe: str = "M1") -> List[Candle]:
     if source == "mt5":
         return load_mt5(symbol, "M1", count, start_pos=start_pos)
     if source == "csv":
@@ -179,12 +331,25 @@ def load_candles(source: str, symbol: str, count: int,
             raise ValueError("start_pos is supported only for source 'mt5'")
         if csv_path is None:
             raise ValueError("csv_path is required when source is 'csv'")
-        return load_csv(csv_path, symbol, "M1")
+        # The csv leg carries the caller's timeframe (the engine's M15
+        # for a venue revalidation); it used to hardcode M1, which
+        # silently evaluated a different bar series than the engine
+        # signals on. The mt5 leg stays M1 (its own terminal leg).
+        # Strict: canonical_timeframe is a normalizer (junk -> default),
+        # so an unknown spelling must fail here, never silently relabel
+        # the bars.
+        if not is_known_timeframe(timeframe):
+            raise ValueError(f"unknown timeframe {timeframe!r}")
+        return load_csv(csv_path, symbol, canonical_timeframe(timeframe))
     if source == "synthetic":
         return generate_synthetic(symbol, count)
+    if source == "twelvedata":
+        if start_pos:
+            raise ValueError("start_pos is supported only for source 'mt5'")
+        return load_twelvedata(symbol, count, interval=interval)
     raise ValueError(
         f"unsupported candle source {source!r}; "
-        "choose 'mt5', 'csv', or 'synthetic'")
+        "choose 'mt5', 'csv', 'synthetic', or 'twelvedata'")
 
 
 # ---------------------------------------------------------------------------
@@ -279,8 +444,17 @@ def run_asset(asset: str, candles: List[Candle], windows, minute_of_day,
 def run_all(source: str, count: int, csv_path: Optional[Path] = None,
             cost_r: float = 0.0, output_dir: Optional[Path] = None,
             progress_cb=None, start_pos: int = 0,
-            assets: Optional[Sequence[str]] = None) -> Dict:
-    """Full pipeline across the selected assets (default: ASSETS)."""
+            assets: Optional[Sequence[str]] = None,
+            interval: str = "1min",
+            generation_guard: bool = False,
+            venue: str = "mt5", timeframe: str = "M1") -> Dict:
+    """Full pipeline across the selected assets (default: ASSETS).
+
+    With ``generation_guard`` the run is an automated generation cycle:
+    registry writes stop at CANDIDATE, governed entries are untouched,
+    and the live-ledger feed fold is skipped (it writes performance
+    metadata onto entries, which a generation cycle must not do).
+    """
     if start_pos < 0:
         raise ValueError("start_pos must be non-negative")
     t0 = time.time()
@@ -306,7 +480,16 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
         sym = asset.upper()
         if progress_cb:
             progress_cb(f"Loading {sym} ({source}, {count} bars)...")
-        candles = load_candles(source, sym, count, csv_path, start_pos)
+        try:
+            candles = load_candles(source, sym, count, csv_path, start_pos,
+                                   interval=interval, timeframe=timeframe)
+        except (RuntimeError, ValueError) as exc:
+            # A failed load skips this asset and is reported in the run
+            # output; it never invents data and never aborts the others.
+            asset_outputs[asset] = {"error": str(exc), "trades": 0}
+            if progress_cb:
+                progress_cb(f"  {sym}: skipped ({exc})")
+            continue
         if progress_cb:
             progress_cb(f"Running {sym} ({len(candles)} bars)...")
         out = run_asset(asset, candles, windows, minute_of_day, cost_r,
@@ -335,7 +518,9 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
                 report = lab.evaluate(sid, sym, obs_list, drawdown=drawdown_policy)
                 all_reports.append(report)
                 _sync_registry_entry(registry, sid, variant.variant_hash,
-                                     variant.family, sym, report)
+                                     variant.family, sym, report,
+                                     generation_guard=generation_guard,
+                                     venue=venue)
 
         # Export observations to jsonl (fresh per run; append is a crash hazard)
         obs_path = out_dir / f"observations_{asset}.jsonl"
@@ -357,14 +542,18 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
 
     # L3 (appendix B): fold real executed performance into the corpus so the
     # next scan sees live evidence alongside the simulation report.
+    # Skipped under the generation guard: the fold writes performance
+    # metadata onto registry entries (including governed ones), which an
+    # automated generation cycle must not do.
     live_feed_result = {}
-    try:
-        from learning.experience import ledger as _ledger
-        from research.strategy_lab.live_feed import feed_registry_from_ledger
-        _ledger.load_from_db()
-        live_feed_result = feed_registry_from_ledger(registry, _ledger.all())
-    except Exception:  # noqa: BLE001
-        live_feed_result = {}
+    if not generation_guard:
+        try:
+            from learning.experience import ledger as _ledger
+            from research.strategy_lab.live_feed import feed_registry_from_ledger
+            _ledger.load_from_db()
+            live_feed_result = feed_registry_from_ledger(registry, _ledger.all())
+        except Exception:  # noqa: BLE001
+            live_feed_result = {}
 
     # L4 (appendix B): intake proposals are written by the operator console;
     # surface them in the lab summary so that write has a reader.
@@ -381,6 +570,7 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
         "ran_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "source": source,
         "count": count,
+        "timeframe": timeframe,
         "start_pos": start_pos,
         "cost_r": cost_r,
         "elapsed_seconds": elapsed,
@@ -457,8 +647,16 @@ def main(argv=None) -> int:
     import argparse
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--source", choices=["mt5", "csv", "synthetic"],
+    ap.add_argument("--source",
+                    choices=["mt5", "csv", "synthetic", "twelvedata"],
                     default="synthetic")
+    ap.add_argument("--interval", type=str, default="1min",
+                    help="Twelve Data interval (only for --source twelvedata; "
+                    "default 1min = M1)")
+    ap.add_argument("--timeframe", type=str, default="M1",
+                    help="bar timeframe the csv leg labels its bars with "
+                    "(default M1; use M15 to revalidate the engine's "
+                    "signal bars on venue candles)")
     ap.add_argument("--count", type=int, default=3000,
                     help="number of M1 candles per asset (mt5: fetch count)")
     ap.add_argument("--start-pos", type=int, default=0,
@@ -471,8 +669,20 @@ def main(argv=None) -> int:
     ap.add_argument("--assets", type=str, default=None,
                     help="comma-separated asset subset (default: all of ASSETS); "
                     "lets one pair run bounded, e.g. --assets eurusd")
+    ap.add_argument("--venue", type=str, default="mt5",
+                    choices=["mt5", "cex"],
+                    help="venue leg to run (default mt5); the asset's "
+                    "derived venue must match, else the run refuses")
+    ap.add_argument("--generation-guard", action="store_true",
+                    help="automated generation mode: registry writes stop at "
+                    "CANDIDATE, governed entries (validated/paper/production/"
+                    "quarantined) are never touched, and the live-ledger "
+                    "feed fold is skipped")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args(argv)
+    if not is_known_timeframe(args.timeframe):
+        ap.error(f"--timeframe: unknown timeframe {args.timeframe!r}")
+    timeframe = canonical_timeframe(args.timeframe)
 
     def log(msg):
         if not args.quiet:
@@ -483,6 +693,10 @@ def main(argv=None) -> int:
         cost_r=args.cost_r, output_dir=args.output_dir,
         progress_cb=log, start_pos=args.start_pos,
         assets=(args.assets.split(",") if args.assets else None),
+        interval=args.interval,
+        generation_guard=args.generation_guard,
+        venue=args.venue,
+        timeframe=timeframe,
     )
     print_summary(summary)
     return 0

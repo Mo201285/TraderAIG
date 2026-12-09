@@ -289,3 +289,78 @@ def test_cex_engine_rebinds_the_plane_feed_when_the_venue_is_swapped(monkeypatch
     engine._ensure_feed()
     assert plane.feeds() == ["cex:okx"]
     plane.reset()
+
+
+# ---------------------------------------------------------------------------
+# CexLiveEngine.status() carries last_cycle_at (CEX m9: the watch reads
+# "cycles + last cycle time" for liveness)
+# ---------------------------------------------------------------------------
+
+
+def test_cex_engine_status_carries_last_cycle_at(monkeypatch):
+    from datetime import datetime, timezone
+
+    _paper_settings(monkeypatch)
+    from operations.cex_engine import CexLiveEngine
+
+    feed = _FakeFeed()
+    engine = CexLiveEngine(symbols=["BTCUSDT"], paper=True)
+    engine._venue = feed
+    assert engine.status()["cycles"] == 0
+    assert engine.status()["last_cycle_at"] is None
+    assert engine.connect() is True
+    assert engine.cycle() == 1
+    stamped = engine.status()["last_cycle_at"]
+    assert stamped is not None
+    parsed = datetime.strptime(stamped, "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=timezone.utc)
+    assert abs((datetime.now(timezone.utc) - parsed).total_seconds()) < 120
+    assert engine.status()["cycles"] == 1
+
+
+def test_cex_engine_refused_cycle_does_not_stamp_last_cycle_at(monkeypatch):
+    """A refused cycle (locked live venue) is not a cycle: the stamp
+    stays None and the counter stays 0."""
+    _paper_settings(monkeypatch, mode="live")
+    from execution.cex.venues import BinanceVenue as LockedBinance
+    from operations.cex_engine import CexLiveEngine
+
+    engine = CexLiveEngine(symbols=["BTCUSDT"], paper=False)
+    engine._venue = LockedBinance(mode="live")
+    assert engine.venue_locked is True
+    assert engine.cycle() == -1
+    assert engine.status()["cycles"] == 0
+    assert engine.status()["last_cycle_at"] is None
+
+# ---------------------------------------------------------------------------
+# Credential-slot routing (2026-12-09: paper resolved the testnet slot
+# against the production base, so every balance seed 401d)
+# ---------------------------------------------------------------------------
+
+
+def test_binance_paper_mode_resolves_live_key_slot(monkeypatch):
+    _paper_settings(monkeypatch)
+    seen = []
+    monkeypatch.setattr(
+        venues_mod, "_secret",
+        lambda slot, **kw: seen.append(slot) or ("k-" + slot))
+    venue = BinanceVenue(mode="paper")
+    assert "cex.binance.api_key" in seen
+    assert "cex.binance.api_secret" in seen
+    assert "cex.binance.testnet_key" not in seen
+    assert "cex.binance.testnet_secret" not in seen
+    assert venue._api_key == "k-cex.binance.api_key"
+    assert venue._api_secret == "k-cex.binance.api_secret"
+
+
+def test_binance_testnet_mode_still_resolves_testnet_slot(monkeypatch):
+    _paper_settings(monkeypatch, mode="testnet")
+    seen = []
+    monkeypatch.setattr(
+        venues_mod, "_secret",
+        lambda slot, **kw: seen.append(slot) or ("k-" + slot))
+    venue = BinanceVenue(mode="testnet")
+    assert "cex.binance.testnet_key" in seen
+    assert "cex.binance.testnet_secret" in seen
+    assert "cex.binance.api_key" not in seen
+    assert venue._api_key == "k-cex.binance.testnet_key"

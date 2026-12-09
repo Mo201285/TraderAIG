@@ -289,6 +289,21 @@ class VenueAdapter:
     def fetch_ticker(self, symbol: str) -> Dict[str, Any]:
         raise NotImplementedError
 
+    def fetch_instruments(self) -> list:
+        """Public instrument list (venue-native specs: id, base/quote,
+        min/lot/tick sizes). The registry bind's discovery source:
+        symbols are discovered from the exchange, never stored.
+        Subclasses implement; the base refuses."""
+        raise NotImplementedError
+
+    def fetch_trade_fee(self, symbol: str) -> Dict[str, Any]:
+        """Maker/taker fee tier for one instrument. Returns
+        ``{"ok": True, "symbol", "maker", "taker"}`` or
+        ``{"ok": False, "error", "symbol"}`` — a missing fee is
+        unknown, never defaulted. Subclasses implement; the base
+        refuses."""
+        raise NotImplementedError
+
     def fetch_candles(self, symbol: str, timeframe: str = "M15",
                       count: int = 300) -> list:
         """Public klines mapped to canonical Candle rows.
@@ -509,6 +524,62 @@ class OKXVenue(VenueAdapter):
     @property
     def _base(self) -> str:
         return self.BASE_MAIN
+
+    def fetch_instruments(self) -> list:
+        """Public spot instrument list (no keys needed).
+
+        GET /api/v5/public/instruments?instType=SPOT — the discovery
+        source for the registry bind. Returns a list of ``{instId,
+        baseCcy, quoteCcy, minSz, tickSz, lotSz}``; ``[]`` on any error
+        (fail-closed: the bound engine idles, it never invents a
+        symbol)."""
+        data = self._request(
+            "GET", f"{self._base}/api/v5/public/instruments?instType=SPOT")
+        if "error" in data or data.get("code") != "0":
+            return []
+        out = []
+        for row in data.get("data") or []:
+            if not isinstance(row, dict) or not row.get("instId"):
+                continue
+            out.append({
+                "instId": str(row["instId"]),
+                "baseCcy": row.get("baseCcy"),
+                "quoteCcy": row.get("quoteCcy"),
+                "minSz": row.get("minSz"),
+                "tickSz": row.get("tickSz"),
+                "lotSz": row.get("lotSz"),
+            })
+        return out
+
+    def fetch_trade_fee(self, symbol: str) -> Dict[str, Any]:
+        """Maker/taker fee tier for one instrument (authenticated).
+
+        GET /api/v5/account/trade-fee — needs keys; paper mode has no
+        account fee tier, so it reports unknown rather than inventing
+        one. Returns ``{"ok": True, "symbol", "maker", "taker"}`` or
+        ``{"ok": False, "error", "symbol"}``."""
+        if self._mode == self.PAPER:
+            return {"ok": False,
+                    "error": "paper mode has no account fee tier",
+                    "symbol": symbol}
+        path = (f"/api/v5/account/trade-fee?instType=SPOT"
+                f"&instId={symbol}")
+        data = self._request("GET", f"{self._base}{path}",
+                             headers=self._headers("GET", path, ""))
+        if ("error" in data or data.get("code") != "0"
+                or not data.get("data")):
+            return {"ok": False,
+                    "error": data.get("error",
+                                      f"okx code {data.get('code')}"),
+                    "symbol": symbol}
+        row = data["data"][0]
+        try:
+            return {"ok": True, "symbol": symbol,
+                    "maker": float(row.get("maker", 0.0)),
+                    "taker": float(row.get("taker", 0.0))}
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "okx fee row unparsable",
+                    "symbol": symbol}
 
     def _headers(self, method: str, path: str, body: Optional[str]) -> Dict[str, str]:
         # OKX requires the timestamp as ISO-8601 UTC (millisecond precision);
@@ -843,9 +914,10 @@ _VENUES = {
 
 
 def build_venue(name: str, mode: Optional[str] = None,
-                account_id: str = "") -> VenueAdapter:
+                account_id: str = "", **kwargs) -> VenueAdapter:
     """Build a venue adapter or fail loudly on unknown venues."""
     cls = _VENUES.get((name or "").lower())
     if cls is None:
         raise ValueError(f"unknown CEX venue: {name}")
-    return cls(mode=mode or settings.cex.mode, account_id=account_id)
+    return cls(mode=mode or settings.cex.mode, account_id=account_id,
+               **kwargs)

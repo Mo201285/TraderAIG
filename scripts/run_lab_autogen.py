@@ -69,11 +69,12 @@ LOOP_ASSETS: Tuple[str, ...] = (
 # USDT pairs that will trade on OKX accounts. MT5 terminals never
 # see these symbols, so this is a SEPARATE set from LOOP_ASSETS,
 # not an extension of it. The lab pages history-candles per asset;
-# no keys are needed (public endpoint).
-CEX_ASSETS: Dict[str, str] = {
-    "btcusdt": "BTC-USDT",
-    "ethusdt": "ETH-USDT",
-}
+# no keys are needed (public endpoint). Instrument ids are the
+# exchange's — the lab never invents them; a new CEX asset is a new
+# row in contracts.CEX_ASSET_TO_INST plus a new universe entry, not
+# a string transform. The table lives in contracts so the registry
+# bind (joint م8) and the autogen read the same vocabulary.
+from research.strategy_lab.contracts import CEX_ASSET_TO_INST as CEX_ASSETS
 
 CRYPTO_ASSETS = frozenset(
     ("btcusd", "ethusd", "xrpusd", "solusd", "bnbusd"))

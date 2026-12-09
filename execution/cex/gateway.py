@@ -31,12 +31,17 @@ class CexGateway:
     """
 
     def __init__(self, venue: Optional[VenueAdapter] = None,
-                 account_id: str = "") -> None:
+                 account_id: str = "", venue_factory=None) -> None:
         self.account_id = str(
             account_id or getattr(settings.cex, "account_id", "") or
             getattr(venue, "account_id", "") or "").strip()
         self._venue = venue or build_venue(
             settings.cex.venue, settings.cex.mode, account_id=self.account_id)
+        # Registry bind (joint م8): when present, refresh() rebuilds
+        # the venue through this factory (profile-bound venue, keys
+        # re-resolved from the vault ref) instead of the
+        # settings-driven build_venue. None keeps the old behaviour.
+        self._venue_factory = venue_factory
         self._tickets: Dict[str, Any] = {}
         self._last_error: str = ""
 
@@ -46,9 +51,12 @@ class CexGateway:
         in-flight ticket registry; only the credential-bound venue is rebuilt."""
         old = self._venue
         try:
-            self._venue = build_venue(
-                settings.cex.venue, settings.cex.mode,
-                account_id=self.account_id)
+            if self._venue_factory is not None:
+                self._venue = self._venue_factory()
+            else:
+                self._venue = build_venue(
+                    settings.cex.venue, settings.cex.mode,
+                    account_id=self.account_id)
         except Exception:  # noqa: BLE001
             self._venue = old
             log.warning("CEX gateway refresh failed; keeping previous venue")

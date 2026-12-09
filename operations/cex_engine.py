@@ -16,7 +16,7 @@ from __future__ import annotations
 import os
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from core.config import settings
 from core.logging import get_logger
@@ -28,8 +28,13 @@ from execution.cex.venues import build_venue
 from learning.experience import ledger
 from operations.backtest import PaperExecutor
 from operations.macro_feed import macro_updater
+from operations.management_proof import record_proof_event
 from operations.position_manager import PositionManager
 from schools.board import school_board
+
+
+if TYPE_CHECKING:
+    from operations.account_profile import AccountProfile
 
 
 log = get_logger("cex.live")
@@ -55,13 +60,31 @@ class CexLiveEngine:
                  htf_refresh_seconds: float = 300.0,
                  poll_seconds: float = 15.0,
                  plane: Optional[MarketPlane] = None,
-                 paper: Optional[bool] = None) -> None:
-        self._venue = build_venue(
-            venue_name or settings.cex.venue,
-            venue_mode or settings.cex.mode,
-            account_id=getattr(settings.cex, "account_id", ""))
+                 paper: Optional[bool] = None,
+                 venue=None,
+                 profile: Optional["AccountProfile"] = None,
+                 account_id: Optional[str] = None,
+                 venue_factory=None) -> None:
+        # Registry bind (joint م8): when a profile is bound, the venue
+        # and the account id come from the profile (bind_cex_engine
+        # builds both); otherwise the engine keeps its settings-driven
+        # venue. ``symbols`` is the bound derivation then, never
+        # CEX_SYMBOLS — and an explicit empty list means idle, not
+        # "fall back to the env default".
+        self._profile = profile
+        self._binding = None
+        self._account_id = (account_id if account_id is not None
+                            else getattr(settings.cex, "account_id", ""))
+        if venue is not None:
+            self._venue = venue
+        else:
+            self._venue = build_venue(
+                venue_name or settings.cex.venue,
+                venue_mode or settings.cex.mode,
+                account_id=self._account_id)
         self._paper = paper if paper is not None else self._venue.is_paper_mode
-        self._symbols = list(symbols) if symbols else self._default_symbols()
+        self._symbols = (list(symbols) if symbols is not None
+                         else self._default_symbols())
         self._timeframe = timeframe
         self._use_school_board = use_school_board
         self._learn_every = learn_every
@@ -72,7 +95,8 @@ class CexLiveEngine:
         self._paper_desks: Dict[str, PaperExecutor] = {}
         self._executor = CexGateway(
             venue=self._venue,
-            account_id=getattr(settings.cex, "account_id", ""))
+            account_id=self._account_id,
+            venue_factory=venue_factory)
         self._loops = {}
         # `cex:<venue>` ranks below `mt5` and above the file bridge, so a CEX
         # window can never overwrite a terminal window for the same symbol, and
@@ -100,6 +124,10 @@ class CexLiveEngine:
         self._thread: Optional[threading.Thread] = None
         self._cycles: int = 0
         self._errors: List[str] = []
+        # Positions already observed without a stop (one proof event
+        # each; the set keeps the observation from repeating every
+        # cycle).
+        self._stop_no_config: set = set()
 
     # -- Bootstrap ------------------------------------------------------
     @staticmethod
@@ -148,6 +176,14 @@ class CexLiveEngine:
                       "loop against a gate that would reject every order")
             self._errors.append("venue_locked")
             return -1
+        # Live gate re-check (design §8.5, joint م8): consent can be
+        # withdrawn while the loop runs; a live cycle refuses the
+        # moment live_armed is gone, it never finishes a cycle blind.
+        if self._venue.mode == "live" and not self._venue.live_armed:
+            log.error("CexLiveEngine: live consent missing — refusing live "
+                      "cycle (mode live, venue not live_armed)")
+            self._errors.append("cex_live_consent_required")
+            return -1
         valid, error = self._executor.validate_account_binding()
         if not valid:
             log.error("CexLiveEngine: %s", error)
@@ -192,10 +228,97 @@ class CexLiveEngine:
                 self._errors.append(str(exc))
 
         self._cycles += 1
+        # Client-side stop (design §8.6, joint م8): the venue holds no
+        # conditional orders, so the loop itself closes a position
+        # whose stop the feed touched — before the manager's TP2 /
+        # breakeven rules see the same candle (worst case first, as
+        # in paper).
+        self._apply_client_side_stops(latest)
         self._pos_manager.tick(latest, attribution=school_board)
         if self._use_school_board and self._cycles % self._learn_every == 0:
             school_board.learn_from_ledger(ledger.all())
         return self._cycles
+
+    def _apply_client_side_stops(self, latest, positions=None):
+        """Close, from the loop, any live position whose stop the venue
+        feed touched (design §8.6, joint م8).
+
+        CEX venues hold no conditional orders, so a stop lives in the
+        loop: on the first candle whose wick touches the position's
+        stop, the loop closes the position with a market order through
+        the gateway. Runs in the LIVE cycle only — in paper mode the
+        PaperExecutor owns SL intrabar (``_cycle_paper`` never calls
+        this). A position without a stop is observed once (proof
+        event, kind observation) and left alone — a missing stop is a
+        governance fact, not something the loop invents. A failed close
+        is recorded (kind fire, outcome failed) and retried next cycle:
+        the position stays open, so the next candle tries again.
+        ``positions`` is an injectable seam for tests; the live path
+        reads the state's open positions."""
+        if self._paper:
+            return
+        open_positions = (positions if positions is not None
+                          else state.open_positions())
+        for pos in open_positions:
+            if getattr(pos, "venue", "") != self._venue.name:
+                continue
+            status = getattr(pos, "status", None)
+            if status is not None:
+                status_value = getattr(status, "value", status)
+                if str(status_value).lower() != "open":
+                    continue
+            candle = latest.get(pos.symbol)
+            if candle is None:
+                continue
+            sl = getattr(pos, "sl", None)
+            if sl is None:
+                if pos.position_id not in self._stop_no_config:
+                    self._stop_no_config.add(pos.position_id)
+                    self._record_stop_proof(
+                        pos, "stop_loss_hit", "observation",
+                        {"configured": False})
+                continue
+            direction = getattr(pos, "direction", None)
+            direction_value = getattr(direction, "value", direction)
+            is_short = str(direction_value or "").lower() == "short"
+            if is_short:
+                touched = candle.high >= sl
+                trigger_price = candle.high
+            else:
+                touched = candle.low <= sl
+                trigger_price = candle.low
+            if not touched:
+                continue
+            self._record_stop_proof(
+                pos, "stop_loss_hit", "opportunity",
+                {"sl": sl, "trigger_price": trigger_price})
+            try:
+                ok = self._executor.close_position(pos.position_id)
+            except Exception:  # noqa: BLE001 - a failed close is a fact
+                ok = False
+                log.exception("CexLiveEngine: client-side stop close "
+                              "failed for %s", pos.position_id)
+            self._record_stop_proof(
+                pos, "stop_loss_hit", "fire",
+                {"sl": sl, "trigger_price": trigger_price,
+                 "outcome": "ok" if ok else "failed"})
+
+    def _record_stop_proof(self, pos, action, kind, detail):
+        """One proof event for a client-side stop decision, through the
+        shared funnel (never raises — recording must never stop the
+        loop). Mirrors PositionManager._record_proof: the action is
+        the counted ``stop_loss_hit``, so a loop-closed stop lands in
+        the same proof-of-fire counter as a venue stop hit."""
+        account_id = (getattr(self._executor, "account_id", "")
+                      or (self._profile.name if self._profile else ""))
+        try:
+            record_proof_event(
+                state, account_id=account_id, symbol=pos.symbol,
+                strategy_id=getattr(pos, "strategy_id", None),
+                position_id=pos.position_id, action=action, kind=kind,
+                detail=detail)
+        except Exception:  # noqa: BLE001 - proof recording never raises
+            log.exception("CexLiveEngine: stop proof event failed")
 
     def _ensure_feed(self) -> None:
         """(Re)bind the plane's feed to the venue actually in use.
@@ -341,6 +464,16 @@ class CexLiveEngine:
     def start(self, interval: float = 30.0) -> bool:
         if self._thread and self._thread.is_alive():
             return True
+        # Live gate (design §8.5, joint م8): live execution needs live
+        # consent — the venue's live_armed. Refused BEFORE connecting,
+        # so no venue account is touched without consent.
+        if (not self._paper and self._venue.mode == "live"
+                and not self._venue.live_armed):
+            self._errors.append("cex_live_consent_required")
+            log.error("CexLiveEngine: live consent missing — refusing to "
+                      "start the live loop (mode live, venue not "
+                      "live_armed)")
+            return False
         self._stop.clear()
         if not self.connect():
             return False
@@ -382,6 +515,18 @@ class CexLiveEngine:
             "errors": self._errors[-5:],
             "running": bool(self._thread and self._thread.is_alive()),
         })
+        if self._profile is not None:
+            base["bound"] = True
+            base["profile"] = self._profile.name
+            base["exchange"] = self._profile.exchange
+            base["mode"] = self._profile.mode
+            base["market_type"] = self._profile.market_type
+            base["live_armed"] = bool(
+                getattr(self._venue, "live_armed", False))
+            if self._binding is not None:
+                base["binding"] = self._binding.as_dict()
+        else:
+            base["bound"] = False
         if self._paper:
             base["paper_stats"] = {
                 sym: self._paper_desks[sym].stats()

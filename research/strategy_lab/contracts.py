@@ -51,6 +51,18 @@ VENUE_CEX = "cex"
 VENUE_MATCH_TRADER = "match-trader"
 VENUE_UNKNOWN = "unknown"
 
+# CEX asset -> venue instrument id. The single table the registry bind
+# and the lab autogen both read (joint م8): a cleared CEX asset such as
+# "btcusdt" becomes the exchange instrument "BTC-USDT" through this
+# table only -- never by string surgery, never by guessing. An asset
+# with no entry here is dropped by the derivation, never inferred. A
+# new CEX asset means a new row here plus a governance decision; the
+# table is the registry's vocabulary, not a runtime guess.
+CEX_ASSET_TO_INST = {
+    "btcusdt": "BTC-USDT",
+    "ethusdt": "ETH-USDT",
+}
+
 
 # ISO 4217 alphabetic currency codes. The classifier below is structural: a
 # six-letter symbol made of two of these codes is a forex pair. This is the

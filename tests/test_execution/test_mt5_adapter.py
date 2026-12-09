@@ -396,6 +396,34 @@ def test_positions_sync_and_reconcile(monkeypatch, adapter):
     assert closed.unrealized_pnl == 0.0
 
 
+def test_sync_does_not_close_paper_positions_as_mt5(monkeypatch, adapter):
+    """Paper/simulated positions never exist at the venue: a sync with an
+    empty remote must not close them and must not re-persist them as mt5
+    (Dec 9: paper fills for 1556265 were closed by this loop and stored
+    as venue mt5 with no ticket, -$52.55 of fake PnL)."""
+    import uuid
+
+    _live_creds(monkeypatch)
+    fake = _make_fake_mt5()
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    fake.positions_get = lambda: []
+    paper = PositionState(
+        position_id=str(uuid.uuid4()), symbol="BTCUSD",
+        direction=TradeDirection.LONG, volume=0.12,
+        entry_price=50000.0, current_price=50000.0, venue="paper")
+    state.add_position(paper)
+    persisted = []
+    monkeypatch.setattr(
+        "execution.trade_persistence.persist_position",
+        lambda pos, account_id="", venue="mt5": persisted.append(
+            (pos.position_id, venue)) or True)
+    adapter.sync_positions()
+    still_open = state.get_position(paper.position_id)
+    assert still_open is not None
+    assert still_open.status.value == "open"
+    assert all(pid != paper.position_id for pid, _ in persisted)
+
+
 def test_positions_sync_converts_server_open_time_to_utc(
         monkeypatch, adapter):
     """Broker timestamps are server-local (UTC+1 here); canonical

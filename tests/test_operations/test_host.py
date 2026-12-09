@@ -158,8 +158,11 @@ def test_an_unhealthy_backend_is_started_with_its_rails(tmp_path):
 
     snapshot = host.run_once()
 
+    # No "paper" rail: the paper watch is manual-only since Dec 9, when
+    # its auto-start let simulated fills leak into a live account's
+    # positions (1556265). Start it explicitly via POST /paper/engine/start.
     assert ensure.calls == ["healthy?", "healthy?", "start_backend",
-                            "wait_healthy", "rail", "paper", "cex"]
+                            "wait_healthy", "rail", "cex"]
     backend = snapshot["services"][-1]
     assert backend["healthy"] is True
     assert backend["action"] == "started pid=4321; healthy=True"

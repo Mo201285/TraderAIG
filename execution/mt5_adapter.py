@@ -702,6 +702,16 @@ class MT5Adapter:
             if local.account_id and acct and local.account_id != acct:
                 continue
             if local.position_id not in remote:
+                # Simulated/paper positions never exist at the venue, so
+                # "no longer present remotely" does not apply to them:
+                # closing one here books a fake exit and re-persists it
+                # as venue mt5 (Dec 9: paper fills for 1556265 were
+                # closed by this loop and stored as mt5 with no ticket).
+                # The paper desk owns their lifecycle; leave them alone.
+                # Untagged ("") stays legacy behaviour: an untagged
+                # position is single-account state treated as ours.
+                if str(getattr(local, "venue", "") or "") not in ("", "mt5"):
+                    continue
                 venue_pnl = self._venue_realized_pnl(local.position_id)
                 if venue_pnl is not None:
                     state.close_position(local.position_id,

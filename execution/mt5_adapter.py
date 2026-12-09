@@ -92,10 +92,14 @@ class MT5Adapter:
     """Single facade over the live MT5 terminal.
 
     Two connection paths, in order of preference:
-      1. Explicit credentials (MT5_LOGIN / MT5_PASSWORD / MT5_SERVER).
-      2. Session attach: a running terminal (portable install on this
+      1. Session attach: a running terminal (portable install on this
          machine) is adopted through its data directory, reusing the
-         already-authorized demo account *(no password needed)*.
+         already-authorized demo account *(no password needed)*. First,
+         because a credentials attempt with a stale vault password
+         disconnects the terminal and destroys the saved session a
+         later fallback would need (Wednesday Dec 9 poisoning).
+      2. Explicit credentials (MT5_LOGIN / MT5_PASSWORD / MT5_SERVER),
+         when the terminal holds no usable session.
 
     One adapter serves one account. By default (no arguments) it serves
     the configured account from ``settings.mt5`` -- the global singleton
@@ -309,14 +313,47 @@ class MT5Adapter:
         except Exception:  # noqa: BLE001
             return False
 
-    def connect(self) -> bool:
-        """Connect using credentials if set, else attach to a running terminal.
+    def _verify_attached_account(self, mt5) -> bool:
+        """True when the attached terminal matches the expected identity.
 
-        Arbitration happens BEFORE initialize(): that call binds this whole
-        process to one terminal/login, so two processes (backend and a worker)
-        doing it on one profile is the race documented in acceptance report
-        §112. The lock is held until disconnect() or process exit. Contenders
-        fail closed instead of silently competing for the same terminal.
+        Only enforced when an expected (login, server) is configured; an
+        adapter with no expected identity keeps the pre-existing
+        session-attach behaviour (bind whatever the terminal holds).
+        """
+        expected_login = int(self.login or 0)
+        expected_server = str(self.server or "")
+        if expected_login <= 0 and not expected_server:
+            return True
+        try:
+            info = mt5.account_info()
+        except Exception:  # noqa: BLE001
+            return False
+        if info is None:
+            return False
+        try:
+            login = int(getattr(info, "login", 0) or 0)
+        except (TypeError, ValueError):
+            return False
+        server = str(getattr(info, "server", "") or "")
+        return login == expected_login and server == expected_server
+
+    def connect(self) -> bool:
+        """Connect to the terminal, preferring its own authorized session.
+
+        Attempts, in order:
+        1. session-attach -- initialize(path) only, using the running
+           terminal's saved session. Preferred because a credentials
+           attempt with a stale vault password disconnects the terminal
+           and overwrites its saved password, destroying the very session
+           a later fallback would need.
+        2. credentials -- initialize(login, password, server, path) from
+           the vault/settings, when available.
+
+        After each successful initialize the bound account is verified
+        against the expected (login, server) when one is configured; a
+        mismatch shuts the session down and tries the next method. The
+        lock is held until disconnect() or process exit; contenders fail
+        closed instead of silently competing for the same terminal.
         """
         mt5 = _mt5()
         if self._initialized and self.connected:
@@ -328,31 +365,60 @@ class MT5Adapter:
             log.error(f"{self._last_error}; refusing mt5.initialize()")
             return False
 
+        methods = []
+        if self._terminal_running() and self.terminal_path:
+            methods.append("session-attach")
         if self.available:
-            args = {
-                "login": self.login,
-                "password": self.password,
-                "server": self.server,
-            }
-            if self.terminal_path:
-                args["path"] = self.terminal_path
-            ok = mt5.initialize(**args)
-            mode = "credentials"
-        elif self._terminal_running() and self.terminal_path:
-            # Attach to the already-running portable terminal (authorized
-            # demo session) without touching credentials.
-            ok = mt5.initialize(path=self.terminal_path, timeout=15000)
-            mode = "session-attach"
-        else:
+            methods.append("credentials")
+        if not methods:
             terminal_ownership.release(self.terminal_path)
             self._last_error = ("MT5_LOCKED: no credentials (MT5_LOGIN/MT5_PASSWORD/"
                                 "MT5_SERVER) and no running terminal to attach to")
             log.warning(self._last_error)
             return False
 
+        ok = False
+        mode = ""
+        last_error = ""
+        for index, mode in enumerate(methods):
+            if mode == "session-attach":
+                ok = mt5.initialize(path=self.terminal_path, timeout=15000)
+            else:
+                args = {
+                    "login": self.login,
+                    "password": self.password,
+                    "server": self.server,
+                }
+                if self.terminal_path:
+                    args["path"] = self.terminal_path
+                ok = mt5.initialize(**args)
+            if not ok:
+                last_error = str(mt5.last_error())
+                suffix = (
+                    "; trying next method"
+                    if index + 1 < len(methods) else ""
+                )
+                log.warning(f"MT5 initialize failed ({mode}): {last_error}{suffix}")
+                continue
+            if self._verify_attached_account(mt5):
+                break
+            log.error(
+                f"MT5 {mode} bound a different account than "
+                f"({self.login}, {self.server}); trying next method"
+            )
+            try:
+                mt5.shutdown()
+            except Exception:  # noqa: BLE001
+                pass
+            last_error = (
+                "MT5_ACCOUNT_MISMATCH: attached account is not the expected "
+                f"({self.login}, {self.server})"
+            )
+            ok = False
+
         if not ok:
             terminal_ownership.release(self.terminal_path)
-            self._last_error = str(mt5.last_error())
+            self._last_error = last_error or "MT5 initialize failed"
             log.error(f"MT5 initialize failed ({mode}): {self._last_error}")
             return False
 

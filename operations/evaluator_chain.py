@@ -187,8 +187,10 @@ class ChainReasonCode(str, Enum):
     SL_BELOW_FLOOR = "sl_below_floor"
     SIZE_REFUSED = "size_refused"
     COMMISSION_KILLS_EV = "commission_kills_ev"
+    FEES_UNKNOWN = "fees_unknown"
     PRETRADE_CHECK_FAILED = "pretrade_check_failed"
     TRANSPORT_UNAVAILABLE = "transport_unavailable"
+    CEX_LIVE_CONSENT_REQUIRED = "cex_live_consent_required"
     PUSH_UNCONFIGURED = "push_unconfigured"
     SIGNAL_BACKEND_UNAVAILABLE = "signal_backend_unavailable"
     AUTO_MODE_NO_RECOMMENDATION = "auto_mode_no_recommendation"
@@ -840,6 +842,19 @@ class VenueAdapter(ABC):
         it (the MT5 adapter: FundedNext terms)."""
         return 0.0
 
+    def commission_for(
+            self, symbol: str, instrument_type: str, lots: float,
+            entry_price: float) -> Optional[float]:
+        """Round-trip commission in USD for one sized trade, or
+        None when the venue cannot price it. The default is the
+        per-lot term x lots x 2 sides (the MT5/Match-Trader
+        shape). A venue whose fee is ad valorem (CEX: a taker
+        fraction of notional) overrides this and returns None
+        while its fee tier is unknown -- an unknown fee refuses
+        the recommendation, it is never guessed as zero."""
+        return (self.commission_per_lot(instrument_type)
+                * float(lots) * 2.0)
+
     def max_lots(self, instrument_type: str) -> Optional[float]:
         """Venue/competition lot cap for one trade. None means
         the venue states no cap -- the venue volumeMax still
@@ -1371,6 +1386,507 @@ class MatchTraderVenueAdapter(VenueAdapter):
         return 0.0
 
 
+class SpotLongOnlySignalBackend(SignalBackend):
+    """A signal backend that only lets long observations through.
+
+    OKX spot (``tdMode: "cash"``) has no short side: a short signal
+    cannot be executed on the venue, so it is refused here -- the
+    chain records it as no signal with the reason in the text, never
+    as a short recommendation a manual trader could not fill. Perps
+    (a later fork, design §8.2) would carry their own backend.
+    """
+
+    def __init__(self, inner: SignalBackend) -> None:
+        self._inner = inner
+
+    def build_variant(
+            self, entry: Dict[str, Any],
+            definitions: Dict[str, Any],
+    ) -> Tuple[Optional[Any], Optional[str]]:
+        return self._inner.build_variant(entry, definitions)
+
+    def fresh_signal(
+            self, variant: Any, candles: Sequence[Any],
+    ) -> Tuple[Optional[Any], Optional[str]]:
+        obs, problem = self._inner.fresh_signal(variant, candles)
+        if problem:
+            return None, problem
+        if str(getattr(obs, "direction", "")) != "long":
+            return None, (
+                "short signal refused: OKX spot has no short side "
+                "(cash mode) -- a short observation is not a "
+                "recommendation on this venue")
+        return obs, None
+
+
+class CexVenueAdapter(VenueAdapter):
+    """The CEX (OKX spot) venue adapter: public OKX bars, book
+    spread, marked balances, ad valorem taker fees.
+
+    The venue is injected -- a bound venue from the m8 bind
+    (``bind_cex_engine``), or a factory that builds one at
+    connect time. The adapter never builds a venue itself, never
+    resolves credentials, never starts an engine: connect is the
+    bind (or the re-check of an already-bound venue), and the
+    live-consent gate is re-checked there for a live profile
+    (the bind enforces it first; this is defence-in-depth).
+    Bars are OKX history candles only -- no Twelve Data, no
+    cloud-bar fallback anywhere. OKX times are real UTC
+    (design §8.4: no MT5 +3600s offset), so the bar offset is
+    always 0. The staleness gate is the chain's 900s -- stricter
+    than the design's 2h crypto outer bound (§8.3), which it
+    subsumes. The SL floor is the chain's max(2x spread, 10x
+    tick): on spot the spread is the live book (best ask minus
+    best bid, from the public ticker) and the tick is the
+    instrument's tickSz -- both exist on spot, so the rule
+    applies directly. One unit of base is one "lot": the USD
+    value of a 1.0 price move for one lot is $1.00 on a
+    USDT-quoted instrument (the m9 USDT-only equity convention).
+    Fees are ad valorem: the round trip is 2 x taker x lots x
+    entry price, taker from the account's fee tier (the binding's
+    discovery, else a lazy venue read); an unknown fee tier
+    refuses the recommendation (FEES_UNKNOWN), it is never
+    guessed as zero. An open position on spot is a base-currency
+    balance at or above the instrument's minimum size.
+    """
+
+    venue = "cex"
+
+    def __init__(
+            self, venue: Any = None,
+            venue_factory: Optional[Callable[[], Tuple[Any, Any]]] = None,
+            profile: Optional[AccountProfile] = None,
+            binding: Any = None,
+            signal: Optional[SignalBackend] = None,
+            paper_equity: Optional[float] = None) -> None:
+        super().__init__(
+            signal=signal
+            or SpotLongOnlySignalBackend(RepoSignalBackend()))
+        self._venue = venue
+        self._venue_factory = venue_factory
+        self._profile = profile
+        self._binding = binding
+        self._paper_equity = _opt_float(paper_equity)
+        self._account: Dict[str, Any] = {}
+        self._specs: Dict[str, Dict[str, Any]] = {}
+        self._fees: Dict[str, Optional[float]] = {}
+        self._discovery_notes: List[str] = []
+        self._discovered = False
+
+    def _require_venue(self) -> Any:
+        if self._venue is None:
+            raise ChainError(
+                ChainReasonCode.TRANSPORT_UNAVAILABLE,
+                "CEX venue is not connected -- connect() builds the "
+                "bound venue first")
+        return self._venue
+
+    def _inst_for(self, symbol: str) -> str:
+        from research.strategy_lab.contracts import CEX_ASSET_TO_INST
+
+        inst = CEX_ASSET_TO_INST.get(str(symbol or "").strip().lower())
+        if not inst:
+            raise ChainError(
+                ChainReasonCode.BARS_UNAVAILABLE,
+                f"{symbol}: no instrument mapping in "
+                f"CEX_ASSET_TO_INST -- the asset is not in the CEX "
+                f"vocabulary")
+        return inst
+
+    def _spec_for(self, symbol: str) -> Dict[str, Any]:
+        key = str(symbol or "").upper()
+        if not self._discovered:
+            self.discover_offered()
+        spec = self._specs.get(key)
+        if spec is None:
+            raise ChainError(
+                ChainReasonCode.FEED_UNKNOWN,
+                f"{symbol}: no usable instrument spec (not offered "
+                f"or unparsable)")
+        return spec
+
+    def connect(self, account: Dict[str, Any]) -> Dict[str, Any]:
+        """Build (or re-check) the bound venue. The bind is the
+        m8 construction site: profile validation, the live gate,
+        registry clearance, exchange discovery. A bind refusal
+        is a ChainError -- the run aborts, exit 2, never a
+        recommendation on an unbound venue."""
+        self._account = dict(account)
+        if self._venue is None:
+            if self._venue_factory is None:
+                raise ChainError(
+                    ChainReasonCode.TRANSPORT_UNAVAILABLE,
+                    "no CEX venue or venue factory wired -- the bind "
+                    "(m8) builds the venue from the profile")
+            try:
+                venue, binding = self._venue_factory()
+            except ChainError:
+                raise
+            except Exception as exc:
+                raise ChainError(
+                    ChainReasonCode.TRANSPORT_UNAVAILABLE,
+                    f"CEX bind failed: {exc}") from exc
+            self._venue = venue
+            if binding is not None:
+                self._binding = binding
+        venue = self._venue
+        if self._profile is not None:
+            if (self._profile.mode or "").lower() == "live" and not bool(
+                    getattr(venue, "live_armed", False)):
+                raise ChainError(
+                    ChainReasonCode.CEX_LIVE_CONSENT_REQUIRED,
+                    f"CEX live evaluation for profile "
+                    f"{self._profile.name!r} needs live consent: mode "
+                    f"is live but the venue is not live_armed")
+        login = str(account.get("login") or "")
+        if not login and self._profile is not None:
+            login = self._profile.name
+        return {"login": login, "server": ""}
+
+    def discover_offered(self) -> Dict[str, Any]:
+        """The exchange's listed spot instruments, keyed by the
+        chain's symbol (the registry asset, upper-cased). An
+        instrument outside the CEX_ASSET_TO_INST vocabulary, a
+        non-USDT quote, or an unparsable spec is skipped and
+        noted -- it is then SYMBOL_NOT_OFFERED, never evaluated
+        on a guessed spec. An empty discovery is a failed read,
+        never an empty offered set."""
+        from operations.cex_registry_bind import discover_cex_instruments
+        from research.strategy_lab.contracts import CEX_ASSET_TO_INST
+
+        venue = self._require_venue()
+        instruments = discover_cex_instruments(venue)
+        if not instruments:
+            raise ChainError(
+                ChainReasonCode.SYMBOLS_UNDISCOVERED,
+                "instrument discovery returned nothing -- the "
+                "exchange read failed or lists no spot instruments")
+        reverse = {inst: asset
+                   for asset, inst in CEX_ASSET_TO_INST.items()}
+        offered: Dict[str, Any] = {}
+        notes: List[str] = []
+        for inst, spec in instruments.items():
+            asset = reverse.get(inst)
+            if asset is None:
+                continue
+            if str(spec.get("quote_ccy") or "").upper() != "USDT":
+                notes.append(
+                    f"{inst}: quote is "
+                    f"{spec.get('quote_ccy')!r}, not USDT -- skipped")
+                continue
+            min_sz = spec.get("min_sz")
+            tick_sz = spec.get("tick_sz")
+            lot_sz = spec.get("lot_sz")
+            if (min_sz is None or min_sz <= 0
+                    or tick_sz is None or tick_sz <= 0
+                    or lot_sz is None or lot_sz <= 0):
+                notes.append(
+                    f"{inst}: instrument spec unparsable (min/tick/"
+                    f"lot) -- skipped")
+                continue
+            offered[asset.upper()] = {
+                "volumeMin": min_sz, "volumeMax": None,
+                "volumeStep": lot_sz, "contractSize": 1.0,
+                "tick": tick_sz, "instId": inst,
+                "base_ccy": spec.get("base_ccy"),
+                "quote_ccy": spec.get("quote_ccy"),
+            }
+        self._specs = offered
+        self._discovery_notes = notes
+        self._discovered = True
+        return offered
+
+    def fetch_bars(
+            self, symbol: str, limit: int = BARS_M1,
+            now_s: Optional[float] = None,
+    ) -> Tuple[List[VenueBar], int]:
+        """Newest M1 OKX history candles, forming bar dropped,
+        ascending, real UTC times. Offset is always 0 (design
+        §8.4: no MT5 server offset). A last bar older than 900s
+        is a failed read, never "no signal"."""
+        venue = self._require_venue()
+        inst = self._inst_for(symbol)
+        now = time.time() if now_s is None else float(now_s)
+        try:
+            rows = venue.fetch_history_candles(
+                inst, timeframe="M1", count=int(limit))
+        except Exception as exc:
+            raise ChainError(
+                ChainReasonCode.BARS_UNAVAILABLE,
+                f"{symbol}: history-candles read failed: "
+                f"{exc}") from exc
+        if not rows:
+            raise ChainError(
+                ChainReasonCode.BARS_UNAVAILABLE,
+                f"{symbol}: history-candles returned no bars")
+        bars: List[VenueBar] = []
+        try:
+            for row in rows:
+                ts = float(getattr(row, "time", 0.0))
+                if ts + FORMING_MARGIN_S > now:
+                    continue  # forming bar: not a completed signal bar
+                bars.append(VenueBar(
+                    time=ts,
+                    open=float(getattr(row, "open")),
+                    high=float(getattr(row, "high")),
+                    low=float(getattr(row, "low")),
+                    close=float(getattr(row, "close")),
+                    tick_volume=float(getattr(row, "tick_volume", 0.0)
+                                      or 0.0),
+                    volume=float(getattr(row, "volume", 0.0) or 0.0)))
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise ChainError(
+                ChainReasonCode.BARS_UNAVAILABLE,
+                f"{symbol}: history-candles row unparsable: "
+                f"{exc}") from exc
+        if len(bars) < MIN_COMPLETED_BARS:
+            raise ChainError(
+                ChainReasonCode.BARS_TOO_FEW,
+                f"{symbol}: only {len(bars)} completed M1 bars "
+                f"(need >= {MIN_COMPLETED_BARS} for features)")
+        bars.sort(key=lambda b: b.time)
+        if now - bars[-1].time > STALE_BAR_MAX_S:
+            raise ChainError(
+                ChainReasonCode.BARS_STALE,
+                f"{symbol}: last bar is "
+                f"{int(now - bars[-1].time)}s stale "
+                f"(> {STALE_BAR_MAX_S}s)")
+        return bars, 0
+
+    def spread_snapshot(self, symbol: str) -> Dict[str, Any]:
+        """Live book from the public ticker: best bid/ask, spread,
+        tick from the instrument spec. A missing, zero, or crossed
+        book is a failed read -- a 0.0 spread refuses, never
+        passes (the step-8 rule)."""
+        venue = self._require_venue()
+        inst = self._inst_for(symbol)
+        try:
+            ticker = venue.fetch_ticker(inst)
+        except Exception as exc:
+            raise ChainError(
+                ChainReasonCode.FEED_UNKNOWN,
+                f"{symbol}: ticker read failed: {exc}") from exc
+        if not isinstance(ticker, dict) or not ticker.get("ok"):
+            error = (ticker.get("error") if isinstance(ticker, dict)
+                     else "no data")
+            raise ChainError(
+                ChainReasonCode.FEED_UNKNOWN,
+                f"{symbol}: no live ticker ({error})")
+        bid = _opt_float(ticker.get("bid"))
+        ask = _opt_float(ticker.get("ask"))
+        if (bid is None or ask is None or bid <= 0 or ask <= 0
+                or ask <= bid):
+            raise ChainError(
+                ChainReasonCode.FEED_UNKNOWN,
+                f"{symbol}: ticker bid/ask unusable "
+                f"(bid={ticker.get('bid')!r}, "
+                f"ask={ticker.get('ask')!r}) -- a crossed or zero "
+                f"book refuses, never passes")
+        spec = self._spec_for(symbol)
+        return {"bid": bid, "ask": ask, "spread": ask - bid,
+                "tick": float(spec["tick"]), "spec": spec}
+
+    def _mark_price(self, ccy: str) -> Optional[float]:
+        """The live mid price of one base currency in USDT, or
+        None when it cannot be marked (no instrument mapping, no
+        ticker, a crossed book). Marking is a real valuation off
+        the public ticker, never a guessed rate."""
+        inst = None
+        for spec in self._specs.values():
+            if str(spec.get("base_ccy") or "").upper() == ccy.upper():
+                inst = spec.get("instId")
+                break
+        if not inst:
+            return None
+        try:
+            ticker = self._require_venue().fetch_ticker(inst)
+        except Exception:
+            return None
+        if not isinstance(ticker, dict) or not ticker.get("ok"):
+            return None
+        bid = _opt_float(ticker.get("bid"))
+        ask = _opt_float(ticker.get("ask"))
+        if bid is None or ask is None or bid <= 0 or ask <= 0:
+            return None
+        return (bid + ask) / 2.0
+
+    def live_context(
+            self, risk_state: Optional[Dict[str, Any]] = None,
+            now: Optional[float] = None,
+    ) -> VenueContext:
+        """Live equity + open positions from the venue. Testnet /
+        live read the account balances: equity is the USDT free
+        balance plus each base holding marked at its live ticker
+        mid (a real mark-to-market, never a guessed valuation) --
+        a currency with no instrument mapping, or an unreadable
+        ticker, leaves equity unknown. An open position on spot
+        is a base-currency balance at or above the instrument's
+        minimum size. Paper has no venue account to read: equity
+        is the configured paper_equity seed, and paper holdings
+        are not visible (noted, never assumed empty)."""
+        venue = self._require_venue()
+        notes = list(self._discovery_notes)
+        equity: Optional[float] = None
+        open_symbols: Tuple[str, ...] = ()
+        open_count = 0
+        mode = (getattr(venue, "mode", "") or "").lower()
+        if mode == "paper":
+            if self._paper_equity is None:
+                raise ChainError(
+                    ChainReasonCode.TERMINAL_UNAVAILABLE,
+                    "paper profile needs paper_equity in the account "
+                    "config -- a paper account has no venue balances "
+                    "to read")
+            equity = self._paper_equity
+            notes.append(
+                "paper equity is the configured paper_equity seed, "
+                "not a venue read")
+            notes.append(
+                "paper holdings are not visible to the evaluator "
+                "(no engine read) -- a paper position on the same "
+                "symbol is not detected")
+        else:
+            try:
+                balances = venue.fetch_balances()
+            except Exception as exc:
+                balances = {"ok": False, "error": str(exc)}
+            if not isinstance(balances, dict) or not balances.get("ok"):
+                notes.append(
+                    "balances unreadable -- equity unknown, risk "
+                    "lines cannot be checked")
+            else:
+                items = balances.get("balances") or {}
+                if not self._discovered:
+                    self.discover_offered()
+                if not items:
+                    notes.append("no balances -- equity unknown")
+                else:
+                    total = 0.0
+                    unvalued: List[str] = []
+                    for ccy, row in items.items():
+                        free = _opt_float(row.get("free")) or 0.0
+                        if free <= 0:
+                            continue
+                        if ccy == "USDT":
+                            total += free
+                            continue
+                        price = self._mark_price(ccy)
+                        if price is None:
+                            unvalued.append(ccy)
+                            continue
+                        total += free * price
+                    if unvalued:
+                        notes.append(
+                            "cannot value "
+                            f"{', '.join(sorted(unvalued))} at the "
+                            f"live ticker -- equity unknown")
+                    else:
+                        equity = total
+                held: List[str] = []
+                for asset, spec in self._specs.items():
+                    row = items.get(spec.get("base_ccy") or "") or {}
+                    free = _opt_float(row.get("free")) or 0.0
+                    if free >= float(spec["volumeMin"]):
+                        held.append(asset)
+                open_symbols = tuple(sorted(held))
+                open_count = len(open_symbols)
+        if risk_state is None:
+            seeded = (("day-start/peak seeded from current equity "
+                       "(first run of the day)",)
+                      if equity is not None else ())
+            return VenueContext(
+                equity=equity, day_start_equity=equity,
+                peak_equity=equity,
+                start_equity=_opt_float(
+                    self._account.get("baseline")),
+                open_symbols=open_symbols,
+                open_count=open_count,
+                notes=tuple(list(notes) + list(seeded)))
+        return VenueContext(
+            equity=equity,
+            day_start_equity=_opt_float(
+                risk_state.get("day_start_equity")),
+            peak_equity=_opt_float(risk_state.get("peak_equity")),
+            start_equity=_opt_float(
+                self._account.get("baseline")),
+            open_symbols=open_symbols,
+            open_count=open_count,
+            notes=tuple(notes))
+
+    def usd_per_lot(
+            self, symbol: str, spec: Any,
+    ) -> Tuple[Optional[float], Optional[str]]:
+        """USD value of a 1.0 price move for one lot: $1.00 on a
+        USDT-quoted spot instrument (one unit of base moves $1
+        per $1 of price). Anything else is unknown, never a
+        guessed conversion."""
+        quote = ""
+        if isinstance(spec, dict):
+            quote = str(spec.get("quote_ccy") or "").upper()
+        if quote != "USDT":
+            return None, (f"no USD value for {symbol}: quote "
+                          f"currency is {quote or 'unknown'!r}, "
+                          f"not USDT")
+        return 1.0, None
+
+    def instrument_type(
+            self, strategy_id: str,
+            definitions: Dict[str, Any]) -> str:
+        """Crypto unless the definitions snapshot states otherwise
+        (the base default of "forex" would mislabel a CEX
+        strategy)."""
+        return ((definitions.get("strategies") or {})
+                .get(strategy_id, {}).get("instrument_type")
+                or "crypto")
+
+    def commission_per_lot(self, instrument_type: str) -> float:
+        """Unused on CEX: the fee is ad valorem, priced by
+        commission_for (taker fraction of notional), not per
+        lot. Kept at the 0.0 default so no per-lot term is ever
+        invented."""
+        return 0.0
+
+    def commission_for(
+            self, symbol: str, instrument_type: str, lots: float,
+            entry_price: float) -> Optional[float]:
+        """Round-trip commission in USD: 2 x taker x lots x entry
+        price (market orders pay taker). None while the taker
+        tier is unknown -- the chain then refuses FEES_UNKNOWN."""
+        taker = self._taker_fee(symbol)
+        if taker is None:
+            return None
+        return 2.0 * float(taker) * float(lots) * float(entry_price)
+
+    def _taker_fee(self, symbol: str) -> Optional[float]:
+        """The taker fraction for one instrument: the binding's
+        discovery first (no extra call), else one lazy venue
+        read, cached. Unknown or negative is None."""
+        inst = self._inst_for(symbol)
+        if inst in self._fees:
+            return self._fees[inst]
+        value: Optional[float] = None
+        if self._binding is not None:
+            known = (self._binding.fees or {}).get(inst)
+            if isinstance(known, dict):
+                value = _opt_float(known.get("taker"))
+        if value is None:
+            venue = self._require_venue()
+            try:
+                from operations.cex_registry_bind import (
+                    discover_cex_fees)
+                fees, _unknown = discover_cex_fees(venue, [inst])
+            except Exception:
+                fees = {}
+            if inst in fees:
+                value = _opt_float(fees[inst].get("taker"))
+        if value is None or value < 0:
+            self._fees[inst] = None
+            return None
+        self._fees[inst] = float(value)
+        return self._fees[inst]
+
+
+
 # ---------------------------------------------------------------------------
 # Recommendation build: SL floor -> step-9 sizing -> net-EV -> step-8 check
 # ---------------------------------------------------------------------------
@@ -1501,8 +2017,15 @@ def build_recommendation(
             problem=(f"no ev_r in the cleared evidence for {symbol}"),
             code=ChainReasonCode.EVIDENCE_INCOMPLETE.value,
             sizing=sizing)
-    commission = (adapter.commission_per_lot(instrument_type)
-                  * sizing.lots * 2.0)
+    commission = adapter.commission_for(
+        symbol, instrument_type, sizing.lots, entry_price)
+    if commission is None:
+        return RecommendationBuild(
+            problem=(f"fees unknown for {symbol} -- the taker fee "
+                     f"tier is not established, so net EV cannot be "
+                     f"computed and no recommendation is issued"),
+            code=ChainReasonCode.FEES_UNKNOWN.value,
+            sizing=sizing)
     net_ev_usd = ev_r * sizing.risk_usd - commission
     if net_ev_usd <= 0:
         return RecommendationBuild(

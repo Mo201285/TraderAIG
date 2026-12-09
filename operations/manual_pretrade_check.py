@@ -370,6 +370,17 @@ def _check_session(profile: AccountProfile, now: float) -> List[Reason]:
         return [Reason(
             PretradeReasonCode.SESSION_MALFORMED,
             "profile session must be an object")]
+    if session.get("mode") == "24/7":
+        # CEX sessions are 24/7 with no windows (design §8.2,
+        # step 7b): always open. A window on a 24/7 session is
+        # contradictory -- the profile layer already refuses it;
+        # this is defence-in-depth.
+        if (session.get("start") is not None
+                or session.get("end") is not None):
+            return [Reason(
+                PretradeReasonCode.SESSION_MALFORMED,
+                "a 24/7 session carries no start/end window")]
+        return []
     start = _parse_iso(session.get("start"))
     end_raw = session.get("end")
     end = _parse_iso(end_raw) if end_raw is not None else None

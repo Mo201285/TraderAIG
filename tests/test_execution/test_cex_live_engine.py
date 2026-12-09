@@ -331,3 +331,36 @@ def test_cex_engine_refused_cycle_does_not_stamp_last_cycle_at(monkeypatch):
     assert engine.cycle() == -1
     assert engine.status()["cycles"] == 0
     assert engine.status()["last_cycle_at"] is None
+
+# ---------------------------------------------------------------------------
+# Credential-slot routing (2026-12-09: paper resolved the testnet slot
+# against the production base, so every balance seed 401d)
+# ---------------------------------------------------------------------------
+
+
+def test_binance_paper_mode_resolves_live_key_slot(monkeypatch):
+    _paper_settings(monkeypatch)
+    seen = []
+    monkeypatch.setattr(
+        venues_mod, "_secret",
+        lambda slot, **kw: seen.append(slot) or ("k-" + slot))
+    venue = BinanceVenue(mode="paper")
+    assert "cex.binance.api_key" in seen
+    assert "cex.binance.api_secret" in seen
+    assert "cex.binance.testnet_key" not in seen
+    assert "cex.binance.testnet_secret" not in seen
+    assert venue._api_key == "k-cex.binance.api_key"
+    assert venue._api_secret == "k-cex.binance.api_secret"
+
+
+def test_binance_testnet_mode_still_resolves_testnet_slot(monkeypatch):
+    _paper_settings(monkeypatch, mode="testnet")
+    seen = []
+    monkeypatch.setattr(
+        venues_mod, "_secret",
+        lambda slot, **kw: seen.append(slot) or ("k-" + slot))
+    venue = BinanceVenue(mode="testnet")
+    assert "cex.binance.testnet_key" in seen
+    assert "cex.binance.testnet_secret" in seen
+    assert "cex.binance.api_key" not in seen
+    assert venue._api_key == "k-cex.binance.testnet_key"

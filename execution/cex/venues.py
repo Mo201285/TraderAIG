@@ -351,10 +351,15 @@ class BinanceVenue(VenueAdapter):
     def __init__(self, mode: Optional[str] = None,
                  api_key: str = "", api_secret: str = "",
                  account_id: str = "") -> None:
-        key_slot = ("cex.binance.api_key" if mode == self.LIVE
-                    else "cex.binance.testnet_key")
-        secret_slot = ("cex.binance.api_secret" if mode == self.LIVE
-                       else "cex.binance.testnet_secret")
+        # Paper mirrors the production account for reads (balance seed):
+        # it calls the production base and never places real orders
+        # (guarded), while a testnet key does not exist on production --
+        # resolving the testnet slot in paper mode 401s every balance
+        # seed (2026-12-09). Only testnet mode uses testnet credentials.
+        key_slot = ("cex.binance.testnet_key" if mode == self.TESTNET
+                    else "cex.binance.api_key")
+        secret_slot = ("cex.binance.testnet_secret" if mode == self.TESTNET
+                       else "cex.binance.api_secret")
         key = api_key or _secret(key_slot, account_id=account_id,
                                  venue=self.name, field="api_key")
         secret = api_secret or _secret(secret_slot, account_id=account_id,

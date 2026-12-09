@@ -4,9 +4,9 @@
     "wednesday-2026-12-09": {
       "venue": "mt5",
       "server": "FTTrading-Server",
-      "login": "<login>",
+      "login": "1900722",
       "symbols_offered": null,
-      "execution_mode": "advisory",
+      "execution_mode": "auto",
       "limits_provider": null,
       "limits_owner": {
         "per_trade_pct": 1.0,
@@ -18,11 +18,11 @@
         "risk_per_trade_pct": 1.0,
         "nominal_cap_pct": 6.0
       },
-      "cleared_file": null,
+      "cleared_file": "../files/wednesday-day-of-checklist/cleared_strategies.json",
       "session": {
         "start": "2026-12-09T12:00:00Z",
         "end": "2026-12-10T12:00:00Z",
-        "mode": "monitoring-only"
+        "mode": "trading"
       },
       "competition_id": null
     },

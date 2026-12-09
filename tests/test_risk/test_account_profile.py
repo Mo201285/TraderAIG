@@ -9,15 +9,16 @@
     base, cleared file (null rules, wrong-venue file, unscoped,
     missing), session window, competition id;
 (c) the Wednesday profile: loads from the shipped registry with
-    every known field, and refuses validation on the placeholder
-    login alone;
+    every known field, and validates clean in trading-ready AUTO
+    (login filled, cleared file bound, provider limits unknown);
 (d) loader: registry errors, unknown profile, unknown field,
     stored dd_rule;
 (e) live check (fake mt5): placeholder refuses before the terminal
     is touched, happy path discovers symbols, wrong login/server,
     init/info/symbols failures;
-(f) CLI: --list, --validate exit codes, --verify-live on the
-    placeholder profile.
+(f) CLI: --list, --validate exit codes, --verify-live on a
+    placeholder profile (synthetic; the shipped Wednesday profile
+    is trading-ready now).
 """
 from __future__ import annotations
 
@@ -212,29 +213,31 @@ def test_wednesday_profile_loads_with_every_known_field():
     assert wed.name == "wednesday-2026-12-09"
     assert wed.venue == "mt5"
     assert wed.server == "FTTrading-Server"
-    assert wed.login == "<login>"
+    assert wed.login == "1900722"
     assert wed.symbols_offered is None
-    assert wed.execution_mode == "advisory"
+    assert wed.execution_mode == "auto"
     assert wed.limits_provider is None
     assert wed.limits_owner == {
         "per_trade_pct": 1.0, "daily_pct": 3.0, "trailing_dd_pct": 10.0}
     assert wed.sizing_base == {
         "basis": "equity", "risk_per_trade_pct": 1.0,
         "nominal_cap_pct": 6.0}
-    assert wed.cleared_file is None
+    assert wed.cleared_file == "../files/wednesday-day-of-checklist/cleared_strategies.json"
     assert wed.session == {
         "start": "2026-12-09T12:00:00Z",
         "end": "2026-12-10T12:00:00Z",
-        "mode": "monitoring-only",
+        "mode": "trading",
     }
     assert wed.competition_id is None
-    assert wed.is_monitoring_only is True
+    assert wed.is_monitoring_only is False
 
 
-def test_wednesday_profile_refuses_validation_on_placeholder_login_only():
+def test_wednesday_profile_validates_clean_with_provider_unknown():
+    # Trading-ready AUTO (2026-12-09): login filled, cleared file bound.
+    # The provider limits stay unknown (null) and are recorded, not refused.
     result = wednesday().validate()
-    assert result.ok is False
-    assert result.codes() == ("login_placeholder",)
+    assert result.ok is True
+    assert result.codes() == ()
     assert result.unknowns == ("limits_provider",)
 
 
@@ -656,9 +659,13 @@ def test_live_check_happy_path_discovers_symbols():
 
 
 def test_live_check_placeholder_refuses_before_touching_terminal():
+    # The shipped Wednesday profile is trading-ready now, so the
+    # placeholder refusal is covered with a synthetic placeholder
+    # profile instead of the Wednesday one.
     mt5 = FakeMt5()
     check = ap.verify_against_terminal(
-        wednesday(), terminal_path=r"C:\mt5\terminal64.exe", mt5=mt5)
+        profile(login="<login>"), terminal_path=r"C:\mt5\terminal64.exe",
+        mt5=mt5)
     assert check.ok is False
     assert check.codes() == ("login_placeholder",)
     assert mt5.calls == []
@@ -727,11 +734,11 @@ def test_cli_list_exits_zero(capsys):
     assert "wednesday-2026-12-09" in capsys.readouterr().out
 
 
-def test_cli_validate_wednesday_exits_two(capsys):
+def test_cli_validate_wednesday_exits_zero(capsys):
     assert ap.main([
         "--registry", str(DEFAULT_REGISTRY_PATH),
-        "--profile", "wednesday-2026-12-09", "--validate"]) == 2
-    assert "login_placeholder" in capsys.readouterr().out
+        "--profile", "wednesday-2026-12-09", "--validate"]) == 0
+    assert "valid: yes" in capsys.readouterr().out
 
 
 def test_cli_validate_valid_profile_exits_zero(tmp_path, capsys):
@@ -743,12 +750,16 @@ def test_cli_validate_valid_profile_exits_zero(tmp_path, capsys):
     assert "valid: yes" in capsys.readouterr().out
 
 
-def test_cli_verify_live_wednesday_exits_two_without_mt5(capsys):
+def test_cli_verify_live_placeholder_exits_two_without_mt5(tmp_path, capsys):
     # The placeholder refuses before any terminal is touched, so
-    # this runs on Linux with no MetaTrader5 installed.
+    # this runs on Linux with no MetaTrader5 installed. The shipped
+    # Wednesday profile is trading-ready now, so the placeholder
+    # profile is synthetic (written to a tmp registry).
+    registry = _write_registry(
+        tmp_path, {"placeholder": dict(BASE, login="<login>")})
     assert ap.main([
-        "--registry", str(DEFAULT_REGISTRY_PATH),
-        "--profile", "wednesday-2026-12-09",
+        "--registry", str(registry),
+        "--profile", "placeholder",
         "--verify-live",
         "--terminal-path", r"C:\mt5\terminal64.exe"]) == 2
     assert "login_placeholder" in capsys.readouterr().out

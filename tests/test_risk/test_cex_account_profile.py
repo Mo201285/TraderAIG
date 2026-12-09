@@ -628,12 +628,14 @@ def test_okx_demo_dd_rule_and_watch():
     assert demo.effective_watch_cadence() == 30
 
 
-def test_wednesday_still_refuses_on_placeholder_only():
+def test_wednesday_now_validates_clean_in_auto():
+    # Trading-ready AUTO (2026-12-09): login filled, cleared file bound.
+    # The provider limits stay unknown (null) and are recorded, not refused.
     wed = ap.load_profile(
         "wednesday-2026-12-09", DEFAULT_REGISTRY_PATH)
     result = wed.validate()
-    assert result.ok is False
-    assert result.codes() == ("login_placeholder",)
+    assert result.ok is True
+    assert result.codes() == ()
     assert result.unknowns == ("limits_provider",)
 
 

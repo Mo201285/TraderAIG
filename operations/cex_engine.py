@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from core.config import settings
@@ -123,6 +124,7 @@ class CexLiveEngine:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._cycles: int = 0
+        self._last_cycle_at: Optional[str] = None
         self._errors: List[str] = []
         # Positions already observed without a stop (one proof event
         # each; the set keeps the observation from repeating every
@@ -228,6 +230,8 @@ class CexLiveEngine:
                 self._errors.append(str(exc))
 
         self._cycles += 1
+        self._last_cycle_at = datetime.now(timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")
         # Client-side stop (design §8.6, joint م8): the venue holds no
         # conditional orders, so the loop itself closes a position
         # whose stop the feed touched — before the manager's TP2 /
@@ -417,6 +421,8 @@ class CexLiveEngine:
                 self._errors.append(str(exc))
 
         self._cycles += 1
+        self._last_cycle_at = datetime.now(timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")
         self._pos_manager.tick(latest, attribution=school_board)
         if self._use_school_board and self._cycles % self._learn_every == 0:
             school_board.learn_from_ledger(ledger.all())
@@ -509,6 +515,7 @@ class CexLiveEngine:
         base.update({
             "paper": self._paper,
             "cycles": self._cycles,
+            "last_cycle_at": self._last_cycle_at,
             "symbols": self._symbols,
             "timeframe": self._timeframe,
             "htf_timeframe": self._htf_timeframe,

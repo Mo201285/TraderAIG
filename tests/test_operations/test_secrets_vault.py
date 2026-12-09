@@ -288,10 +288,18 @@ def test_gateway_refresh_applies_rotated_key(temp_vault):
     from execution.cex.gateway import CexGateway
     from core.config import settings
     venue_name = settings.cex.venue
+    mode = settings.cex.mode
+    # The venue resolves its key slot by mode (paper/live -> production
+    # slot, testnet -> testnet/demo slot); the rotated key must be written
+    # to the slot refresh() actually reads (2026-12-09: paper Binance moved
+    # from the testnet slot to the production slot so the balance seed stops
+    # 401ing; OKX already routes this way).
     if venue_name == "okx":
-        slot_key = "cex.okx.demo_api_key"     # OKX testnet = dedicated demo slot
+        slot_key = ("cex.okx.demo_api_key" if mode == "testnet"
+                    else "cex.okx.api_key")
     else:
-        slot_key = f"cex.{venue_name}.testnet_key"
+        slot_key = (f"cex.{venue_name}.testnet_key" if mode == "testnet"
+                    else f"cex.{venue_name}.api_key")
     g = CexGateway()
     temp_vault.set(slot_key, "ROTATED-VAULT-KEY-77")
     g.refresh()

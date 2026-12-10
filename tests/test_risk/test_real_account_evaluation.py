@@ -146,7 +146,10 @@ def test_halted_account_candidates_vetoed_with_halt_reason():
     assert "account halted pending evaluation" in decision.reason
     assert halt["halt_id"] in decision.reason
     # Short-circuit: the halt is the whole decision, not one reason among many.
-    assert [c["name"] for c in decision.checks] == ["evaluation_halt"]
+    # (The governance block check runs first and passes -- the candidate
+    # carries no blocked strategy -- so it is listed, but adds no reason.)
+    assert [c["name"] for c in decision.checks] == ["strategy_blocked",
+                                                    "evaluation_halt"]
 
 
 def test_halt_survives_roll_risk_day():

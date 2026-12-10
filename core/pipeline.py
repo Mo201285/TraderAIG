@@ -461,6 +461,7 @@ class TradingLoop:
             "sizing_mode": getattr(candidate, "sizing_mode", None),
             "requested_size": getattr(candidate, "requested_size", None),
             "resolved_size": getattr(candidate, "resolved_size", candidate.size),
+            "pre_discount_size": getattr(candidate, "pre_discount_size", None),
             "size_reason": getattr(candidate, "size_reason", None),
             "strategy_id": getattr(candidate, "strategy_id", None),
             "strategy_stage": getattr(candidate, "strategy_stage", None),
@@ -630,6 +631,13 @@ class TradingLoop:
         else:
             size = self._governor.compute_volume(candidate)
             reason = "dynamic_risk"
+
+        # The exposure cap binds the size the trade was sized at:
+        # record the computed volume BEFORE the single-source
+        # discount, so the governor's exposure check judges the full
+        # size, not the halved order (Dec 9 2026: 7.73 lots passed a
+        # 5.0-lot cap as 3.87).
+        candidate.pre_discount_size = size
 
         if delib.confluence_kind == "single_source_exception":
             size *= single_source_mult

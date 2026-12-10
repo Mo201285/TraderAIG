@@ -57,6 +57,9 @@ class VetoReasonCode(str, Enum):
     FEED_HEALTH = "feed_health"
     VENUE_CLOUD_DIVERGENCE = "venue_cloud_divergence"
     STRATEGY_GATE = "strategy_gate"
+    # Governance blocklist gate (risk/governor.py `_check_strategy_block`):
+    # a strategy stopped by a recorded governance decision.
+    STRATEGY_BLOCKED = "strategy_blocked"
     PORTFOLIO_ALLOCATION = "portfolio_allocation"
     CHALLENGE_POLICY = "challenge_policy"
     TOTAL_RISK_CAP = "total_risk_cap"

@@ -106,6 +106,12 @@ class Opportunity:
     confidence: float
     priority: int
     score: float
+    # Size the trade was sized at, before the single-source discount
+    # (see core/pipeline.py `_resolve_position_size`). Carried so the
+    # execution-time governor re-check judges the same size the
+    # screen-time check did. None when the candidate never sized
+    # through the pipeline.
+    pre_discount_size: Optional[float] = None
     status: OpportunityStatus = OpportunityStatus.SCAN
     risk_ok: bool = True
     risk_reason: str = "all checks passed"
@@ -172,6 +178,7 @@ class Opportunity:
             "stop_loss": self.stop_loss,
             "take_profit": self.take_profit,
             "size": self.size,
+            "pre_discount_size": self.pre_discount_size,
             "risk_reward": self.risk_reward,
             "confidence": self.confidence,
             "priority": self.priority,
@@ -599,6 +606,7 @@ class OpportunityEngine:
             stop_loss=candidate.stop_loss,
             take_profit=candidate.take_profit,
             size=candidate.size,
+            pre_discount_size=getattr(candidate, "pre_discount_size", None),
             risk_reward=candidate.risk_reward,
             confidence=candidate.confidence,
             priority=candidate.priority,
@@ -640,7 +648,7 @@ def rebuild_candidate(opp: Opportunity) -> TradeCandidate:
     """Reconstitute a TradeCandidate from a stored Opportunity for a fresh
     execution-time Risk Governor check. Only fields the governor reads are set;
     this is an execution hand-off, not a re-entry through the Candidate Board."""
-    return TradeCandidate(
+    candidate = TradeCandidate(
         candidate_id=opp.candidate_id or "OPP-" + opp.opportunity_id,
         thesis_id=opp.thesis_id,
         symbol=opp.symbol,
@@ -655,3 +663,8 @@ def rebuild_candidate(opp: Opportunity) -> TradeCandidate:
         strategy_id=opp.strategy_id,
         strategy_stage=opp.strategy_stage,
     )
+    # The exposure cap judges the pre-discount size: restore it so the
+    # execution-time re-check sees the same size the screen-time check
+    # did (None when the opportunity predates this field).
+    candidate.pre_discount_size = getattr(opp, "pre_discount_size", None)
+    return candidate

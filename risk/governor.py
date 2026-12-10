@@ -12,8 +12,11 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from enum import Enum
+from pathlib import Path
 from typing import Any, Dict, List, Optional
+import json
 import math
 import os
 import time
@@ -59,6 +62,60 @@ VENUE_CLOUD_DIVERGENCE_LIMIT = 0.01
 
 
 log = get_logger("risk.governor")
+
+# Governance strategy blocks: the durable record of strategies a
+# governance decision has stopped, whatever their stage.
+# `config/governance_blocks.json` is the file of record -- one list,
+# read by the governor, never a DB table -- with who decided, when,
+# why, and when the block lapses (null = until a governance decision
+# lifts it). The governor reloads it when the file changes, so a new
+# block takes effect on the next candidate without a restart. A
+# missing file means no blocks; a malformed file logs an error and is
+# treated as no blocks (the file is version-controlled and
+# CI-validated as JSON, so malformation is a deploy-time defect).
+GOVERNANCE_BLOCKS_PATH = (
+    Path(__file__).resolve().parents[1] / "config" / "governance_blocks.json"
+)
+
+
+def _load_governance_blocks(path: Path) -> Dict[str, Dict[str, Any]]:
+    """Active blocks keyed by strategy_id, from the blocks file."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except OSError:
+        return {}
+    except ValueError as exc:
+        log.error(f"Governance blocks file {path} is not valid JSON ({exc}); "
+                  "treating as no blocks")
+        return {}
+    blocks = raw.get("blocks") if isinstance(raw, dict) else None
+    if not isinstance(blocks, list):
+        log.error(f"Governance blocks file {path} has no 'blocks' list; "
+                  "treating as no blocks")
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for entry in blocks:
+        if not isinstance(entry, dict):
+            continue
+        sid = str(entry.get("strategy_id") or "").strip()
+        if sid:
+            out[sid] = entry
+    return out
+
+
+def _block_expiry_ts(value: Any) -> Optional[float]:
+    """Epoch seconds for an `expires_at` value, or None when it never lapses.
+
+    Accepts a date ("2026-12-10") or a datetime ("2026-12-10T00:00:00Z").
+    Raises ValueError on an unparsable value: the caller keeps the block
+    in force rather than letting a typo lapse it.
+    """
+    if value is None or str(value).strip() == "":
+        return None
+    parsed = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
 
 
 def _challenge_veto_permissions():
@@ -223,7 +280,8 @@ class RiskGovernor:
                  require_strategy_linkage: bool = False,
                  live_execution: bool = False,
                  evaluation_scope_resolver=None,
-                 evaluation_halt_store=None) -> None:
+                 evaluation_halt_store=None,
+                 governance_blocks_path=None) -> None:
         self._state = state_ref or state
         # stage_resolver(candidate) -> Optional[str] of the *current* registry
         # stage. When None, falls back to the stage recorded on the candidate.
@@ -242,6 +300,15 @@ class RiskGovernor:
         # feature inert: no scope, no halt check.
         self._evaluation_scope_resolver = evaluation_scope_resolver
         self._evaluation_halt_store = evaluation_halt_store
+        # Governance strategy blocks (config/governance_blocks.json):
+        # re-read when the file changes, so a block takes effect on
+        # the next candidate without a restart.
+        self._governance_blocks_path = (
+            Path(governance_blocks_path)
+            if governance_blocks_path is not None
+            else GOVERNANCE_BLOCKS_PATH)
+        self._governance_blocks: Dict[str, Dict[str, Any]] = {}
+        self._governance_blocks_mtime: Optional[float] = None
         # A halt whose persistence failed: still veto, retry on
         # the next call.
         self._pending_evaluation_halt: Optional[Dict[str, Any]] = None
@@ -269,6 +336,15 @@ class RiskGovernor:
 
         # Never judge on stale PnL: roll the daily ledger at the day boundary.
         self._state.roll_risk_day()
+
+        # Governance strategy block (config/governance_blocks.json): a
+        # strategy stopped by a recorded governance decision vetoes
+        # before any numeric check, whatever its stage. The Dec 9
+        # 2026 USDCAD v7 loss (-$1,055.56, ticket 62248004) happened
+        # because no such record existed: the "block" was an
+        # observation (184 candidates, 0 orders) plus a pending
+        # decision, never encoded anywhere.
+        checks.append(self._check_strategy_block(candidate, reasons))
 
         # Real-account evaluation cycle: an open halt refuses every
         # candidate before any other gate, and the halt survives the
@@ -991,11 +1067,25 @@ class RiskGovernor:
         rs = self._state.risk
         current = rs.exposure_by_symbol.get(candidate.symbol, 0.0)
         max_exposure = limit["max_leverage"] * 0.5
-        ok = current + candidate.size <= max_exposure
+        # The cap binds the size the trade was SIZED at, not the size
+        # it will be sent at. The pipeline halves the computed volume
+        # for a single-source candidate (see `_resolve_position_size`),
+        # but the risk the sizing budget approved was the full computed
+        # volume. Judging the halved size let a 7.73-lot candidate
+        # through a 5.0-lot cap as 3.87 lots (Dec 9 2026, USDCAD v7,
+        # -$1,055.56). `pre_discount_size` is recorded by the pipeline;
+        # paths that never size through it carry no such attribute and
+        # fall back to the candidate size, exactly as before.
+        proposed = getattr(candidate, "pre_discount_size", None)
+        if proposed is None:
+            proposed = candidate.size
+        proposed = float(proposed or 0.0)
+        ok = current + proposed <= max_exposure
         if not ok:
             reasons.append("symbol exposure limit exceeded")
         return {"name": "symbol_exposure", "passed": ok,
-                "detail": {"current": current, "proposed": candidate.size,
+                "detail": {"current": current, "proposed": proposed,
+                           "proposed_post_discount": candidate.size,
                            "max": max_exposure}}
 
     def _check_size(self, candidate: TradeCandidate,
@@ -1022,6 +1112,76 @@ class RiskGovernor:
         return {"name": "price_quality", "passed": ok,
                 "detail": {"spread": mk.spread, "ratio": spread_ratio,
                            "limit": limit}}
+
+    def _governance_block_for(self, strategy_id: str) -> Optional[Dict[str, Any]]:
+        """Active governance block for a strategy, or None.
+
+        The blocks file is re-read when it changes, so a governance
+        decision takes effect on the next candidate without a restart.
+        A missing file means no blocks. A block whose `expires_at` has
+        passed is inactive; one with a malformed expiry stays in force
+        (fail closed -- a block must lapse by a readable decision,
+        never by a typo).
+        """
+        if not strategy_id:
+            return None
+        path = self._governance_blocks_path
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            self._governance_blocks = {}
+            self._governance_blocks_mtime = None
+            return None
+        if self._governance_blocks_mtime != mtime:
+            self._governance_blocks = _load_governance_blocks(path)
+            self._governance_blocks_mtime = mtime
+        entry = self._governance_blocks.get(strategy_id)
+        if entry is None:
+            return None
+        expires_at = entry.get("expires_at")
+        if expires_at is None or str(expires_at).strip() == "":
+            return entry
+        try:
+            expiry = _block_expiry_ts(expires_at)
+        except ValueError:
+            log.error(f"Governance block for {strategy_id} has an "
+                      f"unparsable expires_at {expires_at!r}; keeping it "
+                      "in force")
+            return entry
+        if expiry is not None and time.time() >= expiry:
+            return None
+        return entry
+
+    def _check_strategy_block(self, candidate: TradeCandidate,
+                              reasons: List[str]) -> Dict:
+        """Governance blocklist gate (config/governance_blocks.json).
+
+        Runs FIRST in `veto_reason`, before any numeric check: a
+        strategy stopped by a recorded governance decision vetoes
+        whatever its stage, whatever its stop distance, whatever its
+        size. The Dec 9 2026 USDCAD v7 loss (-$1,055.56, ticket
+        62248004) happened because no such record existed -- the
+        "block" was an observation (184 candidates, 0 orders) plus a
+        pending decision, never encoded anywhere -- so the governor's
+        numeric checks were the only gate and the wide-stop candidate
+        passed them all.
+        """
+        sid = str(getattr(candidate, "strategy_id", "") or "")
+        entry = self._governance_block_for(sid) if sid else None
+        if entry is None:
+            return {"name": "strategy_blocked", "passed": True,
+                    "detail": {"active": False,
+                               "strategy_id": sid or None}}
+        reasons.append(
+            f"strategy {sid} blocked by governance decision "
+            f"({entry.get('blocked_by', 'governance')}, "
+            f"{entry.get('blocked_at', 'unknown')})")
+        return {"name": "strategy_blocked", "passed": False, "active": True,
+                "detail": {"strategy_id": sid,
+                           "blocked_by": entry.get("blocked_by"),
+                           "blocked_at": entry.get("blocked_at"),
+                           "reason": entry.get("reason"),
+                           "expires_at": entry.get("expires_at")}}
 
     def _check_strategy_gate(self, candidate: TradeCandidate,
                              reasons: List[str]) -> Dict:

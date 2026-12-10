@@ -1,0 +1,22 @@
+-- Recommendations step 3 (design §2.6 F6): record the runner that
+-- issued each alert in mirror_alerts.
+--
+-- Finding: the `source` column the design names already exists --
+-- migration 9 (2026_12_08_mirror_alerts.sql) created it, and it
+-- carries the envelope provenance "device" (validated by
+-- operations.mirror._validate_envelope and printed by the API's
+-- _mirror_provenance). The runner identity (the event's `source`,
+-- e.g. "evaluator-chain:fundednext") is a different value, so it is
+-- recorded as `runner` instead of repurposing `source`.
+--
+-- The `revoked` state needs no DDL: `status` is VARCHAR(32) with no
+-- CHECK constraint, so the state is a code change in
+-- operations.mirror (ALERT_STATUSES / SETTLED_ALERT_STATUSES) plus
+-- the revocation transition -- see operations/mirror.py.
+--
+-- Idempotent: ADD COLUMN IF NOT EXISTS applies cleanly on a fresh
+-- database (after migration 9) and as a no-op where the column
+-- already exists. Deploy-time step, applied with
+-- ~/workspace/tools/apply_migration.py; never run against live PG
+-- in a build.
+ALTER TABLE mirror_alerts ADD COLUMN IF NOT EXISTS "runner" VARCHAR(64) NOT NULL DEFAULT '';

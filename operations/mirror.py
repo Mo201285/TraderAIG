@@ -500,9 +500,13 @@ def alert_window_state(last_bar_time: Optional[float], timeframe: str, *,
 # The register's statuses (design §1): an alert is born ``open``; the
 # outcome job (step (c)) moves it from there. Intake accepts ``open``
 # only — a pushed record claiming a settled outcome at birth is corrupt.
+# ``revoked`` is the terminal state for an open/entered alert whose
+# clearance was withdrawn or blocked (step 3): it is never measured
+# after, and it is set only through the revocation transition,
+# never through an outcome.
 ALERT_STATUSES = (
     "open", "entered", "won", "lost", "expired_open",
-    "expired_untouched", "indeterminate",
+    "expired_untouched", "indeterminate", "revoked",
 )
 # NEW statuses: the alert is still live, its outcome not yet
 # decided. FINISHED statuses: the outcome job (step (c)) has
@@ -510,7 +514,13 @@ ALERT_STATUSES = (
 # recomputed on a different window (design §4).
 OPEN_ALERT_STATUSES = ("open", "entered")
 SETTLED_ALERT_STATUSES = ("won", "lost", "expired_open",
-                         "expired_untouched", "indeterminate")
+                         "expired_untouched", "indeterminate", "revoked")
+# Settled statuses that carry a chart-measured outcome (step (c)):
+# the learning link (step (e)) reads only these. ``revoked`` is
+# settled but never measured -- a revoked alert has a revocation
+# block, no outcome block, and contributes no R anywhere.
+MEASURED_ALERT_STATUSES = ("won", "lost", "expired_open",
+                          "expired_untouched", "indeterminate")
 
 
 def _parse_iso_utc(text):
@@ -601,6 +611,10 @@ def _check_alert_record_fields(data, *, require_open=True):
         return "bar_window_ref from must be ISO-8601 UTC"
     if _parse_iso_utc(ref.get("to")) is None:
         return "bar_window_ref to must be ISO-8601 UTC"
+    runner = data.get("runner")
+    if runner is not None:
+        if not isinstance(runner, str) or len(runner) > 64:
+            return "runner must be a string of at most 64 characters"
     return None
 
 
@@ -612,7 +626,10 @@ def build_alert_record(event, *, published_by, collected_at=None):
     evaluation window by ``alert_id``; the bars live in the window
     payload (POST /mirror/alert-window), never here. The record is
     display only: it carries the proposed size and risk for reading,
-    never an order.
+    never an order. The envelope ``source`` stays ``device``; the
+    runner that issued the recommendation (the event's ``source``,
+    e.g. ``evaluator-chain:fundednext``) is recorded as ``runner``
+    (step 3).
     """
     collected = time.time() if collected_at is None else float(collected_at)
     if not isinstance(event, dict):
@@ -660,6 +677,7 @@ def build_alert_record(event, *, published_by, collected_at=None):
         "condition": record.get("condition"),
         "bar_window_ref": dict(record.get("bar_window_ref") or {}),
         "status": "open",
+        "runner": str(record.get("source") or "").strip(),
     }
     payload["content_hash"] = content_hash(payload)
     return payload
@@ -791,6 +809,9 @@ def apply_alert_outcome(record, outcome, *, decided_at=None):
         raise ValueError(error)
     current = str(record.get("status") or "")
     new_status = str(outcome.get("status") or "")
+    if new_status == "revoked":
+        raise ValueError(
+            "revocation uses apply_alert_revocation, not an outcome")
     if current in SETTLED_ALERT_STATUSES:
         raise ValueError(
             "alert is already settled (%s): the outcome is final"
@@ -841,6 +862,8 @@ def validate_settled_alert_record(payload, *, stored_status,
     if error is not None:
         return error
     current = str(payload.get("status") or "")
+    if current == "revoked":
+        return "revoked is not an outcome status: use revocation"
     if stored_status in SETTLED_ALERT_STATUSES:
         return "alert is already settled (%s): the outcome is final" % (
             stored_status,)
@@ -860,7 +883,103 @@ def validate_settled_alert_record(payload, *, stored_status,
                     "entry_range", "stop_loss", "sl_distance",
                     "take_profit_1", "take_profit_2", "lots",
                     "risk_usd", "issued_at", "expires_at",
-                    "bar_window_ref"):
+                    "bar_window_ref", "runner"):
             if payload.get(key) != stored.get(key):
                 return "alert %s must not change with the outcome" % key
+    return _validate_envelope(payload, "alert")
+
+
+# ---------------------------------------------------------------------------
+# Alert revocation (recommendations step 3, design §2.6)
+# ---------------------------------------------------------------------------
+
+def _check_revocation_block(revocation):
+    """Validate the revocation block (step 3).
+
+    The block is the evidence: the reason the clearance was withdrawn
+    or the strategy blocked, who revoked it, and when. A revocation
+    never measures an outcome -- the alert is never measured after.
+    """
+    if not isinstance(revocation, dict):
+        return "revocation must be an object"
+    if str(revocation.get("status") or "") != "revoked":
+        return "revocation status must be revoked"
+    if not str(revocation.get("reason") or "").strip():
+        return "revocation reason is required"
+    if _parse_iso_utc(revocation.get("revoked_at")) is None:
+        return "revocation revoked_at must be ISO-8601 UTC"
+    if not isinstance(revocation.get("revoked_by"), str):
+        return "revocation revoked_by must be a string"
+    return None
+
+
+def apply_alert_revocation(record, revocation):
+    """Revoke an open/entered alert (step 3).
+
+    Pure: returns the new payload, never mutates the record. Only an
+    open or entered alert can be revoked -- a settled record is final,
+    and a revoked record stays revoked. The revocation block is stored
+    as recorded; the content hash is recomputed. The alert is never
+    measured after revocation.
+    """
+    if not isinstance(record, dict):
+        raise ValueError("alert record must be an object")
+    error = _check_revocation_block(revocation)
+    if error is not None:
+        raise ValueError(error)
+    current = str(record.get("status") or "")
+    if current in SETTLED_ALERT_STATUSES:
+        raise ValueError(
+            "alert is already settled (%s): the revocation is final"
+            % current)
+    if current not in OPEN_ALERT_STATUSES:
+        raise ValueError("alert status %s is not a live status" % current)
+    revoked = dict(record)
+    revoked["status"] = "revoked"
+    revoked["revocation"] = dict(revocation)
+    revoked["content_hash"] = content_hash(revoked)
+    error = validate_revoked_alert_record(
+        revoked, stored_status=current, stored=record)
+    if error is not None:
+        raise ValueError(error)
+    return revoked
+
+
+def validate_revoked_alert_record(payload, *, stored_status,
+                                  stored=None):
+    """Validate a revoked alert record against its stored record.
+
+    ``stored_status`` is the status the record had before the
+    revocation; only open/entered may move to revoked. ``stored``,
+    when given, is the pre-revocation record: the identity fields
+    must be unchanged -- a revocation ends the alert, it never
+    rewrites the recommendation.
+    """
+    if not isinstance(payload, dict):
+        return "alert record must be an object"
+    error = _check_alert_record_fields(payload, require_open=False)
+    if error is not None:
+        return error
+    error = _check_revocation_block(payload.get("revocation"))
+    if error is not None:
+        return error
+    current = str(payload.get("status") or "")
+    if stored_status in SETTLED_ALERT_STATUSES:
+        return "alert is already settled (%s): the revocation is final" % (
+            stored_status,)
+    if stored_status not in OPEN_ALERT_STATUSES:
+        return "alert status %s is not a live status" % stored_status
+    if current != "revoked":
+        return "revoked record status must be revoked"
+    if str(payload.get("revocation", {}).get("status") or "") != current:
+        return "revocation status must match the record status"
+    if stored is not None:
+        for key in ("alert_id", "venue", "symbol", "timeframe",
+                    "account", "strategy_id", "direction", "entry",
+                    "entry_range", "stop_loss", "sl_distance",
+                    "take_profit_1", "take_profit_2", "lots",
+                    "risk_usd", "issued_at", "expires_at",
+                    "bar_window_ref", "runner"):
+            if payload.get(key) != stored.get(key):
+                return "revocation must not change %s" % key
     return _validate_envelope(payload, "alert")

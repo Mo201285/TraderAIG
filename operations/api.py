@@ -9045,6 +9045,52 @@ def receive_mirror_alert_outcome(request: Request, payload: Dict) -> Dict:
             "received_at": envelope["received_at"]}
 
 
+@app.post("/mirror/alert/revoke")
+def receive_mirror_alert_revoke(request: Request, payload: Dict) -> Dict:
+    """Revoke one open/entered alert (recommendations step 3).
+
+    Device auth. The record must already exist (404); a settled or
+    already-revoked record is final (409); a bad revocation block is
+    refused (400). Revocation ends the alert: it is never measured
+    after, and the recommendation itself is never rewritten. The
+    caller pushes the full revoked record (status ``revoked`` plus
+    the revocation block), mirroring the outcome route.
+    """
+    from operations.mirror import validate_revoked_alert_record
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import MirrorRepository
+
+    envelope = _mirror_envelope(request, payload)
+    inner = envelope["payload"]
+    alert_id = str(inner.get("alert_id") or "").strip()
+    if not alert_id:
+        raise HTTPException(status_code=400, detail="alert_id is required")
+    if not persistence_enabled():
+        raise HTTPException(status_code=503,
+                            detail="persistence is unavailable")
+    session = make_live_session()
+    try:
+        repo = MirrorRepository(session)
+        entry = repo.get_alert_record(alert_id)
+        if entry is None:
+            raise HTTPException(status_code=404,
+                                detail="unknown alert: %s" % alert_id)
+        stored = entry["payload"]
+        stored_status = str(stored.get("status") or "")
+        error = validate_revoked_alert_record(
+            inner, stored_status=stored_status, stored=stored)
+        if error is not None:
+            if "already settled" in error:
+                raise HTTPException(status_code=409, detail=error)
+            raise HTTPException(status_code=400, detail=error)
+        repo.save_alert_record(alert_id, inner,
+                               received_at=envelope["received_at"])
+    finally:
+        session.close()
+    return {"ok": True, "state": envelope["state"],
+            "received_at": envelope["received_at"]}
+
+
 @app.get("/mirror/alert")
 def get_mirror_alert(alert_id: str = "") -> Dict:
     """One alert record by id, with its register status.
@@ -9080,13 +9126,15 @@ def get_mirror_alert(alert_id: str = "") -> Dict:
 
 @app.get("/mirror/alerts")
 def list_mirror_alerts(status: str = "", venue: str = "",
-                       symbol: str = "", limit: int = 100) -> Dict:
+                       symbol: str = "", account: str = "",
+                       limit: int = 100) -> Dict:
     """The register list (design §10.1): newest first, never pruned.
 
     ``status`` is a comma-separated list: ``open,entered`` is the NEW
     group, the settled statuses are FINISHED. An empty status lists
-    every record. The chart layer (step (d)) reads this list; the
-    outcome job (step (c)) moves the statuses.
+    every record. ``account`` restricts the list to one account
+    (step 3: per-account separation). The chart layer (step (d))
+    reads this list; the outcome job (step (c)) moves the statuses.
     """
     from persistence.db import make_live_session, persistence_enabled
     from persistence.repositories import MirrorRepository
@@ -9095,6 +9143,7 @@ def list_mirror_alerts(status: str = "", venue: str = "",
                 if part.strip()]
     venue = str(venue or "").strip().lower()
     symbol = str(symbol or "").strip().upper()
+    account = str(account or "").strip()
     if not persistence_enabled():
         return {"ok": True, "alerts": [], "count": 0,
                 "provenance": "no alert published yet"}
@@ -9102,11 +9151,43 @@ def list_mirror_alerts(status: str = "", venue: str = "",
     try:
         entries = MirrorRepository(session).list_alert_records(
             statuses=statuses or None,
-            venue=venue or None, symbol=symbol or None, limit=limit)
+            venue=venue or None, symbol=symbol or None,
+            account=account or None, limit=limit)
     finally:
         session.close()
     return {"ok": True, "alerts": entries, "count": len(entries),
             "provenance": "mirror register"}
+
+
+@app.get("/mirror/register")
+def get_mirror_register(account: str = "") -> Dict:
+    """The single register feed (recommendations step 3, design §6).
+
+    One feed for every account and venue: the NEW/FINISHED groups
+    per account (never combined across accounts), the under-review
+    list without execution fields, and per-card readiness. Readiness
+    is unknown for every account here: this read carries no
+    per-account live coverage, so no condition that needs a live
+    read is ever guessed (decided 2026-12-08). A caller with live
+    coverage reads the feed through operations.register_feed
+    directly.
+    """
+    from operations.register_feed import build_register_feed
+    from persistence.db import make_live_session, persistence_enabled
+
+    account = str(account or "").strip()
+    if not persistence_enabled():
+        return {"ok": True,
+                "feed": {"schema": 1, "generated_at": None,
+                         "accounts": {}, "under_review": [],
+                         "problems": ["persistence is unavailable"]},
+                "provenance": "no alert published yet"}
+    session = make_live_session()
+    try:
+        feed = build_register_feed(session, account=account or None)
+    finally:
+        session.close()
+    return {"ok": True, "feed": feed, "provenance": "mirror register"}
 
 
 def _mirror_provenance(entry: Dict) -> str:

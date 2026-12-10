@@ -874,7 +874,9 @@ class MirrorAlertDB(Base):
     """One alert event in the mirror register (chart-alerts design §1/§10).
 
     Display only: the recommendation as issued (status ``open``), keyed
-    by alert_id. The record references its evaluation window by the same
+    by alert_id. The ``runner`` column records which evaluator-chain
+    runner issued the alert (step 3). The record references its
+    evaluation window by the same alert_id; the bars live in
     alert_id; the bars live in ``mirror_alert_windows``, never here. One
     row per alert_id, never pruned — the register is permanent (design
     §10.1). The cloud never governs from this table; the outcome job
@@ -894,6 +896,10 @@ class MirrorAlertDB(Base):
     collected_at: Mapped[float] = mapped_column(Float, default=0.0)
     received_at: Mapped[float] = mapped_column(Float, default=0.0)
     source: Mapped[str] = mapped_column(String(32), default="device")
+    # Step 3: the runner that issued the alert (the event's `source`,
+    # e.g. "evaluator-chain:fundednext"). The `source` column above
+    # is the envelope provenance ("device"), not the runner.
+    runner: Mapped[str] = mapped_column(String(64), default="")
     published_by: Mapped[str] = mapped_column(String(64), default="")
 
 

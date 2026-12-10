@@ -56,6 +56,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from operations.learning_core import previous_utc_day, utc_day_bounds  # noqa: E402
 from operations.live_state import LiveStateClient  # noqa: E402
 from operations.mirror import (  # noqa: E402
+    MEASURED_ALERT_STATUSES,
     SETTLED_ALERT_STATUSES,
     validate_settled_alert_record,
 )
@@ -207,6 +208,9 @@ def aggregate_recommendation_outcomes(
     * `record_not_an_object` -- not a dict at all.
     * `not_settled` -- status open/entered: an unsettled alert is
       not evidence yet (design §10: no R before settlement).
+    * `revoked` -- a revoked alert is never measured (design §2.6):
+      the clearance was withdrawn or the strategy blocked, so the
+      alert contributes no R.
     * `invalid_settled_record` -- the record fails the mirror's own
       settled-record validation (fields, outcome block, forward
       move, envelope hash): a tampered or malformed record is never
@@ -246,6 +250,12 @@ def aggregate_recommendation_outcomes(
                 "alert_id": alert_id,
                 "reason": ("not_settled: status %s contributes nothing "
                            "until the outcome job settles it" % status),
+            })
+            continue
+        if status == "revoked":
+            skipped.append({
+                "alert_id": alert_id,
+                "reason": "revoked: a revoked alert is never measured",
             })
             continue
         error = validate_settled_alert_record(record, stored_status="open")
@@ -580,7 +590,7 @@ class LinkGateway:
     def list_settled_alerts(self) -> List[Dict[str, Any]]:
         try:
             result = self._client.fetch_alerts(
-                statuses=SETTLED_ALERT_STATUSES)
+                statuses=MEASURED_ALERT_STATUSES)
         except Exception as exc:  # noqa: BLE001 -- the job must record
             # the refusal, not die on one alert's read.
             raise LinkError("mirror_unavailable: %s" % exc) from exc

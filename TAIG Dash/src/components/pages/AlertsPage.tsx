@@ -251,6 +251,7 @@ const STATUS_LABEL: Record<string, [string, string]> = {
   expired_open: ["Expired open", "منتهٍ مفتوحاً"],
   expired_untouched: ["Expired untouched", "منتهٍ بلا دخول"],
   indeterminate: ["Indeterminate", "غير محدد"],
+  revoked: ["Revoked", "أُلغيت"],
 };
 
 const STATUS_COLOR: Record<string, string> = {
@@ -261,6 +262,7 @@ const STATUS_COLOR: Record<string, string> = {
   expired_open: "#f59e0b",
   expired_untouched: "#64748b",
   indeterminate: "#a78bfa",
+  revoked: "#64748b",
 };
 
 const CONDITION_LABEL: Record<string, [string, string]> = {

@@ -1101,7 +1101,8 @@ export type AlertStatus =
   | "lost"
   | "expired_open"
   | "expired_untouched"
-  | "indeterminate";
+  | "indeterminate"
+  | "revoked";
 
 export interface AlertReason {
   strategy?: string;
@@ -1150,6 +1151,13 @@ export interface AlertOutcome {
   decided_at: string;
 }
 
+export interface AlertRevocation {
+  status: "revoked";
+  reason: string;
+  revoked_at: string;
+  revoked_by: string;
+}
+
 export interface AlertRecord {
   alert_id: string;
   strategy_id: string;
@@ -1175,9 +1183,11 @@ export interface AlertRecord {
   bar_window_ref: AlertBarWindowRef;
   status: AlertStatus;
   outcome?: AlertOutcome | null;
+  revocation?: AlertRevocation | null;
   schema?: number;
   kind?: string;
   source?: string;
+  runner?: string;
   published_by?: string;
   collected_at?: number;
   content_hash?: string;
@@ -1190,6 +1200,7 @@ export interface AlertRegisterEntry {
   collected_at?: number;
   received_at?: number;
   source?: string;
+  runner?: string;
   published_by?: string;
 }
 

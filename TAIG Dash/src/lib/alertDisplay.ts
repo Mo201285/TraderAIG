@@ -34,9 +34,9 @@ import type {
 } from "../types";
 
 // The register's groups (design §10.1): NEW is still live, FINISHED is
-// settled by the outcome job. A record whose status is neither is corrupt
-// for display — it belongs to no group and is dropped, never guessed into
-// one.
+// settled by the outcome job or by revocation. A record whose status is
+// neither is corrupt for display — it belongs to no group and is dropped,
+// never guessed into one.
 export const NEW_GROUP_STATUSES: readonly AlertStatus[] = ["open", "entered"];
 export const FINISHED_GROUP_STATUSES: readonly AlertStatus[] = [
   "won",
@@ -44,6 +44,7 @@ export const FINISHED_GROUP_STATUSES: readonly AlertStatus[] = [
   "expired_open",
   "expired_untouched",
   "indeterminate",
+  "revoked",
 ];
 
 // Readiness condition states. "unknown" is a first-class answer: the layer
@@ -118,8 +119,9 @@ export interface AlertGroups {
 /**
  * Split register entries into the NEW and FINISHED groups (§10.1).
  * NEW is `open`/`entered`, newest issued first. FINISHED is the settled
- * statuses, newest settled first (by the outcome's `decided_at`, falling
- * back to `issued_at` when a settled record carries no decision stamp).
+ * statuses, newest settled first (by the outcome's `decided_at` — or the
+ * revocation's `revoked_at` for a revoked record — falling back to
+ * `issued_at` when a settled record carries no decision stamp).
  * Entries whose status is neither are dropped — never guessed into a
  * group. The input is never mutated, and no record's status is ever
  * changed here: grouping is a read, not a settlement.
@@ -141,7 +143,8 @@ export function groupAlerts(entries: readonly AlertRegisterEntry[]): AlertGroups
   const issuedOf = (entry: AlertRegisterEntry): number =>
     parseIsoUtc(entry.payload?.issued_at) ?? 0;
   const decidedOf = (entry: AlertRegisterEntry): number => {
-    const decided = parseIsoUtc(entry.payload?.outcome?.decided_at);
+    const decided = parseIsoUtc(entry.payload?.outcome?.decided_at)
+      ?? parseIsoUtc(entry.payload?.revocation?.revoked_at);
     return decided ?? issuedOf(entry);
   };
   fresh.sort((a, b) => issuedOf(b) - issuedOf(a));

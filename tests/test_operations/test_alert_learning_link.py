@@ -34,6 +34,7 @@ from operations.alert_learning_link import (  # noqa: E402
 from operations.learning_core import utc_day_bounds  # noqa: E402
 from operations.mirror import (  # noqa: E402
     apply_alert_outcome,
+    apply_alert_revocation,
     build_alert_record,
     content_hash,
 )
@@ -177,6 +178,17 @@ def _indeterminate(**kwargs):
     return _settled("indeterminate", **kwargs)
 
 
+def _revoked(alert_id="alert-revoked", **kwargs):
+    """A revoked record: a revocation block, no outcome block."""
+    record = _record(alert_id=alert_id, **kwargs)
+    return apply_alert_revocation(record, {
+        "status": "revoked",
+        "reason": "clearance withdrawn: sensitivity margin gone",
+        "revoked_at": _iso(BASE + 120),
+        "revoked_by": "owner",
+    })
+
+
 def _aggregate(records, day=DAY, start=DAY_START, end=DAY_END):
     return aggregate_recommendation_outcomes(
         records, day=day, day_start=start, day_end=end)
@@ -185,6 +197,14 @@ def _aggregate(records, day=DAY, start=DAY_START, end=DAY_END):
 # ---------------------------------------------------------------------------
 # Aggregation: one settled status at a time
 # ---------------------------------------------------------------------------
+
+
+def test_revoked_alert_is_never_measured():
+    rows, skipped = _aggregate([_revoked(alert_id="alert-revoked")])
+    assert rows == []
+    assert len(skipped) == 1
+    assert skipped[0]["alert_id"] == "alert-revoked"
+    assert skipped[0]["reason"].startswith("revoked")
 
 
 def test_won_alert_aggregates_with_r():

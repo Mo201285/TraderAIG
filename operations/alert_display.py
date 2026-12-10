@@ -90,7 +90,8 @@ def group_alerts(entries: Sequence[Dict[str, Any]]) -> Dict[str, List[Dict[str, 
     ``entries`` are mirror register entries (each with a ``payload``
     holding the alert record). NEW is ``open``/``entered``, newest
     issued first. FINISHED is the settled statuses, newest settled
-    first (by the outcome's ``decided_at``, falling back to
+    first (by the outcome's ``decided_at`` -- or the revocation's
+    ``revoked_at`` for a revoked record -- falling back to
     ``issued_at`` when a settled record carries no decision stamp).
     Entries whose status is neither are dropped — never guessed into
     a group. The input is never mutated, and no record's status is
@@ -119,6 +120,10 @@ def group_alerts(entries: Sequence[Dict[str, Any]]) -> Dict[str, List[Dict[str, 
         decided = None
         if isinstance(outcome, dict):
             decided = parse_iso_utc(outcome.get("decided_at"))
+        if decided is None:
+            revocation = payload.get("revocation")
+            if isinstance(revocation, dict):
+                decided = parse_iso_utc(revocation.get("revoked_at"))
         if decided is None:
             decided = _issued(entry)
         return decided

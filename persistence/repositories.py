@@ -2101,7 +2101,8 @@ class MirrorRepository:
         No pruning: the register is permanent (design §10.1). Re-saving
         the same alert_id replaces the row whole — the record is one
         payload, never a partial merge. Only the outcome job (step (c))
-        moves the status; the push writes ``open``.
+        moves the status, and only the revocation route (step 3) moves
+        open/entered to ``revoked``; the push writes ``open``.
         """
         alert_id = str(alert_id or "").strip()
         row = MirrorAlertDB(
@@ -2116,6 +2117,7 @@ class MirrorRepository:
             collected_at=float(payload.get("collected_at") or 0.0),
             received_at=float(received_at),
             source=str(payload.get("source") or "device"),
+            runner=str(payload.get("runner") or ""),
             published_by=str(payload.get("published_by") or ""),
         )
         self._session.merge(row)
@@ -2133,12 +2135,16 @@ class MirrorRepository:
     def list_alert_records(self, *, statuses: Optional[Sequence[str]] = None,
                            venue: Optional[str] = None,
                            symbol: Optional[str] = None,
+                           account: Optional[str] = None,
                            limit: int = 100) -> List[Dict[str, Any]]:
         """The register list (design §10.1): newest first.
 
         ``statuses`` selects the group — ("open", "entered") is NEW,
-        the settled statuses are FINISHED. No filter returns every
-        record, newest first; the register is never pruned.
+        the settled statuses are FINISHED. ``account`` restricts the
+        list to one account (step 3: per-account separation -- the
+        register never mixes accounts into one total). No filter
+        returns every record, newest first; the register is never
+        pruned.
         """
         stmt = select(MirrorAlertDB).order_by(
             MirrorAlertDB.received_at.desc(),
@@ -2151,6 +2157,9 @@ class MirrorRepository:
         if symbol:
             stmt = stmt.where(MirrorAlertDB.symbol
                               == str(symbol).strip().upper())
+        if account:
+            stmt = stmt.where(MirrorAlertDB.account
+                              == str(account).strip())
         stmt = stmt.limit(max(1, min(int(limit), 500)))
         return [self._row_to_entry(row)
                 for row in self._session.execute(stmt).scalars().all()]
@@ -2203,6 +2212,7 @@ class MirrorRepository:
             entry["timeframe"] = row.timeframe
             entry["status"] = row.status
             entry["account"] = row.account
+            entry["runner"] = row.runner or ""
         return entry
 
 

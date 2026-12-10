@@ -435,8 +435,9 @@ def test_mirror_has_no_write_back_to_the_device(api_client):
     a grant, a start/stop, or any payload the device would act on.
     The only mirror POSTs are device-pushed snapshots (lab-summary,
     venue-candles, the alert window with its bar append, the alert
-    record, and the alert outcome -- a settled record, never a
-    command), and there is no GET that mutates.
+    record, the alert outcome -- a settled record, never a command --
+    and the alert revocation -- a revoked record, never a command),
+    and there is no GET that mutates (the register feed is a read).
     """
     from operations.api import app
 
@@ -456,8 +457,10 @@ def test_mirror_has_no_write_back_to_the_device(api_client):
         ("GET", "/mirror/alert-window"),
         ("POST", "/mirror/alert"),
         ("POST", "/mirror/alert/outcome"),
+        ("POST", "/mirror/alert/revoke"),
         ("GET", "/mirror/alert"),
         ("GET", "/mirror/alerts"),
+        ("GET", "/mirror/register"),
     }
 
 

@@ -1,17 +1,22 @@
-"""Tests for chart-alerts step (e): the learning-core link.
+"""Tests for recommendations step 5 (generalising chart-alerts
+step (e)): the learning-core link + lesson proposals.
 
 Settled recommendation outcomes (won / lost / expired_open /
-expired_untouched / indeterminate, chart-measured in R) feed the
+expired_untouched / indeterminate, venue-measured in R) feed the
 shared learning core as `recommendation_outcome` evidence -- one row
 per (account, strategy, UTC day). The link is a reader of settled
 records, never a writer of outcomes: it never re-settles, never
 recomputes an outcome, never touches the growth ledger or the
 proof-of-fire counters, and an unsettled alert contributes nothing.
 An indeterminate outcome is recorded as indeterminate, never
-guessed into a win or a loss.
+guessed into a win or a loss. Step 5 adds the proposal path: from
+stored outcome rows the link drafts lesson proposals -- one per
+(account, strategy, venue) -- always status "proposed", always
+naming its account, for governance alone to judge.
 """
 from __future__ import annotations
 
+import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,13 +26,20 @@ import pytest
 sys.path.insert(0, ".")
 
 from operations.alert_learning_link import (  # noqa: E402
+    LINK_CADENCE_DAYS,
+    PROPOSAL_LESSON_SOURCE,
+    RECOMMENDATION_OUTCOME_SOURCE,
+    ROW_FIELDS,
     LinkError,
     LinkGateway,
     RecommendationLinkJob,
-    ROW_FIELDS,
     aggregate_recommendation_outcomes,
     main,
+    proposal_lesson_id_for,
+    propose_recommendation_lessons,
+    record_proposal_lessons,
     record_recommendation_day,
+    render_proposal_markdown,
     render_recommendation_markdown,
     rollup_recommendation_window,
 )
@@ -51,6 +63,12 @@ STRATEGY_V1 = "audusd:ict_liquidity_sweep_reversal:v1"
 STRATEGY_OB = "audusd:order_block:v3"
 ACCOUNT_FP = "101377873"
 ACCOUNT_FN = "35609990"
+# Step 5: the December and CEX shapes the generalised link must carry.
+STRATEGY_CEX = "btcusdt:ob_mitigation:v3"
+STRATEGY_DEC = "btcusd:ict_liquidity_sweep_reversal:v1"
+ACCOUNT_DEC = "1556265"
+ACCOUNT_DEC2 = "1848210"
+ACCOUNT_CEX = "okx-demo"
 
 
 def _iso(epoch):
@@ -638,7 +656,8 @@ def test_link_never_settles_recomputes_or_touches_money():
     text = source.read_text(encoding="utf-8")
     for forbidden in ("apply_alert_outcome", "measure_outcome",
                       "GrowthLedgerRepository", "ManagementProofRepository",
-                      "promote_", "demote_", "set_threshold"):
+                      "promote_", "demote_", "set_threshold",
+                      "record_lesson_status", "strategy_lab"):
         assert forbidden not in text, forbidden
 
 
@@ -714,3 +733,272 @@ def test_cli_without_bridge_env_refuses(monkeypatch):
 
 def test_cli_bad_date_refuses():
     assert main(["--date", "not-a-date"]) == 2
+
+
+# ---------------------------------------------------------------------------
+# Step 5: the link generalises across venues/accounts/pairs
+# ---------------------------------------------------------------------------
+
+
+def _btc_short_record_overrides():
+    return {"entry": 50216.1, "stop_loss": 50316.1,
+            "take_profit_1": 50116.1, "take_profit_2": 50016.1,
+            "entry_range": [50166.1, 50266.1],
+            "server": "FTTrading-Server"}
+
+
+def _btc_long_record_overrides():
+    return {"entry": 90000.0, "stop_loss": 89000.0,
+            "take_profit_1": 91000.0, "take_profit_2": 92000.0,
+            "entry_range": [89900.0, 90100.0], "server": "okx"}
+
+
+def _rows_for_proposals():
+    records = [
+        _won(alert_id="dec1-a", venue="mt5", symbol="BTCUSD",
+             account=ACCOUNT_DEC, strategy=STRATEGY_DEC, direction="short",
+             entry_price=50216.1, exit_price=50016.1,
+             record_overrides=_btc_short_record_overrides()),
+        _lost(alert_id="dec1-b", venue="mt5", symbol="BTCUSD",
+              account=ACCOUNT_DEC, strategy=STRATEGY_DEC, direction="short",
+              entry_price=50216.1, exit_price=50316.1,
+              record_overrides=_btc_short_record_overrides()),
+        _won(alert_id="dec2-a", venue="mt5", symbol="BTCUSD",
+             account=ACCOUNT_DEC2, strategy=STRATEGY_DEC, direction="short",
+             entry_price=50216.1, exit_price=50016.1,
+             record_overrides=_btc_short_record_overrides()),
+        _won(alert_id="cex-a", venue="cex", symbol="BTCUSDT",
+             account=ACCOUNT_CEX, strategy=STRATEGY_CEX, direction="long",
+             entry_price=90000.0, exit_price=92000.0,
+             record_overrides=_btc_long_record_overrides()),
+    ]
+    rows, skipped = _aggregate(records)
+    assert skipped == []
+    return rows
+
+
+def test_settled_records_from_all_venues_aggregate_into_separate_rows():
+    records = [
+        _won(alert_id="cex-1", venue="cex", symbol="BTCUSDT",
+             account=ACCOUNT_CEX, strategy=STRATEGY_CEX, direction="long",
+             entry_price=90000.0, exit_price=92000.0,
+             record_overrides=_btc_long_record_overrides()),
+        _lost(alert_id="fn-1", venue="fundednext-mt5", symbol="AUDUSD",
+              account=ACCOUNT_FN, strategy=STRATEGY_V1),
+        _won(alert_id="fp-1", venue="match-trader", symbol="AUDUSD",
+             account=ACCOUNT_FP, strategy=STRATEGY_V1),
+        _lost(alert_id="dec-1", venue="mt5", symbol="BTCUSD",
+              account=ACCOUNT_DEC, strategy=STRATEGY_DEC, direction="short",
+              entry_price=50216.1, exit_price=50316.1,
+              record_overrides=_btc_short_record_overrides()),
+    ]
+    rows, skipped = _aggregate(records)
+    assert skipped == []
+    assert len(rows) == 4
+    by_key = {(r["account_id"], r["strategy_id"]): r for r in rows}
+    assert by_key[(ACCOUNT_CEX, STRATEGY_CEX)]["venue"] == "cex"
+    assert by_key[(ACCOUNT_CEX, STRATEGY_CEX)]["symbols"] == ["BTCUSDT"]
+    assert by_key[(ACCOUNT_FN, STRATEGY_V1)]["venue"] == "fundednext-mt5"
+    assert by_key[(ACCOUNT_FP, STRATEGY_V1)]["venue"] == "match-trader"
+    assert by_key[(ACCOUNT_DEC, STRATEGY_DEC)]["venue"] == "mt5"
+    assert by_key[(ACCOUNT_DEC, STRATEGY_DEC)]["symbols"] == ["BTCUSD"]
+
+
+def test_revoked_cex_record_contributes_nothing_and_proposes_nothing():
+    rows, skipped = _aggregate([
+        _revoked(alert_id="cex-revoked", venue="cex", symbol="BTCUSDT",
+                 account=ACCOUNT_CEX, strategy=STRATEGY_CEX)])
+    assert rows == []
+    assert len(skipped) == 1
+    assert "revoked" in skipped[0]["reason"]
+    drafts, proposal_skipped = propose_recommendation_lessons(rows, day=DAY)
+    assert drafts == []
+    assert proposal_skipped == []
+
+
+def test_propose_drafts_one_per_account_strategy_venue():
+    rows = _rows_for_proposals()
+    assert len(rows) == 3
+    drafts, skipped = propose_recommendation_lessons(rows, day=DAY)
+    assert skipped == []
+    assert len(drafts) == 3
+    by_key = {(d["account_id"], d["strategy_id"]): d for d in drafts}
+    dec1 = by_key[(ACCOUNT_DEC, STRATEGY_DEC)]
+    assert dec1["status"] == "proposed"
+    assert dec1["requires_governance"] is True
+    assert dec1["source"] == "recommendation_outcome"
+    assert dec1["account_id"] == ACCOUNT_DEC
+    assert dec1["evidence_refs"]["venue"] == "mt5"
+    assert dec1["evidence_refs"]["alerts_settled"] == 2
+    assert dec1["evidence_refs"]["won"] == 1
+    assert dec1["evidence_refs"]["lost"] == 1
+    assert dec1["evidence_refs"]["total_r"] == 0.0
+    assert dec1["evidence_refs"]["symbols"] == ["BTCUSD"]
+    assert sorted(dec1["evidence_refs"]["alert_ids"]) == ["dec1-a", "dec1-b"]
+    assert ACCOUNT_DEC in dec1["statement"]
+    assert dec1["pending_decision"]
+    assert len({d["lesson_id"] for d in drafts}) == 3
+
+
+def test_proposal_lesson_id_names_account_and_venue():
+    one = proposal_lesson_id_for(day=DAY, account_id=ACCOUNT_DEC,
+                                 strategy_id=STRATEGY_DEC, venue="mt5",
+                                 statement="same words")
+    other = proposal_lesson_id_for(day=DAY, account_id=ACCOUNT_DEC2,
+                                   strategy_id=STRATEGY_DEC, venue="mt5",
+                                   statement="same words")
+    third = proposal_lesson_id_for(day=DAY, account_id=ACCOUNT_DEC,
+                                   strategy_id=STRATEGY_DEC, venue="cex",
+                                   statement="same words")
+    assert one != other
+    assert one != third
+    assert proposal_lesson_id_for(day=DAY, account_id=ACCOUNT_DEC,
+                                  strategy_id=STRATEGY_DEC, venue="mt5",
+                                  statement="same words") == one
+    assert one.startswith("lesson-")
+
+
+def test_propose_skips_unattributed_empty_and_wrong_source_rows():
+    good, _ = _aggregate([_won(alert_id="g-1")])
+    assert len(good) == 1
+    bad_account = dict(good[0], account_id="")
+    bad_source = dict(good[0], source="something_else")
+    empty = dict(good[0], alerts_settled=0)
+    drafts, skipped = propose_recommendation_lessons(
+        [bad_account, bad_source, empty, good[0]], day=DAY)
+    assert len(drafts) == 1
+    assert drafts[0]["account_id"] == ACCOUNT_FP
+    assert len(skipped) == 3
+    assert {s["reason"].split(":")[0] for s in skipped} == {
+        "unattributed", "wrong_source", "no_settled_alerts"}
+
+
+def test_propose_never_blends_accounts():
+    rows = _rows_for_proposals()
+    drafts, _ = propose_recommendation_lessons(rows, day=DAY)
+    dec_drafts = [d for d in drafts if d["strategy_id"] == STRATEGY_DEC]
+    assert len(dec_drafts) == 2
+    for draft in dec_drafts:
+        assert draft["account_id"] in (ACCOUNT_DEC, ACCOUNT_DEC2)
+        assert draft["account_id"] != ""
+        if draft["account_id"] == ACCOUNT_DEC:
+            assert draft["evidence_refs"]["alert_ids"] == ["dec1-a", "dec1-b"]
+            assert ACCOUNT_DEC2 not in draft["statement"]
+        else:
+            assert draft["evidence_refs"]["alert_ids"] == ["dec2-a"]
+            assert ACCOUNT_DEC not in draft["statement"]
+
+
+def test_record_proposal_lessons_writes_proposed_only_and_is_idempotent():
+    from persistence.repositories import LearningLessonRepository
+
+    rows = _rows_for_proposals()
+    drafts, _ = propose_recommendation_lessons(rows, day="2026-12-23")
+    assert drafts
+    result = record_proposal_lessons(drafts)
+    assert result["recorded"] == len(drafts)
+    assert result["skipped"] == []
+    repo = LearningLessonRepository()
+    for draft in drafts:
+        stored = repo.get(draft["lesson_id"])
+        assert stored is not None
+        assert stored["status"] == "proposed"
+        assert stored["account_id"] == draft["account_id"]
+        assert stored["source"] == "recommendation_outcome"
+    again = record_proposal_lessons(drafts)
+    assert again["recorded"] == len(drafts)
+    assert again["skipped"] == []
+
+
+def test_record_proposal_lessons_fail_closed_on_store_failure():
+    class _BoomStore:
+        def save(self, lesson):
+            raise RuntimeError("boom")
+
+    rows = _rows_for_proposals()
+    drafts, _ = propose_recommendation_lessons(rows, day=DAY)
+    result = record_proposal_lessons(drafts, store=_BoomStore())
+    assert result["recorded"] == 0
+    assert len(result["skipped"]) == len(drafts)
+    assert all(s["reason"].startswith("record_failed")
+               for s in result["skipped"])
+
+
+def test_link_cadence_is_one_utc_day_and_source_is_named():
+    assert LINK_CADENCE_DAYS == 1
+    assert PROPOSAL_LESSON_SOURCE == "recommendation_outcome"
+    assert PROPOSAL_LESSON_SOURCE == RECOMMENDATION_OUTCOME_SOURCE
+
+
+def test_render_proposal_markdown_states_proposal_only():
+    rows = _rows_for_proposals()
+    drafts, _ = propose_recommendation_lessons(rows, day=DAY)
+    text = render_proposal_markdown(drafts, title="Proposals for 2026-12-22")
+    assert '"proposed"' in text
+    assert ACCOUNT_DEC in text
+    assert ACCOUNT_DEC2 in text
+    assert "Pending decision" in text
+    empty = render_proposal_markdown([], title="Proposals for 2026-12-22")
+    assert "nothing was measured" in empty
+    assert ACCOUNT_DEC not in empty
+
+
+def _cli_propose_env(monkeypatch, rows, lessons=None):
+    class _FakeOutcomes:
+        def __init__(self, session=None):
+            pass
+
+        def list_for_day(self, day, account_id=None):
+            return [dict(r) for r in rows]
+
+        def list_for_window(self, start_day, end_day, account_id=None):
+            return [dict(r) for r in rows]
+
+    class _FakeSession:
+        def close(self):
+            pass
+
+    monkeypatch.setattr("persistence.db.make_live_session",
+                        lambda: _FakeSession())
+    monkeypatch.setattr("persistence.db.persistence_enabled", lambda: True)
+    monkeypatch.setattr(
+        "persistence.repositories.LearningRecommendationOutcomeRepository",
+        _FakeOutcomes)
+    if lessons is not None:
+        class _FakeLessons:
+            def __init__(self, session=None):
+                pass
+
+            def save(self, lesson):
+                lessons.append(dict(lesson))
+
+        monkeypatch.setattr(
+            "persistence.repositories.LearningLessonRepository",
+            _FakeLessons)
+
+
+def test_cli_propose_prints_drafts_without_writing(monkeypatch, capsys):
+    rows = _rows_for_proposals()
+    _cli_propose_env(monkeypatch, rows)
+    code = main(["--propose", "--date", DAY, "--format", "json"])
+    assert code == 0
+    out = json.loads(capsys.readouterr().out)
+    assert len(out["drafts"]) == 3
+    assert all(d["status"] == "proposed" for d in out["drafts"])
+    assert {d["account_id"] for d in out["drafts"]} == {
+        ACCOUNT_DEC, ACCOUNT_DEC2, ACCOUNT_CEX}
+
+
+def test_cli_record_proposals_records_drafts(monkeypatch, capsys):
+    rows = _rows_for_proposals()
+    saved = []
+    _cli_propose_env(monkeypatch, rows, lessons=saved)
+    code = main(["--propose", "--date", DAY, "--record-proposals"])
+    assert code == 0
+    assert len(saved) == 3
+    assert all(s["status"] == "proposed" for s in saved)
+    assert "recorded 3 proposal(s)" in capsys.readouterr().out
+
+
+def test_cli_record_proposals_without_propose_refuses():
+    assert main(["--record-proposals"]) == 2

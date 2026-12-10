@@ -100,7 +100,11 @@ MONEY_EPSILON = 0.005
 #: Lesson sources: who recorded the lesson. The daily DSPy review and
 #: the weekly regime-split verdict are the loop's readers; "sprint"
 #: is the 14-day sprint ledger's seed lessons.
-LESSON_SOURCES = ("daily_review", "weekly_verdict", "sprint", "manual")
+#: "recommendation_outcome" is the recommendations step-5 proposal
+#: source: drafts built from measured recommendation outcomes, always
+#: status "proposed" until governance moves them.
+LESSON_SOURCES = ("daily_review", "weekly_verdict", "sprint",
+                  "manual", "recommendation_outcome")
 
 
 class LessonStatus(str, Enum):

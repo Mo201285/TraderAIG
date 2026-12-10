@@ -1,8 +1,11 @@
-"""Chart-alerts step (e): link settled recommendation outcomes into the
-shared learning core as `recommendation_outcome` evidence.
+"""Recommendations step 5: link settled recommendation outcomes into
+the shared learning core as `recommendation_outcome` evidence -- and
+draft lesson proposals from them, for governance alone to judge.
 
-Design (files/recommendation-chart-alerts/design.md §7/§8e): a
-recommendation's chart-measured R never enters the growth ledger as
+Built on chart-alerts step (e), generalised in step 5 to every
+venue, account and pair in the register (design
+files/recommendation-system/design.md §2.10/§6 step 5): a
+recommendation's venue-measured R never enters the growth ledger as
 money or the proof-of-fire counters -- it enters the learning core
 as a new evidence kind, `recommendation_outcome`, per strategy per
 venue: alerts settled, entered, won / lost / expired / indeterminate,
@@ -15,18 +18,31 @@ come). Revocation itself stays a governance decision on the device:
 this link records evidence; it never revokes, never clears, never
 promotes or demotes.
 
+Proposals are the second half of the link: from stored outcome rows
+the link drafts lesson proposals -- one per (account, strategy,
+venue) -- through the core's `build_lesson`, always status
+"proposed", always `requires_governance`, always naming its
+account. Learning proposes; governance alone decides. A proposal is
+never a decision, never an applied change, never a write to the lab
+registry: this module contains no call that moves a lesson out
+of "proposed" (a test pins that), and a revoked alert never
+produces a proposal -- revoked records never reach the stored rows
+a proposal is drafted from.
+
 This module is a READER of settled records, never a writer of
-outcomes: it reads settled alerts from the mirror register (the
+outcomes, and a DRAFTER of lesson proposals, never a decider of
+them: it reads settled alerts from the mirror register (the
 outcome job, step (c), already settled them; a settled outcome is
 final), aggregates one UTC day of them into per-(account, strategy)
-rows, and upserts those rows into the learning core's store. It
-never re-settles, never recomputes an outcome, never mutates a
-record -- there is no settle/measure call anywhere in this module,
-and a test pins that. An unsettled alert (open/entered) contributes
-nothing. An `indeterminate` outcome is recorded as indeterminate,
-never guessed into a win or a loss. An alert whose outcome block
-fails the mirror's own settled-record validation is skipped with a
-reason, never counted.
+rows, and upserts those rows into the learning core's store; and
+from stored rows it drafts lesson proposals for governance to
+judge. It never re-settles, never recomputes an outcome, never
+mutates a record -- there is no settle/measure call anywhere in
+this module, and a test pins that. An unsettled alert (open/entered)
+contributes nothing. An `indeterminate` outcome is recorded as
+indeterminate, never guessed into a win or a loss. An alert whose
+outcome block fails the mirror's own settled-record validation is
+skipped with a reason, never counted.
 
 Honesty rules, same as steps 1-5: a field the evidence does not
 establish is None and is listed in `unknown`, never a guessed zero.
@@ -42,6 +58,7 @@ outcome was measured, like round trips counted by `closed_at`.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -53,7 +70,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from operations.learning_core import previous_utc_day, utc_day_bounds  # noqa: E402
+from operations.learning_core import (  # noqa: E402
+    build_lesson, previous_utc_day, utc_day_bounds,
+)
 from operations.live_state import LiveStateClient  # noqa: E402
 from operations.mirror import (  # noqa: E402
     MEASURED_ALERT_STATUSES,
@@ -64,15 +83,21 @@ from operations.mirror import (  # noqa: E402
 logger = logging.getLogger("operations.alert_learning_link")
 
 __all__ = [
+    "LINK_CADENCE_DAYS",
     "LinkError",
     "LinkGateway",
     "MIRROR_LIST_LIMIT",
+    "PROPOSAL_LESSON_SOURCE",
     "RECOMMENDATION_OUTCOME_SOURCE",
     "ROW_FIELDS",
     "RecommendationLinkJob",
     "aggregate_recommendation_outcomes",
     "main",
+    "proposal_lesson_id_for",
+    "propose_recommendation_lessons",
+    "record_proposal_lessons",
     "record_recommendation_day",
+    "render_proposal_markdown",
     "render_recommendation_markdown",
     "rollup_recommendation_window",
 ]
@@ -80,6 +105,21 @@ __all__ = [
 #: The evidence kind name (design §7): recommendation outcomes are
 #: their own kind in the learning core, never mixed into trip money.
 RECOMMENDATION_OUTCOME_SOURCE = "recommendation_outcome"
+
+#: The lesson source a proposal is recorded with (a value of the
+#: core's LESSON_SOURCES): it names the measured outcome as the
+#: proposal's origin, so governance can tell a proposal from a
+#: review lesson at a glance.
+PROPOSAL_LESSON_SOURCE = "recommendation_outcome"
+
+#: Cadence: the link sweeps one UTC day of measured outcomes per
+#: pass, once a day, just after UTC midnight (the default day is
+#: the previous UTC day). One day per pass keeps each proposal
+#: attributable to the day it was measured on; a longer window is
+#: read through the read-only --window rollup, never proposed
+#: from. No scheduler is created here -- the live schedule is a
+#: separate tap.
+LINK_CADENCE_DAYS = 1
 
 #: The mirror list endpoint clamps `limit` to 1-500 (step (b)): a
 #: listing that hits the clamp may be truncated, so the job refuses
@@ -465,6 +505,271 @@ def rollup_recommendation_window(
 
 
 # ---------------------------------------------------------------------------
+# Lesson proposals: measured outcomes -> draft lessons, propose-only
+# ---------------------------------------------------------------------------
+
+
+def proposal_lesson_id_for(*, day: str, account_id: str, strategy_id: str,
+                           venue: str, statement: str) -> str:
+    """Deterministic proposal id: the same draft recorded twice is the
+    same row, never a duplicate (the lesson repository upserts by id).
+
+    Unlike the core's `lesson_id_for`, the digest names the account
+    and the venue too: two accounts measuring the same strategy with
+    the same words are two proposals, never one row that blends
+    them. A lesson from 1556265 is never presented as 1848210's.
+    """
+    digest = hashlib.sha256(
+        "|".join((str(day or ""), str(account_id or ""),
+                  str(strategy_id or ""), str(venue or ""),
+                  str(statement or "").strip())).encode("utf-8")
+    ).hexdigest()[:12]
+    return f"lesson-{digest}"
+
+
+def _proposal_statement(*, strategy: str, account: str, venue: str,
+                        symbols: Sequence[str], days: Sequence[str],
+                        settled: int, entered: int,
+                        ev_per_entered_r: Optional[float],
+                        win_rate: Optional[float],
+                        profit_factor_r: Optional[float]) -> str:
+    """The proposal's statement: the measured fact, nothing else.
+
+    A statement is a testable summary of the window's numbers; every
+    number in it is carried exactly in `evidence_refs`, so governance
+    can check it. No threshold, no recommendation to act -- the
+    pending decision names the governance question instead.
+    """
+    head = "%s on %s (%s)" % (strategy, account, venue)
+    if symbols:
+        head += " [%s]" % ", ".join(symbols)
+    parts = ["%d settled over %d day(s)" % (settled, len(days))]
+    if entered > 0 and ev_per_entered_r is not None:
+        parts.append("EV %+.4fR/entered" % ev_per_entered_r)
+    if win_rate is not None:
+        parts.append("win rate %.0f%%" % (win_rate * 100))
+    if profit_factor_r is not None:
+        parts.append("PF %.2fR" % profit_factor_r)
+    if entered == 0:
+        parts.append("no alert entered")
+    return "%s: %s" % (head, ", ".join(parts))
+
+
+#: The governance question every outcome proposal asks. The proposal
+#: states the measured fact; this names what governance must judge.
+PROPOSAL_PENDING_DECISION = (
+    "On this measured evidence, keep the clearance, watch another "
+    "week, or rework the strategy?"
+)
+
+
+def propose_recommendation_lessons(
+        rows: Sequence[Dict[str, Any]], *, day: str
+        ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Draft lesson proposals from stored recommendation-outcome rows.
+
+    One draft per (account, strategy, venue) with at least one
+    settled alert in the rows. Each draft is built through the
+    core's `build_lesson`, so it is always status "proposed" and
+    always `requires_governance`, always names its account, and
+    always carries full attribution in `evidence_refs` (account,
+    venue, strategy, symbols, days, counts, R totals, alert ids).
+    The statement states the measured fact; the pending decision
+    names the governance question. Nothing here decides anything:
+    a draft is a proposal until governance moves it.
+
+    Returns (drafts, skipped). A row is skipped, never blended,
+    when it is not a `recommendation_outcome` row, when it has no
+    account/strategy/venue, or when it settled nothing. A revoked
+    alert never reaches this function: the aggregation step skips
+    revoked records before a row is stored, so there is no revoked
+    row to draft from.
+    """
+    groups: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    skipped: List[Dict[str, Any]] = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            skipped.append({"account_id": None, "strategy_id": None,
+                            "venue": None,
+                            "reason": "row_not_an_object"})
+            continue
+        account = str(row.get("account_id") or "").strip()
+        strategy = str(row.get("strategy_id") or "").strip()
+        venue = str(row.get("venue") or "").strip()
+        if str(row.get("source") or "") != RECOMMENDATION_OUTCOME_SOURCE:
+            skipped.append({
+                "account_id": account or None,
+                "strategy_id": strategy or None, "venue": venue or None,
+                "reason": ("wrong_source: only recommendation_outcome "
+                           "evidence proposes"),
+            })
+            continue
+        if not account or not strategy or not venue:
+            skipped.append({
+                "account_id": account or None,
+                "strategy_id": strategy or None, "venue": venue or None,
+                "reason": ("unattributed: a proposal without account, "
+                           "strategy and venue is never drafted"),
+            })
+            continue
+        settled = int(row.get("alerts_settled") or 0)
+        if settled <= 0:
+            skipped.append({
+                "account_id": account, "strategy_id": strategy,
+                "venue": venue,
+                "reason": "no_settled_alerts: the row measured nothing",
+            })
+            continue
+        group = groups.setdefault((account, strategy, venue), {
+            "days": set(), "symbols": set(), "alert_ids": [],
+            "alerts_settled": 0, "alerts_entered": 0,
+            "won": 0, "lost": 0, "expired_open": 0,
+            "expired_untouched": 0, "indeterminate": 0,
+            "realised_r": 0.0, "unrealised_r": 0.0, "total_r": 0.0,
+            "gross_win_r": 0.0, "gross_loss_r": 0.0,
+        })
+        group["days"].add(str(row.get("day") or ""))
+        for symbol in row.get("symbols") or []:
+            if str(symbol or "").strip():
+                group["symbols"].add(str(symbol).strip())
+        for alert_id in row.get("alert_ids") or []:
+            if str(alert_id or "").strip():
+                group["alert_ids"].append(str(alert_id).strip())
+        for field in ("alerts_settled", "alerts_entered", "won", "lost",
+                      "expired_open", "expired_untouched", "indeterminate"):
+            group[field] += int(row.get(field) or 0)
+        for field in ("realised_r", "unrealised_r", "total_r",
+                      "gross_win_r", "gross_loss_r"):
+            group[field] += float(row.get(field) or 0.0)
+    drafts: List[Dict[str, Any]] = []
+    for (account, strategy, venue) in sorted(groups):
+        group = groups[(account, strategy, venue)]
+        entered = group["alerts_entered"]
+        entered_with_r = entered - group["indeterminate"]
+        ev = (_round4(group["total_r"] / entered_with_r)
+              if entered_with_r > 0 else None)
+        win_rate = _rate(group["won"], group["won"] + group["lost"])
+        pf = _profit_factor_r(group["gross_win_r"], group["gross_loss_r"])
+        days = sorted(d for d in group["days"] if d)
+        statement = _proposal_statement(
+            strategy=strategy, account=account, venue=venue,
+            symbols=sorted(group["symbols"]), days=days,
+            settled=group["alerts_settled"], entered=entered,
+            ev_per_entered_r=ev, win_rate=win_rate, profit_factor_r=pf)
+        evidence_refs = {
+            "source": RECOMMENDATION_OUTCOME_SOURCE,
+            "account_id": account, "strategy_id": strategy,
+            "venue": venue, "symbols": sorted(group["symbols"]),
+            "days": days,
+            "alerts_settled": group["alerts_settled"],
+            "alerts_entered": entered,
+            "won": group["won"], "lost": group["lost"],
+            "expired_open": group["expired_open"],
+            "expired_untouched": group["expired_untouched"],
+            "indeterminate": group["indeterminate"],
+            "realised_r": round(group["realised_r"], 4),
+            "unrealised_r": round(group["unrealised_r"], 4),
+            "total_r": round(group["total_r"], 4),
+            "gross_win_r": round(group["gross_win_r"], 4),
+            "gross_loss_r": round(group["gross_loss_r"], 4),
+            "profit_factor_r": pf, "win_rate": win_rate,
+            "ev_per_entered_r": ev,
+            "entry_rate": _rate(entered, group["alerts_settled"]),
+            "alert_ids": sorted(set(group["alert_ids"])),
+        }
+        drafts.append(build_lesson(
+            day=str(day or ""), statement=statement, strategy_id=strategy,
+            regime=None, account_id=account,
+            evidence_refs=evidence_refs,
+            pending_decision=PROPOSAL_PENDING_DECISION,
+            source=PROPOSAL_LESSON_SOURCE,
+            lesson_id=proposal_lesson_id_for(
+                day=str(day or ""), account_id=account,
+                strategy_id=strategy, venue=venue, statement=statement)))
+    return drafts, skipped
+
+
+def record_proposal_lessons(drafts: Sequence[Dict[str, Any]], *,
+                            store: Any = None,
+                            session: Any = None) -> Dict[str, Any]:
+    """Record draft lessons as proposals. Fail-closed per draft.
+
+    Each draft is stored through `LearningLessonRepository.save`
+    (upsert by lesson_id: recording the same draft twice rewrites
+    the same row, never a duplicate). A storage failure is logged
+    and reported as a skip, never raised into the caller's path.
+    Returns {"recorded": n, "skipped": [...]}. The caller passes a
+    store for tests, or a live session for the CLI; when neither
+    is given, the repository binds its test session.
+    """
+    if store is None:
+        from persistence.repositories import LearningLessonRepository
+
+        try:
+            store = LearningLessonRepository(session)
+        except Exception:  # noqa: BLE001 - fail-closed by design
+            logger.exception(
+                "learning link: lesson store could not be opened")
+            return {"recorded": 0, "skipped": [
+                {"lesson_id":
+                 str((draft or {}).get("lesson_id") or "") or None,
+                 "reason": "record_failed: the store could not be opened"}
+                for draft in drafts or []]}
+    recorded = 0
+    skipped: List[Dict[str, Any]] = []
+    for draft in drafts or []:
+        lesson_id = str((draft or {}).get("lesson_id") or "")
+        try:
+            store.save(dict(draft))
+            recorded += 1
+        except Exception:  # noqa: BLE001 - fail-closed by design
+            logger.exception(
+                "learning link: failed to record proposal lesson %s",
+                lesson_id or "unknown")
+            skipped.append({
+                "lesson_id": lesson_id or None,
+                "reason": "record_failed: the draft was not stored",
+            })
+    return {"recorded": recorded, "skipped": skipped}
+
+
+def render_proposal_markdown(drafts: Sequence[Dict[str, Any]],
+                             *, title: str) -> str:
+    """Render draft lesson proposals for the reviewer.
+
+    The section presents proposals, never decisions: every draft is
+    status "proposed" until governance moves it. Honest empty state
+    when there is nothing to propose.
+    """
+    lines = [f"## {title}", ""]
+    if not drafts:
+        lines.append("No lesson proposals from measured recommendation "
+                     "outcomes for this period -- nothing was measured, "
+                     "not a measured zero.")
+        lines.append("")
+        return "\n".join(lines)
+    lines.append(
+        "Draft lesson proposals from measured recommendation outcomes "
+        "(step 5): each draft states a measured fact and names the "
+        "governance question. A draft is a proposal only -- it is "
+        "status \"proposed\" until governance moves it, and recording "
+        "one changes no clearance, no stage, no threshold.")
+    lines.append("")
+    for draft in drafts:
+        refs = draft.get("evidence_refs") or {}
+        lines.append(
+            f"- {draft.get('statement') or ''} "
+            f"(account {draft.get('account_id') or 'unattributed'}, "
+            f"venue {refs.get('venue') or 'unattributed'}, "
+            f"lesson {draft.get('lesson_id') or 'unattributed'})")
+        lines.append(
+            f"  Pending decision: "
+            f"{draft.get('pending_decision') or 'governance to judge'}.")
+    lines.append("")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
 # Fail-closed writes + the review reader
 # ---------------------------------------------------------------------------
 
@@ -525,7 +830,7 @@ def render_recommendation_markdown(rows: Sequence[Dict[str, Any]],
         lines.append("")
         return "\n".join(lines)
     lines.append(
-        "Chart-measured recommendation R (design §7): alerts the "
+        "Venue-measured recommendation R (design §7): alerts the "
         "outcome job settled, measured on their own venue windows. "
         "R is recommendation R, not money -- it never enters the "
         "growth ledger or the proof-of-fire counters. Indeterminate "
@@ -680,14 +985,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     Usage (on the device, repo venv python):
         python -m operations.alert_learning_link [--date YYYY-MM-DD]
-                                                 [--dry-run]
-                                                 [--format md|json]
-                                                 [--window START END]
-                                                 [--timeout SECONDS]
+            [--dry-run] [--format md|json] [--window START END]
+            [--propose [--record-proposals]] [--timeout SECONDS]
     --date defaults to the previous UTC day, the day the morning
     review covers. --dry-run computes the day's rows and prints
     them without writing. --window rolls stored rows up per
-    strategy for the weekly verdict (read-only). Exit 0 on a
+    strategy for the weekly verdict (read-only). --propose drafts
+    lesson proposals from stored outcome rows (read-only unless
+    --record-proposals records them as status "proposed"). Exit 0 on a
     completed pass (skipped alerts are rows, not failure); exit 2
     when the job itself cannot work -- transport unconfigured,
     truncated register listing, failed write, bad arguments. A
@@ -695,7 +1000,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     """
     parser = argparse.ArgumentParser(
         description="Link settled recommendation outcomes into the "
-                    "learning core as recommendation_outcome evidence.")
+                    "learning core as recommendation_outcome evidence; "
+                    "--propose drafts lesson proposals from stored "
+                    "outcome rows instead.")
     parser.add_argument("--date", default=None,
                         help="UTC day YYYY-MM-DD (default: previous UTC day)")
     parser.add_argument("--dry-run", action="store_true",
@@ -706,16 +1013,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         metavar=("START", "END"),
                         help="roll stored rows up over START..END "
                              "(weekly verdict, read-only)")
+    parser.add_argument("--propose", action="store_true",
+                        help="draft lesson proposals from stored outcome "
+                             "rows instead of linking a day (read-only "
+                             "unless --record-proposals)")
+    parser.add_argument("--record-proposals", action="store_true",
+                        help="record the drafted proposals (status "
+                             "proposed) in the lessons store; requires "
+                             "--propose")
     parser.add_argument("--timeout", type=float, default=10.0,
                         help="mirror read timeout in seconds (default: 10)")
     args = parser.parse_args(argv)
+    if args.record_proposals and not args.propose:
+        print("--record-proposals requires --propose", file=sys.stderr)
+        return 2
 
     # --- one day: date + transport first, so a missing bridge env
-    # fails fast with transport_unconfigured before any DB touch ----
+    # fails fast with transport_unconfigured before any DB touch.
+    # --window and --propose read stored rows only, so neither
+    # builds the gateway. --------------------------------------------
     date_label = None
     day_start = day_end = None
     gateway = None
-    if not args.window:
+    if not args.window and not args.propose:
         date_label = args.date or previous_utc_day()
         try:
             day_start, day_end = utc_day_bounds(date_label)
@@ -747,6 +1067,61 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         repo = LearningRecommendationOutcomeRepository(session)
+
+        # --- proposals (step 5, read-only unless --record-proposals) --
+        if args.propose:
+            if args.window:
+                start_day, end_day = args.window
+                try:
+                    utc_day_bounds(start_day)
+                    utc_day_bounds(end_day)
+                except ValueError:
+                    print(f"bad --window {args.window!r}: expected "
+                          f"YYYY-MM-DD YYYY-MM-DD", file=sys.stderr)
+                    return 2
+                close_day = end_day
+                try:
+                    rows = repo.list_for_window(start_day, end_day)
+                except Exception as exc:  # noqa: BLE001 - exit 2, not zero
+                    print(f"learning-link read failed: {type(exc).__name__}: "
+                          f"{exc}", file=sys.stderr)
+                    return 2
+            else:
+                close_day = args.date or previous_utc_day()
+                try:
+                    utc_day_bounds(close_day)
+                except ValueError:
+                    print(f"bad --date {args.date!r}: expected YYYY-MM-DD",
+                          file=sys.stderr)
+                    return 2
+                try:
+                    rows = repo.list_for_day(close_day)
+                except Exception as exc:  # noqa: BLE001 - exit 2, not zero
+                    print(f"learning-link read failed: {type(exc).__name__}: "
+                          f"{exc}", file=sys.stderr)
+                    return 2
+            drafts, skipped = propose_recommendation_lessons(
+                rows, day=close_day)
+            if args.fmt == "json":
+                print(json.dumps(
+                    {"day": close_day, "drafts": drafts,
+                     "skipped": skipped}, indent=2, default=str))
+            else:
+                print(render_proposal_markdown(
+                    drafts,
+                    title="Recommendation-outcome lesson proposals "
+                          f"for {close_day} ({len(drafts)} draft(s))"))
+                for skip in skipped:
+                    print(f"  skipped {skip.get('account_id') or '?'} "
+                          f"{skip.get('strategy_id') or '?'}: "
+                          f"{skip.get('reason')}")
+            if args.record_proposals:
+                result = record_proposal_lessons(drafts, session=session)
+                print(f"recorded {result['recorded']} proposal(s), "
+                      f"skipped {len(result['skipped'])}.")
+                if result["skipped"]:
+                    return 2
+            return 0
 
         # --- window rollup (weekly verdict, read-only) ----------------
         if args.window:

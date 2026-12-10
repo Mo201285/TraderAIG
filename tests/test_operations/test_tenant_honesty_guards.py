@@ -151,10 +151,6 @@ def test_tenant_scoped_routes_do_not_second_source_the_owner():
         "/auth/session",              # reports who the SERVER would fall back to
         "/auth/password",             # sets the acting principal's credential
         "/entitlements/status",       # server-side authority, not a tenant read
-        # Recovers the *configured primary owner's* deployment password: the
-        # principal is the answer being acted on, and Firebase proof plus
-        # IDENTITY_PRIMARY_EMAIL decide it. It never reads a tenant's rows.
-        "/auth/password/recover",
     }
     # The self-lockout comparisons on these routes name the principal to warn
     # about revoking/deleting YOURSELF; ownership is already checked by `_own`.
@@ -183,8 +179,8 @@ def test_tenant_scoped_routes_do_not_second_source_the_owner():
 # -- Guard 2: the tenancy report never overclaims -----------------------------
 
 
-def _tenancy(client):
-    body = client.get("/system/health").json()
+def _tenancy(client, headers=None):
+    body = client.get("/system/health", headers=headers).json()
     block = body.get("tenancy")
     if block is None:
         block = next(
@@ -219,8 +215,10 @@ def test_the_report_is_internally_consistent(monkeypatch):
     monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", "consistency@x.com")
     monkeypatch.setenv("TRADERAIG_AUTH", "0")
 
+    from governance.auth import auth as auth_svc
+    headers = {"Authorization": f"Bearer {auth_svc.issue(one.user_id)[0]}"}
     client = TestClient(api.app)
-    single = _tenancy(client)
+    single = _tenancy(client, headers=headers)
     assert single["multi_tenant"] is False
     assert single["model"] == "single-tenant"
     assert single["reads_gated"] is False, (
@@ -230,7 +228,7 @@ def test_the_report_is_internally_consistent(monkeypatch):
     # itself on, so every field must flip together.
     svc.create_user(email="consistency-peer@x.com", display_name="P",
                     plan=SubscriptionPlan.INSTITUTIONAL)
-    multi = _tenancy(client)
+    multi = _tenancy(client, headers=headers)
     assert multi["multi_tenant"] is True
     assert multi["model"] == "multi-tenant"
     assert multi["reads_gated"] is True
@@ -254,8 +252,12 @@ def test_the_report_names_every_gap_it_still_has(monkeypatch):
     import operations.api as api
 
     monkeypatch.delenv("TRADERAIG_AUTH", raising=False)
+    # No user exists in this test to mint a session for, so the report is
+    # read with the machine token.
+    monkeypatch.setenv("AUTH_SERVICE_TOKEN", "machine-token-value")
     client = TestClient(api.app)
-    block = _tenancy(client)
+    block = _tenancy(client,
+                     headers={"X-Service-Token": "machine-token-value"})
 
     if block["data_isolated_per_user"] is False:
         note = block.get("note", "")
@@ -343,8 +345,11 @@ def test_sabotage_disabling_enforcement_flips_reads_gated(two_tenants, monkeypat
     """
     api, client, _principal, _other = two_tenants
     from governance import auth as auth_mod
+    from governance.auth import auth as auth_svc
 
-    assert _tenancy(client)["reads_gated"] is True, (
+    headers = {"Authorization":
+               f"Bearer {auth_svc.issue(_principal)[0]}"}
+    assert _tenancy(client, headers=headers)["reads_gated"] is True, (
         "precondition: the wired provider makes this a gated box")
 
     # Isolate the provider from the env default (28.19): pin opt-out so the
@@ -354,7 +359,7 @@ def test_sabotage_disabling_enforcement_flips_reads_gated(two_tenants, monkeypat
     original = auth_mod._multi_tenant_provider
     try:
         auth_mod.set_multi_tenant_provider(None)  # sabotage: provider gone
-        block = _tenancy(client)
+        block = _tenancy(client, headers=headers)
         assert block["reads_gated"] is False, (
             "with the multi-tenant provider removed and no env gate, reads "
             "must not be reported gated")

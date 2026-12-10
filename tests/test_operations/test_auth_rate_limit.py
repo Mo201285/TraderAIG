@@ -1,8 +1,7 @@
 """Public auth endpoints fail closed under repeated failure.
 
-The three doors that need no session -- password login, Firebase exchange and
-owner password recovery -- are the only ones exposed to brute force and
-credential stuffing. This file pins that a spent failure budget is refused with
+The one door that needs no session -- password login -- is the only one
+exposed to brute force and credential stuffing. This file pins that a spent failure budget is refused with
 a structured 429 *before* any credential verifier runs, that a real success
 forgives the target but not the source, and that every refusal spends exactly
 one attempt. The limiter itself is tested as a standalone sliding-window
@@ -344,50 +343,22 @@ def test_auth_rate_limit_policy_is_open_and_truthful(client):
     assert body["trade_authority"] == "risk/governor.py"
 
 
-def test_rate_limit_policy_answers_without_a_session_when_enforced(client,
-                                                                   monkeypatch):
-    """A caller that just got a 429 must be able to read WHY, even when the
-    gate is on and they hold no session -- the same reason `/auth/session` and
-    `/system/health` are open."""
+def test_rate_limit_policy_needs_a_session_when_enforced(client,
+                                                        monkeypatch):
+    """The lockout budget is no longer world-readable: a caller that just got
+    a 429 reads WHY with a session -- the 429 response itself already carries
+    `retry_after_seconds`, so an unauthenticated caller is not left blind.
+    The endpoint answers 401 without a credential, 200 with one."""
+    from governance.auth import auth as auth_svc
+
+    monkeypatch.setenv("TRADERAIG_AUTH", "0")
+    uid = client.post("/users", json={"email": "ratelimit@x.co"}
+                      ).json()["user_id"]
     monkeypatch.setenv("TRADERAIG_AUTH", "1")
-    response = client.get("/auth/rate-limit")
+
+    assert client.get("/auth/rate-limit").status_code == 401
+    response = client.get("/auth/rate-limit",
+                          headers={"Authorization":
+                                   f"Bearer {auth_svc.issue(uid)[0]}"})
     assert response.status_code == 200
     assert response.json()["ok"] is True
-
-
-# ---------------------------------------------------------------------------
-# firebase and recovery routes
-# ---------------------------------------------------------------------------
-
-
-def test_repeated_bad_firebase_tokens_are_refused(client, limiter, monkeypatch):
-    from governance import firebase_auth
-
-    def _reject(_token):
-        raise firebase_auth.FirebaseAuthError("invalid_id_token", status_code=401)
-
-    monkeypatch.setattr(firebase_auth, "verify_id_token", _reject)
-    for _ in range(3):
-        assert client.post("/auth/firebase", json={
-            "id_token": "bad"}).status_code == 401
-    throttled = client.post("/auth/firebase", json={"id_token": "bad"})
-    assert throttled.status_code == 429
-    assert throttled.json()["reason"] == "too_many_attempts"
-
-
-def test_repeated_failed_recoveries_are_refused_deployment_wide(
-        client, limiter, monkeypatch):
-    from governance import firebase_auth
-
-    def _reject(_token):
-        raise firebase_auth.FirebaseAuthError("invalid_id_token", status_code=401)
-
-    monkeypatch.setattr(firebase_auth, "verify_id_token", _reject)
-    for _ in range(3):
-        assert client.post("/auth/password/recover", json={
-            "password": "long-enough-password", "id_token": "bad"}).status_code == 401
-    throttled = client.post("/auth/password/recover", json={
-        "password": "long-enough-password", "id_token": "bad"})
-    assert throttled.status_code == 429
-    assert throttled.json()["reason"] == "too_many_attempts"
-    assert "token" not in throttled.json()

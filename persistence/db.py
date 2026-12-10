@@ -185,11 +185,16 @@ def _required_schema() -> dict[str, dict[str, str]]:
         # engine ran has no process to name, and a fresh CREATE still has them.
         "account_connections": {"pid": "INTEGER", "port": "INTEGER",
                                 "instance": "TEXT"},
+        # Phase 4 tenant isolation: risk_vetoes is partitioned by the state
+        # that recorded the veto ("" = default/operator state). Nullable +
+        # DEFAULT '' so the ALTER is additive and no existing row is
+        # rewritten; rows written before the partition read back as "".
         # Complete veto rows (veto-row fix, 2026-12-07): strategy, account,
         # symbol, signal, reason code, proposed size, guard values. All
         # nullable/additive: pre-fix rows stay unattributed rather than
         # gaining a fabricated strategy or account.
         "risk_vetoes": {
+            "owner_user_id": "VARCHAR(64) DEFAULT ''",
             "strategy_id": "VARCHAR(128)",
             "strategy_stage": "VARCHAR(32)",
             "account_id": "VARCHAR(64)",

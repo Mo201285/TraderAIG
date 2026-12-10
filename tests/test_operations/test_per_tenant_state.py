@@ -150,13 +150,14 @@ def test_a_peer_session_reads_its_own_account_while_the_operator_keeps_theirs(
 
 def test_a_peer_state_never_hydrates_the_operator_veto_history(
         monkeypatch, two_tenants):
-    """Until I3 partitions persistence, a tenant's state must not import the
-    shared `risk_vetoes` table.
+    """Now that I3 partitions the veto table by owner, a tenant's state
+    hydrates only its own rows -- never the operator's history.
 
     The stub proves both halves at once: with persistence forced on, a
     default-owned instance really does hydrate (so the test would catch a
     provider that simply stopped hydrating everywhere), while the peer's
-    instance refuses — the shared veto history is the operator's evidence.
+    instance loads nothing of the operator's rows -- the operator's veto
+    history is the operator's evidence.
     """
     from persistence import db as db_mod, repositories as repos_mod
 
@@ -166,8 +167,12 @@ def test_a_peer_state_never_hydrates_the_operator_veto_history(
         def __init__(self, *_args, **_kwargs):
             pass
 
-        def list(self, limit=300):
-            return [{"decision_id": "operator-row", "checks": []}]
+        def list(self, limit=300, owner_user_id=None):
+            # Phase 4: the stub honors the owner filter, as the real
+            # repository does -- the operator's row belongs to "".
+            if owner_user_id in (None, ""):
+                return [{"decision_id": "operator-row", "checks": []}]
+            return []
 
     class _StubSession:
         def close(self):
@@ -197,7 +202,9 @@ def test_the_tenancy_report_describes_the_provider_without_overclaiming(
     exists (I4).
     """
     client, _principal, _other = two_tenants
-    body = client.get("/system/health").json()
+    from governance.auth import auth as auth_svc
+    headers = {"Authorization": f"Bearer {auth_svc.issue(_principal)[0]}"}
+    body = client.get("/system/health", headers=headers).json()
 
     tenancy = body.get("tenancy") or next(
         (v for v in body.values()

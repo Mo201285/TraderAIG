@@ -5,23 +5,22 @@ from typing import Any, Dict, Optional, Tuple
 
 from core.logging import get_logger
 from persistence.repositories_attribution import ReferralEmailRepository
-from persistence.repositories_auth import FirebaseIdentityRepository
 
 log = get_logger("governance.attribution.email")
 
 
 def verified_email_for(user_id: str) -> Tuple[Optional[str], Optional[str]]:
-    try:
-        identity = FirebaseIdentityRepository().get_by_user_id(user_id)
-    except Exception:
-        log.exception("Firebase identity lookup failed for referral email")
-        return None, "identity_store_unavailable"
-    if not identity or not identity.get("email_verified"):
-        return None, "verified_email_required"
-    email = str(identity.get("email") or "").strip()
-    if not email:
-        return None, "verified_email_required"
-    return email, None
+    """No verified-email source remains on this deployment.
+
+    The only verified-email source was the Firebase identity link, removed
+    with the Firebase sign-in (project light-mountain-364518). The local
+    user record carries an email but no verification flag, so it cannot
+    stand in for a verified address. Referral reminders and congratulations
+    therefore stay refused with ``verified_email_required`` until a
+    verified-email source exists again (for example Cognito on the cloud
+    backend).
+    """
+    return None, "verified_email_required"
 
 
 def reminder_payload(

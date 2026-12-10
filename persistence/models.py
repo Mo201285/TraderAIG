@@ -51,7 +51,7 @@ class ExperienceRecordDB(Base):
 
     __tablename__ = "experiences"
 
-    record_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    record_id: Mapped[str] = mapped_column(String(255), primary_key=True)
     decision_id: Mapped[str] = mapped_column(String(64), index=True)
     timestamp: Mapped[float] = mapped_column(Float, default=0.0)
     thesis_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -79,6 +79,11 @@ class VetoRecordDB(Base):
     checks_json: Mapped[str] = mapped_column(Text, default="[]")
     recorded_at: Mapped[float] = mapped_column(
         Float, default=lambda: datetime.now(timezone.utc).timestamp())
+    # Phase 4 tenant isolation: which state's veto this is. "" is the
+    # default (operator) state, whose owner_id is None; a tenant state
+    # stamps its owner id. Rows written before the partition carry "".
+    owner_user_id: Mapped[str] = mapped_column(String(64), default="",
+                                               index=True)
 
     # Complete-row fields (veto-row fix, 2026-12-07): the strategy the
     # refusal belongs to, the account/symbol/signal it was for, the

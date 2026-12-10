@@ -210,7 +210,7 @@ def test_state_hydrate_risk_vetoes_populates_once(monkeypatch):
     ]
 
     class FakeRepo:
-        def list(self, limit=300):
+        def list(self, limit=300, owner_user_id=None):
             return fake_rows
 
     class FakeSession:

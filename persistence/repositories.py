@@ -297,6 +297,7 @@ class RiskVetoRepository:
             reason=str(veto.get("reason") or ""),
             checks_json=dumps(veto.get("checks") or []),
             recorded_at=float(veto.get("recorded_at") or 0.0) or None,
+            owner_user_id=str(veto.get("owner_user_id") or ""),
             # Complete-row fields (veto-row fix): None stays None -- a row
             # with no strategy at decision time is unattributed, not guessed.
             strategy_id=str(veto.get("strategy_id") or "") or None,
@@ -312,10 +313,21 @@ class RiskVetoRepository:
         self._session.merge(row)
         self._session.commit()
 
-    def list(self, limit: int = 300) -> List[Dict]:
+    def list(self, limit: int = 300,
+             owner_user_id: Optional[str] = None) -> List[Dict]:
+        """Vetoes, newest last; filtered by owner when one is given.
+
+        owner_user_id=None keeps the old unfiltered behaviour (callers that
+        legitimately read the whole table, and existing tests). The
+        tenant-scoped hydrate path always passes an owner, so a tenant's
+        state can never load another tenant's vetoes.
+        """
+        query = select(VetoRecordDB)
+        if owner_user_id is not None:
+            query = query.where(
+                VetoRecordDB.owner_user_id == owner_user_id)
         rows = self._session.execute(
-            select(VetoRecordDB).order_by(
-                VetoRecordDB.recorded_at.desc()).limit(limit)
+            query.order_by(VetoRecordDB.recorded_at.desc()).limit(limit)
         ).scalars().all()
         return [self._row_to_veto(r) for r in reversed(rows)]
 
@@ -365,6 +377,7 @@ class RiskVetoRepository:
             "proposed_size": row.proposed_size,
             "guard_values": loads(row.guard_values_json or "{}"),
             "recorded_at": row.recorded_at,
+            "owner_user_id": row.owner_user_id or "",
         }
 
 

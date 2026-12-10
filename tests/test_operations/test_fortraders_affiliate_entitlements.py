@@ -33,14 +33,12 @@ def affiliate_store(monkeypatch):
         ReferralEmailConsentRecord,
         ReferralEmailOutboxRecord,
     )
-    from persistence.models_auth import FirebaseIdentityRecord
     from persistence.repositories_accounts import ExternalProviderRepository
 
     session = bind_test_session()
     session.execute(delete(ForTradersAffiliateEntitlementRecord))
     session.execute(delete(ReferralEmailOutboxRecord))
     session.execute(delete(ReferralEmailConsentRecord))
-    session.execute(delete(FirebaseIdentityRecord))
     session.execute(delete(ExternalProviderRecord))
     session.commit()
     monkeypatch.setattr(accounts_repo, "make_live_session", lambda: session)
@@ -61,7 +59,6 @@ def affiliate_store(monkeypatch):
     session.execute(delete(ForTradersAffiliateEntitlementRecord))
     session.execute(delete(ReferralEmailOutboxRecord))
     session.execute(delete(ReferralEmailConsentRecord))
-    session.execute(delete(FirebaseIdentityRecord))
     session.execute(delete(ExternalProviderRecord))
     session.commit()
     session.close()
@@ -154,21 +151,13 @@ def _post(client, body: bytes, secret: str, commission_id: str,
     )
 
 
-def test_verified_first_commission_grants_catalog_duration_at_zero_price(
+def test_first_commission_grants_without_verified_email_source(
     client, affiliate_store, affiliate_user, signing_secret
 ):
     import governance.products as products_module
     from persistence.repositories_attribution import (
         ForTradersAffiliateEntitlementRepository,
         ReferralEmailRepository,
-    )
-    from persistence.repositories_auth import FirebaseIdentityRepository
-
-    FirebaseIdentityRepository().link(
-        firebase_uid="firebase-affiliate-customer",
-        user_id=affiliate_user,
-        email="affiliate-customer@verified.test",
-        email_verified=True,
     )
     request_body = _request_body(affiliate_user)
     response = _post(
@@ -190,25 +179,21 @@ def test_verified_first_commission_grants_catalog_duration_at_zero_price(
     assert saved is not None
     assert saved["status"] == "granted"
     assert saved["payload_hash"] == hashlib.sha256(request_body).hexdigest()
-    assert body["notification"]["queued"] is True
-    congratulation = ReferralEmailRepository().get_by_event(
-        "fortraders-commission:commission-001", "referral_congratulation")
-    assert congratulation is not None
-    assert congratulation["recipient"] == "affiliate-customer@verified.test"
+    # No verified-email source remains on the device (the Firebase
+    # identity link is removed), so the grant lands but no
+    # congratulation is queued -- exactly like the unverified case.
+    assert body["notification"] == {
+        "queued": False,
+        "reason": "verified_email_required",
+    }
+    assert ReferralEmailRepository().get_by_event(
+        "fortraders-commission:commission-001", "referral_congratulation") is None
 
 
 def test_parser_generated_commission_id_is_accepted_by_entitlement_webhook(
     client, affiliate_store, affiliate_user, signing_secret
 ):
     from ft_affiliate.parser import parse_visible_page
-    from persistence.repositories_auth import FirebaseIdentityRepository
-
-    FirebaseIdentityRepository().link(
-        firebase_uid="firebase-affiliate-customer",
-        user_id=affiliate_user,
-        email="affiliate-customer@verified.test",
-        email_verified=True,
-    )
     commission = parse_visible_page({
         "headers": [
             "Customer ID",
@@ -242,14 +227,6 @@ def test_parser_generated_commission_id_is_accepted_by_entitlement_webhook(
 def test_replay_is_idempotent_and_never_grants_first_purchase_twice(
     client, affiliate_store, affiliate_user, signing_secret
 ):
-    from persistence.repositories_auth import FirebaseIdentityRepository
-
-    FirebaseIdentityRepository().link(
-        firebase_uid="firebase-affiliate-customer",
-        user_id=affiliate_user,
-        email="affiliate-customer@verified.test",
-        email_verified=True,
-    )
     body = _request_body(affiliate_user)
     first = _post(client, body, signing_secret, "commission-001")
     replay = _post(client, body, signing_secret, "commission-001")
@@ -257,8 +234,14 @@ def test_replay_is_idempotent_and_never_grants_first_purchase_twice(
     assert first.status_code == replay.status_code == 200
     assert first.json()["status"] == "granted"
     assert replay.json()["status"] == "duplicate"
-    assert first.json()["notification"]["existing"] is False
-    assert replay.json()["notification"]["existing"] is True
+    assert first.json()["notification"] == {
+        "queued": False,
+        "reason": "verified_email_required",
+    }
+    assert replay.json()["notification"] == {
+        "queued": False,
+        "reason": "verified_email_required",
+    }
     second_commission = _post(
         client, _request_body(
             affiliate_user, "commission-002",

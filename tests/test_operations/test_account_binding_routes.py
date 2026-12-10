@@ -225,9 +225,14 @@ def test_a_strategy_known_to_no_one_is_not_claimed_registered(client,
 
 
 def test_the_bindings_route_is_listed_as_ownership_checked(client,
-                                                           acting_as_operator):
+                                                           acting_as_operator,
+                                                           monkeypatch):
     """The isolation report must not understate what the routes now check."""
-    body = client.get("/system/health").json()["tenancy"]
+    # The tenancy report is health detail now: read it with the machine token.
+    monkeypatch.setenv("AUTH_SERVICE_TOKEN", "machine-token-value")
+    body = client.get("/system/health",
+                      headers={"X-Service-Token": "machine-token-value"}
+                      ).json()["tenancy"]
     assert any("bindings" in line and "403" in line
                for line in body["ownership_enforced_on"])
 

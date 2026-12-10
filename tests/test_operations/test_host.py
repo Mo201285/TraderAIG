@@ -71,6 +71,9 @@ def _settings():
 
 def _host(tmp_path, *, probe, ensure, sup_log, clock=None, sup_fail=False,
           disconnect=None, lock_owner=None, port_owner=None):
+    # No managed list in these tests: the Host must fall back to the
+    # configured account even when the repo root carries a live
+    # competitions.json (December entries, device-specific paths).
     return HostSupervisor(
         settings=_settings(), accounts=_Accounts(), probe=probe,
         ensure=ensure, state_dir=tmp_path,

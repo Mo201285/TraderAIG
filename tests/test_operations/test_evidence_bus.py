@@ -549,8 +549,11 @@ def test_new_seams_need_a_principal(client, monkeypatch):
         assert r.json()["reason"] == "no_principal"
 
 
-def test_tenancy_report_names_the_webhook_seams(client):
-    r = client.get("/system/health")
+def test_tenancy_report_names_the_webhook_seams(client, monkeypatch):
+    # The tenancy report is health detail now: read it with the machine token.
+    monkeypatch.setenv("AUTH_SERVICE_TOKEN", "machine-token-value")
+    r = client.get("/system/health",
+                   headers={"X-Service-Token": "machine-token-value"})
     t = r.json().get("tenancy", {})
     assert "webhooks/macro" in t["evidence_plane"]
     assert "webhooks/sentiment" in t["evidence_plane"]

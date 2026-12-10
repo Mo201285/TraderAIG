@@ -155,27 +155,22 @@ def test_cors_preflight_is_never_refused_by_enforcement(client):
     assert res.headers.get("access-control-allow-origin") == "http://localhost:8443"
 
 
-def test_firebase_hosting_origins_are_allowed_but_untrusted_origins_are_not(client):
-    allowed_origins = (
+def test_firebase_hosting_origins_are_no_longer_allowed(client):
+    """The Firebase hosting origins were removed from CORS with the
+    light-mountain-364518 project: a preflight from either Firebase origin
+    is refused exactly like any other untrusted origin."""
+    for origin in (
         "https://light-mountain-364518.firebaseapp.com",
         "https://light-mountain-364518.web.app",
-    )
-    for origin in allowed_origins:
-        res = client.options("/auth/firebase", headers={
+        "https://attacker.example",
+    ):
+        res = client.options("/auth/login", headers={
             "Origin": origin,
             "Access-Control-Request-Method": "POST",
             "Access-Control-Request-Headers": "content-type",
         })
-        assert res.status_code in (200, 204), res.text
-        assert res.headers.get("access-control-allow-origin") == origin
-
-    rejected = client.options("/auth/firebase", headers={
-        "Origin": "https://attacker.example",
-        "Access-Control-Request-Method": "POST",
-        "Access-Control-Request-Headers": "content-type",
-    })
-    assert rejected.status_code == 400
-    assert rejected.headers.get("access-control-allow-origin") is None
+        assert res.status_code == 400
+        assert res.headers.get("access-control-allow-origin") is None
 
 
 # ---------------------------------------------------------------------------
@@ -183,12 +178,16 @@ def test_firebase_hosting_origins_are_allowed_but_untrusted_origins_are_not(clie
 # ---------------------------------------------------------------------------
 
 def test_health_reports_enforcement_on_by_default(client):
+    from governance.auth import auth as auth_svc
     from governance.identity import identity
 
     identity._users.clear()
     # bootstrap request: create the principal so health reflects a real install
-    assert client.post("/users", json={"email": "first@x.co"}).status_code == 201
-    health = client.get("/system/health").json()
+    res = client.post("/users", json={"email": "first@x.co"})
+    assert res.status_code == 201
+    headers = {"Authorization":
+               f"Bearer {auth_svc.issue(res.json()['user_id'])[0]}"}
+    health = client.get("/system/health", headers=headers).json()
     assert health["auth"]["enforcement_enabled"] is True
     assert health["auth"]["reads_gated"] is True
     # the tenancy report must not contradict the gate
@@ -196,12 +195,20 @@ def test_health_reports_enforcement_on_by_default(client):
 
 
 def test_health_reports_off_when_explicitly_disabled(client, monkeypatch):
+    from governance.auth import auth as auth_svc
     from governance.identity import identity
 
     identity._users.clear()
     monkeypatch.setenv("TRADERAIG_AUTH", "0")
-    assert client.post("/users", json={"email": "first@x.co"}).status_code == 201
-    health = client.get("/system/health").json()
+    res = client.post("/users", json={"email": "first@x.co"})
+    assert res.status_code == 201
+    headers = {"Authorization":
+               f"Bearer {auth_svc.issue(res.json()['user_id'])[0]}"}
+    # An anonymous caller sees only the liveness set; the "off" posture is
+    # reported to an authenticated reader.
+    assert set(client.get("/system/health").json()) == {
+        "ok", "overall", "generated_at"}
+    health = client.get("/system/health", headers=headers).json()
     assert health["auth"]["enforcement_enabled"] is False
     assert "NOT enforced" in health["tenancy"]["auth_enforcement"]
 

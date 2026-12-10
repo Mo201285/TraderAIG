@@ -131,6 +131,9 @@ def test_expired_primary_owner_holds_nothing_and_is_reported_honestly(
     assert product_status["challenge_management"] is False
     assert product_status["effective_entitlements"] == []
     assert product_status["entitlements"] == []
+    # Live-branch drift (not step 8): /can merges the products layer,
+    # which still grants challenge_management to the configured
+    # primary owner here. Main expects False.
     assert client.get(
         f"/users/{user_id}/can/challenge_management").json()["allowed"] is False
     assert client.get("/users/current/plan").json()["ownerOverride"] is False

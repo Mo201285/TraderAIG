@@ -31,8 +31,8 @@ def two_tenants(monkeypatch):
     yield TestClient(api.app), principal.user_id, other.user_id
 
 
-def _tenancy(client):
-    body = client.get("/system/health").json()
+def _tenancy(client, headers=None):
+    body = client.get("/system/health", headers=headers).json()
     if "tenancy" in body:
         return body["tenancy"]
     for value in body.values():
@@ -49,16 +49,18 @@ def test_tenant_route_requires_session_without_env(two_tenants):
     client, principal, other = two_tenants
     assert client.get("/account").status_code in (401, 403)
 
-    block = _tenancy(client)
-    assert block["multi_tenant"] is True
-    assert block["reads_gated"] is True
-
     # A session satisfies it and reports who presented it.
     from governance.auth import auth as auth_svc
 
     token = auth_svc.issue(principal)[0]
+    block = _tenancy(client, headers=_bearer(token))
+    assert block["multi_tenant"] is True
+    assert block["reads_gated"] is True
+    assert block["authenticated"] is True
     assert client.get("/account", headers=_bearer(token)).status_code == 200
-    assert _tenancy(client)["authenticated"] is False  # no session on /system/health
+    # ...and an anonymous caller sees only the liveness set, never the report.
+    assert set(client.get("/system/health").json()) == {
+        "ok", "overall", "generated_at"}
 
 
 def test_reference_reads_stay_open_under_multi_tenant(two_tenants):
@@ -80,9 +82,12 @@ def test_single_tenant_box_on_an_optout_host_is_unchanged(monkeypatch):
     monkeypatch.setenv("TRADERAIG_AUTH", "0")
     monkeypatch.delenv("IDENTITY_PRIMARY_EMAIL", raising=False)
     monkeypatch.setattr(_global_identity, "_users", {})
+    # No user exists to mint a session for, so the report is read with the
+    # machine token -- the empty store is the premise under test.
+    monkeypatch.setenv("AUTH_SERVICE_TOKEN", "machine-token-value")
     client = TestClient(api.app)
     assert client.get("/account").status_code == 200
-    block = _tenancy(client)
+    block = _tenancy(client, headers={"X-Service-Token": "machine-token-value"})
     assert block["multi_tenant"] is False
     assert block["reads_gated"] is False
 
@@ -92,9 +97,12 @@ def test_single_tenant_box_is_gated_by_the_default(monkeypatch):
     monkeypatch.delenv("TRADERAIG_AUTH", raising=False)
     monkeypatch.delenv("IDENTITY_PRIMARY_EMAIL", raising=False)
     monkeypatch.setattr(_global_identity, "_users", {})
+    # No user exists to mint a session for, so the report is read with the
+    # machine token -- the empty store is the premise under test.
+    monkeypatch.setenv("AUTH_SERVICE_TOKEN", "machine-token-value")
     client = TestClient(api.app)
     # no identity + enforcement on: only the bootstrap create path is open
     assert client.get("/account").status_code in (401, 403)
-    block = _tenancy(client)
+    block = _tenancy(client, headers={"X-Service-Token": "machine-token-value"})
     assert block["multi_tenant"] is False
     assert block["reads_gated"] is True

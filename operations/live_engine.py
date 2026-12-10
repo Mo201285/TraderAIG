@@ -898,6 +898,28 @@ class LiveEngine:
                 "reconciliation": getattr(
                     self, "_reconciliation_evidence", None)}
 
+    def _launch_check_kwargs(self) -> Dict[str, Any]:
+        """The per-account identity + evidence for this engine's gate.
+
+        The launch checks grade THIS engine's account (its adapter's
+        login/server), never the configured account -- for the
+        singleton the two are the same, so its behaviour is unchanged.
+        The reconciliation evidence is the worker's own sync evidence
+        for a worker engine, else None (the process-global engine).
+        An engine without an adapter (a hand-built test double) falls
+        back to the configured account, as before.
+        """
+        from core.config import settings as _settings
+
+        try:
+            login, server = self._adapter_login_server(_settings)
+        except Exception:  # noqa: BLE001 - no adapter, grade the configured account
+            login = str(getattr(_settings.mt5, "login", 0) or "").strip()
+            server = str(getattr(_settings.mt5, "server", "") or "").strip()
+        return {"login": login, "server": server,
+                "reconciliation": getattr(
+                    self, "_reconciliation_evidence", None)}
+
     def _launch_checks(self, include_operational: bool
                        ) -> List[Dict[str, Any]]:
         if self._launch_checks_provider is not None:

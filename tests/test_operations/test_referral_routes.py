@@ -391,8 +391,13 @@ def test_verify_and_decline_of_unknown_is_404(client, referral_db,
 # -- tenancy -------------------------------------------------------------
 
 
-def test_the_tenancy_report_describes_the_attribution_surface(client):
-    body = client.get("/system/health").json()["tenancy"]
+def test_the_tenancy_report_describes_the_attribution_surface(client,
+                                                           monkeypatch):
+    # The tenancy report is health detail now: read it with the machine token.
+    monkeypatch.setenv("AUTH_SERVICE_TOKEN", "machine-token-value")
+    body = client.get("/system/health",
+                      headers={"X-Service-Token": "machine-token-value"}
+                      ).json()["tenancy"]
     assert "POST /referrals" in body["referral_attribution"]
     assert "is_authorisation: False" in body["referral_attribution"]
     assert any("referral" in entry for entry in body["ownership_enforced_on"])

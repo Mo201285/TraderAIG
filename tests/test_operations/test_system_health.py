@@ -13,9 +13,15 @@ COMPONENT_LABELS = (
 
 
 @pytest.fixture()
-def client():
+def client(monkeypatch):
+    """Health details are gated now: the fixture carries the machine token so
+    every component assertion below reads the full payload, as an operator
+    would. The anonymous liveness view is pinned separately in
+    test_health_gating.py."""
     from fastapi.testclient import TestClient
-    return TestClient(app)
+
+    monkeypatch.setenv("AUTH_SERVICE_TOKEN", "machine-token-value")
+    return TestClient(app, headers={"X-Service-Token": "machine-token-value"})
 
 
 def test_system_health_shape(client):

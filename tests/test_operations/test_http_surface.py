@@ -115,8 +115,12 @@ def test_health_route(client):
     assert "account" in body
 
 
-def test_system_health_route(client):
-    r = client.get("/system/health")
+def test_system_health_route(client, monkeypatch):
+    # Health details need a credential now; the anonymous view is pinned in
+    # test_health_gating.py.
+    monkeypatch.setenv("AUTH_SERVICE_TOKEN", "machine-token-value")
+    r = client.get("/system/health",
+                   headers={"X-Service-Token": "machine-token-value"})
     assert r.status_code == 200
     body = r.json()
     assert "components" in body and "overall" in body

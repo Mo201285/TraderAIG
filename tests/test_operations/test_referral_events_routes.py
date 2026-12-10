@@ -498,8 +498,13 @@ def test_verify_without_a_reward_contract_reports_nothing_promised(
 # -- tenancy -------------------------------------------------------------
 
 
-def test_the_tenancy_report_describes_the_rewards_surface(client):
-    body = client.get("/system/health").json()["tenancy"]
+def test_the_tenancy_report_describes_the_rewards_surface(client,
+                                                       monkeypatch):
+    # The tenancy report is health detail now: read it with the machine token.
+    monkeypatch.setenv("AUTH_SERVICE_TOKEN", "machine-token-value")
+    body = client.get("/system/health",
+                      headers={"X-Service-Token": "machine-token-value"}
+                      ).json()["tenancy"]
     assert "POST /referral-events" in body["referral_rewards"]
     assert "is_authorisation: False" in body["referral_rewards"]
     assert any("referral-events" in entry

@@ -32,7 +32,6 @@ from execution.mt5_adapter import mt5_adapter
 from governance.auth import (AuthError, Session, auth, current_caller,
                               reset_current_caller, set_current_caller)
 from governance.api_tokens import api_tokens, looks_like_api_token
-from governance import firebase_auth, firebase_login
 from governance.identity import (
     Entitlement,
     RiskPolicy,
@@ -49,7 +48,6 @@ from operations.alerts import alerts
 log = get_logger("operations.api")
 
 _SUBSCRIPTION_EXPIRY_CHECK_INTERVAL_SECONDS = 60.0
-_FIREBASE_PASSWORD_RECOVERY_MAX_AUTH_AGE_SECONDS = 600.0
 
 # Evidence webhooks are external ingestion seams: the URL pins the source kind,
 # and the signature authenticates the sender. They are not user sessions and do
@@ -346,12 +344,9 @@ app.add_middleware(
         "http://localhost:8443",
         "http://127.0.0.1:5173",
         "http://localhost:5173",
-        "https://light-mountain-364518.firebaseapp.com",
-        "https://light-mountain-364518.web.app",
     ],
     allow_origin_regex=(
-        r"https://([A-Za-z0-9-]+\.)*(web\.app|firebaseapp\.com)"
-        r"|http://(127\.0\.0\.1|localhost):\d+"
+        r"http://(127\.0\.0\.1|localhost):\d+"
     ),
     allow_credentials=True,
     allow_methods=["*"],
@@ -727,6 +722,26 @@ def health() -> Dict:
     }
 
 
+def _health_full_for(request: Request) -> bool:
+    """Whether this caller may see the full /system/health report.
+
+    Full report iff the caller presented a credential the middleware
+    recognised (a session, the service token, a developer token, the MT5 boot
+    token) or the request arrived on loopback (local ops scripts and the
+    deploy-time curl). The peer address is the TCP peer (`request.client`),
+    never X-Forwarded-For: a caller-controlled header must not be able to
+    claim loopback. An anonymous caller from anywhere else gets liveness
+    only (see system_health).
+    """
+    if getattr(request.state, "session", None) is not None:
+        return True
+    if getattr(request.state, "auth_kind", None) in (
+            "service", "api_token", "mt5_boot"):
+        return True
+    client = getattr(request, "client", None)
+    host = (getattr(client, "host", "") if client else "") or ""
+    return host in ("127.0.0.1", "::1")
+
 # Display names for the persistence backends /system/health can report.
 # The key is SQLAlchemy's backend name, from the bound engine's URL --
 # "postgresql" on the device, "sqlite" on the cloud -- never a
@@ -735,7 +750,7 @@ _PERSISTENCE_LABELS = {"postgresql": "PostgreSQL", "sqlite": "SQLite"}
 
 
 @app.get("/system/health")
-def system_health() -> Dict:
+def system_health(request: Request) -> Dict:
     """Aggregate system health across the UPDATE.md IIOS layers.
 
     Read-only; never imports dspy in-process and never raises. Each component
@@ -900,7 +915,7 @@ def system_health() -> Dict:
                else "Degraded" if any(s in ("Degraded",) for s in statuses)
                else "Degraded" if any(s in ("Disconnected", "Error")
                                       for s in statuses) else "Healthy")
-    return {
+    full = {
         "ok": overall == "Healthy",
         "overall": overall,
         "generated_at": _dt.datetime.now(
@@ -913,6 +928,18 @@ def system_health() -> Dict:
         "mirror": _mirror_health_line(),
         "mt5_history_sync": _mt5_history_sync_status(),
     }
+    if _health_full_for(request):
+        return full
+    # Anonymous caller (no valid credential, not loopback): liveness only.
+    # The full report names the auth/tenancy model, the service-token rails
+    # and LIVE venue state (MT5 availability, reconciliation passes, history
+    # sync, experience counts), and the unauthenticated callers of this box
+    # only need to know it is up — so they get {ok, overall, generated_at}
+    # and nothing else. Authenticated callers (session, service token,
+    # developer token) and loopback keep the full report; the gate is the
+    # credential, not the path.
+    return {"ok": full["ok"], "overall": full["overall"],
+            "generated_at": full["generated_at"]}
 
 
 def _mt5_history_sync_status() -> Dict[str, Any]:
@@ -1117,9 +1144,9 @@ def _tenancy_report() -> Dict:
             "writes to, any other tenant gets its own instance, and every route "
             "that answers from canonical state answers from the caller it "
             "resolved. Slice I3 also partitioned the experience ledger and the "
-            "account registry by owner_user_id, so those reads return only the "
-            "caller's rows; the shared `risk_vetoes` table and the engine "
-            "surfaces are still process-wide, which is why "
+            "account registry and the `risk_vetoes` table by owner_user_id, so "
+            "those reads return only the caller's rows; the engine surfaces "
+            "are still process-wide, which is why "
             "data_isolated_per_user stays False"),
         "ownership_enforced_on": [
             "GET /users/{user_id}",
@@ -1198,23 +1225,32 @@ def _tenancy_report() -> Dict:
             "GET + POST /localization/users/{user_id}/locale (403 unless it is "
             "the acting principal's own interface-locale preference; a locale "
             "is a preference, never a permission)",
-        ],
-        "account_scoped_surfaces_not_owner_checked": [
+            "GET /audit (the deployment principal sees the full trail; any "
+            "other tenant sees only rows it acted on or rows about its own "
+            "accounts)",
             "GET /challenge/status, GET /challenge/headroom, "
-            "GET /challenge/programs, GET /challenge/window (connected-account "
-            "challenge state is process-wide; session middleware may require a "
-            "credential, but these routes do not resolve an account owner)",
+            "GET /challenge/programs, GET /challenge/window (403 unless the "
+            "caller owns the connected account; an unconnected read carries "
+            "no tenant data)",
             "GET /challenge/accounts/{account_id}/baseline and POST "
             "/challenge/accounts/{account_id}/baseline, "
             "POST /challenge/accounts/{account_id}/baseline/withdraw, "
             "POST /challenge/accounts/{account_id}/state, "
-            "POST /challenge/accounts/{account_id}/recover (challenge storage "
-            "is keyed by broker login; mutation routes check risk and challenge "
-            "entitlements but do not resolve a registry owner)",
-            "POST /challenge/programs/bind (the payload names a broker login "
-            "and server; risk and challenge entitlements are checked, but no "
-            "registry-owner check is performed)",
+            "POST /challenge/accounts/{account_id}/recover, "
+            "POST /accounts/{account_id}/challenge-baseline (403 unless the "
+            "acting principal owns the account)",
+            "POST /challenge/programs/bind (403 unless the acting principal "
+            "owns the account being bound)",
+            "GET /risk/vetoes (reads the caller's own state; the table is "
+            "partitioned by owner_user_id)",
         ],
+        # Tripwire, kept even though it is empty: any future
+        # account-scoped surface that cannot resolve an owner must be named
+        # here, not left undocumented. (Phase 4: the challenge
+        # status/headroom/programs/window routes, the baseline/state/recover
+        # routes and program bind all resolve an owner now; see
+        # ownership_enforced_on.)
+        "account_scoped_surfaces_not_owner_checked": [],
         "guard_account_called_by_any_route": False,
         "still_open_by_design": [
             "POST /payments/webhook — provider-signed; a public endpoint by "
@@ -1411,8 +1447,10 @@ def _tenancy_report() -> Dict:
                  "reads a caller-supplied owner without the seam, or a report "
                  "that overclaims isolation, fails the suite. What is still "
                  "open is named rather than hidden: `data_isolated_per_user` "
-                 "stays False because the shared `risk_vetoes` table and the "
-                 "engine surfaces are process-wide, and `still_open_by_design` "
+                 "stays False because the engine surfaces are process-wide -- the "
+                 "`risk_vetoes` table is owner-partitioned now, but the live engine "
+                 "and its terminal surfaces answer for the whole process -- and "
+                 "`still_open_by_design` "
                  "names the one endpoint that must stay reachable without a "
                  "session. With a single user this remains a single-operator "
                  "box — do not expose :8000 beyond localhost."),
@@ -6957,14 +6995,15 @@ def auth_session(request: Request) -> Dict:
                 "user_id": session.user_id, "email": user.email,
                 "plan": user.plan.value,
                 "session": session.as_dict()}
-    principal = identity.principal_user_id()
+    # Health-gating (Phase 4): the fallback no longer names the principal.
+    # An anonymous caller learns only {"authenticated": False}; the owner UUID
+    # and the server-selected-principal behaviour are not theirs to read.
+    # (Reachable only by a credentialed non-session caller now — /auth/session
+    # is gated — but the fallback stays minimal regardless.)
     return {"authenticated": False,
             "via": "service-token" if getattr(request.state, "auth_kind", None)
             == "service" else None,
-            "enforcement_enabled": auth.enforcement_enabled(),
-            "server_selected_principal": principal,
-            "note": ("no session presented; when enforcement is off, this caller "
-                     "acts with the server-selected principal's authority")}
+            "enforcement_enabled": auth.enforcement_enabled()}
 
 
 @app.post("/auth/password")
@@ -7017,111 +7056,6 @@ def set_own_password(payload: Dict, request: Request) -> Dict:
             else True}
 
 
-@app.post("/auth/password/recover")
-def recover_primary_owner_password(payload: Dict, request: Request) -> Dict:
-    """Recover the configured owner's deployment password with Firebase proof.
-
-    This is deliberately separate from `/auth/password`: ordinary changes still
-    require the current password. Recovery requires a fresh, server-verified,
-    email-verified Firebase identity for the configured primary owner, and the
-    normal Firebase linking rules must resolve it to that same local user.
-
-    This endpoint can reset the deployment owner's credential, so it carries a
-    deployment-wide failure budget in addition to the source-IP one. Every
-    refusal -- malformed password, bad Firebase proof, stale auth, owner
-    mismatch -- spends it; a successful recovery leaves it intact. Another
-    failed recovery instantly returns 429, with no signal about which check it
-    failed beyond the audit trail.
-    """
-    limiter = _auth_attempt_limiter()
-    keys = _auth_rate_keys("recover", request, global_scope=True)
-    retry = limiter.is_limited(*keys)
-    if retry is not None:
-        identity.record_audit("api", "auth.password.recovery.throttled",
-                              "User", "unknown", {})
-        return _auth_rate_refuse(retry)
-
-    password = payload.get("password")
-    if not isinstance(password, str) or len(password) < 12:
-        limiter.record_failure(*keys)
-        raise HTTPException(
-            status_code=400,
-            detail="password required, minimum 12 characters")
-
-    try:
-        claims = firebase_auth.verify_id_token(payload.get("id_token"))
-    except firebase_auth.FirebaseAuthError as exc:
-        limiter.record_failure(*keys)
-        identity.record_audit(
-            "api", "auth.password.recovery.failed", "User", "unknown",
-            {"reason": exc.detail})
-        raise HTTPException(status_code=exc.status_code,
-                            detail=exc.detail) from None
-
-    now = time.time()
-    auth_time = claims.auth_time
-    if not claims.email_verified:
-        limiter.record_failure(*keys)
-        identity.record_audit(
-            "api", "auth.password.recovery.failed", "User", "unknown",
-            {"reason": "email_not_verified", "firebase_uid": claims.uid})
-        raise HTTPException(status_code=403, detail="email_not_verified")
-    if (not isinstance(auth_time, (int, float))
-            or not math.isfinite(auth_time)
-            or auth_time > now + 60
-            or now - auth_time > _FIREBASE_PASSWORD_RECOVERY_MAX_AUTH_AGE_SECONDS):
-        limiter.record_failure(*keys)
-        identity.record_audit(
-            "api", "auth.password.recovery.failed", "User", "unknown",
-            {"reason": "fresh_verified_firebase_auth_required"})
-        raise HTTPException(status_code=403,
-                            detail="fresh_verified_firebase_auth_required")
-
-    configured_email = os.environ.get(
-        "IDENTITY_PRIMARY_EMAIL", "").strip().lower()
-    owner_id = identity.principal_user_id()
-    owner = identity.get_user(owner_id) if owner_id else None
-    if (not configured_email or owner is None
-            or owner.email.strip().lower() != configured_email):
-        limiter.record_failure(*keys)
-        identity.record_audit(
-            "api", "auth.password.recovery.failed", "User", "unknown",
-            {"reason": "configured_owner_unavailable"})
-        raise HTTPException(status_code=409,
-                            detail="configured_owner_unavailable")
-    if claims.email.strip().lower() != configured_email:
-        limiter.record_failure(*keys)
-        identity.record_audit(
-            "api", "auth.password.recovery.failed", "User", "unknown",
-            {"reason": "owner_email_mismatch",
-             "firebase_uid": claims.uid})
-        raise HTTPException(status_code=403, detail="owner_email_mismatch")
-
-    try:
-        result = firebase_login.login(claims)
-    except firebase_login.FirebaseLoginError as exc:
-        limiter.record_failure(*keys)
-        identity.record_audit(
-            "api", "auth.password.recovery.failed", "User", owner_id,
-            {"reason": exc.detail, "firebase_uid": claims.uid})
-        raise HTTPException(status_code=exc.status_code,
-                            detail=exc.detail) from None
-    if result.user.user_id != owner_id:
-        limiter.record_failure(*keys)
-        identity.record_audit(
-            "api", "auth.password.recovery.failed", "User", owner_id,
-            {"reason": "owner_email_mismatch",
-             "firebase_uid": claims.uid})
-        raise HTTPException(status_code=403, detail="owner_email_mismatch")
-
-    identity.set_password(owner_id, password)
-    identity.record_audit(
-        "api", "auth.password.recovered", "User", owner_id,
-        {"method": "firebase_verified_owner",
-         "firebase_uid": claims.uid})
-    return {"password_set": True, "recovered": True, "user_id": owner_id}
-
-
 @app.post("/auth/login")
 def login(payload: Dict, request: Request) -> Dict:
     """Exchange an email + password for a session token.
@@ -7169,95 +7103,14 @@ def login(payload: Dict, request: Request) -> Dict:
 def auth_rate_limit_policy() -> Dict:
     """The auth abuse budget, stated honestly and without secrets.
 
-    Read-only and open by necessity (an unauthenticated caller is exactly who
-    needs to understand a 429). The limits are not a secret and knowing them
-    does not bypass them; reporting the enforcement mode and last-observed
-    shared-store health is what lets an operator avoid assuming protection that
-    is not actually in force (e.g. a degraded, in-process-only fallback).
+    Read-only and gated (health-gating, Phase 4): an unauthenticated caller
+    learns the exact lockout budget from this route, which is the H4 leak —
+    the 429 response itself already carries `retry_after_seconds`, so a
+    caller who hit the limit does not need this route to understand it. An
+    authenticated operator can still read the policy here.
     """
     return {"ok": True, **_auth_attempt_limiter().policy(),
             "trade_authority": "risk/governor.py"}
-
-
-@app.get("/auth/firebase/policy")
-def firebase_policy() -> Dict:
-    """What Firebase login this deployment will accept, stated honestly.
-
-    Open by necessity -- a caller cannot hold a session before signing in -- and
-    safe to be: it names configuration, never a key or a token. `configured:
-    false` is the truthful answer on a deployment that has not set
-    `FIREBASE_PROJECT_ID`, and the dashboard shows that instead of a sign-in form
-    that cannot work.
-    """
-    return {"ok": True, **firebase_auth.policy()}
-
-
-@app.post("/auth/firebase")
-def firebase_session(payload: Dict, request: Request) -> Dict:
-    """Exchange a Firebase ID token for the deployment's own session token.
-
-    Firebase authenticates the person; this API still authorises them. The ID
-    token is verified HERE, server-side, before anything is created or linked --
-    a client-supplied email or uid is never read as identity. On success the
-    response is deliberately the same shape as `POST /auth/login`, because every
-    route behind this one understands that session and nothing else.
-
-    A new Firebase account becomes a `free` / `pending` local user: registered,
-    not entitled, not armed. Contributions of accounts and credentials stay in
-    onboarding, behind their own gates.
-
-    Verification costs a cert lookup, so the failure budget is checked before it
-    and keyed by source IP only -- a uid cannot be trusted until after the token
-    is verified, and unverified claims make a spoofable limiter key. Bad tokens
-    and rejected logins both spend the budget.
-    """
-    limiter = _auth_attempt_limiter()
-    keys = _auth_rate_keys("firebase", request)
-    retry = limiter.is_limited(*keys)
-    if retry is not None:
-        identity.record_audit("api", "auth.firebase.throttled", "User",
-                              "unknown", {})
-        return _auth_rate_refuse(retry)
-    token = payload.get("id_token")
-    try:
-        claims = firebase_auth.verify_id_token(token)
-    except firebase_auth.FirebaseAuthError as exc:
-        limiter.record_failure(*keys)
-        # The token itself is never recorded -- not even truncated. The reason is
-        # enough to diagnose a misconfigured deployment without turning the audit
-        # trail into a credential store.
-        identity.record_audit(
-            "api", "auth.firebase.failed", "User", "unknown",
-            {"reason": exc.detail})
-        raise HTTPException(status_code=exc.status_code,
-                            detail=exc.detail) from None
-
-    try:
-        result = firebase_login.login(claims)
-    except firebase_login.FirebaseLoginError as exc:
-        limiter.record_failure(*keys)
-        identity.record_audit(
-            "api", "auth.firebase.failed", "User",
-            claims.uid, {"reason": exc.detail,
-                         "provider": claims.sign_in_provider})
-        raise HTTPException(status_code=exc.status_code,
-                            detail=exc.detail) from None
-
-    token_out, session = auth.issue(result.user.user_id)
-    identity.record_audit(
-        "api", "auth.firebase.ok", "User", result.user.user_id,
-        {"provider": claims.sign_in_provider,
-         "created": result.created,
-         "linked_by_email": result.linked_by_email})
-    return {
-        "token": token_out,
-        "token_type": "Bearer",
-        "user_id": result.user.user_id,
-        "email": result.user.email,
-        "plan": result.user.plan.value,
-        "session": session.as_dict(),
-        "firebase": result.as_dict(),
-    }
 
 
 @app.post("/auth/logout")
@@ -8353,9 +8206,38 @@ def run_expiry_check() -> Dict:
     return {"expired_users": expired}
 
 
+def _visible_audit_entries(limit: int = 100) -> List:
+    """Audit rows the acting principal may see (Phase 4 tenant isolation).
+
+    The deployment principal (identity.principal_user_id()) sees the full
+    trail: the audit log is the operator's governance record, and the
+    dashboard's Governance view reads it as the operator. Any other tenant
+    sees only rows that concern it -- rows it acted on, or rows about an
+    account it owns. Bootstrap (no principal at all) sees everything: with
+    no principal configured there is nothing to protect, matching _own().
+    """
+    entries = identity.audit_log(limit)
+    principal = owner_scope() or identity.principal_user_id()
+    if principal is None or principal == identity.principal_user_id():
+        return entries
+    try:
+        from persistence.repositories_accounts import AccountRegistryRepository
+
+        owned = {str(r.get("account_id") or "")
+                 for r in AccountRegistryRepository().list_all()
+                 if str(r.get("owner_user_id") or "") == principal}
+    except Exception:  # noqa: BLE001 - an unreadable registry denies, not leaks
+        owned = set()
+    return [e for e in entries
+            if str(getattr(e, "actor", "") or "") == principal
+            or str(getattr(e, "account_id", "") or "") in owned
+            or (str(getattr(e, "object_type", "") or "") == "Account"
+                and str(getattr(e, "object_id", "") or "") in owned)]
+
+
 @app.get("/audit")
 def get_audit(limit: int = 100) -> List[Dict]:
-    return [e.as_dict() for e in identity.audit_log(limit)]
+    return [e.as_dict() for e in _visible_audit_entries(limit)]
 
 
 # ---------------------------------------------------------------------------
@@ -12710,6 +12592,7 @@ def challenge_status() -> Dict:
     am I paying for the thing that watches them. The second one is answered here
     rather than inferred from whether the panel works.
     """
+    _guard_connected_account_owner()
     from challenge.entitlement import status as commercial_status
 
     return {"ok": True, "observed": True,
@@ -12725,6 +12608,7 @@ def challenge_headroom(proposed_risk: float = 0.0,
     `proposed_risk` is a question, not an instruction: it asks whether a trade
     of that size would fit in the remaining headroom. Nothing here executes.
     """
+    _guard_connected_account_owner()
     if proposed_risk and proposed_risk < 0:
         raise HTTPException(status_code=400,
                             detail="proposed_risk must not be negative")
@@ -12732,6 +12616,33 @@ def challenge_headroom(proposed_risk: float = 0.0,
         observe=False,
         proposed_risk=float(proposed_risk or 0.0),
         symbol=(symbol or None))}
+
+
+def _visible_program_bindings(bindings) -> List[Dict]:
+    """Bindings for accounts the acting principal owns (Phase 4 isolation).
+
+    Bindings are keyed by (account_login, server), not by account id, so the
+    registry maps each binding to its account row first. A binding with no
+    registry account is dropped (fail-closed): it names a login nobody owns
+    on this deployment. The deployment principal sees all bindings, as with
+    the audit trail -- it is the operator's view.
+    """
+    principal = owner_scope() or identity.principal_user_id()
+    if principal is None or principal == identity.principal_user_id():
+        return [dict(b) for b in (bindings or [])]
+    try:
+        from persistence.repositories_accounts import AccountRegistryRepository
+
+        owned_logins = {
+            (str(r.get("venue_login") or "").strip(),
+             str(r.get("venue_server") or "").strip().casefold())
+            for r in AccountRegistryRepository().list_all()
+            if str(r.get("owner_user_id") or "") == principal}
+    except Exception:  # noqa: BLE001 - an unreadable registry denies, not leaks
+        owned_logins = set()
+    return [dict(b) for b in (bindings or [])
+            if (str(b.get("account_login") or "").strip(),
+                str(b.get("server") or "").strip().casefold()) in owned_logins]
 
 
 @app.get("/challenge/programs")
@@ -12744,6 +12655,7 @@ def challenge_programs(provider: str = "") -> Dict:
     that produced it, because an account reading as unmanaged is the same silence
     whether the cause is an unbound login or a misconfigured provider.
     """
+    _guard_connected_account_owner()
     from challenge.service import challenge_service as svc
 
     provider_name = str(provider or "").strip()
@@ -12758,10 +12670,43 @@ def challenge_programs(provider: str = "") -> Dict:
         "ok": True,
         "provider": provider_name,
         "catalog": svc.provider_catalog(provider_name) if provider_name else [],
-        "bindings": svc.program_bindings(),
+        "bindings": _visible_program_bindings(svc.program_bindings()),
         "connected": decision.as_dict() if decision is not None else None,
         "window": challenge_window(),
     }
+
+
+def _guard_connected_account_owner() -> None:
+    """Refuse the singleton challenge reads to a tenant that does not own
+    the connected account (Phase 4 tenant isolation).
+
+    /challenge/status, /headroom, /programs and /window answer about THE
+    connected account -- the process singleton, not the caller's account --
+    and /status with observe=True ADVANCES that account's baseline marks, so
+    an unguarded read is also a cross-tenant write to the operator's
+    reference points. When no terminal is attached ("unconnected", e.g. the
+    cloud backend) the payload carries no tenant data, so the read is
+    allowed. A connected login with no registry row, or with several rows
+    that disagree about the owner, is refused rather than guessed.
+    """
+    from challenge.live import connected_account_id
+
+    login = str(connected_account_id() or "").strip()
+    if not login or login == "unconnected":
+        return
+    from persistence.repositories_accounts import AccountRegistryRepository
+
+    matches = [r for r in AccountRegistryRepository().list_all()
+               if str(r.get("venue_login") or "").strip() == login]
+    if not matches:
+        raise HTTPException(status_code=404, detail="unknown account")
+    if len(matches) == 1:
+        _account_risk_policy_access(str(matches[0].get("account_id") or ""))
+        return
+    raise HTTPException(
+        status_code=403,
+        detail="connected account ownership could not be established: "
+               "its login is registered on more than one account")
 
 
 def _owned_mt5_challenge_account(account_id: str) -> tuple[str, Dict, Dict]:
@@ -13095,6 +13040,7 @@ def challenge_window() -> Dict:
     `clock_known: false` and entries are refused -- not treated as open because
     the host's wall clock happened to agree.
     """
+    _guard_connected_account_owner()
     from challenge.live import tournament_status
 
     return {"ok": True, **tournament_status().as_dict()}

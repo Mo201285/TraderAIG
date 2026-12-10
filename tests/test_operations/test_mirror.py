@@ -28,10 +28,14 @@ TOKEN = "test-bridge-token"
 
 
 @pytest.fixture()
-def api_client():
+def api_client(monkeypatch):
+    """Health details are gated now: the fixture carries the machine
+    token so the health assertions below read the full payload, as an
+    operator would (same pattern as test_system_health.py)."""
     from fastapi.testclient import TestClient
     from operations.api import app
-    return TestClient(app)
+    monkeypatch.setenv("AUTH_SERVICE_TOKEN", "machine-token-value")
+    return TestClient(app, headers={"X-Service-Token": "machine-token-value"})
 
 
 @pytest.fixture(autouse=True)

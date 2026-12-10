@@ -75,10 +75,8 @@ def _default_assets() -> tuple:
 
 # Research universe, from the fixed pairs provider (see _default_assets).
 # The provider's pairs are the standard majors plus BTCUSD/XAUUSD, the
-# terminal-verified indices and the terminal-verified cryptos; the
-# The5ers allow-list itself is unknown -- behind Hub "More Details" -- and
-# is never invented here; the lab researches the provider's pairs
-# regardless of it.
+# terminal-verified indices and the terminal-verified cryptos; the lab
+# researches the provider's pairs.
 ASSETS = _default_assets()
 DATA_DIR = ROOT / "research" / "strategy_lab" / "data"
 

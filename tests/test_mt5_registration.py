@@ -8,14 +8,6 @@ safe rather than merely convenient:
   derived server-side, and caller-supplied overrides are refused;
 - monthly and Wednesday registrations resolve size and symbols from
   the server-side templates, never from browser numbers;
-- the The5ers account starts monitoring-only: Forex-only policy with
-  an empty allow-list, the one-position guard enabled on that account
-  only, no live consent, and the EA question flagged pending in
-  writing -- never implied answered;
-- a The5ers server that cannot be resolved is stored unverified with
-  the server flagged "pending_hub_credentials"; no server name is
-  ever invented, and the pending row migrates in place once the
-  server resolves instead of duplicating;
 - a failing or mismatching MT5 identity probe fails closed (no
   credential store); a disabled probe stores unverified and says so;
 - a re-POST is an update, not a duplicate: policy skipped when the
@@ -44,11 +36,10 @@ from accounts.mt5_registration import (
     register_mt5_account,
 )
 from challenge.competition_policies import (
-    build_the5ers_policy,
     build_wednesday_clash_policy,
     wednesday_size_for_event,
 )
-from challenge.policy import ChallengePolicy, Restriction
+from challenge.policy import ChallengePolicy
 from challenge.state_machine import ChallengeState
 from persistence.db import bind_test_session
 
@@ -58,8 +49,6 @@ MONTHLY_FROM = "2026-12-01T12:00+00:00"
 MONTHLY_UNTIL = "2026-12-31T21:00+00:00"
 WEDNESDAY_FROM = "2026-12-02T14:00"
 WEDNESDAY_UNTIL = "2026-12-03T14:00"
-THE5ERS_LOGIN = "5550001"
-THE5ERS_SERVER = "TEST-THE5ERS-SERVER"
 
 
 # -- fakes ---------------------------------------------------------------
@@ -223,34 +212,6 @@ class FakeCreds:
                 "fields": ["login", "password", "server"], "complete": True}
 
 
-class FakeRiskProfiles:
-    def __init__(self, repo: FakeRepo) -> None:
-        self.repo = repo
-        self.updates: list = []
-
-    def update(self, account_id, changes):
-        if self.repo.get(account_id) is None:
-            raise ValueError("unknown account")
-        current = self.repo.get_risk_policy(account_id) or {}
-        merged = {**current, **changes}
-        self.repo.set_risk_policy(account_id, merged)
-        self.updates.append((account_id, dict(changes)))
-        return {"account_id": account_id, "override": merged,
-                "policy": {"one_position_only": bool(
-                    merged.get("one_position_only", False))}}
-
-
-class FakeOnboarding:
-    def __init__(self, servers: list) -> None:
-        self.servers = list(servers)
-
-    def discover(self, **_kwargs):
-        return {"ok": True,
-                "candidates": [{"provider": "The5ers", "server": server,
-                                "confidence": "policy"}
-                               for server in self.servers]}
-
-
 class FakeRegistry:
     """The AccountRegistry wrapper over FakeRepo (connection declare)."""
 
@@ -274,14 +235,13 @@ def fakes(monkeypatch, tmp_path):
     challenge = FakeChallenge(template=template)
     repo = FakeRepo()
     creds = FakeCreds()
-    risk = FakeRiskProfiles(repo)
     audit: list = []
 
     # The service resolves AccountRegistry at call time from
     # accounts.registry, so the fake class is patched there.
     monkeypatch.setattr("accounts.registry.AccountRegistry", FakeRegistry)
     return {"challenge": challenge, "repo": repo, "creds": creds,
-            "risk": risk, "audit": audit,
+            "audit": audit,
             "competitions": tmp_path / "competitions.json"}
 
 
@@ -294,8 +254,6 @@ def _register(fakes, monkeypatch, **overrides):
               "challenge": fakes["challenge"],
               "registry": fakes["repo"],
               "creds": fakes["creds"],
-              "risk_profiles": fakes["risk"],
-              "onboarding": FakeOnboarding([]),
               "competitions_file": fakes["competitions"],
               "audit": lambda *a: fakes["audit"].append(a)}
     kwargs.update(overrides)
@@ -356,7 +314,6 @@ def test_monthly_happy_path(fakes, monkeypatch):
     assert "risk_policy_override" not in report
     assert "ea_question" not in report
     assert fakes["creds"].stored[report["account_id"]]["login"] == "7770001"
-    assert fakes["risk"].updates == []
     _assert_password_absent(report, fakes["audit"])
     actions = [row[0] for row in fakes["audit"]]
     assert "account.mt5.register.policy" in actions
@@ -441,9 +398,8 @@ def test_wednesday_policy_version_is_per_event_date():
     assert policy_version_for("2026-12-02T14:00", "wednesday") == "2026-12-v1"
     assert policy_version_for("2026-12-09T14:00", "wednesday") == "2026-12-09-v1"
     assert policy_version_for("2026-12-16T14:00", "wednesday") == "2026-12-16-v1"
-    # Monthly and The5ers still use the month version.
+    # Monthly still uses the month version.
     assert policy_version_for("2026-12-09T14:00") == "2026-12-v1"
-    assert policy_version_for("2026-12-09T14:00", "the5ers") == "2026-12-v1"
 
 
 def test_wednesday_dec2_and_dec9_do_not_collide_on_the_policy_key():
@@ -484,114 +440,6 @@ def test_wednesday_dec9_dry_run(fakes, monkeypatch):
     assert fakes["repo"].rows == {}
     assert fakes["creds"].stored == {}
     assert not fakes["competitions"].exists()
-
-
-
-
-# -- service: the5ers ----------------------------------------------------
-
-def test_the5ers_policy_builder():
-    policy = build_the5ers_policy(
-        policy_version="2026-12-v1", effective_from="2026-12-02T14:00")
-    assert policy.provider == "The5ers"
-    assert policy.program == "The5ers"
-    assert policy.server is None
-    assert policy.account_size == 0.0
-    assert policy.instruments.allowed_symbols == []
-    assert policy.instruments.default == Restriction.DENIED
-    assert policy.is_fully_specified is False
-    assert "drawdown_type" in policy.missing_rules()
-
-
-def test_the5ers_resolved_server(fakes, monkeypatch):
-    _probe_ok(monkeypatch)
-    report = _register(
-        fakes, monkeypatch, login=THE5ERS_LOGIN,
-        competition_type="the5ers", effective_from="2026-12-02T14:00",
-        effective_until=None,
-        onboarding=FakeOnboarding([THE5ERS_SERVER]))
-    assert report["program"] == "The5ers"
-    assert report["provider"] == "The5ers"
-    assert report["server"]["resolved"] is True
-    assert report["server"]["server"] == THE5ERS_SERVER
-    assert report["account"]["venue_server"] == THE5ERS_SERVER
-    assert report["policy"]["key"].startswith("The5ers:The5ers:0:")
-    assert report["symbols"] == []
-    assert report["credentials"]["complete"] is True
-    assert report["verification"] == "verified"
-    assert report["monitoring_only"] is True
-    assert report["ea_question"]["status"] == "pending_in_writing"
-    assert report["risk_policy_override"]["one_position_only"] is True
-    assert report["risk_policy_override"]["effective"] is True
-    assert fakes["risk"].updates == [
-        (report["account_id"], {"one_position_only": True})]
-    assert report["managed_list"]["enabled"] is True
-    # No live consent anywhere: the fake repo has no live-authorization
-    # store at all, so any grant attempt would fail loudly.
-    assert "live_authorization" not in json.dumps(report, default=str)
-    _assert_password_absent(report, fakes["audit"])
-
-
-def test_the5ers_server_pending(fakes, monkeypatch):
-    report = _register(
-        fakes, monkeypatch, login=THE5ERS_LOGIN,
-        competition_type="the5ers", effective_from="2026-12-02T14:00",
-        effective_until=None, onboarding=FakeOnboarding([]))
-    assert report["server"]["resolved"] is False
-    assert report["server"]["status"] == "pending_hub_credentials"
-    assert report["server"]["server"] is None
-    assert report["account"]["venue_server"] == ""
-    # No server name invented, and no credentials stored without one.
-    assert report["credentials"]["complete"] is False
-    assert report["credentials"]["stored"] is False
-    assert report["credentials"]["reason"] == "server_pending_hub_credentials"
-    assert fakes["creds"].stored == {}
-    assert report["verification"] == "stored_unverified_server_pending"
-    # The guard is still enabled and the account is still held down.
-    assert report["risk_policy_override"]["one_position_only"] is True
-    assert report["managed_list"]["enabled"] is False
-    assert report["ea_question"]["status"] == "pending_in_writing"
-    _assert_password_absent(report, fakes["audit"])
-
-
-def test_the5ers_pending_row_migrates_on_resolve(fakes, monkeypatch):
-    _probe_ok(monkeypatch)
-    pending = _register(
-        fakes, monkeypatch, login=THE5ERS_LOGIN,
-        competition_type="the5ers", effective_from="2026-12-02T14:00",
-        effective_until=None, onboarding=FakeOnboarding([]))
-    resolved = _register(
-        fakes, monkeypatch, login=THE5ERS_LOGIN,
-        competition_type="the5ers", effective_from="2026-12-02T14:00",
-        effective_until=None,
-        onboarding=FakeOnboarding([THE5ERS_SERVER]))
-    assert resolved["account_id"] == pending["account_id"]
-    assert resolved["account"]["venue_server"] == THE5ERS_SERVER
-    assert resolved["credentials"]["complete"] is True
-    assert resolved["managed_list"]["enabled"] is True
-    assert resolved["managed_list"]["action"] == "updated"
-    # One row, one binding (the stale broker-neutral one is gone), one
-    # managed-list entry.
-    assert len(fakes["repo"].rows) == 1
-    assert fakes["challenge"].bindings == [
-        {"account_login": THE5ERS_LOGIN, "server": THE5ERS_SERVER,
-         "provider": "The5ers", "program": "The5ers",
-         "source": "accounts/mt5/register: The5ers registration for "
-                   f"login {THE5ERS_LOGIN}"}]
-    managed = json.loads(fakes["competitions"].read_text())
-    assert len(managed["accounts"]) == 1
-    assert managed["accounts"][0]["server"] == THE5ERS_SERVER
-
-
-def test_the5ers_ambiguous_discovery_stays_pending(fakes, monkeypatch):
-    report = _register(
-        fakes, monkeypatch, login=THE5ERS_LOGIN,
-        competition_type="the5ers", effective_from="2026-12-02T14:00",
-        effective_until=None,
-        onboarding=FakeOnboarding(["SERVER-A", "SERVER-B"]))
-    assert report["server"]["resolved"] is False
-    assert report["server"]["status"] == "ambiguous"
-    assert report["account"]["venue_server"] == ""
 
 
 # -- service: idempotency, probe behaviour, validation -------------------
@@ -658,15 +506,6 @@ def test_missing_window_refused(fakes, monkeypatch):
         _register(fakes, monkeypatch, effective_until=None)
     with pytest.raises(ValueError, match="effective_from is required"):
         _register(fakes, monkeypatch, effective_from=None)
-
-
-def test_the5ers_window_may_be_open_ended(fakes, monkeypatch):
-    _probe_ok(monkeypatch)
-    report = _register(
-        fakes, monkeypatch, login=THE5ERS_LOGIN,
-        competition_type="the5ers", effective_from="2026-12-02T14:00",
-        effective_until=None, onboarding=FakeOnboarding([THE5ERS_SERVER]))
-    assert report["ok"] is True
 
 
 # -- route ---------------------------------------------------------------

@@ -684,7 +684,7 @@ def test_live_engine_cycle_does_not_pull_when_there_is_no_terminal(monkeypatch):
     snap = plane.snapshot()
     assert snap["summary"]["live"] is False
 
-# -- One-position guard on paper (The5ers gate 3, rehearsal) --------------
+# -- One-position guard on paper (rehearsal) --------------
 # The paper desk resolves the account's policy through the same resolver
 # the live engine uses, so a one_position_only account is governed on
 # paper exactly as it is live. The shared canonical state already carries
@@ -695,7 +695,7 @@ def test_live_engine_cycle_does_not_pull_when_there_is_no_terminal(monkeypatch):
 _ONE_POSITION_ONLY = RiskPolicy(one_position_only=True)
 
 
-def _paper_engine_with_policy(*, policy, account_id="the5ers-rehearsal",
+def _paper_engine_with_policy(*, policy, account_id="guard-rehearsal",
                               seed_open=0):
     """A paper LiveEngine resolving `policy` for `account_id`.
 

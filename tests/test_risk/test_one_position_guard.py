@@ -1,4 +1,4 @@
-"""One-position guard (The5ers gate 3): risk/governor.py.
+"""One-position guard: risk/governor.py.
 
 The guard is a governor gate, enabled per account by the
 `one_position_only` flag on the account's effective RiskPolicy. It refuses

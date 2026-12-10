@@ -4,7 +4,7 @@ program binding, challenge state, and the Host's managed list.
 WHAT THIS IS
     The operator tool for the competition auto-registration bundle:
     when a new competition starts (a new month, a new Wednesday
-    Clash, a The5ers round), only the MT5 login
+    Clash), only the MT5 login
     and password change. This script
     takes those two plus the competition's data and performs the
     whole registration in one idempotent pass, so the operator never
@@ -55,15 +55,6 @@ USAGE
         --effective-until 2026-11-26T12:00 \
         --policy-version 2026-11-v1 < password.txt
 
-    # The5ers (funded program, Forex-only, monitoring-only; the
-    # window is open-ended, so no --effective-until; the provider
-    # and server default to The5ers / FivePercentOnline-Experience):
-    python -m scripts.register_competition --apply \
-        --program "The5ers" --login 12652979 \
-        --competition-type the5ers \
-        --effective-from 2026-12-02T14:00 \
-        --policy-version 2026-12-v1 < password.txt
-
     The password is read from stdin. When stdin is a terminal the
     script prompts for it (no echo); when it is piped, the first
     line is the password. Nothing about the password is ever printed.
@@ -85,14 +76,6 @@ PROVIDER = "For Traders"
 SERVER = "FTTrading-Server"
 VENUE = "mt5"
 
-#: The5ers MT5 server, as verified from the Hub registration of login
-#: 12652979 (2026-12-03): exactly one server resolves for the
-#: 'The5ers' hint. The policy builder stays broker-neutral (server
-#: None); the server matters for the account row, the credentials,
-#: and the program binding -- not for the policy.
-THE5ERS_SERVER = "FivePercentOnline-Experience"
-
-
 def _read_password() -> str:
     """The MT5 terminal password, from stdin, never echoed.
 
@@ -113,14 +96,10 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--login", required=True,
                         help="the MT5 login for the competition account")
     parser.add_argument("--server", default=None,
-                        help="the MT5 server (default: per "
-                             "competition type -- FTTrading-Server, "
-                             "except The5ers: "
-                             "FivePercentOnline-Experience)")
+                        help="the MT5 server (default: FTTrading-Server)")
     parser.add_argument("--provider", default=None,
                         help="the provider running the competition "
-                             "(default: per competition type -- For "
-                             "Traders, except The5ers: The5ers)")
+                             "(default: For Traders)")
     parser.add_argument("--account-size", type=float, default=None,
                         help="explicit opening-balance override; when "
                              "omitted, monthly resolves from the November "
@@ -129,9 +108,7 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--competition-type", default="monthly",
                         choices=_competition_type_choices(),
                         help="monthly (Forex + indices + crypto + "
-                             "metal) | wednesday (Forex-only) | "
-                             "the5ers (funded program, Forex-only, "
-                             "monitoring-only)")
+                             "metal) | wednesday (Forex-only)")
     parser.add_argument("--effective-from", default=None,
                         help="the competition window start (ISO)")
     parser.add_argument("--effective-until", default=None,
@@ -167,29 +144,17 @@ def _resolve_provider_server(
     """The provider and server for this registration.
 
     An explicit --provider / --server always wins; otherwise the
-    competition type decides. The For Traders types share one
-    server; The5ers is a different provider on a different server
-    -- the script used to default both to For Traders for every
-    type, so a The5ers registration silently recorded the wrong
-    server unless the operator remembered both flags.
+    For Traders defaults apply.
     """
-    from challenge.competition_policies import (
-        COMPETITION_TYPES,
-        THE5ERS_PROVIDER,
-    )
+    from challenge.competition_policies import COMPETITION_TYPES
 
     key = str(args.competition_type or "").strip().lower()
     if key not in COMPETITION_TYPES:
         raise SystemExit(
             f"unknown competition type {args.competition_type!r}; known "
             f"types are {sorted(COMPETITION_TYPES)}")
-    if key == "the5ers":
-        default_provider, default_server = (
-            THE5ERS_PROVIDER, THE5ERS_SERVER)
-    else:
-        default_provider, default_server = PROVIDER, SERVER
-    provider = str(args.provider or "").strip() or default_provider
-    server = str(args.server or "").strip() or default_server
+    provider = str(args.provider or "").strip() or PROVIDER
+    server = str(args.server or "").strip() or SERVER
     return provider, server
 
 
@@ -197,8 +162,6 @@ def _resolve_policy_version(args: argparse.Namespace) -> str:
     """The policy version: an explicit --policy-version wins.
 
     Otherwise it derives from the window start month ("2026-12-v1").
-    The5ers with no window needs an explicit version: its window is
-    open-ended, so no date can be derived from nothing.
     """
     if args.policy_version:
         return str(args.policy_version)
@@ -290,7 +253,6 @@ def register(args: argparse.Namespace, password: str, *,
     creds = creds if creds is not None else CredentialService()
 
     info = competition_type_info(args.competition_type)
-    key = str(args.competition_type or "").strip().lower()
     provider, server = _resolve_provider_server(args)
     # The size is dynamic per competition, never a hardcoded default:
     # --account-size is an explicit override; otherwise the monthly
@@ -303,10 +265,9 @@ def register(args: argparse.Namespace, password: str, *,
     if not args.effective_from:
         raise SystemExit("--effective-from is required (the "
                          "competition window start)")
-    if not args.effective_until and key != "the5ers":
+    if not args.effective_until:
         raise SystemExit("--effective-until is required (the "
-                         "competition window end); only the5ers is "
-                         "open-ended")
+                         "competition window end)")
 
     # Build the policy FIRST: a bad policy fails before anything is
     # written, and the dry-run reports exactly what is missing.
@@ -316,17 +277,12 @@ def register(args: argparse.Namespace, password: str, *,
         account_size=account_size, effective_from=args.effective_from,
         effective_until=args.effective_until, server=server)
 
-    # one_position_only_required is report-only: the The5ers account
-    # needs the one-position guard (Phase C gate 3), but this script
-    # never writes a risk policy -- the operator applies the flag
-    # through the risk-policy path after registration.
     report: Dict[str, Any] = {
         "program": args.program,
         "competition_type": args.competition_type,
         "login": args.login,
         "server": server,
         "provider": provider,
-        "one_position_only_required": key == "the5ers",
         "account_size": float(policy.account_size),
         "policy_version": policy_version,
         "policy_fully_specified": policy.is_fully_specified,
@@ -344,11 +300,6 @@ def register(args: argparse.Namespace, password: str, *,
             "challenge_state": "active",
             "managed_list": "append to competitions.json",
         }
-        if key == "the5ers":
-            report["would"]["risk_policy_flag"] = (
-                "one_position_only=true (Phase C gate 3; applied "
-                "separately via the risk-policy path, never by "
-                "this script)")
         return report
 
     # The owner is only needed when a row is actually created.
@@ -477,9 +428,6 @@ def main(argv: Optional[List[str]] = None) -> int:
           f"fully_specified={report['policy_fully_specified']} "
           f"fully_resolved={report['policy_fully_resolved']}")
     print(f"policy missing     : {report['policy_missing_rules'] or 'none'}")
-    if report.get("one_position_only_required"):
-        print("one-position guard : REQUIRED (Phase C gate 3) -- apply "
-              "via the risk-policy path; this script never sets it")
     if report["dry_run"]:
         print("DRY-RUN: nothing written. Re-run with --apply to "
               "register.")

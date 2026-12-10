@@ -755,7 +755,7 @@ class RiskGovernor:
 
     def _check_one_position(self, policy: Optional[RiskPolicy],
                             reasons: List[str]) -> Dict:
-        """One-open-position rule (The5ers gate 3).
+        """One-open-position rule.
 
         When the account's effective policy carries
         `one_position_only`, at most one position may be open: a
@@ -801,7 +801,7 @@ class RiskGovernor:
 
     def _check_one_position(self, policy: Optional[RiskPolicy],
                             reasons: List[str]) -> Dict:
-        """One-open-position rule (The5ers gate 3).
+        """One-open-position rule.
 
         When the account's effective policy carries
         `one_position_only`, at most one position may be open: a

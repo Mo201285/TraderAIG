@@ -102,7 +102,7 @@ def test_push_log_never_raises_on_an_unwritable_path(tmp_path):
 def test_poll_log_line_carries_request_id_and_reason(tmp_path):
     log = tmp_path / "poll.jsonl"
     record = record_poll_outcome(
-        request_id="lgr-9", login="12652979", kind="grant",
+        request_id="lgr-9", login="7770001", kind="grant",
         outcome="refused", reason="unknown venue identity",
         reported=True, log_path=log, now=NOW)
     lines = _read_lines(log)
@@ -117,7 +117,7 @@ def test_poll_log_line_carries_request_id_and_reason(tmp_path):
 def test_poll_log_record_has_no_unexpected_fields(tmp_path):
     log = tmp_path / "poll.jsonl"
     record = record_poll_outcome(
-        request_id="lgr-9", login="12652979", kind="grant",
+        request_id="lgr-9", login="7770001", kind="grant",
         outcome="refused", reason="unknown venue identity",
         log_path=log, now=NOW)
     assert set(record) == {"timestamp", "request_id", "login", "kind",
@@ -157,11 +157,11 @@ def test_poller_outcome_carries_the_venue_login():
     client = _FakePollClient([{
         "request_id": "lgr-5", "account_id": "acct-9",
         "owner_user_id": "owner-1", "kind": "grant",
-        "venue_login": "12652979",
-        "venue_server": "FivePercentOnline-Experience"}])
+        "venue_login": "7770001",
+        "venue_server": "FTTrading-Server"}])
     outcomes = process_pending_grant_requests(
         client, accounts=_FakeDeviceAccounts([]))
-    assert outcomes[0]["login"] == "12652979"
+    assert outcomes[0]["login"] == "7770001"
     assert outcomes[0]["status"] == "refused"
     assert outcomes[0]["reason"] == "unknown venue identity"
 
@@ -240,7 +240,7 @@ def test_poll_command_logs_one_line_per_resolved_request(
          "kind": "grant", "status": "granted",
          "reason": "granted for demo environment", "reported": True},
         {"request_id": "lgr-2", "account_id": "acct-2",
-         "device_account_id": "", "login": "12652979",
+         "device_account_id": "", "login": "7770001",
          "kind": "grant", "status": "refused",
          "reason": "unknown venue identity", "reported": True},
     ]
@@ -256,7 +256,7 @@ def test_poll_command_logs_one_line_per_resolved_request(
     assert [line["request_id"] for line in lines] == ["lgr-1", "lgr-2"]
     assert [line["outcome"] for line in lines] == ["granted", "refused"]
     assert lines[1]["reason"] == "unknown venue identity"
-    assert lines[1]["login"] == "12652979"
+    assert lines[1]["login"] == "7770001"
     assert TOKEN not in (tmp_path / "live_state_poll.jsonl").read_text(
         encoding="utf-8")
 

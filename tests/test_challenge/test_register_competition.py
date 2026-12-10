@@ -1,17 +1,10 @@
 """Generalised enrolment: register_competition accepts every type.
 
-The policy module has known four competition types since the 24/7
-build, but the registration script only accepted monthly/wednesday,
-so a The5ers or 24/7 account could not be enrolled through the
-operator tool at all -- and its provider/server defaults were For
-Traders for every type, so a The5ers registration silently recorded
-the wrong server unless the operator remembered both flags.
-
 These tests pin the generalisation: the type choices come from the
-policy module (no drift), the provider/server resolve per type, the
-The5ers window is open-ended, and an apply writes only the
-parameterised values -- with fakes, so no live account, no vault,
-and no password anywhere near a report or a file.
+policy module (no drift), the provider/server resolve per type, and
+an apply writes only the parameterised values -- with fakes, so no
+live account, no vault, and no password anywhere near a report or
+a file.
 """
 from __future__ import annotations
 
@@ -117,19 +110,10 @@ def test_parse_args_rejects_an_unknown_type():
 def test_type_choices_come_from_the_policy_module():
     """The script cannot drift from the policy builders again."""
     assert rc._competition_type_choices() == tuple(COMPETITION_TYPES)
-    assert set(COMPETITION_TYPES) == {"monthly", "wednesday", "the5ers"}
+    assert set(COMPETITION_TYPES) == {"monthly", "wednesday"}
 
 
 # -- provider / server resolve per type ------------------------------
-
-
-def test_the5ers_defaults_to_its_own_provider_and_server():
-    args = _args(["--program", "The5ers", "--login", "12652979",
-                  "--competition-type", "the5ers",
-                  "--effective-from", "2026-12-02T14:00"])
-    provider, server = rc._resolve_provider_server(args)
-    assert provider == "The5ers"
-    assert server == "FivePercentOnline-Experience"
 
 
 @pytest.mark.parametrize("ctype", ["monthly", "wednesday"])
@@ -144,12 +128,13 @@ def test_fortraders_types_default_to_fttrading_server(ctype):
 
 
 def test_explicit_provider_and_server_always_win():
-    args = _args(["--program", "The5ers", "--login", "12652979",
-                  "--competition-type", "the5ers",
-                  "--provider", "The5ers", "--server", "Other-Server-1",
-                  "--effective-from", "2026-12-02T14:00"])
+    args = _args(["--program", "December Clash", "--login", "1",
+                  "--competition-type", "monthly",
+                  "--provider", "Other-Provider", "--server", "Other-Server-1",
+                  "--effective-from", "2026-12-01T12:00+00:00",
+                  "--effective-until", "2026-12-31T21:00+00:00"])
     provider, server = rc._resolve_provider_server(args)
-    assert provider == "The5ers"
+    assert provider == "Other-Provider"
     assert server == "Other-Server-1"
 
 
@@ -182,44 +167,45 @@ def test_explicit_policy_version_wins():
 
 
 def test_policy_version_needs_a_window_or_an_explicit_version():
-    args = _args(["--program", "The5ers", "--login", "12652979",
-                  "--competition-type", "the5ers"])
+    args = _args(["--program", "December Clash", "--login", "1",
+                  "--competition-type", "monthly"])
     with pytest.raises(SystemExit) as exc:
         rc._resolve_policy_version(args)
     assert "--policy-version is required" in str(exc.value)
 
 
-# -- dry runs: the5ers ------------------------------------------
+# -- dry runs ------------------------------------------
 
 
-def test_dry_run_the5ers_is_open_ended_and_reports_the_guard():
-    """No --effective-until: the The5ers window is open-ended, and the
-    report says the one-position guard is required without setting it."""
-    challenge = _FakeChallenge()
-    args = _args(["--program", "The5ers", "--login", "12652979",
-                  "--competition-type", "the5ers",
-                  "--effective-from", "2026-12-02T14:00",
+def test_dry_run_monthly_writes_nothing():
+    # A monthly dry run reports program, version, size and symbols --
+    # and writes nothing (no policy, binding, account, or credentials).
+    template = build_wednesday_clash_policy(account_size=10000.0)
+    challenge = _FakeChallenge(template=template)
+    repo = _FakeRepo()
+    creds = _FakeCreds()
+    args = _args(["--program", "December Clash", "--login", "1705779",
+                  "--competition-type", "monthly",
+                  "--effective-from", "2026-12-01T12:00+00:00",
+                  "--effective-until", "2026-12-31T21:00+00:00",
                   "--policy-version", "2026-12-v1"])
     report = rc.register(args, PASSWORD, challenge=challenge,
-                         repo=_FakeRepo(), creds=_FakeCreds())
+                         repo=repo, creds=creds)
 
     assert report["dry_run"] is True
-    assert report["provider"] == "The5ers"
-    assert report["server"] == "FivePercentOnline-Experience"
+    assert report["provider"] == "For Traders"
+    assert report["server"] == "FTTrading-Server"
     assert report["policy_version"] == "2026-12-v1"
-    assert report["account_size"] == 0.0  # unknown, never guessed
-    assert report["one_position_only_required"] is True
-    assert "risk_policy_flag" in report["would"]
-    assert "one_position_only=true" in report["would"]["risk_policy_flag"]
-    assert report["symbols"] == []  # empty allow-list, fail-closed
-    assert "max_leverage" in report["policy_missing_rules"]
-    assert challenge.calls == [], "a dry run writes nothing"
+    assert report["account_size"] == 10000.0
+    assert len(report["symbols"]) == 31
+    assert repo.calls == []
+    assert creds.calls == []
+    assert all(call[0] == "resolve_ex" for call in challenge.calls), \
+        "a dry run reads the template but registers nothing"
     assert PASSWORD not in repr(report)
 
 
-
-
-def test_non_the5ers_still_requires_the_window_end():
+def test_monthly_still_requires_the_window_end():
     challenge = _FakeChallenge()
     args = _args(["--program", "December Clash", "--login", "1",
                   "--competition-type", "monthly",
@@ -231,40 +217,6 @@ def test_non_the5ers_still_requires_the_window_end():
 
 
 # -- apply: only the parameterised values are written ------------------
-
-
-def test_apply_the5ers_writes_the5ers_values(tmp_path):
-    challenge = _FakeChallenge()
-    repo = _FakeRepo()
-    creds = _FakeCreds()
-    competitions_file = tmp_path / "competitions.json"
-    args = _args(["--program", "The5ers", "--login", "12652979",
-                  "--competition-type", "the5ers",
-                  "--effective-from", "2026-12-02T14:00",
-                  "--policy-version", "2026-12-v1",
-                  "--owner", "op-1",
-                  "--competitions-file", str(competitions_file),
-                  "--apply"])
-    report = rc.register(args, PASSWORD, challenge=challenge,
-                         repo=repo, creds=creds)
-
-    assert report["account_id"] == "acc-test-1"
-    assert report["one_position_only_required"] is True
-    assert report["challenge_state"]["applied"] is True
-    assert repo.calls[0]["venue_server"] == "FivePercentOnline-Experience"
-    assert repo.calls[0]["provider"] == "The5ers"
-    assert repo.calls[0]["venue_login"] == "12652979"
-    assert creds.calls[0][2]["server"] == "FivePercentOnline-Experience"
-    assert ("bind_program", "12652979", "The5ers", "The5ers",
-            "FivePercentOnline-Experience") in challenge.calls
-    managed = json.loads(competitions_file.read_text(encoding="utf-8"))
-    entry = managed["accounts"][0]
-    assert entry["competition_type"] == "the5ers"
-    assert entry["server"] == "FivePercentOnline-Experience"
-    assert entry["login"] == "12652979"
-    assert entry["enabled"] is True
-    assert PASSWORD not in repr(report)
-    assert PASSWORD not in competitions_file.read_text(encoding="utf-8")
 
 
 def test_apply_monthly_still_uses_fortraders_defaults(tmp_path):
@@ -287,7 +239,6 @@ def test_apply_monthly_still_uses_fortraders_defaults(tmp_path):
 
     assert report["provider"] == "For Traders"
     assert report["server"] == "FTTrading-Server"
-    assert report["one_position_only_required"] is False
     assert repo.calls[0]["venue_server"] == "FTTrading-Server"
     managed = json.loads(competitions_file.read_text(encoding="utf-8"))
     assert managed["accounts"][0]["competition_type"] == "monthly"

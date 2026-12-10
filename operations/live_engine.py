@@ -481,7 +481,7 @@ class LiveEngine:
             governor_ref=self._governor,
             ledger_ref=self._ledger,
             # Paper loops resolve the same per-account policy as live
-            # loops: a desk-built paper engine (The5ers rehearsal)
+            # loops: a desk-built paper engine (a guard rehearsal)
             # carries the account's resolver, so per-account flags
             # such as `one_position_only` apply on paper too. An
             # engine with no resolver (the module paper watch) still

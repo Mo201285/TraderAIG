@@ -30,8 +30,8 @@ Honesty rules, enforced here rather than trusted to callers:
   provider, referral, or attributed account is no longer known. Orphans are
   listed, never silently dropped; an orphan the store cannot attribute to an
   owner is excluded from that owner's view (fail closed).
-* Scope (owner decision 5.1): the tracking serves the December and
-  The5ers programmes. Referral rows carry no
+* Scope (owner decision 5.1): the tracking serves the December
+  programme. Referral rows carry no
   competition tag, so there is no code-level scope filter -- the funnel
   covers every registered provider programme, and the decided scope is the
   set of programmes it serves. If a programme tag is ever added to the
@@ -212,7 +212,7 @@ class ReferralTracking:
                 "owner_user_id": owner_user_id or None,
                 "since": since or None,
                 "until": until or None,
-                "programmes": ["december", "the5ers"],
+                "programmes": ["december"],
             },
             "issued": len(referrals),
             "attributed": sum(

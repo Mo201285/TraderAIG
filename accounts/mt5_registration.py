@@ -24,21 +24,6 @@ WHAT THIS NEVER DOES
     logs, or returns the password. Audit rows and error details carry
     field names only.
 
-The5ers (competition_type "the5ers") is the decided second live
-account, and it starts MONITORING-ONLY: the Forex-only policy has an
-empty allow-list (fail-closed), the per-account one-position guard
-(`RiskPolicy.one_position_only`) is enabled on the The5ers account
-only, and the response flags the EA question as pending in writing.
-The The5ers MT5 server is resolved through the existing onboarding
-discover path; when it cannot be resolved -- today there is no
-The5ers server anywhere in memory, the provider registry, or the
-policy catalog, and the Hub credentials appear only on Dec 2 -- the
-account is stored unverified with the server flagged
-"pending_hub_credentials" and NO server name is invented. Credentials
-cannot be stored without a server (the vault requires one), so they
-wait for the re-submission once the server resolves; the pending row
-is then migrated in place (same account_id) instead of duplicated.
-
 The baseline is deliberately NOT declared here: it is left to
 terminal capture, exactly as the operator script does, and the
 response flags it "pending_terminal_capture".
@@ -48,14 +33,11 @@ from __future__ import annotations
 import calendar
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Optional
 
 from challenge.competition_policies import (
     COMPETITION_TYPES,
-    THE5ERS_PROGRAM,
-    THE5ERS_PROVIDER,
     build_policy,
-    build_the5ers_policy,
     competition_type_info,
 )
 
@@ -67,31 +49,16 @@ VENUE = "mt5"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_COMPETITIONS_FILE = REPO_ROOT / "competitions.json"
 
-#: The EA question (The5ers Phase C gate 1) is OPEN and the user sends
-#: that email himself. Nothing in this module answers it or implies it
-#: is answered; the flag below is what the response carries.
-EA_QUESTION_PENDING = {
-    "status": "pending_in_writing",
-    "detail": (
-        "the EA question is pending in writing (Phase C gate 1); the "
-        "owner sends that email himself. This registration neither "
-        "answers it nor implies it is answered, and the account stays "
-        "monitoring-only until the five Phase C gates clear."),
-}
-
-
 def program_for(competition_type: str, effective_from: str) -> str:
     """The program a competition type registers under.
 
     Monthly programs are named for their month ("December Clash");
-    Wednesday and The5ers are fixed program names. Derived server-side from the
+    Wednesday is a fixed program name. Derived server-side from the
     window, never taken from the caller.
     """
     key = str(competition_type or "").strip().lower()
     if key == "wednesday":
         return WEDNESDAY_PROGRAM
-    if key == "the5ers":
-        return THE5ERS_PROGRAM
     moment = _parse_iso(effective_from, "effective_from")
     return f"{calendar.month_name[moment.month]} Clash"
 
@@ -119,7 +86,7 @@ def policy_version_for(
         competition_type: Optional[str] = None) -> str:
     """The policy version for a registration window.
 
-    Monthly / The5ers: "YYYY-MM-v1" from the start month.
+    Monthly: "YYYY-MM-v1" from the start month.
     Wednesday: "YYYY-MM-DD-v1" from the full start date, except the
     two already-registered events in `WEDNESDAY_LEGACY_VERSIONS`,
     which keep their stored month version. The policy key
@@ -157,72 +124,28 @@ def _parse_iso(value: Any, field: str) -> datetime:
     return moment
 
 
-def _provider_for(competition_type: str) -> str:
-    if str(competition_type or "").strip().lower() == "the5ers":
-        return THE5ERS_PROVIDER
-    return PROVIDER_FOR_TRADERS
-
-
-def _resolve_the5ers_server(owner_user_id: str, onboarding: Any) -> Dict[str, Any]:
-    """Resolve the The5ers MT5 server through onboarding discovery.
-
-    The discover path answers with the candidates the platform can
-    justify (verified memory first, then the policy catalog, then the
-    provider registry). Exactly one distinct server resolves; zero or
-    more than one distinct server leaves the server pending -- a guess
-    between two servers would be a guess about which terminal holds a
-    real balance, and an invented server name is worse than a pending
-    one. Discovery failures degrade to pending, never to a refusal:
-    the account is still stored, unverified, and flagged.
-    """
-    outcome: Dict[str, Any] = {"resolved": False, "server": None,
-                               "status": "pending_hub_credentials"}
-    try:
-        result = onboarding.discover(
-            owner_user_id=owner_user_id, source="mt5",
-            requested_kind="real", hint="The5ers", venue="mt5")
-    except Exception as exc:  # noqa: BLE001 - discovery degrades, it does not fail
-        outcome["discovery"] = "unavailable"
-        outcome["discovery_code"] = getattr(exc, "code", None) or "discover_failed"
-        return outcome
-    servers: List[str] = []
-    for candidate in (result or {}).get("candidates") or []:
-        server = str((candidate or {}).get("server") or "").strip()
-        if server and server not in servers:
-            servers.append(server)
-    if len(servers) == 1:
-        outcome.update({"resolved": True, "server": servers[0],
-                        "status": "resolved"})
-    elif len(servers) > 1:
-        outcome["status"] = "ambiguous"
-        outcome["discovery"] = "ambiguous"
-    return outcome
-
-
 def register_mt5_account(
     *, login: str, password: str, competition_type: str = "monthly",
     effective_from: Optional[str] = None,
     effective_until: Optional[str] = None,
     owner_user_id: str, challenge: Any = None, registry: Any = None,
-    creds: Any = None, risk_profiles: Any = None, onboarding: Any = None,
-    competitions_file: Optional[Path] = None,
+    creds: Any = None, competitions_file: Optional[Path] = None,
     audit: Optional[Callable[..., None]] = None,
     dry_run: bool = False) -> Dict[str, Any]:
     """Perform one orchestrated MT5 registration. Returns the report.
 
     The password is held only long enough to hand it to the vault; it
     never appears in the returned report, in an audit row, or in an
-    error. ``challenge`` / ``registry`` / ``creds`` / ``risk_profiles``
-    / ``onboarding`` are seams for the tests: the production path
-    constructs the real services when they are omitted. With
-    ``dry_run`` nothing is written; the report says what would happen.
+    error. ``challenge`` / ``registry`` / ``creds`` are seams for the
+    tests: the production path constructs the real services when they
+    are omitted. With ``dry_run`` nothing is written; the report says
+    what would happen.
     """
     from accounts.live_authorization import (
         LiveAuthorizationError,
         verify_mt5_credentials,
     )
     from accounts.registry import AccountRegistry, CredentialService
-    from accounts.risk_profiles import AccountRiskProfileService
     from challenge.service import challenge_service as _challenge_service
     from challenge.state_machine import ChallengeState
     from persistence.repositories_accounts import AccountRegistryRepository
@@ -230,8 +153,6 @@ def register_mt5_account(
     challenge = challenge if challenge is not None else _challenge_service
     repo = registry if registry is not None else AccountRegistryRepository()
     creds = creds if creds is not None else CredentialService()
-    risk_profiles = (risk_profiles if risk_profiles is not None
-                     else AccountRiskProfileService())
 
     key = str(competition_type or "").strip().lower() or "monthly"
     if key not in COMPETITION_TYPES:
@@ -251,49 +172,28 @@ def register_mt5_account(
         if _parse_iso(effective_until, "effective_until") <= _parse_iso(
                 effective_from, "effective_from"):
             raise ValueError("effective_until must be after effective_from")
-    elif key != "the5ers":
+    else:
         # Monthly and Wednesday are dated competitions: a window with no
-        # end is not a window. The5ers publishes no end date, so its
-        # window stays open-ended instead of inventing one.
+        # end is not a window.
         raise ValueError(
             "effective_until is required (the competition window)")
 
     program = program_for(key, str(effective_from))
-    provider = _provider_for(key)
+    provider = PROVIDER_FOR_TRADERS
     policy_version = policy_version_for(str(effective_from), key)
-    is_the5ers = key == "the5ers"
 
-    # The server: fixed for For Traders, discovered for The5ers.
-    server: Optional[str] = None
-    server_outcome: Dict[str, Any] = {"resolved": True,
+    # The server is fixed for For Traders.
+    server: str = SERVER_FOR_TRADERS
+    server_outcome: Dict[str, Any] = {"resolved": True, "server": server,
                                       "status": "resolved"}
-    if is_the5ers:
-        onboarding_svc = onboarding
-        if onboarding_svc is None:
-            from accounts.onboarding import SmartAccountOnboarding
-
-            onboarding_svc = SmartAccountOnboarding()
-        server_outcome = _resolve_the5ers_server(owner_user_id, onboarding_svc)
-        server = server_outcome.get("server")
-    else:
-        server = SERVER_FOR_TRADERS
-        server_outcome = {"resolved": True, "server": server,
-                          "status": "resolved"}
 
     # Build the policy FIRST: a bad policy fails before anything is
     # written, and the dry-run reports exactly what is missing.
-    if is_the5ers:
-        policy = build_the5ers_policy(
-            policy_version=policy_version,
-            effective_from=str(effective_from),
-            effective_until=(str(effective_until)
-                             if effective_until else None))
-    else:
-        policy = build_policy(
-            challenge, competition_type=key, program=program,
-            policy_version=policy_version, account_size=None,
-            effective_from=str(effective_from),
-            effective_until=str(effective_until), server=server)
+    policy = build_policy(
+        challenge, competition_type=key, program=program,
+        policy_version=policy_version, account_size=None,
+        effective_from=str(effective_from),
+        effective_until=str(effective_until), server=server)
     info = competition_type_info(key)
 
     report: Dict[str, Any] = {
@@ -313,21 +213,15 @@ def register_mt5_account(
         "baseline": {"status": "pending_terminal_capture"},
         "dry_run": dry_run,
     }
-    if is_the5ers:
-        report["ea_question"] = dict(EA_QUESTION_PENDING)
     if dry_run:
         report["would"] = {
             "register_policy": policy.key,
-            "create_account": f"{login}@{server or 'pending_hub_credentials'}",
-            "enroll_credentials": (
-                "login, password, server"
-                if server else "deferred: no server yet"),
+            "create_account": f"{login}@{server}",
+            "enroll_credentials": "login, password, server",
             "bind_program": f"{login} -> {program}",
             "challenge_state": "active",
             "managed_list": "append to competitions.json",
         }
-        if is_the5ers:
-            report["would"]["risk_policy_override"] = "one_position_only=true"
         return report
 
     def _audit(action: str, entity: str, entity_id: str,
@@ -365,22 +259,6 @@ def register_mt5_account(
             "already_registered": bool(
                 report["policy"].get("already_registered"))})
 
-    # 1b. The5ers migration: a pending row (server unknown at first
-    #     registration) is migrated in place when the server resolves,
-    #     instead of duplicating the account under a second row. The
-    #     stale broker-neutral binding goes with it.
-    if is_the5ers and server:
-        pending = repo.get_by_identity(VENUE, login, "")
-        if pending is not None and str(
-                pending.get("owner_user_id") or "") == str(owner_user_id):
-            pending_id = str(pending.get("account_id") or "")
-            if repo.update_pending_server(pending_id, server):
-                challenge.unbind_program(login, "")
-                _audit("account.mt5.register.server_resolved", "Account",
-                       pending_id,
-                       {"login": login, "server": server,
-                        "status": "pending_hub_credentials_resolved"})
-
     # 2. Account row (upsert on the venue identity, plain kind first:
     #    never "challenge" before the binding exists).
     account = AccountRegistry(repo).register(
@@ -399,36 +277,26 @@ def register_mt5_account(
             "server_status": server_outcome["status"]})
 
     # 3. Credentials. The vault reports the fields written, never the
-    #    values; the password is never printed here or anywhere. Without
-    #    a server there is nothing to store against -- the vault
-    #    requires one -- so the credentials wait for the re-submission
-    #    once the server resolves.
+    #    values; the password is never printed here or anywhere.
     verified: Optional[bool] = None
-    if server:
-        credential_values = {"login": login, "password": password,
-                             "server": server}
-        verified = True
-        try:
-            verify_mt5_credentials(account, credential_values)
-        except LiveAuthorizationError as exc:
-            if exc.code != "mt5_identity_probe_disabled":
-                raise
-            # The probe is switched off by configuration: store the
-            # credentials unverified (the onboarding scan's degraded
-            # mode, applied to enrolment) instead of refusing with a
-            # 503 that reads as a server fault and deadlocks setup.
-            verified = False
-        cred_result = creds.set_credentials(
-            VENUE, account_id, credential_values)
-        report["credentials"] = {**cred_result, "stored": True}
-        report["verification"] = (
-            "verified" if verified else "stored_unverified_probe_disabled")
-    else:
-        report["credentials"] = {
-            "venue": VENUE, "account_id": account_id, "fields": [],
-            "complete": False, "stored": False,
-            "reason": "server_pending_hub_credentials"}
-        report["verification"] = "stored_unverified_server_pending"
+    credential_values = {"login": login, "password": password,
+                         "server": server}
+    verified = True
+    try:
+        verify_mt5_credentials(account, credential_values)
+    except LiveAuthorizationError as exc:
+        if exc.code != "mt5_identity_probe_disabled":
+            raise
+        # The probe is switched off by configuration: store the
+        # credentials unverified (the onboarding scan's degraded
+        # mode, applied to enrolment) instead of refusing with a
+        # 503 that reads as a server fault and deadlocks setup.
+        verified = False
+    cred_result = creds.set_credentials(
+        VENUE, account_id, credential_values)
+    report["credentials"] = {**cred_result, "stored": True}
+    report["verification"] = (
+        "verified" if verified else "stored_unverified_probe_disabled")
     _audit("account.credentials.set", "Account", account_id,
            {"venue": VENUE,
             "fields": list(report["credentials"].get("fields") or []),
@@ -468,27 +336,9 @@ def register_mt5_account(
             "already_active": bool(
                 report["challenge_state"].get("already_active"))})
 
-    # 6. The one-position guard, The5ers only: the per-account
-    #    risk-policy override, through the same service the
-    #    risk-policy endpoint uses. Never 1394844, never any other
-    #    account: this call runs only on the the5ers branch.
-    if is_the5ers:
-        profile = risk_profiles.update(
-            account_id, {"one_position_only": True})
-        report["risk_policy_override"] = {
-            "one_position_only": True,
-            "override": profile.get("override"),
-            "effective": (profile.get("policy") or {}).get(
-                "one_position_only")}
-        _audit("account.risk_policy.update", "Account", account_id,
-               {"override": {"one_position_only": True},
-                "reason": "the5ers_phase_c_gate_3"})
-
-    # 7. The Host's managed list, so the next Host cycle supervises
+    # 6. The Host's managed list, so the next Host cycle supervises
     #    this account's worker (monitoring for a Forex-only account;
-    #    the engine stays the backend's own decision). A server-pending
-    #    account is held down (enabled False): a worker with no server
-    #    has nothing to attach to.
+    #    the engine stays the backend's own decision).
     from scripts.register_competition import (
         _load_managed_list,
         _upsert_managed_entry,
@@ -505,16 +355,16 @@ def register_mt5_account(
         "program": program,
         "competition_type": key,
         "terminal_path": "",
-        "enabled": bool(server),
+        "enabled": True,
     }
     action = _upsert_managed_entry(managed, entry, competitions_path)
     report["managed_list"] = {"file": str(competitions_path),
                               "action": action,
                               "account_id": account_id,
-                              "enabled": bool(server)}
+                              "enabled": True}
     _audit("account.mt5.register.managed_list", "Account", account_id,
            {"file": str(competitions_path), "action": action,
-            "enabled": bool(server)})
+            "enabled": True})
 
     report["ok"] = True
     return report

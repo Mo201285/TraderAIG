@@ -39,17 +39,6 @@ Four competition types, and the distinction is load-bearing:
   (server None) because the MT5 server is unknown until the Hub
   credentials appear on Dec 2. The account size is 0.0 with its
   source stating it is unknown, never a guessed number.
-* ``24/7`` -- 24/7 Clash, the weekly For Traders tournament branch
-  (7-day cycles, a fresh MT5 account per cycle, same terms as the
-  monthly: $100,000, 10% max drawdown, the 31 symbols from the
-  provider). Its terms are built explicitly by
-  `build_247_clash_policy`: the size resolves from
-  `TWENTYFOUR_SEVEN_EVENT_SIZES` by cycle start date, and the policy
-  version is per-cycle (`YYYY-MM-DD-v1`) so consecutive cycles never
-  collide on the policy key (challenge/policy.py:593 has no window
-  in the key). This is a free tournament, NOT the paid 24/7 Trading
-  challenge (10% target, 5% static max drawdown, 3% daily) -- no
-  rule from that product is imported here.
 
 The opening balance is dynamic per competition, never a hardcoded
 default: it resolves from the competition's own policy -- the
@@ -94,7 +83,7 @@ HELP_ARTICLE_URL = (
 )
 
 DEFAULT_COMPETITION_TYPE = "monthly"
-COMPETITION_TYPES = ("monthly", "wednesday", "the5ers", "24/7")
+COMPETITION_TYPES = ("monthly", "wednesday", "the5ers")
 
 MONTHLY_TEMPLATE_PROGRAM = "November Clash"
 MONTHLY_TEMPLATE_VERSION = "2026-11-v4"
@@ -142,38 +131,6 @@ def wednesday_size_for_event(effective_from: Optional[str]) -> Optional[float]:
         return None
     return WEDNESDAY_EVENT_SIZES.get(raw[:10])
 
-#: 24/7 Clash starting balances, per published weekly cycle. The size
-#: is dynamic per competition and is never defaulted: the four
-#: confirmed cycles (Dec 7, 14, 21, 28) are $100,000 each, recorded
-#: here as sourced facts from the user (2026-12-03, same terms as the
-#: monthly). An event date that is not listed here still refuses
-#: rather than defaulting: a 24/7 size nobody published is a guess
-#: about a real balance. The cycles are 7 days, 02:01 -> 02:01; the
-#: timezone of 02:01 is a working assumption (EET, i.e. 00:01 UTC),
-#: to confirm from the tournament card / Hub before the first
-#: registration -- see build_247_clash_policy.
-TWENTYFOUR_SEVEN_EVENT_SIZES: Dict[str, float] = {
-    "2026-12-07": 100000.0,
-    "2026-12-14": 100000.0,
-    "2026-12-21": 100000.0,
-    "2026-12-28": 100000.0,
-}
-
-
-def twentyfour_seven_size_for_event(
-        effective_from: Optional[str]) -> Optional[float]:
-    """The published starting balance for a 24/7 Clash cycle.
-
-    Resolved from the cycle's start date, never defaulted: a cycle
-    that is not in `TWENTYFOUR_SEVEN_EVENT_SIZES` returns None so
-    the caller refuses instead of registering a policy with a
-    guessed size.
-    """
-    raw = str(effective_from or "").strip()
-    if len(raw) < 10:
-        return None
-    return TWENTYFOUR_SEVEN_EVENT_SIZES.get(raw[:10])
-
 #: Asset classes a monthly competition always activates, per the
 #: standing owner rule of 2026-12-01 ("activate Forex, indices and
 #: crypto in the monthly competitions, always"), extended the same day
@@ -203,7 +160,6 @@ def monthly_symbols() -> List[str]:
     return out
 
 WEDNESDAY_PROGRAM = "Wednesday Clash"
-TWENTYFOUR_SEVEN_PROGRAM = "24/7 Clash"
 
 #: Per-type facts the registration script and the operator surface
 #: read instead of re-deriving them. ``symbols`` is the explicit
@@ -233,14 +189,6 @@ COMPETITION_TYPE_INFO: Dict[str, Dict[str, Any]] = {
             "symbol is allow-listed and every symbol is refused until "
             "one is published"),
     },
-    "24/7": {
-        "label": "24/7 Clash",
-        "symbols_note": (
-            "Forex + indices + crypto + metal, always -- the "
-            "provider's four classes (same as monthly); resolved "
-            "from the fixed pairs provider at read time, never a "
-            "stale static copy"),
-    },
     "the5ers": {
         "label": "The5ers",
         "symbols": [],
@@ -255,7 +203,7 @@ COMPETITION_TYPE_INFO: Dict[str, Dict[str, Any]] = {
 def competition_type_info(competition_type: str) -> Dict[str, Any]:
     """The per-type facts for ``competition_type``.
 
-    The monthly and 24/7 symbols are resolved from the fixed pairs
+    The monthly symbols are resolved from the fixed pairs
     provider at read time (``monthly_symbols``), never a stale static
     copy; Wednesday's and The5ers' lists are static empty lists
     (Forex-only, no published pair list). Raises ValueError on an
@@ -269,7 +217,7 @@ def competition_type_info(competition_type: str) -> Dict[str, Any]:
             f"unknown competition type {competition_type!r}; known types "
             f"are {sorted(COMPETITION_TYPE_INFO)}")
     info = dict(COMPETITION_TYPE_INFO[key])
-    if key in ("monthly", "24/7"):
+    if key == "monthly":
         info["symbols"] = monthly_symbols()
     else:
         info["symbols"] = list(COMPETITION_TYPE_INFO[key]["symbols"])
@@ -281,9 +229,8 @@ def symbols_for_competition_type(competition_type: str) -> List[str]:
 
     Monthly: the provider's Forex + indices + crypto + metal
     (standing owner rule 2026-12-01), resolved at read time.
-    24/7: the same 31 symbols as monthly, resolved at read time.
-    Wednesday: empty --
-    Forex-only with no published pair list, so nothing is allow-listed.
+    Wednesday: empty -- Forex-only with no published pair list, so
+    nothing is allow-listed.
     """
     return list(competition_type_info(competition_type)["symbols"])
 
@@ -403,147 +350,6 @@ def build_wednesday_clash_policy(
             "exists to carry forward. A Forex-only account governed by "
             "this policy stays in monitoring -- no live trading -- until "
             "a Forex strategy is promoted through governance."),
-    )
-
-
-def build_247_clash_policy(
-        *, account_size: Optional[float] = None,
-        policy_version: str = "2026-12-07-v1",
-        effective_from: str = "2026-12-07T02:01",
-        effective_until: str = "2026-12-14T02:01",
-        server: str = SERVER) -> ChallengePolicy:
-    """The 24/7 Clash policy, from the provider's published terms.
-
-    The weekly For Traders tournament branch (7-day cycles, a fresh
-    MT5 account per cycle), same terms as the monthly Clash:
-    $100,000 starting balance, 10% max drawdown, free, one account
-    per player, no re-join after drawdown, hedging / margin-release
-    techniques prohibited, open strategy. The allow-list is the
-    monthly 31 symbols (Forex + indices + crypto + metal from the
-    fixed pairs provider), resolved at build time so a governance
-    production increase reaches registrations without a second edit.
-
-    This is a FREE tournament, NOT the paid 24/7 Trading challenge
-    (10% profit target, 5% static max drawdown, 3% daily loss):
-    no rule from that product is imported here -- there is no profit
-    target to pass and no daily loss limit published for this
-    tournament.
-
-    The starting balance is per-cycle, never a default: the four
-    confirmed cycles (Dec 7, 14, 21, 28) are $100,000 each. An
-    explicit size always wins; otherwise it resolves from
-    `TWENTYFOUR_SEVEN_EVENT_SIZES` by the cycle's start date. A
-    size for a cycle nobody published refuses rather than
-    defaulting.
-
-    The cycle window is 02:01 -> 02:01 (7 days exactly). The timezone
-    of 02:01 is a WORKING ASSUMPTION (EET, i.e. 00:01 UTC),
-    consistent with the user's reading of every earlier Clash time
-    (14:00 EET) -- it is NOT a verified provider fact; confirm it
-    from the tournament card / Hub before the first registration.
-
-    Rules the provider does not publish stay UNKNOWN, never
-    defaulted: ``max_leverage`` is unknown because the provider
-    terms state no leverage cap, so ``is_fully_specified`` is False
-    and ``missing_rules()`` is exactly ``["max_leverage"]``. The
-    margin stop-out level is not recorded for this tournament
-    (``margin_level_stop_out`` stays None) rather than copied from
-    another program's card.
-
-    Two operator determinations, recorded as such (never dressed as
-    provider terms): drawdown_type TRAILING (the provider states
-    "Max Drawdown 10%" without specifying the basis; TRAILING is the
-    strictest, matching the November Clash v4 precedent) and the
-    instrument policy (the 31 symbols with default DENIED, so a
-    symbol outside the provider's four classes is refused).
-    """
-    if account_size is None:
-        resolved = twentyfour_seven_size_for_event(effective_from)
-        if resolved is None:
-            raise ValueError(
-                "a 24/7 Clash size is never defaulted: it changes "
-                "per competition, and no published size is recorded for "
-                "this cycle start date -- pass the size from the "
-                "competition's published tournament card")
-        account_size = resolved
-    symbols = monthly_symbols()
-    if not symbols:
-        raise ValueError(
-            "no 24/7 symbols resolve from the fixed pairs provider "
-            "(operations/pairs.yaml unreadable?); a 24/7 policy is "
-            "never registered with an empty allow-list -- fix the "
-            "provider file first")
-    return ChallengePolicy(
-        provider=PROVIDER,
-        program=TWENTYFOUR_SEVEN_PROGRAM,
-        account_type="tournament",
-        account_size=float(account_size),
-        policy_version=policy_version,
-        server=server,
-        server_source=(
-            "the account's MT5 server, verified from the terminal"),
-        effective_from=effective_from,
-        effective_until=effective_until,
-        effective_window_source=(
-            "the 24/7 Clash weekly cycle, 02:01 -> 02:01 (7 days); "
-            "timezone working assumption EET -- confirm from the "
-            "tournament card / Hub before the first registration"),
-        account_size_source=(
-            "the 24/7 Clash cycle's published starting balance "
-            "($100,000 per confirmed cycle, user 2026-12-03)"),
-        profit_target=RuleValue.not_applicable(
-            source=HELP_ARTICLE_URL,
-            note=("a tournament ranks on balance; there is no profit "
-                  "target to pass")),
-        daily_loss_limit=RuleValue.not_applicable(
-            source=HELP_ARTICLE_URL,
-            note=("no daily loss limit is published for this "
-                  "tournament")),
-        max_drawdown=RuleValue.known(0.10, source=HELP_ARTICLE_URL),
-        minimum_trading_days=RuleValue.not_applicable(
-            source=HELP_ARTICLE_URL,
-            note=("a tournament ranks on balance; there is no "
-                  "minimum-days rule")),
-        max_leverage=RuleValue.unknown(
-            note=("the provider terms state no leverage cap for this "
-                  "tournament; never defaulted")),
-        drawdown_type=DrawdownType.TRAILING,
-        drawdown_type_source=(
-            "OPERATOR DETERMINATION 2026-12-03: For Traders' public "
-            "tournament documents state 'Max Drawdown 10%' without "
-            "specifying the measurement basis. The operator adopts "
-            "TRAILING, the strictest basis, so the desk halts before "
-            "a breach under either reading. Precedent: the provider's "
-            "November Clash 2026 policy, verified from provider "
-            "documents and registered in this system, uses "
-            "drawdown_type=trailing. Yields to any provider document "
-            "that states the basis."),
-        instruments=InstrumentPolicy(
-            allowed_symbols=symbols,
-            denied_symbols=[],
-            default=Restriction.DENIED,
-            source=(
-                "STANDING OWNER RULE 2026-12-01 (monthly) applied to "
-                "24/7 Clash by the user 2026-12-03: a 24/7 competition "
-                "always activates Forex + indices + crypto + metal from "
-                "the fixed pairs provider (operations/pairs.yaml); the "
-                "set grows as governance produces more. Default DENIED "
-                "refuses every symbol outside the provider's four "
-                "classes."),
-        ),
-        overnight=Restriction.ALLOWED,
-        overnight_source=HELP_ARTICLE_URL,
-        weekend=Restriction.ALLOWED,
-        weekend_source=HELP_ARTICLE_URL,
-        notes=(
-            "24/7 Clash (weekly tournament, $100,000, 10% max "
-            "drawdown, the 31 symbols). Built explicitly from the "
-            "monthly terms as confirmed by the user 2026-12-03; not "
-            "the paid 24/7 Trading challenge (no profit target, no "
-            "5% static cap, no daily loss). A 24/7 account stays in "
-            "monitoring -- no live trading -- until a strategy is "
-            "promoted through governance and the owner grants live "
-            "consent."),
     )
 
 
@@ -725,11 +531,8 @@ def build_policy(service: Any, *, competition_type: str, program: str,
     November Clash template forward (the size resolves from the
     template unless one is passed explicitly), ``wednesday`` builds
     explicitly from the provider's published terms (the size resolves
-    from the published event table and is never defaulted), ``24/7``
-    builds explicitly from the monthly terms for one weekly cycle
-    (the size resolves from the per-cycle event table and is never
-    defaulted), ``the5ers`` builds the Forex-only, monitoring-only
-    The5ers policy.
+    from the published event table and is never defaulted), ``the5ers```
+    builds the Forex-only, monitoring-only The5ers policy.
     """
     key = str(competition_type or "").strip().lower()
     if key == "the5ers":
@@ -737,12 +540,6 @@ def build_policy(service: Any, *, competition_type: str, program: str,
             policy_version=policy_version,
             effective_from=effective_from or THE5ERS_START,
             effective_until=effective_until)
-    if key == "24/7":
-        return build_247_clash_policy(
-            account_size=account_size, policy_version=policy_version,
-            effective_from=effective_from or "2026-12-07T02:01",
-            effective_until=effective_until or "2026-12-14T02:01",
-            server=server)
     if key == "wednesday":
         return build_wednesday_clash_policy(
             account_size=account_size, policy_version=policy_version,

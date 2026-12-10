@@ -4,7 +4,7 @@ program binding, challenge state, and the Host's managed list.
 WHAT THIS IS
     The operator tool for the competition auto-registration bundle:
     when a new competition starts (a new month, a new Wednesday
-    Clash, a new 24/7 cycle, a The5ers round), only the MT5 login
+    Clash, a The5ers round), only the MT5 login
     and password change. This script
     takes those two plus the competition's data and performs the
     whole registration in one idempotent pass, so the operator never
@@ -63,14 +63,6 @@ USAGE
         --competition-type the5ers \
         --effective-from 2026-12-02T14:00 \
         --policy-version 2026-12-v1 < password.txt
-
-    # 24/7 Clash cycle 1 (weekly; the policy version derives from
-    # the cycle start date, so consecutive cycles never collide):
-    python -m scripts.register_competition --apply \
-        --program "24/7 Clash" --login <login-from-the-hub> \
-        --competition-type 24/7 \
-        --effective-from 2026-12-07T02:01 \
-        --effective-until 2026-12-14T02:01 < password.txt
 
     The password is read from stdin. When stdin is a terminal the
     script prompts for it (no echo); when it is piped, the first
@@ -137,8 +129,7 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--competition-type", default="monthly",
                         choices=_competition_type_choices(),
                         help="monthly (Forex + indices + crypto + "
-                             "metal) | wednesday (Forex-only) | 24/7 "
-                             "(weekly cycle, same terms as monthly) | "
+                             "metal) | wednesday (Forex-only) | "
                              "the5ers (funded program, Forex-only, "
                              "monitoring-only)")
     parser.add_argument("--effective-from", default=None,
@@ -164,9 +155,7 @@ def _competition_type_choices() -> tuple:
     """The competition types the policy module knows, in its order.
 
     The choices come from challenge.competition_policies, so the
-    script can never drift from the policy builders again: the
-    policy module has known four types since the 24/7 build,
-    while this script still accepted only two.
+    script can never drift from the policy builders again.
     """
     from challenge.competition_policies import COMPETITION_TYPES
 
@@ -207,13 +196,9 @@ def _resolve_provider_server(
 def _resolve_policy_version(args: argparse.Namespace) -> str:
     """The policy version: an explicit --policy-version wins.
 
-    Otherwise it derives from the window start: monthly and
-    Wednesday take the month ("2026-12-v1"); a 24/7 cycle takes the
-    cycle start DATE ("2026-12-07-v1") because the policy key
-    carries no window (challenge/policy.py:593) and a monthly-shaped
-    version would collide across cycles. The5ers with no window
-    needs an explicit version: its window is open-ended, so no date
-    can be derived from nothing.
+    Otherwise it derives from the window start month ("2026-12-v1").
+    The5ers with no window needs an explicit version: its window is
+    open-ended, so no date can be derived from nothing.
     """
     if args.policy_version:
         return str(args.policy_version)
@@ -221,11 +206,6 @@ def _resolve_policy_version(args: argparse.Namespace) -> str:
     if not start:
         raise SystemExit("--policy-version is required when "
                          "--effective-from is not given")
-    if str(args.competition_type or "").strip().lower() == "24/7":
-        if len(start) < 10:
-            raise SystemExit("--effective-from must carry a date "
-                             "(YYYY-MM-DD) for a 24/7 cycle version")
-        return f"{start[:10]}-v1"
     return f"{start[:7]}-v1"
 
 

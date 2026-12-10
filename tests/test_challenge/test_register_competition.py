@@ -9,10 +9,9 @@ the wrong server unless the operator remembered both flags.
 
 These tests pin the generalisation: the type choices come from the
 policy module (no drift), the provider/server resolve per type, the
-24/7 policy version derives from the cycle start date (no collision
-across cycles), the The5ers window is open-ended, and an apply writes
-only the parameterised values -- with fakes, so no live account, no
-vault, and no password anywhere near a report or a file.
+The5ers window is open-ended, and an apply writes only the
+parameterised values -- with fakes, so no live account, no vault,
+and no password anywhere near a report or a file.
 """
 from __future__ import annotations
 
@@ -118,8 +117,7 @@ def test_parse_args_rejects_an_unknown_type():
 def test_type_choices_come_from_the_policy_module():
     """The script cannot drift from the policy builders again."""
     assert rc._competition_type_choices() == tuple(COMPETITION_TYPES)
-    assert set(COMPETITION_TYPES) == {
-        "monthly", "wednesday", "the5ers", "24/7"}
+    assert set(COMPETITION_TYPES) == {"monthly", "wednesday", "the5ers"}
 
 
 # -- provider / server resolve per type ------------------------------
@@ -134,7 +132,7 @@ def test_the5ers_defaults_to_its_own_provider_and_server():
     assert server == "FivePercentOnline-Experience"
 
 
-@pytest.mark.parametrize("ctype", ["monthly", "wednesday", "24/7"])
+@pytest.mark.parametrize("ctype", ["monthly", "wednesday"])
 def test_fortraders_types_default_to_fttrading_server(ctype):
     args = _args(["--program", "P", "--login", "1",
                   "--competition-type", ctype,
@@ -174,27 +172,13 @@ def test_policy_version_derives_from_the_month():
     assert rc._resolve_policy_version(args) == "2026-12-v1"
 
 
-def test_247_policy_version_derives_from_the_cycle_date():
-    """A monthly-shaped version would collide across 24/7 cycles:
-    the policy key carries no window, so the date is the version."""
-    for start, expected in (
-            ("2026-12-07T02:01", "2026-12-07-v1"),
-            ("2026-12-14T02:01", "2026-12-14-v1"),
-            ("2026-12-21T02:01", "2026-12-21-v1")):
-        args = _args(["--program", "24/7 Clash", "--login", "1",
-                      "--competition-type", "24/7",
-                      "--effective-from", start,
-                      "--effective-until", "2026-12-14T02:01"])
-        assert rc._resolve_policy_version(args) == expected
-
-
 def test_explicit_policy_version_wins():
-    args = _args(["--program", "24/7 Clash", "--login", "1",
-                  "--competition-type", "24/7",
-                  "--effective-from", "2026-12-07T02:01",
-                  "--effective-until", "2026-12-14T02:01",
-                  "--policy-version", "2026-12-07-v9"])
-    assert rc._resolve_policy_version(args) == "2026-12-07-v9"
+    args = _args(["--program", "December Clash", "--login", "1",
+                  "--competition-type", "monthly",
+                  "--effective-from", "2026-12-01T12:00+00:00",
+                  "--effective-until", "2026-12-31T21:00+00:00",
+                  "--policy-version", "2026-12-v9"])
+    assert rc._resolve_policy_version(args) == "2026-12-v9"
 
 
 def test_policy_version_needs_a_window_or_an_explicit_version():
@@ -205,7 +189,7 @@ def test_policy_version_needs_a_window_or_an_explicit_version():
     assert "--policy-version is required" in str(exc.value)
 
 
-# -- dry runs: the5ers + 24/7 ------------------------------------------
+# -- dry runs: the5ers ------------------------------------------
 
 
 def test_dry_run_the5ers_is_open_ended_and_reports_the_guard():
@@ -233,31 +217,13 @@ def test_dry_run_the5ers_is_open_ended_and_reports_the_guard():
     assert PASSWORD not in repr(report)
 
 
-def test_dry_run_247_uses_the_cycle_version_and_the_31_symbols():
-    challenge = _FakeChallenge()
-    args = _args(["--program", "24/7 Clash", "--login", "1",
-                  "--competition-type", "24/7",
-                  "--effective-from", "2026-12-07T02:01",
-                  "--effective-until", "2026-12-14T02:01"])
-    report = rc.register(args, PASSWORD, challenge=challenge,
-                         repo=_FakeRepo(), creds=_FakeCreds())
-
-    assert report["dry_run"] is True
-    assert report["provider"] == "For Traders"
-    assert report["server"] == "FTTrading-Server"
-    assert report["policy_version"] == "2026-12-07-v1"
-    assert report["account_size"] == 100000.0
-    assert len(report["symbols"]) == 31
-    assert report["one_position_only_required"] is False
-    assert challenge.calls == [], "a dry run writes nothing"
-    assert PASSWORD not in repr(report)
 
 
 def test_non_the5ers_still_requires_the_window_end():
     challenge = _FakeChallenge()
-    args = _args(["--program", "24/7 Clash", "--login", "1",
-                  "--competition-type", "24/7",
-                  "--effective-from", "2026-12-07T02:01"])
+    args = _args(["--program", "December Clash", "--login", "1",
+                  "--competition-type", "monthly",
+                  "--effective-from", "2026-12-01T12:00+00:00"])
     with pytest.raises(SystemExit) as exc:
         rc.register(args, PASSWORD, challenge=challenge,
                     repo=_FakeRepo(), creds=_FakeCreds())

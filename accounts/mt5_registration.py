@@ -39,17 +39,6 @@ cannot be stored without a server (the vault requires one), so they
 wait for the re-submission once the server resolves; the pending row
 is then migrated in place (same account_id) instead of duplicated.
 
-24/7 Clash (competition_type "24/7") is the weekly For Traders
-tournament branch: 7-day cycles, a fresh MT5 account per cycle,
-same terms as the monthly ($100,000, 10% max drawdown, the 23
-symbols). Its policy version is per-cycle ("YYYY-MM-DD-v1") so
-consecutive cycles never collide on the policy key, and its program
-is the fixed name "24/7 Clash" (the Dec 28 cycle spans two months,
-so no month name fits it). Cycle 1 is monitoring-only; no live
-trading code, consent, or engine scope is granted here. This is a
-free tournament, NOT the paid 24/7 Trading challenge -- no rule
-from that product is imported.
-
 The baseline is deliberately NOT declared here: it is left to
 terminal capture, exactly as the operator script does, and the
 response flags it "pending_terminal_capture".
@@ -73,7 +62,6 @@ from challenge.competition_policies import (
 PROVIDER_FOR_TRADERS = "For Traders"
 SERVER_FOR_TRADERS = "FTTrading-Server"
 WEDNESDAY_PROGRAM = "Wednesday Clash"
-TWENTYFOUR_SEVEN_PROGRAM = "24/7 Clash"
 VENUE = "mt5"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -96,18 +84,14 @@ def program_for(competition_type: str, effective_from: str) -> str:
     """The program a competition type registers under.
 
     Monthly programs are named for their month ("December Clash");
-    Wednesday, The5ers and 24/7 are fixed program names. The 24/7
-    name is fixed because the Dec 28 cycle spans two months, so no
-    month name fits it. Derived server-side from the window, never
-    taken from the caller.
+    Wednesday and The5ers are fixed program names. Derived server-side from the
+    window, never taken from the caller.
     """
     key = str(competition_type or "").strip().lower()
     if key == "wednesday":
         return WEDNESDAY_PROGRAM
     if key == "the5ers":
         return THE5ERS_PROGRAM
-    if key == "24/7":
-        return TWENTYFOUR_SEVEN_PROGRAM
     moment = _parse_iso(effective_from, "effective_from")
     return f"{calendar.month_name[moment.month]} Clash"
 
@@ -122,8 +106,8 @@ def program_for(competition_type: str, effective_from: str) -> str:
 #: a policy up by version -- the registry resolves on
 #: provider/program/server/size/window, and the version enters the
 #: policy key only as the uniqueness dimension. Every later
-#: Wednesday gets a date-based version, following the 24/7
-#: precedent, so Dec 2 and Dec 9 never share a key.
+#: Wednesday gets a date-based version, so Dec 2 and Dec 9 never
+#: share a key.
 WEDNESDAY_LEGACY_VERSIONS: Dict[str, str] = {
     "2026-11-25": "2026-11-v1",
     "2026-12-02": "2026-12-v1",
@@ -138,20 +122,14 @@ def policy_version_for(
     Monthly / The5ers: "YYYY-MM-v1" from the start month.
     Wednesday: "YYYY-MM-DD-v1" from the full start date, except the
     two already-registered events in `WEDNESDAY_LEGACY_VERSIONS`,
-    which keep their stored month version. 24/7 Clash:
-    "YYYY-MM-DD-v1" from the full start date -- the policy key
+    which keep their stored month version. The policy key
     (challenge/policy.py:593) carries no window, so a month version
-    would collide across the four weekly cycles of one month and the
-    later cycles would be skipped as already registered. The same
-    collision applies to Wednesday: Dec 2 and Dec 9 would share
-    "2026-12-v1" and the Dec 9 account would be bound to the Dec 2
-    policy window.
+    would collide across Wednesday events: Dec 2 and Dec 9 would
+    share "2026-12-v1" and the Dec 9 account would be bound to the
+    Dec 2 policy window.
     """
     moment = _parse_iso(effective_from, "effective_from")
     key = str(competition_type or "").strip().lower()
-    if key == "24/7":
-        return (f"{moment.year:04d}-{moment.month:02d}-"
-                f"{moment.day:02d}-v1")
     if key == "wednesday":
         legacy = WEDNESDAY_LEGACY_VERSIONS.get(
             moment.strftime("%Y-%m-%d"))

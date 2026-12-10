@@ -18,13 +18,11 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from challenge.competition_policies import (  # noqa: E402
-    build_247_clash_policy,
     build_monthly_policy,
     build_policy,
     build_wednesday_clash_policy,
     competition_type_info,
     symbols_for_competition_type,
-    twentyfour_seven_size_for_event,
 )
 from challenge.policy import (  # noqa: E402
     ChallengePolicy,
@@ -107,124 +105,6 @@ def test_wednesday_clash_policy_refuses_every_symbol():
     for symbol in ("EURUSD", "GBPUSD", "BTCUSD", "XAUUSD", "USDJPY",
                    "US30", "ETHUSD"):
         assert policy.instruments.verdict(symbol) == Restriction.DENIED
-
-
-# -- 24/7 Clash policy ---------------------------------------------------
-
-
-def test_247_clash_policy_carries_the_monthly_terms():
-    # Cycle 1 defaults: Dec 7 02:01 -> Dec 14 02:01, $100,000, 10% max
-    # drawdown, the 31 monthly symbols. No profit target, no daily
-    # loss limit -- a free tournament, not the paid 24/7 Trading
-    # challenge (no 10% target, no 5% static cap, no 3% daily).
-    policy = build_247_clash_policy()
-
-    assert policy.provider == "For Traders"
-    assert policy.program == "24/7 Clash"
-    assert policy.account_size == 100000.0
-    assert policy.policy_version == "2026-12-07-v1"
-    assert policy.server == "FTTrading-Server"
-    assert policy.effective_from == "2026-12-07T02:01"
-    assert policy.effective_until == "2026-12-14T02:01"
-    assert policy.max_drawdown.is_known
-    assert policy.max_drawdown.resolved() == 0.10
-    assert policy.drawdown_type == DrawdownType.TRAILING
-    assert "OPERATOR DETERMINATION" in (policy.drawdown_type_source or "")
-    assert policy.margin_level_stop_out is None
-    assert policy.overnight == Restriction.ALLOWED
-    assert policy.weekend == Restriction.ALLOWED
-    assert policy.daily_loss_limit.is_not_applicable
-    assert policy.profit_target.is_not_applicable
-    assert policy.minimum_trading_days.is_not_applicable
-
-
-def test_247_clash_policy_is_missing_only_the_leverage_cap():
-    """The provider publishes no leverage cap, so it stays UNKNOWN.
-
-    Never defaulted: a fabricated cap would let the desk trade
-    against a limit nobody published. The honest report is exactly
-    one missing rule.
-    """
-    policy = build_247_clash_policy()
-
-    assert policy.is_fully_specified is False
-    assert policy.missing_rules() == ["max_leverage"]
-    assert policy.max_leverage.is_unresolved
-
-
-def test_247_clash_policy_allows_the_31_symbols():
-    """The allow-list is the monthly 31 symbols from the provider,
-    resolved at build time -- not the Wednesday empty list. Default
-    DENIED still refuses anything outside the provider's four
-    classes.
-    """
-    policy = build_247_clash_policy()
-
-    assert policy.instruments.default == Restriction.DENIED
-    assert policy.instruments.allowed_symbols == _expected_monthly_symbols()
-    assert len(policy.instruments.allowed_symbols) == 31
-    assert policy.instruments.verdict("EURUSD") == Restriction.ALLOWED
-    assert policy.instruments.verdict("BTCUSD") == Restriction.ALLOWED
-    assert policy.instruments.verdict("DOGEUSD") == Restriction.DENIED
-
-
-def test_247_policy_size_is_per_cycle():
-    """24/7 has no default: $100,000 per confirmed cycle, resolved
-    from the published event table by the cycle's start date. An
-    explicit size still wins; an unlisted date refuses.
-    """
-    assert (build_247_clash_policy(account_size=100000.0)
-            .account_size == 100000.0)  # explicit size wins
-    for start in ("2026-12-07T02:01", "2026-12-14T02:01",
-                  "2026-12-21T02:01", "2026-12-28T02:01"):
-        assert (build_247_clash_policy(effective_from=start)
-                .account_size == 100000.0)
-    with pytest.raises(ValueError) as exc:
-        build_247_clash_policy(effective_from="2026-12-05T02:01")
-    assert "never defaulted" in str(exc.value)
-    with pytest.raises(ValueError) as exc:
-        build_247_clash_policy(effective_from="2027-01-04T02:01")
-    assert "never defaulted" in str(exc.value)
-    # No arguments at all still means cycle 1 (the builder's default
-    # window), so it resolves $100,000 rather than refusing.
-    assert build_247_clash_policy().account_size == 100000.0
-
-
-def test_247_event_size_table():
-    assert twentyfour_seven_size_for_event("2026-12-07T02:01") == 100000.0
-    assert twentyfour_seven_size_for_event("2026-12-14T02:01") == 100000.0
-    assert twentyfour_seven_size_for_event("2026-12-21T02:01") == 100000.0
-    assert twentyfour_seven_size_for_event("2026-12-28T02:01") == 100000.0
-    assert twentyfour_seven_size_for_event("2026-12-05T02:01") is None
-    assert twentyfour_seven_size_for_event("2027-01-04T02:01") is None
-
-
-def test_build_policy_247_resolves_size_from_the_event_table():
-    service = _service_with_template()
-
-    dec7 = build_policy(service, competition_type="24/7",
-                        program="24/7 Clash", policy_version="2026-12-07-v1",
-                        account_size=None,
-                        effective_from="2026-12-07T02:01",
-                        effective_until="2026-12-14T02:01")
-    assert dec7.account_size == 100000.0
-    assert dec7.program == "24/7 Clash"
-
-    with pytest.raises(ValueError) as exc:
-        build_policy(service, competition_type="24/7",
-                     program="24/7 Clash", policy_version="2026-12-05-v1",
-                     account_size=None,
-                     effective_from="2026-12-05T02:01",
-                     effective_until="2026-12-12T02:01")
-    assert "never defaulted" in str(exc.value)
-
-
-def test_247_competition_type_facts():
-    info = competition_type_info("24/7")
-    assert info["label"] == "24/7 Clash"
-    assert len(info["symbols"]) == 31
-    assert info["symbols"] == _expected_monthly_symbols()
-    assert symbols_for_competition_type("24/7") == _expected_monthly_symbols()
 
 
 # -- monthly policy (carried from the November Clash template) ----------

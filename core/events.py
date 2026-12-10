@@ -34,6 +34,10 @@ class EventType(str, Enum):
     # Decision
     CANDIDATE_SELECTED = "decision.candidate_selected"
     PORTFOLIO_UPDATED = "decision.portfolio_updated"
+    # Recommendations system, step 2: the December engine
+    # emits a canonical Recommendation for each approved
+    # candidate.
+    RECOMMENDATION_ISSUED = "recommendation.issued"
 
     # Risk
     RISK_DECISION_MADE = "risk.decision_made"

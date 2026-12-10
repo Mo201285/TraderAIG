@@ -321,7 +321,11 @@ def test_recommendation_round_trip_preserves_alert_fields():
         bar_window_ref={"venue": "mt5", "symbol": "AUDUSD",
                         "timeframe": "M1", "bars": 300},
         account="35609990", venue="mt5",
-        server="FundedNext-Server3")
+        server="FundedNext-Server3",
+        broker="FundedNext",
+        family="ict_liquidity_sweep_reversal", version="v1",
+        variant_hash=VARIANT_HASH, status="open",
+        source="evaluator-chain")
     data = rec.to_dict()
     assert data["alert_id"] == data["key"]
     assert data["direction_ar"] == "شراء"
@@ -490,14 +494,13 @@ def test_run_positive_path_issues_one_recommendation(tmp_path):
     assert rec.risk_usd == 1000.0
     assert rec.commission_usd == 30.0
     assert rec.net_ev_usd == 459.0
-    assert rec.key == f"{SID}:long:{NOW_S - 120}"
+    assert rec.key == f"{SID}:long:{NOW_S - 60}"
     assert rec.alert_id == rec.key
-    # The last completed bar is NOW_S - 120, not NOW_S - 60: a bar
-    # completes 90s after its open (the FundedNext evaluator's
-    # rule, verbatim), so at the minute boundary NOW_S the bar
-    # that opened at NOW_S - 60 is not yet complete. Two of the
-    # 300 fetched bars are therefore dropped (forming + incomplete).
-    assert rec.entry_bar_time == "2026-12-07T18:58:00Z"
+    # Step 2 (m10 fork): the last completed bar is NOW_S - 60 --
+    # a bar is complete at its close, 60s after it opens. Only
+    # the forming bar (NOW_S itself) is dropped, so 299 of the
+    # 300 fetched bars remain.
+    assert rec.entry_bar_time == "2026-12-07T18:59:00Z"
     assert rec.expires_at == "2026-12-07T20:00:00Z"
     row = result.evaluated[0]
     assert row["signal"] is True
@@ -507,7 +510,7 @@ def test_run_positive_path_issues_one_recommendation(tmp_path):
     assert result.alert_events[0]["status"] == "open"
     assert result.alert_events[0]["alert_id"] == rec.alert_id
     assert result.alert_events[0]["bar_window_ref"]["venue"] == "mt5"
-    assert result.alert_events[0]["bar_window_ref"]["bars"] == 298
+    assert result.alert_events[0]["bar_window_ref"]["bars"] == 299
 
 
 def test_run_empty_cleared_emits_nothing_and_never_attaches(tmp_path):
@@ -764,7 +767,11 @@ def test_build_alert_event_shape():
         bar_window_ref={"venue": "mt5", "symbol": "AUDUSD",
                         "timeframe": "M1", "bars": 300},
         account="35609990", venue="mt5",
-        server="FundedNext-Server3")
+        server="FundedNext-Server3",
+        broker="FundedNext",
+        family="ict_liquidity_sweep_reversal", version="v1",
+        variant_hash=VARIANT_HASH, status="open",
+        source="evaluator-chain")
     event = build_alert_event(rec)
     assert event["status"] == "open"
     assert event["alert_id"] == rec.key
@@ -772,7 +779,9 @@ def test_build_alert_event_shape():
                 "stop_loss", "take_profit_1", "take_profit_2",
                 "lots", "risk_usd", "entry_bar_time", "issued_at",
                 "expires_at", "reason", "invalidation",
-                "bar_window_ref", "account", "venue"):
+                "bar_window_ref", "account", "venue",
+                "broker", "family", "version", "variant_hash",
+                "status", "source"):
         assert key in event
 
 
@@ -1067,3 +1076,139 @@ def test_run_alert_sink_pushes_window_and_record(tmp_path):
     assert len(window["bars"]) == event["bar_window_ref"]["bars"]
     assert record["status"] == "open"
     assert record["venue"] == event["venue"] == "mt5"
+
+
+# ---------------------------------------------------------------------------
+# step 2: the six mandatory fields, the source, the owner overall
+# warning, the risk-state-file override, the run equity
+# ---------------------------------------------------------------------------
+
+def test_run_recommendation_carries_the_six_step2_fields(tmp_path):
+    """Every Recommendation the generalised chain issues carries the
+    six step-2 fields, and passes the step-1 schema with them."""
+    from operations.recommendation_schema import validate_recommendation
+
+    result = _run(tmp_path)
+    assert len(result.recommendations) == 1
+    rec = result.recommendations[0]
+    assert rec.broker == "FundedNext"
+    assert rec.family == "ict_liquidity_sweep_reversal"
+    assert rec.version == "v1"
+    assert rec.variant_hash == VARIANT_HASH
+    assert rec.status == "open"
+    assert rec.source == "evaluator-chain"
+    problems, _notes = validate_recommendation(rec.to_dict())
+    assert problems == []
+    back = Recommendation.from_dict(rec.to_dict())
+    assert back == rec
+
+
+def test_run_source_is_threaded_from_the_runner(tmp_path):
+    """A runner stamps its own source on every recommendation it
+    issues (the FundedNext runner passes
+    ``evaluator-chain:fundednext``)."""
+    cleared = _write(
+        tmp_path, "cleared.json", _cleared_doc([_entry()]))
+    profile = _profile(tmp_path, cleared)
+    adapter = Mt5VenueAdapter(
+        mt5=FakeMT5(), signal=FakeSignal())
+    result = run_chain(
+        profile=profile, adapter=adapter, account=_account(),
+        definitions=_definitions(), cleared_path=cleared,
+        now=NOW_S, record=False, source="evaluator-chain:fundednext")
+    assert len(result.recommendations) == 1
+    assert result.recommendations[0].source == "evaluator-chain:fundednext"
+
+
+def _warning_profile(tmp_path, cleared):
+    import dataclasses
+
+    base = _profile(tmp_path, cleared)
+    return dataclasses.replace(
+        base, limits_owner={**base.limits_owner,
+                            "overall_warning_pct": 7.0})
+
+
+def test_owner_overall_warning_breach(tmp_path):
+    """The owner overall-warning line (7% of start equity): equity
+    at or below 93,000 on a 100,000 start breaches; above it does
+    not -- and without a start equity the line is untestable, never
+    a refusal on its own."""
+    cleared = _write(
+        tmp_path, "cleared.json", _cleared_doc([_entry()]))
+    profile = _warning_profile(tmp_path, cleared)
+    breach = risk_line_breach(
+        profile, _context(equity=92000.0, day_start=92000.0,
+                          peak=100000.0, start=100000.0))
+    assert breach is not None
+    assert "overall warning" in breach
+    assert "93000" in breach
+    ok = risk_line_breach(
+        profile, _context(equity=94000.0, day_start=94000.0,
+                          peak=100000.0, start=100000.0))
+    assert ok is None
+    untestable = risk_line_breach(
+        profile, _context(equity=92000.0, day_start=92000.0,
+                          peak=100000.0, start=None))
+    assert untestable is None
+
+
+def test_run_owner_overall_warning_is_a_global_refusal(tmp_path):
+    """The warning fires as the run's global refusal (and is named
+    in the result), with the day-start/peak from the risk state and
+    the start equity from the account baseline."""
+
+    class LowEquityMT5(FakeMT5):
+        def account_info(self):
+            return SimpleNamespace(
+                login=self._login, server=self._server,
+                balance=92000.0, equity=92000.0)
+
+    cleared = _write(
+        tmp_path, "cleared.json", _cleared_doc([_entry()]))
+    profile = _warning_profile(tmp_path, cleared)
+    adapter = Mt5VenueAdapter(
+        mt5=LowEquityMT5(), signal=FakeSignal())
+    result = run_chain(
+        profile=profile, adapter=adapter, account=_account(),
+        definitions=_definitions(), cleared_path=cleared,
+        risk_state={"day_start_equity": 92000.0,
+                    "peak_equity": 100000.0},
+        now=NOW_S, record=False)
+    assert result.recommendations == []
+    assert result.global_refusal is not None
+    assert "overall warning" in result.global_refusal
+    assert result.global_refusal_code == (
+        ChainReasonCode.RISK_LINE_BREACH.value)
+
+
+def test_run_chain_risk_state_file_override(tmp_path):
+    """A runner keeps its own risk-state file name: the chain reads
+    and writes the override path, and never touches the default
+    ``evaluator_state_<login>.json``."""
+    cleared = _write(
+        tmp_path, "cleared.json", _cleared_doc([_entry()]))
+    profile = _profile(tmp_path, cleared)
+    adapter = Mt5VenueAdapter(
+        mt5=FakeMT5(), signal=FakeSignal())
+    custom = tmp_path / "fundednext_evaluator_state_35609990.json"
+    result = run_chain(
+        profile=profile, adapter=adapter, account=_account(),
+        definitions=_definitions(), cleared_path=cleared,
+        run_dir=str(tmp_path), risk_state_file=str(custom),
+        now=NOW_S, record=False)
+    assert len(result.recommendations) == 1
+    assert custom.exists()
+    assert not (tmp_path / "evaluator_state_35609990.json").exists()
+    state = json.loads(custom.read_text(encoding="utf-8"))
+    assert state["day_start_equity"] == 100000.0
+
+
+def test_run_result_carries_equity(tmp_path):
+    result = _run(tmp_path)
+    assert result.equity == 100000.0
+
+
+def test_run_empty_cleared_result_has_no_equity(tmp_path):
+    result = _run(tmp_path, entries=[])
+    assert result.equity is None

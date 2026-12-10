@@ -119,7 +119,13 @@ from operations.position_sizing import (
 logger = logging.getLogger(__name__)
 
 BARS_M1 = 300            # recent M1 window per symbol (features need >= 30)
-FORMING_MARGIN_S = 90    # a bar is complete only 60s after it opens; 90s margin
+FORMING_MARGIN_S = 60    # step 2 (m10 fork, decided here): a bar
+    # is complete at its close -- 60s after it opens. Feed lag is
+    # the 900s staleness gate's and the step-8 120s freshness
+    # check's job, not the margin's: with a 60s margin the last
+    # accepted bar is 60-120s old, so the freshness check passes
+    # for the whole minute instead of a ~30s window (the old 90s
+    # margin refused BARS_STALE on ~50% of scheduled runs).
 STALE_BAR_MAX_S = 900    # last bar older than 15 min (server time) = blind
 ENTRY_HALF_RANGE_R = 0.25  # entry range = entry +/- 0.25 x sl_dist
 RISK_PCT = 0.01
@@ -353,6 +359,15 @@ class Recommendation:
     account: str
     venue: str
     server: str
+    # -- step 2 (generalised chain): mandatory from step 2.
+    # Defaults keep pre-step-2 records loadable (from_dict);
+    # new producers must fill them (build_recommendation does).
+    broker: str = ""
+    family: str = ""
+    version: str = ""
+    variant_hash: Optional[str] = None
+    status: str = "open"
+    source: str = "evaluator-chain"
 
     def to_dict(self) -> Dict[str, Any]:
         """The §7.2 wire shape + the alert fields."""
@@ -389,12 +404,23 @@ class Recommendation:
             "account": self.account,
             "venue": self.venue,
             "server": self.server,
+            "broker": self.broker,
+            "family": self.family,
+            "version": self.version,
+            "variant_hash": self.variant_hash,
+            "status": self.status,
+            "source": self.source,
         }
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "Recommendation":
         """Rebuild from ``to_dict`` (the record reader). A missing
-        field is a corrupt record, not a defaulted one."""
+        field is a corrupt record, not a defaulted one -- except
+        the six step-2 fields, which pre-step-2 records do not
+        carry and which default here (``broker``/``family``/
+        ``version`` "", ``variant_hash`` None, ``status``
+        "open", ``source`` "evaluator-chain"); the schema flags
+        a record missing them as a problem when validated."""
         entry_range = data["entry_range"]
         return cls(
             strategy_id=str(data["strategy_id"]),
@@ -431,6 +457,13 @@ class Recommendation:
             account=str(data["account"]),
             venue=str(data["venue"]),
             server=str(data["server"]),
+            broker=str(data.get("broker") or ""),
+            family=str(data.get("family") or ""),
+            version=str(data.get("version") or ""),
+            variant_hash=(None if data.get("variant_hash") is None
+                          else str(data["variant_hash"])),
+            status=str(data.get("status") or "open"),
+            source=str(data.get("source") or "evaluator-chain"),
         )
 
 
@@ -658,7 +691,8 @@ def _risk_state_path(run_dir: str, login: str) -> str:
 
 def load_risk_state(
         run_dir: str, login: str, equity: float,
-        now: Optional[float] = None) -> Dict[str, Any]:
+        now: Optional[float] = None,
+        state_path: Optional[str] = None) -> Dict[str, Any]:
     """Day-start / peak for the risk lines, per account, UTC day
     boundary. Seeded from live equity on the first run of the
     day -- the same rule the FundedNext evaluator and the watches
@@ -667,7 +701,8 @@ def load_risk_state(
     moment = datetime.fromtimestamp(
         time.time() if now is None else float(now), tz=timezone.utc)
     today = moment.strftime("%Y-%m-%d")
-    path = _risk_state_path(run_dir, login)
+    path = (state_path if state_path is not None
+            else _risk_state_path(run_dir, login))
     try:
         with open(path, encoding="utf-8") as fh:
             state = json.load(fh)
@@ -684,8 +719,11 @@ def load_risk_state(
 
 
 def save_risk_state(
-        run_dir: str, login: str, state: Dict[str, Any]) -> None:
-    _atomic_write_json(_risk_state_path(run_dir, login), state)
+        run_dir: str, login: str, state: Dict[str, Any],
+        state_path: Optional[str] = None) -> None:
+    _atomic_write_json(
+        state_path if state_path is not None
+        else _risk_state_path(run_dir, login), state)
 
 
 def risk_line_breach(
@@ -714,6 +752,25 @@ def risk_line_breach(
     if daily_pnl <= -budget:
         return (f"owner daily line breached: daily P&L {daily_pnl:.2f} "
                 f"(limit -{budget:.2f})")
+    # Owner overall warning (step 2, FundedNext terms): an
+    # optional ``overall_warning_pct`` in limits_owner (7% for
+    # FundedNext: equity <= 93,000 at the $100,000 baseline).
+    # Checked here, with the owner lines, before the provider
+    # lines -- the step-8 order: an owner line is the binding
+    # one and is named first. Without a start equity the line
+    # is untestable (the caller notes it, never a refusal on
+    # its own).
+    owner = profile.limits_owner
+    if isinstance(owner, dict):
+        warn_pct = _opt_float(owner.get("overall_warning_pct"))
+        if warn_pct is not None and warn_pct > 0:
+            if start is not None and start > 0:
+                warn_floor = start * (1.0 - warn_pct / 100.0)
+                if equity <= warn_floor:
+                    return (f"owner overall warning breached: "
+                            f"equity {equity:.2f} <= "
+                            f"{warn_floor:.2f} ({warn_pct:.1f}% "
+                            f"of start {start:.2f})")
     provider = profile.limits_provider
     if isinstance(provider, dict):
         daily_pct = _opt_float(provider.get("daily_pct"))
@@ -1947,6 +2004,8 @@ def build_recommendation(
         base_dir: Optional[Path] = None,
         record: bool = True,
         session: Optional[Any] = None,
+        source: str = "evaluator-chain",
+        variant_hash: Optional[str] = None,
 ) -> RecommendationBuild:
     """Turn a fresh entry observation into a canonical
     recommendation, or refuse it with a named code.
@@ -2104,6 +2163,13 @@ def build_recommendation(
         account=str(account.get("login") or ""),
         venue=adapter.venue,
         server=str(account.get("server") or ""),
+        # -- the six step-2 fields (mandatory from step 2) ----
+        broker=str(account.get("broker") or ""),
+        family=str(entry.get("family") or ""),
+        version=str(entry["strategy_id"]).split(":")[-1],
+        variant_hash=variant_hash,
+        status="open",
+        source=source,
     )
 
     # -- step-8 pre-trade check on the sized recommendation.
@@ -2180,6 +2246,11 @@ class ChainRunResult:
     global_refusal_code: Optional[str] = None
     notes: List[str] = field(default_factory=list)
     recorded: bool = False
+    # Live equity once the run reached the live context (§4);
+    # None on the early returns (profile/cleared/auto), where
+    # no live read happened -- the FundedNext output contract
+    # carries ``equity`` only from that point, as before.
+    equity: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -2200,6 +2271,7 @@ class ChainRunResult:
             "global_refusal_code": self.global_refusal_code,
             "notes": list(self.notes),
             "recorded": self.recorded,
+            "equity": self.equity,
         }
 
 
@@ -2284,6 +2356,8 @@ def run_chain(
                                        Sequence[VenueBar]], None]] = None,
         record: bool = True,
         session: Optional[Any] = None,
+        source: str = "evaluator-chain",
+        risk_state_file: Optional[str] = None,
 ) -> ChainRunResult:
     """Evaluate every active cleared strategy for one account,
     through the chain. Raises ChainError only when a read itself
@@ -2303,10 +2377,22 @@ def run_chain(
     together with the evaluation bars it was built on. The push
     (step (b)) needs those bars themselves: the alert window must
     BE the evaluation window, and only the chain holds it.
+
+    ``source`` is stamped on every recommendation the run issues
+    (the step-2 mandatory ``source`` field; runners pass their
+    own, e.g. ``evaluator-chain:fundednext``).
+    ``risk_state_file`` (when given) is the risk-state file the
+    run reads/writes instead of the default
+    ``evaluator_state_<login>.json`` in the run dir -- a runner
+    keeps its own state-file name across a migration (the
+    FundedNext script's ``fundednext_evaluator_state_`` file).
     """
     issued = time.time() if now is None else float(now)
     run_id = str(uuid.uuid4())
     login = str(account.get("login") or "")
+    # Live equity, once §4 establishes it (see the equity field
+    # on ChainRunResult).
+    equity_value: List[Optional[float]] = [None]
     notes: List[str] = []
     evaluated: List[Dict[str, Any]] = []
     recommendations: List[Recommendation] = []
@@ -2328,7 +2414,8 @@ def run_chain(
             recommendations=list(recommendations),
             alert_events=[dict(e) for e in alert_events],
             global_refusal=global_refusal,
-            global_refusal_code=global_code, notes=list(notes))
+            global_refusal_code=global_code, notes=list(notes),
+            equity=equity_value[0])
         if record:
             result.recorded = record_run(
                 build_run_record(result), session=session)
@@ -2390,22 +2477,37 @@ def run_chain(
             day_start_equity=_opt_float(
                 risk_state.get("day_start_equity")),
             peak_equity=_opt_float(risk_state.get("peak_equity")))
-    elif run_dir is not None and context.equity:
+    elif (run_dir is not None or risk_state_file is not None) \
+            and context.equity:
         state = load_risk_state(
-            str(run_dir), login, context.equity, now=issued)
-        save_risk_state(str(run_dir), login, state)
+            str(run_dir) if run_dir is not None else "",
+            login, context.equity, now=issued,
+            state_path=risk_state_file)
+        save_risk_state(
+            str(run_dir) if run_dir is not None else "",
+            login, state, state_path=risk_state_file)
         context = replace(
             context,
             day_start_equity=_opt_float(
                 state.get("day_start_equity")),
             peak_equity=_opt_float(state.get("peak_equity")))
     notes.extend(context.notes)
+    equity_value[0] = _opt_float(context.equity)
     provider = profile.limits_provider
     if (isinstance(provider, dict)
             and _opt_float(provider.get("overall_pct")) is not None
             and (_opt_float(provider.get("overall_pct")) or 0) > 0
             and context.start_equity is None):
         notes.append("provider_overall_untestable: start equity unknown")
+    owner_limits = profile.limits_owner
+    if (isinstance(owner_limits, dict)
+            and _opt_float(owner_limits.get("overall_warning_pct"))
+            is not None
+            and (_opt_float(
+                owner_limits.get("overall_warning_pct")) or 0) > 0
+            and context.start_equity is None):
+        notes.append("owner_overall_warning_untestable: "
+                     "start equity unknown")
 
     # -- 5. global risk lines (profile-derived) --------------------------
     breach = risk_line_breach(profile, context)
@@ -2502,7 +2604,8 @@ def run_chain(
             per_lot_usd=per_lot_usd,
             instrument_type=adapter.instrument_type(sid, definitions),
             bars=bars, now=issued, base_dir=base_dir,
-            record=record, session=session)
+            record=record, session=session, source=source,
+            variant_hash=getattr(variant, "variant_hash", None))
         if built.problem:
             row["refusal_code"] = built.code
             row["refusal_reason"] = built.problem

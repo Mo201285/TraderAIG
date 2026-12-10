@@ -78,8 +78,9 @@ RECOMMENDATION_REQUIRED_FIELDS = (
 )
 RECOMMENDATION_NULLABLE_FIELDS = ("condition", "competition_max_lots")
 
-#: Design §2.6 fields no producer emits yet: optional in step 1, required
-#: from step 2 (generalised evaluator chain).
+#: Design §2.6 fields: optional in step 1, REQUIRED from step 2
+#: (generalised evaluator chain). ``variant_hash`` may be null;
+#: the rest must be non-empty strings when present.
 RECOMMENDATION_STEP2_FIELDS = (
     "broker", "family", "version", "variant_hash", "status", "source",
 )
@@ -292,8 +293,13 @@ def validate_recommendation(data: Any) -> Tuple[List[str], List[str]]:
         problems.append("'alert_id' must equal 'key' (chart-alerts §1)")
     for key in RECOMMENDATION_STEP2_FIELDS:
         if key not in data:
-            notes.append(f"field {key!r} is not produced yet; "
-                         "required from step 2")
+            # Step 2: the six fields are mandatory in every
+            # Recommendation the generalised chain produces.
+            # (``variant_hash`` may be null, but the field
+            # itself must be present.) A record missing one
+            # is a problem, not a note.
+            problems.append(
+                f"field {key!r} is missing; required from step 2")
             continue
         value = data[key]
         if key == "status":

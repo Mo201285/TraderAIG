@@ -15,6 +15,7 @@ import uuid
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from core.contracts import Candle, RegimeSnapshot, TradeDirection
+from core.events import Event, EventType, bus
 from core.logging import get_logger
 from core.rejection import RejectionClass
 from core.state import CanonicalState, state
@@ -429,6 +430,13 @@ class TradingLoop:
             ),
         )
 
+        # -- December Recommendation (recommendations system, step 2):
+        # additive only -- the approved candidate emits a canonical
+        # Recommendation (attached to the decision record below and
+        # to the bus); execution behaviour is unchanged.
+        emitted = self._emit_december_recommendation(
+            candidate, thesis, candles)
+
         if not self.enable_execution:
             self._candidates.approve(candidate.candidate_id)
             return
@@ -438,7 +446,8 @@ class TradingLoop:
             # pipeline executes it on the next bar via the approval-execution
             # hook only after POST /opportunities/{id}/approve.
             self._candidates.approve(candidate.candidate_id)
-            self._ledger.record(self._decision_record(candidate, decision))
+            self._ledger.record(self._decision_record(
+                candidate, decision, recommendation=emitted))
             log.info(f"{self.symbol}: opportunity {opp.opportunity_id} qualified, "
                      "awaiting operator confirmation (TRADERAIG_OPPORTUNITY_GATE=1)")
             return
@@ -467,6 +476,8 @@ class TradingLoop:
             "strategy_stage": getattr(candidate, "strategy_stage", None),
         })
         record.metadata.update(self._execution_metadata(ticket))
+        if emitted is not None:
+            record.metadata["recommendation"] = emitted
         if ticket is not None and ticket.status.value == "filled":
             record.metadata["ticket"] = ticket.ticket
             self._schools.attribute_ticket(ticket.ticket, dict(record.metadata))
@@ -818,6 +829,13 @@ class TradingLoop:
             ),
         )
 
+        # -- December Recommendation (recommendations system, step 2):
+        # additive only -- the approved candidate emits a canonical
+        # Recommendation (attached to the decision record below and
+        # to the bus); execution behaviour is unchanged.
+        emitted = self._emit_december_recommendation(
+            candidate, thesis, candles)
+
         if not self.enable_execution:
             log.debug(f"{self.symbol}: candidate approved but execution disabled")
             self._candidates.approve(candidate.candidate_id)
@@ -825,7 +843,8 @@ class TradingLoop:
 
         if opportunity_gate_mode() == "confirm":
             self._candidates.approve(candidate.candidate_id)
-            self._ledger.record(self._decision_record(candidate, decision))
+            self._ledger.record(self._decision_record(
+                candidate, decision, recommendation=emitted))
             log.info(f"{self.symbol}: opportunity {opp.opportunity_id} qualified, "
                      "awaiting operator confirmation (TRADERAIG_OPPORTUNITY_GATE=1)")
             return
@@ -854,11 +873,58 @@ class TradingLoop:
         self._opportunities.update(opp)
 
         # 6) Learning ledger entry
-        self._ledger.record(self._decision_record(candidate, decision))
+        self._ledger.record(self._decision_record(
+            candidate, decision, recommendation=emitted))
 
     # -- Recording helpers -------------------------------------------------
+    def _emit_december_recommendation(
+            self, candidate: TradeCandidate, thesis: Optional[Thesis],
+            candles: Sequence[Candle]) -> Optional[Dict[str, Any]]:
+        """Build + emit the December Recommendation for one APPROVED
+        candidate (recommendations system, step 2).
+
+        ADDITIVE ONLY: the returned record is attached to the
+        decision record by the caller and emitted on the bus as a
+        ``recommendation.issued`` event (with the alert event the
+        chain produces, ``{**rec, "status": "open"}`` -- the
+        ``build_alert_event`` seam). It never gates, checks, sizes
+        or governs anything: a candidate the builder cannot
+        describe emits nothing, and a builder failure is logged
+        and swallowed so the engine can never brick on an
+        emission.
+        """
+        try:
+            from operations.december_recommendation import (
+                build_december_recommendation)
+            rec = build_december_recommendation(
+                candidate=candidate, thesis=thesis,
+                market=self._state.get_market(self.symbol),
+                account=self._state.account, candles=candles)
+        except Exception:  # noqa: BLE001 -- emission must never
+            # brick the engine.
+            log.exception(
+                f"{self.symbol}: December recommendation emission "
+                "failed; no record")
+            return None
+        if rec is None:
+            return None
+        try:
+            bus.emit(Event(
+                type=EventType.RECOMMENDATION_ISSUED,
+                source="core.pipeline",
+                payload={"recommendation": rec,
+                         "alert_event": {**rec, "status": "open"}}))
+        except Exception:  # noqa: BLE001 -- the bus must never
+            # brick the engine either; the record is kept.
+            log.exception(
+                f"{self.symbol}: December recommendation bus emit "
+                "failed; record kept")
+        return rec
+
     def _decision_record(self, candidate: TradeCandidate,
-                         decision: RiskDecision) -> ExperienceRecord:
+                         decision: RiskDecision,
+                         recommendation: Optional[Dict[str, Any]] = None,
+                         ) -> ExperienceRecord:
         mk = self._state.get_market(self.symbol)
         snapshot = None
         if mk:
@@ -877,8 +943,10 @@ class TradingLoop:
             candidate_id=candidate.candidate_id,
             risk_decision=decision.as_dict(),
         )
-        if self.account_id:
+        if self.account_id or recommendation is not None:
             record.metadata = {"account_id": self.account_id}
+            if recommendation is not None:
+                record.metadata["recommendation"] = recommendation
         return record
 
     def _spread(self) -> float:

@@ -249,7 +249,8 @@ def _run(tmp_path, entries=None, **kwargs):
         profile=setup.profile, adapter=setup.adapter,
         account=setup.account, definitions=setup.definitions,
         cleared_path=setup.cleared, risk_state=setup.risk_state,
-        now=NOW_S, record=False), setup
+        now=NOW_S, record=False,
+        source="evaluator-chain:cex"), setup
 
 
 # ---------------------------------------------------------------------------
@@ -308,10 +309,11 @@ def test_fetch_bars_converts_and_drops_forming():
     adapter = _adapter()
     bars, offset = adapter.fetch_bars("BTCUSDT", now_s=NOW_S)
     assert offset == 0  # OKX times are real UTC: no MT5 offset
-    # 300 rows, the 90s forming margin drops the last two.
-    assert len(bars) == 298
+    # 300 rows, the 60s forming margin (step 2, m10 fork)
+    # drops the forming bar only.
+    assert len(bars) == 299
     assert bars[0].time < bars[-1].time
-    assert bars[-1].time == NOW_S - 120
+    assert bars[-1].time == NOW_S - 60
     assert bars[-1].close == BTC_PRICE
 
 
@@ -605,7 +607,8 @@ def test_chain_happy_path_recommendation_numbers(tmp_path):
     assert rec.net_ev_usd == pytest.approx(345.0)
     assert rec.alert_id == rec.key
     assert rec.bar_window_ref["venue"] == "cex"
-    assert rec.bar_window_ref["bars"] == 298
+    assert rec.bar_window_ref["bars"] == 299
+    assert rec.source == "evaluator-chain:cex"
     assert rec.account == "test-cex"
     assert rec.venue == "cex"
     row = result.evaluated[0]
@@ -775,7 +778,7 @@ def test_chain_alert_sink_receives_event_and_bars(tmp_path):
     assert len(received) == 1
     event, bars = received[0]
     assert event["symbol"] == "BTCUSDT"
-    assert len(bars) == 298
+    assert len(bars) == 299
     assert result.alert_events == [event]
 
 

@@ -3,7 +3,9 @@ real clearance files pass it as they are.
 
 Step 1 is definition + read-only validation: these tests pin the schema
 (the Recommendation object and the clearance file) and prove the real
-files need no loosening to pass it.
+files need no loosening to pass it. Step 2 makes the six fields
+(broker, family, version, variant_hash, status, source) mandatory
+in every Recommendation.
 """
 import copy
 import json
@@ -50,6 +52,12 @@ def _valid_recommendation():
         "account": "35609990",
         "venue": "mt5",
         "server": "FundedNext-Server3",
+        "broker": "FundedNext",
+        "family": "ict_liquidity_sweep_reversal",
+        "version": "v1",
+        "variant_hash": "abc123",
+        "status": "open",
+        "source": "evaluator-chain",
     }
 
 
@@ -111,10 +119,9 @@ def _repo_root():
 def test_valid_recommendation_dict_passes():
     problems, notes = rs.validate_recommendation(_valid_recommendation())
     assert problems == []
-    # The step-2 fields are named, not yet enforced: their absence is a
-    # note, never a problem.
-    assert notes
-    assert all("step 2" in note for note in notes)
+    # Step 2: the six fields are present and mandatory -- no
+    # "step 2" note remains.
+    assert not any("step 2" in note for note in notes)
 
 
 def test_producer_output_passes_the_schema():
@@ -152,6 +159,12 @@ def test_producer_output_passes_the_schema():
         account=data["account"],
         venue=data["venue"],
         server=data["server"],
+        broker=data["broker"],
+        family=data["family"],
+        version=data["version"],
+        variant_hash=data["variant_hash"],
+        status=data["status"],
+        source=data["source"],
     )
     problems, _notes = rs.validate_recommendation(rec.to_dict())
     assert problems == []
@@ -173,6 +186,26 @@ def test_missing_required_field_is_a_problem(missing):
     del data[missing]
     problems, _notes = rs.validate_recommendation(data)
     assert any(missing in p for p in problems)
+
+
+@pytest.mark.parametrize("missing", ["broker", "family", "version",
+                                     "variant_hash", "status",
+                                     "source"])
+def test_missing_step2_field_is_a_problem(missing):
+    """Step 2: a Recommendation missing any of the six fields is
+    a problem (variant_hash may be null, but the field itself
+    must be present)."""
+    data = _valid_recommendation()
+    del data[missing]
+    problems, _notes = rs.validate_recommendation(data)
+    assert any(missing in p for p in problems)
+
+
+def test_step2_variant_hash_may_be_null():
+    data = _valid_recommendation()
+    data["variant_hash"] = None
+    problems, _notes = rs.validate_recommendation(data)
+    assert problems == []
 
 
 def test_bad_direction_is_a_problem():
@@ -241,16 +274,22 @@ def test_non_object_is_a_problem():
 
 def test_step2_fields_are_validated_when_present():
     data = _valid_recommendation()
+    # "revoked" is a real lifecycle state (a withdrawn clearance
+    # revokes its open recommendations); the fixture's "open"
+    # also passes.
     data["status"] = "revoked"
-    data["source"] = "evaluator-chain"
-    data["broker"] = "FundedNext"
-    data["family"] = "ict_liquidity_sweep_reversal"
-    data["version"] = "v1"
-    data["variant_hash"] = "abc123"
     problems, notes = rs.validate_recommendation(data)
     assert problems == []
     assert not any("step 2" in note for note in notes)
     data["status"] = "flying"
+    problems, _notes = rs.validate_recommendation(data)
+    assert problems
+    data = _valid_recommendation()
+    data["variant_hash"] = 123
+    problems, _notes = rs.validate_recommendation(data)
+    assert problems
+    data = _valid_recommendation()
+    data["broker"] = ""
     problems, _notes = rs.validate_recommendation(data)
     assert problems
 

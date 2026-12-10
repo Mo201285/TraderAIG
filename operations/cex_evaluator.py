@@ -164,7 +164,8 @@ def run_cex_evaluation(
         definitions=definitions, cleared_path=cleared_path,
         run_dir=run_dir, risk_state=risk_state,
         bars_limit=bars_limit, now=now, base_dir=base_dir,
-        alert_sink=alert_sink, record=record, session=session)
+        alert_sink=alert_sink, record=record, session=session,
+        source="evaluator-chain:cex")
 
 
 # ---------------------------------------------------------------------------

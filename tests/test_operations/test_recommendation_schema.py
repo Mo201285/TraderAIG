@@ -9,6 +9,7 @@ in every Recommendation.
 """
 import copy
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -310,6 +311,15 @@ def test_valid_clearance_doc_passes():
     assert notes == []
 
 
+#: The December file's documented extra keys (step 6): the two
+#: accounts, the programme, and the sensitivity-method note per
+#: entry. The schema notes them, never rejects them; the test
+#: allow-lists exactly these keys, nothing else.
+_DECEMBER_FILE_NOTE_KEYS = (
+    ["accounts", "program"]
+    + ["core_source", "sensitivity_method"] * 3)
+
+
 @pytest.mark.parametrize("rel", ci.DEFAULT_CLEARANCE_FILES)
 def test_the_four_real_clearance_files_pass_as_they_are(rel):
     """No loosening: the real files pass the unified schema unchanged."""
@@ -318,7 +328,16 @@ def test_the_four_real_clearance_files_pass_as_they_are(rel):
     problems, notes = rs.validate_clearance_file(
         json.loads(path.read_text(encoding="utf-8")))
     assert problems == [], f"{rel}: {problems}"
-    assert notes == [], f"{rel}: unexpected notes: {notes}"
+    if rel == ci.DECEMBER_CLEARANCE_FILE:
+        noted = sorted(
+            match.group(1)
+            for note in notes
+            for match in [re.search(r"key '([^']+)'", note)]
+            if match is not None)
+        assert noted == sorted(_DECEMBER_FILE_NOTE_KEYS), (
+            f"{rel}: unexpected notes: {notes}")
+    else:
+        assert notes == [], f"{rel}: unexpected notes: {notes}"
 
 
 @pytest.mark.parametrize("rel", ci.DEFAULT_CLEARANCE_FILES)

@@ -1,5 +1,6 @@
-"""The unified read-only clearance index: one reader, three files, the
-December gap stated, and the venue intersection deciding USDCNH.
+"""The unified read-only clearance index: one reader, four files, the
+December file read (gap only when it cannot be read), and the venue
+intersection deciding USDCNH.
 """
 import json
 from pathlib import Path
@@ -55,7 +56,7 @@ def _entry(strategy_id, asset, status="active"):
     }
 
 
-# -- the three real files ------------------------------------------------------
+# -- the four real files ------------------------------------------------------
 
 EXPECTED_ACTIVE_IDS = {
     # FundingPips (8)
@@ -74,17 +75,22 @@ EXPECTED_ACTIVE_IDS = {
     "ethusdt:ob_mitigation:v2",
     "btcusdt:ob_mitigation:v2",
     "btcusdt:ob_mitigation:v1",
+    # December (2 active; usdcad v7 is revoked, not active)
+    "btcusd:ict_liquidity_sweep_reversal:v1",
+    "btcusd:ict_liquidity_sweep_reversal:v3",
 }
 
 
-def test_index_reads_the_three_real_files():
+def test_index_reads_the_four_real_files():
     index = ci.load_clearance_index()
     assert index.problems == []
     assert all(f.ok for f in index.files)
-    assert len(index.files) == 3
-    assert index.active_count == 14
-    assert index.revoked_count == 0
+    assert len(index.files) == 4
+    assert index.active_count == 16
+    assert index.revoked_count == 1
     assert set(index.active_strategy_ids()) == EXPECTED_ACTIVE_IDS
+    assert index.revoked_entries[0]["strategy_id"] == (
+        "usdcad:ict_liquidity_sweep_reversal:v7")
 
 
 def test_index_counts_per_account():
@@ -92,13 +98,20 @@ def test_index_counts_per_account():
     assert len(index.entries_for_account("101377873")) == 8
     assert len(index.entries_for_account("35609990")) == 1
     assert len(index.entries_for_account("okx-demo")) == 5
-    assert index.entries_for_account("1556265") == []
+    assert [e["strategy_id"]
+            for e in index.entries_for_account("1556265")] == [
+        "btcusd:ict_liquidity_sweep_reversal:v1",
+        "btcusd:ict_liquidity_sweep_reversal:v3"]
+    assert [e["strategy_id"]
+            for e in index.entries_for_account("1848210")] == [
+        "btcusd:ict_liquidity_sweep_reversal:v1",
+        "btcusd:ict_liquidity_sweep_reversal:v3"]
 
 
 def test_index_counts_per_venue():
     index = ci.load_clearance_index()
     assert len(index.entries_for_venue("match-trader")) == 8
-    assert len(index.entries_for_venue("mt5")) == 1
+    assert len(index.entries_for_venue("mt5")) == 3
     assert len(index.entries_for_venue("cex")) == 5
 
 
@@ -123,8 +136,21 @@ def test_index_records_each_file_sha256():
             _repo_root() / result.source_path)
 
 
-def test_index_reports_the_december_gap_explicitly():
+def test_index_has_no_december_gap_when_the_file_reads():
+    # Step 6: the December file exists and reads, so the gap is gone.
     index = ci.load_clearance_index()
+    assert index.gaps == []
+    assert index.problems == []
+
+
+def test_december_gap_returns_when_the_file_is_not_read(tmp_path):
+    # Fail-closed: an index that never reads the December file
+    # reports the gap again, exactly as step 1 did.
+    path = tmp_path / "cleared.json"
+    _write_doc(path, [
+        _entry("audusd:ict_liquidity_sweep_reversal:v1", "AUDUSD")])
+    index = ci.load_clearance_index(paths=["cleared.json"],
+                                    root=tmp_path)
     assert len(index.gaps) == 1
     gap = index.gaps[0]
     assert gap["program"] == "december"
@@ -140,6 +166,21 @@ def test_index_reports_the_december_gap_explicitly():
     # The gap is reported, never counted: no December entry is active.
     assert index.entries_for_account("1556265") == []
     assert index.entries_for_account("1848210") == []
+
+
+def test_december_entries_carry_both_accounts():
+    # One entry, two accounts: the entry is counted once (16 active)
+    # and resolves for both December accounts.
+    index = ci.load_clearance_index()
+    for account in ("1556265", "1848210"):
+        for entry in index.entries_for_account(account):
+            assert entry["_accounts"] == ["1556265", "1848210"]
+            assert entry["_account"] == "1556265"
+            assert entry["_source_file"] == (
+                "files/december-competition/cleared_strategies.json")
+            assert entry["_venue"] == "mt5"
+            assert entry["_broker"] == "FTTrading"
+            assert entry["_server"] == "FTTrading-Server"
 
 
 # -- revocation, corruption, missing files ------------------------------------

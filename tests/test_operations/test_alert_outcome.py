@@ -9,6 +9,13 @@ touching both stop and target indeterminate -- then writes the
 settled outcome onto the alert record. The outcome is chart-only:
 it never enters the growth ledger as money or the proof-of-fire
 counters, and a settled outcome is final.
+
+Recommendations step 4 generalises the job to every venue in the
+register (mt5 / fundednext-mt5 / match-trader / cex): a CEX
+record enters through the same intake and is measured from OKX
+bars, a December-shaped record settles whatever its runner, and
+a revoked record is never measured. A gap fill already beyond a
+target counts that target as hit at entry (step 4 decision).
 """
 
 import sys
@@ -29,10 +36,12 @@ from operations.alert_outcome import (  # noqa: E402
 from operations.evaluator_chain import VenueBar  # noqa: E402
 from operations.mirror import (  # noqa: E402
     ALERT_STATUSES,
+    MEASURED_ALERT_STATUSES,
     OPEN_ALERT_STATUSES,
     SETTLED_ALERT_STATUSES,
     append_alert_bars,
     apply_alert_outcome,
+    apply_alert_revocation,
     build_alert_record,
     build_alert_window,
     content_hash,
@@ -272,17 +281,81 @@ def test_never_entered_expires_untouched_with_no_r():
 
 
 def test_gap_entry_fills_at_the_open_and_is_flagged():
+    # Step 4: the fill sits below TP1 (0.65659), so no target is
+    # hit at entry -- the gap is only flagged, as in step (c).
+    record = _record()
+    bars = _merged(record, [
+        _bar(BASE + 60, 0.65658, 0.65658, 0.65656, 0.65658),
+        _bar(BASE + 120, 0.65658, 0.65658, 0.65650, 0.65655),
+    ])
+    outcome = measure_outcome(record, bars, now=BASE + 300)
+    assert outcome["status"] == "entered"
+    assert outcome["entry_bar"] == BASE + 60
+    assert outcome["entry_price"] == 0.65658
+    assert outcome["gap_entry"] is True
+    assert outcome["path"] == ["entry", "gap_entry"]
+
+
+def test_gap_entry_beyond_tp1_hits_tp1_at_entry():
+    # Step 4 (step (c) §8.6, decided): a gap fill already beyond
+    # TP1 counts TP1 as hit at entry -- the stop moves to
+    # breakeven from the next bar, and that bar touching the
+    # breakeven stop closes at 0R, a win.
     record = _record()
     bars = _merged(record, [
         _bar(BASE + 60, 0.65660, 0.65662, 0.65658, 0.65660),
         _bar(BASE + 120, 0.65658, 0.65658, 0.65650, 0.65655),
     ])
     outcome = measure_outcome(record, bars, now=BASE + 300)
-    assert outcome["status"] == "entered"
-    assert outcome["entry_bar"] == BASE + 60
+    assert outcome["status"] == "won"
+    assert outcome["r"] == 0.0
+    assert outcome["realised_r"] == 0.0
     assert outcome["entry_price"] == 0.65660
     assert outcome["gap_entry"] is True
-    assert outcome["path"] == ["entry", "gap_entry"]
+    assert outcome["path"] == ["entry", "gap_entry", "tp1"]
+    assert outcome["exit_bar"] == BASE + 120
+    assert outcome["exit_price"] == 0.65660  # the breakeven stop
+
+
+def test_gap_entry_beyond_tp2_hits_both_targets_at_entry():
+    record = _record()
+    bars = _merged(record, [
+        _bar(BASE + 60, 0.65670, 0.65672, 0.65669, 0.65670),
+        _bar(BASE + 120, 0.65665, 0.65666, 0.65662, 0.65665),
+    ])
+    outcome = measure_outcome(record, bars, now=BASE + 300)
+    assert outcome["status"] == "won"
+    assert outcome["r"] == 1.0
+    assert outcome["realised_r"] == 1.0
+    assert outcome["path"] == ["entry", "gap_entry", "tp1", "tp2"]
+    assert outcome["exit_price"] == 0.65670  # breakeven on the remainder
+    # And when the remainder never touches the breakeven stop, the
+    # alert expires open: +1.00R realised, the remainder marked.
+    bars = _merged(record, [
+        _bar(BASE + 60, 0.65670, 0.65672, 0.65669, 0.65670),
+        _bar(BASE + 120, 0.65672, 0.65673, 0.65671, 0.65672),
+    ])
+    outcome = measure_outcome(record, bars, now=BASE + 3600)
+    assert outcome["status"] == "expired_open"
+    assert outcome["realised_r"] == 1.0
+    assert outcome["unrealised_r"] == 0.1111
+    assert outcome["r"] == 1.1111
+
+
+def test_gap_entry_beyond_tp1_short_hits_tp1_at_entry():
+    record = _record(direction="short", stop_loss=0.65659,
+                     take_profit_1=0.65641, take_profit_2=0.65632)
+    bars = _merged(record, [
+        _bar(BASE + 60, 0.65640, 0.65642, 0.65638, 0.65640),
+        _bar(BASE + 120, 0.65642, 0.65645, 0.65642, 0.65644),
+    ])
+    outcome = measure_outcome(record, bars, now=BASE + 300)
+    assert outcome["status"] == "won"
+    assert outcome["r"] == 0.0
+    assert outcome["entry_price"] == 0.65640
+    assert outcome["gap_entry"] is True
+    assert outcome["path"] == ["entry", "gap_entry", "tp1"]
+    assert outcome["exit_price"] == 0.65640
 
 
 def test_one_bar_touching_both_sl_and_tp_is_indeterminate():
@@ -848,6 +921,239 @@ def test_chain_bar_source_refuses_a_non_m1_timeframe():
         source.fetch_bars("match-trader", "AUDUSD", "H1", after=0.0, now=BASE + 300)
 
 
+
+# ---------------------------------------------------------------------------
+# Step 4: every venue in the register (CEX, December, revoked)
+# ---------------------------------------------------------------------------
+
+
+def _cex_record(**overrides):
+    """A valid stored CEX alert record (open), via the step (b) builder."""
+    bars = _bars()
+    event = _event(
+        strategy_id="btcusdt:ob_mitigation:v3",
+        symbol="BTCUSDT",
+        direction="long",
+        entry=50000.0,
+        entry_range=[49990.0, 50010.0],
+        stop_loss=49800.0,
+        sl_distance=200.0,
+        take_profit_1=50200.0,
+        take_profit_2=50400.0,
+        lots=0.01,
+        risk_usd=2.0,
+        account="okx-demo",
+        venue="cex",
+        server=None,
+        bar_window_ref={
+            "venue": "cex", "symbol": "BTCUSDT",
+            "timeframe": "M1", "from": _iso(bars[0].time),
+            "to": _iso(bars[-1].time), "bars": len(bars),
+        },
+    )
+    event.update(overrides)
+    return build_alert_record(event, published_by="TAIG-CEX-Evaluator",
+                              collected_at=BASE)
+
+
+def test_outcome_job_cadence_is_five_minutes():
+    from operations.alert_outcome import OUTCOME_JOB_CADENCE_SECONDS
+
+    assert OUTCOME_JOB_CADENCE_SECONDS == 300
+
+
+def test_cex_record_enters_the_register_and_settles_from_okx_bars():
+    # Step 4: the cex venue joins MIRROR_VENUES, so a CEX alert
+    # enters through the same intake as an MT5 one, and the job
+    # settles it from its own venue's bars.
+    record = _cex_record()
+    assert record["venue"] == "cex"
+    window = _window(record)
+    mirror = _FakeMirror([record], {record["alert_id"]: window})
+    bars = _FakeBars({("cex", "BTCUSDT", "M1"): [
+        _bar(BASE + 60, 50000.0, 50005.0, 49995.0, 50000.0),
+        _bar(BASE + 120, 49990.0, 49995.0, 49790.0, 49850.0),
+    ]})
+    job = OutcomeJob(mirror, bars)
+    summary = job.run_once(now=BASE + 300)
+    assert summary == {"checked": 1, "settled": 1, "entered": 0,
+                       "unchanged": 0, "skipped": []}
+    assert bars.calls == [("cex", "BTCUSDT", "M1")]
+    settled = mirror.settled[0][1]
+    assert settled["status"] == "lost"
+    assert settled["outcome"]["r"] == -1.0
+    assert settled["outcome"]["measured_from"]["venue"] == "cex"
+    assert settled["outcome"]["measured_from"]["symbol"] == "BTCUSDT"
+
+
+def test_chain_bar_source_serves_the_cex_venue():
+    adapter = _FakeAdapter(_bar_dicts(n=5, start=BASE - 300) + [
+        _bar(BASE + 60, 50000.0, 50005.0, 49995.0, 50000.0)])
+    source = ChainBarSource(
+        {"cex": (adapter, {"login": "okx-demo"})})
+    bars = source.fetch_bars("cex", "BTCUSDT", "M1", after=BASE - 60,
+                             now=BASE + 300)
+    assert [bar["time"] for bar in bars] == [BASE + 60]
+    assert adapter.connected == [{"login": "okx-demo"}]
+
+
+class _FakeOkxVenue:
+    """Public OKX history candles, as the real CEX adapter reads them."""
+
+    def __init__(self, rows):
+        self.rows = list(rows)
+
+    def fetch_history_candles(self, inst, timeframe="M1", count=300):
+        assert inst == "BTC-USDT"
+        assert timeframe == "M1"
+        return list(self.rows[-int(count):])
+
+
+class _OkxRow:
+    def __init__(self, time, open_, high, low, close):
+        self.time = float(time)
+        self.open = open_
+        self.high = high
+        self.low = low
+        self.close = close
+        self.tick_volume = 5.0
+        self.volume = 10.0
+
+
+def _okx_rows(now):
+    """300 completed M1 OKX candles ending one minute before `now`.
+
+    Flat rows sit far below the CEX test record's entry range, so
+    they neither touch it nor gap over it; only the rows at BASE+60
+    (entry touch) and BASE+120 (stop touch) move the measurement.
+    """
+    rows = []
+    for i in range(300):
+        moment = now - (300 - i) * 60
+        rows.append(_OkxRow(moment, 49000.0, 49005.0, 48995.0, 49000.0))
+    rows[-4] = _OkxRow(BASE + 60, 50000.0, 50005.0, 49995.0, 50000.0)
+    rows[-3] = _OkxRow(BASE + 120, 49990.0, 49995.0, 49790.0, 49850.0)
+    return rows
+
+
+def test_real_cex_adapter_measures_a_cex_alert_from_okx_bars():
+    # Step 4: the real CEX adapter (not a fake) behind
+    # ChainBarSource -- the job settles a cex alert from OKX
+    # public candles, the same contract the MT5 adapter meets.
+    from operations.evaluator_chain import CexVenueAdapter
+
+    record = _cex_record()
+    window = _window(record)
+    mirror = _FakeMirror([record], {record["alert_id"]: window})
+    adapter = CexVenueAdapter(venue=_FakeOkxVenue(_okx_rows(BASE + 300)))
+    source = ChainBarSource(
+        {"cex": (adapter, {"login": "okx-demo"})})
+    job = OutcomeJob(mirror, source)
+    summary = job.run_once(now=BASE + 300)
+    assert summary == {"checked": 1, "settled": 1, "entered": 0,
+                       "unchanged": 0, "skipped": []}
+    settled = mirror.settled[0][1]
+    assert settled["status"] == "lost"
+    assert settled["outcome"]["r"] == -1.0
+
+
+def test_december_shaped_record_settles_whatever_its_runner():
+    # Step 4: the job measures any open record in the register,
+    # whatever issued it -- a December automated recommendation
+    # (runner evaluator-chain:december) settles like any other
+    # once it lands in the register.
+    bars = _bars()
+    record = _record(
+        strategy_id="btcusd:v1", symbol="BTCUSD", direction="short",
+        entry=50216.1, entry_range=[50210.0, 50222.0],
+        stop_loss=50332.2, sl_distance=116.1,
+        take_profit_1=50100.0, take_profit_2=49983.9,
+        lots=0.06, risk_usd=1000.0, account="1556265",
+        venue="mt5", server="FTTrading-Server",
+        source="evaluator-chain:december",
+        bar_window_ref={
+            "venue": "mt5", "symbol": "BTCUSD",
+            "timeframe": "M1", "from": _iso(bars[0].time),
+            "to": _iso(bars[-1].time), "bars": len(bars),
+        },
+    )
+    assert record["runner"] == "evaluator-chain:december"
+    window = _window(record)
+    mirror = _FakeMirror([record], {record["alert_id"]: window})
+    bars_source = _FakeBars({("mt5", "BTCUSD", "M1"): [
+        _bar(BASE + 60, 50216.0, 50220.0, 50212.0, 50215.0),
+        _bar(BASE + 120, 50220.0, 50335.0, 50218.0, 50230.0),
+    ]})
+    job = OutcomeJob(mirror, bars_source)
+    summary = job.run_once(now=BASE + 300)
+    assert summary == {"checked": 1, "settled": 1, "entered": 0,
+                       "unchanged": 0, "skipped": []}
+    settled = mirror.settled[0][1]
+    assert settled["status"] == "lost"
+    assert settled["outcome"]["r"] == -1.0
+    assert settled["runner"] == "evaluator-chain:december"
+
+
+def test_job_never_measures_a_revoked_record():
+    # Step 4 / step 3: "revoked" is settled but never measured --
+    # it is not in MEASURED_ALERT_STATUSES, and the job skips it
+    # before touching its window or any bar source.
+    assert "revoked" not in MEASURED_ALERT_STATUSES
+    record = _record()
+    revoked = apply_alert_revocation(record, {
+        "status": "revoked",
+        "reason": "clearance withdrawn",
+        "revoked_at": _iso(BASE + 10),
+        "revoked_by": "governance (user decision)",
+    })
+    assert revoked["status"] == "revoked"
+    mirror = _FakeMirror([revoked], {revoked["alert_id"]: _window(record)})
+    job = OutcomeJob(mirror, _FakeBars({}))
+    summary = job.run_once(now=BASE + 300)
+    assert summary["checked"] == 1
+    assert summary["settled"] == 0
+    assert summary["skipped"][0]["reason"].startswith("not_open")
+    assert "revoked" in summary["skipped"][0]["reason"]
+    assert mirror.settled == []
+
+
+def test_job_never_remeasures_a_settled_record():
+    record = _record()
+    bars = _merged(record, [
+        _bar(BASE + 60, 0.6565, 0.65655, 0.65649, 0.6565),
+        _bar(BASE + 120, 0.6565, 0.65655, 0.65640, 0.65648),
+    ])
+    settled = apply_alert_outcome(
+        record, measure_outcome(record, bars, now=BASE + 300),
+        decided_at=BASE + 300)
+    assert settled["status"] == "lost"
+    mirror = _FakeMirror([settled], {settled["alert_id"]: _window(record)})
+    job = OutcomeJob(mirror, _FakeBars({}))
+    summary = job.run_once(now=BASE + 300)
+    assert summary["skipped"][0]["reason"].startswith("not_open")
+    assert mirror.settled == []
+
+
+def test_cli_parses_the_cex_profile_flags():
+    from operations.alert_outcome import _parse_args
+
+    args = _parse_args(["--cex-profile", "okx-demo",
+                        "--cex-paper-equity", "100000"])
+    assert args.cex_profile == "okx-demo"
+    assert args.cex_paper_equity == 100000.0
+    assert args.cex_registry is None
+
+
+def test_cli_without_bridge_env_fails_closed(monkeypatch):
+    # No bridge env: the job cannot reach the register, so the
+    # pass fails loudly (exit 2), never measuring on an assumption.
+    from operations.alert_outcome import main
+
+    monkeypatch.delenv("TRADERAIG_LIVE_STATE_CLOUD_URL", raising=False)
+    monkeypatch.delenv("TRADERAIG_LIVE_STATE_TOKEN", raising=False)
+    assert main([]) == 2
+
+
 # ---------------------------------------------------------------------------
 # API: POST /mirror/alert/outcome
 # ---------------------------------------------------------------------------
@@ -975,3 +1281,22 @@ def test_api_outcome_needs_device_auth(api_client, _persistence):
         "/mirror/alert/outcome",
         json={"payload": settled, "received_at": BASE, "source": "device"})
     assert response.status_code == 401
+
+
+def test_api_outcome_settles_a_cex_alert(api_client, _persistence):
+    record = _cex_record()
+    assert _post_alert(api_client, record).status_code == 200
+    bars = _merged(record, [
+        _bar(BASE + 60, 50000.0, 50005.0, 49995.0, 50000.0),
+        _bar(BASE + 120, 49990.0, 49995.0, 49790.0, 49850.0),
+    ])
+    settled = apply_alert_outcome(
+        record, measure_outcome(record, bars, now=BASE + 300),
+        decided_at=BASE + 300)
+    response = _post_outcome(api_client, settled)
+    assert response.status_code == 200
+    stored = api_client.get(
+        "/mirror/alert", params={"alert_id": record["alert_id"]},
+        headers=_auth_headers()).json()
+    assert stored["payload"]["status"] == "lost"
+    assert stored["payload"]["outcome"]["measured_from"]["venue"] == "cex"

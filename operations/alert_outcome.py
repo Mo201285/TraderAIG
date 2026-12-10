@@ -16,6 +16,39 @@ is final (design §4). The outcome never enters the growth ledger
 as money or the proof-of-fire counters -- it is a recommendation
 outcome, and the learning-core link is step (e), not this step.
 
+Recommendations step 4 (design §6 step 4) generalises this job
+to every pair, venue and account in the register: MT5 venues
+("mt5", "fundednext-mt5") through the chain's MT5 adapter,
+Match-Trader through its CLIs, and CEX ("cex") through the
+chain's CEX adapter on OKX public candles. The job reads any
+open record in the register whatever its runner -- december,
+fundednext, cex, ... -- and measures it from its own venue's
+bars; it never measures from Twelve Data, and it never measures
+a revoked record (the register lists open/entered only, and the
+job skips any other status it is handed). One venue key is one
+server feed (the fundednext-mt5 precedent): two accounts on the
+same venue/server share the venue's bars, and a future program
+on a new MT5 server gets its own venue key.
+
+Cadence: one pass every 5 minutes while open recommendations
+exist (design §3.3) -- OUTCOME_JOB_CADENCE_SECONDS. No
+scheduler is created here; scheduling is a separate user tap.
+
+Gap entry beyond a target (step (c) §8.6, decided here): a gap
+fill already beyond TP1 counts TP1 as hit at entry -- the stop
+moves to breakeven from the next bar -- and a fill beyond TP2
+counts TP2 as hit at entry too (+1.00R realised, half closed).
+The price crossed the target before the position existed; the
+target was achieved at entry, not missed. A touch entry never
+gets this treatment: its fill is the nominal entry price inside
+the range, and the entry bar is never checked for SL/TP.
+
+No-TP recommendations (§3.7) stay unreachable in this step:
+intake still requires numeric TP1/TP2, and measure_outcome
+keeps its defensive no-TP path for the day a producer first
+issues one. An entry never reached is "not entered": the alert
+expires untouched, never a trade, never an R.
+
 Measurement only: no order, no signal, no decision, no
 governance. A missing or mismatched window, a stale feed, or a
 bar source that refuses all fail the alert's pass closed -- the
@@ -40,6 +73,7 @@ from operations.alert_push import _parse_iso
 from operations.live_state import LiveStateClient
 from operations.mirror import (
     MIRROR_VENUES,
+    OPEN_ALERT_STATUSES,
     SETTLED_ALERT_STATUSES,
     append_alert_bars,
     apply_alert_outcome,
@@ -49,6 +83,7 @@ from operations.mirror import (
 
 __all__ = [
     "OutcomeError",
+    "OUTCOME_JOB_CADENCE_SECONDS",
     "check_window_for_record",
     "measure_outcome",
     "OutcomeJob",
@@ -56,6 +91,13 @@ __all__ = [
     "ChainBarSource",
     "main",
 ]
+
+
+#: Outcome-job cadence (design §3.3): one pass every 5 minutes
+#: while open recommendations exist. A constant, not a
+#: scheduler: no cron or scheduled task is created by this
+#: module -- scheduling is a separate user tap.
+OUTCOME_JOB_CADENCE_SECONDS = 300
 
 
 class OutcomeError(Exception):
@@ -187,6 +229,13 @@ def measure_outcome(record: Dict[str, Any], bars: Sequence[Any], *,
             return float(bar["low"]) > range_high
         return float(bar["high"]) < range_low
 
+    def _beyond_target(price: float, level: float) -> bool:
+        # The fill is already past the target: a long fills at or
+        # above it, a short at or below it.
+        if direction == "long":
+            return price >= level
+        return price <= level
+
     def _outcome(status: str, r_value: Optional[float],
                  realised: Optional[float], unrealised: Optional[float],
                  entry_bar: Optional[float], fill: Optional[float],
@@ -241,11 +290,26 @@ def measure_outcome(record: Dict[str, Any], bars: Sequence[Any], *,
             "no entry yet")
 
     # -- management: the entry bar itself is never checked for SL/TP ---
+    # A gap fill already beyond a target counts that target as hit
+    # at entry (step 4): the price crossed it before the position
+    # existed. TP1 moves the stop to breakeven; TP2 closes half at
+    # 2R (+1.00R realised). A touch entry never gets this: its fill
+    # is the nominal entry price inside the range.
     stop_level = stop_loss
     tp1_hit = False
     tp2_hit = False
     realised = 0.0
     open_fraction = 1.0
+    if gap_entry and fill is not None:
+        if tp1 is not None and _beyond_target(fill, tp1):
+            tp1_hit = True
+            stop_level = fill
+            path.append("tp1")
+        if tp2 is not None and tp1_hit and _beyond_target(fill, tp2):
+            tp2_hit = True
+            realised += 0.5 * 2.0
+            open_fraction = 0.5
+            path.append("tp2")
     for bar in normed:
         opened = float(bar["time"])
         if opened <= entry_bar or opened >= expires:
@@ -436,6 +500,12 @@ class ChainBarSource:
     attach re-verifies the terminal's login/server each time, so
     two terminals never share one process-wide attach). A venue
     with no wired adapter refuses by name -- never fabricated bars.
+    Step 4 wires every register venue: "mt5" / "fundednext-mt5"
+    through Mt5VenueAdapter, "match-trader" through
+    MatchTraderVenueAdapter, "cex" through CexVenueAdapter on OKX
+    public candles (never Twelve Data). One venue key is one
+    server feed: two accounts on the same venue/server share the
+    venue's bars.
     """
 
     def __init__(self, adapters: Dict[str, Tuple[Any, Dict[str, Any]]]
@@ -496,6 +566,16 @@ class OutcomeJob:
         for record in records:
             alert_id = str(record.get("alert_id") or "")
             summary["checked"] += 1
+            if str(record.get("status") or "") not in OPEN_ALERT_STATUSES:
+                # Defence in depth: the gateway lists open/entered
+                # only, but a revoked (or settled) record handed to
+                # the job is never measured -- revocation is final,
+                # and a settled outcome is never recomputed.
+                summary["skipped"].append({
+                    "alert_id": alert_id,
+                    "reason": "not_open: status %s is never measured"
+                              % str(record.get("status") or "")})
+                continue
             try:
                 window = self._mirror.get_window(alert_id)
             except OutcomeError as exc:
@@ -694,12 +774,17 @@ def _mcp_callable(mcp_path: str) -> Callable[..., Any]:
 def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="operations.alert_outcome",
-        description="Chart-alerts step (c): measure each open alert's "
-                    "outcome from its own stored venue window.")
+        description="Recommendations step 4: measure each open "
+                    "recommendation's outcome from its own stored "
+                    "venue window (every venue/account in the "
+                    "register; never Twelve Data). One pass every "
+                    "5 minutes while open recommendations exist.")
     parser.add_argument(
         "--account-config", action="append", default=[],
         help="one account JSON per venue (login, server, venue, "
-             "terminal_path); repeatable, one per MT5 venue")
+             "terminal_path); repeatable, one per MT5 venue -- a "
+             "second config for the same venue replaces the first "
+             "(one venue key is one server feed)")
     parser.add_argument(
         "--mt-path", default=None,
         help="Match-Trader REST CLI (mt.py); needed only for the "
@@ -708,6 +793,19 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--mcp-path", default=None,
         help="Match-Trader MCP CLI (mcp_client.py); needed only for "
              "the match-trader venue")
+    parser.add_argument(
+        "--cex-profile", default=None,
+        help="CEX account profile name in the registry "
+             "(config/account_profiles.json); needed only for the "
+             "cex venue -- without it, cex alerts skip as "
+             "bar_source_unavailable")
+    parser.add_argument(
+        "--cex-registry", default=None,
+        help="CEX profile registry path (default: "
+             "config/account_profiles.json)")
+    parser.add_argument(
+        "--cex-paper-equity", type=float, default=None,
+        help="configured equity seed for a CEX paper profile")
     parser.add_argument(
         "--timeout", type=float, default=10.0,
         help="mirror bridge timeout in seconds (default 10)")
@@ -725,7 +823,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _parse_args(argv)
     try:
         from operations.evaluator_chain import (
-            MatchTraderVenueAdapter, Mt5VenueAdapter)
+            CexVenueAdapter, MatchTraderVenueAdapter, Mt5VenueAdapter)
 
         adapters: Dict[str, Tuple[Any, Dict[str, Any]]] = {}
         for config_path in args.account_config:
@@ -753,6 +851,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     rest=_rest_callable(args.mt_path),
                     mcp=_mcp_callable(args.mcp_path)),
                 {"venue": "match-trader"})
+        if args.cex_profile:
+            # The CEX adapter is built exactly as the CEX evaluator
+            # builds it (operations/cex_evaluator): the profile
+            # from the registry, the m8 bind as the lazy venue
+            # factory, the chain account dict. The bind itself
+            # runs lazily in connect(), on the first fetch for a
+            # cex alert -- wiring the profile costs no exchange
+            # call, and a bind refusal becomes bars_unavailable
+            # for those alerts, never invented bars.
+            from operations.account_profile import load_profile
+            from operations.cex_evaluator import (
+                _bind_profile, build_cex_account)
+
+            cex_profile = load_profile(
+                args.cex_profile,
+                Path(args.cex_registry) if args.cex_registry else None)
+
+            def _cex_factory(profile=cex_profile):
+                return _bind_profile(profile)
+
+            adapters["cex"] = (
+                CexVenueAdapter(
+                    venue=None, venue_factory=_cex_factory,
+                    profile=cex_profile,
+                    paper_equity=args.cex_paper_equity),
+                build_cex_account(cex_profile, args.cex_paper_equity))
         job = OutcomeJob(
             MirrorGateway.from_env(timeout=args.timeout),
             ChainBarSource(adapters))

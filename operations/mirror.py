@@ -50,7 +50,15 @@ MIRROR_VENUE_COUNT = 300
 # The venue names the bars' source terminal, not the account: the
 # FundedNext account is reached over MCP (fundednext-mcp), but its bars
 # come from the MT5 terminal, so the bar venue is fundednext-mt5.
-MIRROR_VENUES = ("mt5", "match-trader", "fundednext-mt5")
+# Recommendations step 4: "cex" joins the register. A CEX
+# recommendation is a recommendation like any other -- its alert
+# record and its 300-bar evaluation window enter the register
+# through the same intake, and the outcome job measures it from
+# OKX public candles, never Twelve Data. One venue key is one
+# server feed: "fundednext-mt5" exists as its own key for exactly
+# this reason, so a future program on a new MT5 server gets its
+# own venue key rather than sharing "mt5".
+MIRROR_VENUES = ("mt5", "match-trader", "fundednext-mt5", "cex")
 # Largest alert window the mirror stores: 300 evaluation bars plus the
 # post-issue bars until expiry (about 60 M1 bars for a one-hour window).
 # An append past this is refused, never silently truncated.

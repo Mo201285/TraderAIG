@@ -36,8 +36,8 @@ is refused — a null cleared file is allowed ONLY for a
 monitoring-only advisory profile); a malformed session window
 refuses. Unknown provider limits are NOT a refusal: they are
 recorded in ``unknowns`` and the derived dd_rule falls back to the
-owner trailing 10% with the provider side marked unknown — the
-Wednesday profile ships in exactly that state.
+owner trailing 10% with the provider side marked unknown — a profile
+with unknown provider limits ships in exactly that state.
 
 No live trading here: no orders, no Host/backend changes, no DB
 rows (profiles are config, not persistence — there is no
@@ -354,7 +354,7 @@ def effective_dd_rule(
     drawdown. A trailing rule is at least as strict as a fixed rule
     at the same percentage (it ratchets with the equity peak), so on
     a tie the owner's trailing rule wins. Provider limits unknown
-    (the Wednesday state) means the rule is the owner trailing 10%
+    (provider limits unknown) means the rule is the owner trailing 10%
     with the provider side marked unknown — stated, not guessed."""
     owner_trailing = _opt_pct((limits_owner or {}).get("trailing_dd_pct"))
     if owner_trailing is None:
@@ -406,7 +406,7 @@ class AccountProfile:
     """One account's §2 profile. The loop is identical for every
     account; this is the only variable.
 
-    ``name`` is the registry key (e.g. "wednesday-2026-12-09"), not
+    ``name`` is the registry key (e.g. "okx-demo"), not
     a §2 field. ``login`` may hold the placeholder in the stored
     file — validation and the live check refuse it, the loader does
     not (a profile awaiting its Hub number is a legitimate stored
@@ -959,8 +959,8 @@ class AccountProfile:
     ) -> List[Reason]:
         """The cleared-file rules (design §2: one cleared file per
         venue, never merged across venues). A null cleared file is
-        allowed ONLY for a monitoring-only advisory profile — the
-        Wednesday state — or, on a CEX profile, for a paper mode
+        allowed ONLY for a monitoring-only advisory profile — unknown
+        provider limits — or, on a CEX profile, for a paper mode
         (paper never touches the network). Anything else must name
         a file that exists and proves it belongs to this venue."""
         reasons: List[Reason] = []
@@ -1314,7 +1314,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--registry", default=None,
         help="registry file (default: config/account_profiles.json)")
     parser.add_argument("--profile", default=None,
-                        help="profile name, e.g. wednesday-2026-12-09")
+                        help="profile name, e.g. okx-demo")
     parser.add_argument("--list", action="store_true",
                         help="list profile names and exit")
     parser.add_argument("--show", action="store_true",

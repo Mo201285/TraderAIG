@@ -9,12 +9,10 @@ never changes a clearance decision. A file that fails the unified schema
 (``operations/recommendation_schema.py``) contributes zero entries and is
 listed in ``problems`` -- fail-closed, never silently dropped.
 
-The four files (repo-relative, cf. the Wednesday precedent committed in
-``634e32a``)::
+The three files (repo-relative)::
 
     files/fundingpips-monthly-competition/cleared_strategies.json
     files/fundednext-december-competition/cleared_strategies.json
-    files/wednesday-day-of-checklist/cleared_strategies.json
     files/cex-venue-retest/cleared_strategies.json
 
 December has NO clearance file (its clearance lives in the lab registry,
@@ -51,7 +49,6 @@ from operations.recommendation_schema import (
 DEFAULT_CLEARANCE_FILES = (
     "files/fundingpips-monthly-competition/cleared_strategies.json",
     "files/fundednext-december-competition/cleared_strategies.json",
-    "files/wednesday-day-of-checklist/cleared_strategies.json",
     "files/cex-venue-retest/cleared_strategies.json",
 )
 

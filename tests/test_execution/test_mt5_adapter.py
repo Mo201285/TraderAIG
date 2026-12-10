@@ -1167,8 +1167,8 @@ def test_session_attach_preferred_over_credentials(monkeypatch, adapter):
 def test_session_attach_mismatch_falls_back_to_credentials(monkeypatch, adapter):
     """A session bound to the wrong account is shut down, not adopted.
 
-    Regression case for the December worker that attached to the
-    Wednesday terminal (1900722) while serving the December account.
+    Regression case: a session bound to a different account than the
+    one the adapter serves is shut down, not adopted.
     """
     _live_creds(monkeypatch)
     fake = _make_fake_mt5()
@@ -1177,7 +1177,7 @@ def test_session_attach_mismatch_falls_back_to_credentials(monkeypatch, adapter)
     fake.initialize = lambda **kwargs: calls.append(kwargs) or True
     fake.shutdown = lambda: shutdowns.append(True)
     accounts = iter([
-        SimpleNamespace(login=1900722, server="FTTrading-Server"),
+        SimpleNamespace(login=9990001, server="FTTrading-Server"),
         SimpleNamespace(login=123456, server="Broker-Demo"),
     ])
     fake.account_info = lambda: next(accounts)
@@ -1234,7 +1234,7 @@ def test_credentials_mismatch_fails_closed(monkeypatch, adapter):
     _live_creds(monkeypatch)
     fake = _make_fake_mt5()
     fake.account_info = lambda: SimpleNamespace(
-        login=1900722, server="FTTrading-Server")
+        login=9990001, server="FTTrading-Server")
     monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
     monkeypatch.setattr(adapter, "_terminal_running", lambda: False)
 
@@ -1248,7 +1248,7 @@ def test_session_attach_skips_verification_without_expected_identity(monkeypatch
     adapter_mod.settings.mt5.terminal_path = "D:\\One\\mt5-portable\\terminal64.exe"
     fake = _make_fake_mt5()
     fake.account_info = lambda: SimpleNamespace(
-        login=1900722, server="FTTrading-Server")
+        login=9990001, server="FTTrading-Server")
     monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
     monkeypatch.setattr(adapter, "_terminal_running", lambda: True)
 

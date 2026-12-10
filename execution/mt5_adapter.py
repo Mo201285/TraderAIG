@@ -97,7 +97,7 @@ class MT5Adapter:
          already-authorized demo account *(no password needed)*. First,
          because a credentials attempt with a stale vault password
          disconnects the terminal and destroys the saved session a
-         later fallback would need (Wednesday Dec 9 poisoning).
+         later fallback would need.
       2. Explicit credentials (MT5_LOGIN / MT5_PASSWORD / MT5_SERVER),
          when the terminal holds no usable session.
 

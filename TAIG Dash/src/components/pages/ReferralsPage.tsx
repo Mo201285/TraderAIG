@@ -171,8 +171,8 @@ export default function ReferralsPage({ lang }: { lang: Language }) {
         </div>
         <div style={{ fontSize: "0.7rem", color: "var(--muted-foreground)", fontFamily: ff(lang), marginTop: 8 }}>
           {en
-            ? "Scope: Wednesday round 261202, December, and The5ers. Dates are inclusive creation days (YYYY-MM-DD)."
-            : "النطاق: جولة الأربعاء 261202 وديسمبر وThe5ers. التواريخ أيام إنشاء شاملة (YYYY-MM-DD)."}
+            ? "Scope: December, and The5ers. Dates are inclusive creation days (YYYY-MM-DD)."
+            : "النطاق: ديسمبر وThe5ers. التواريخ أيام إنشاء شاملة (YYYY-MM-DD)."}
         </div>
         {alertsError && (
           <div style={{ marginTop: 8, fontSize: "0.72rem", color: "#f87171", fontFamily: ff(lang) }}>{alertsError}</div>

@@ -23,7 +23,7 @@
 (g) live check: a CEX profile refuses verify_wrong_venue before
     the terminal is touched;
 (h) CLI: --validate on okx-demo exits 2, --show prints the derived
-    watch cadence, --list names both profiles.
+    watch cadence, --list names the shipped profile.
 """
 from __future__ import annotations
 
@@ -628,20 +628,8 @@ def test_okx_demo_dd_rule_and_watch():
     assert demo.effective_watch_cadence() == 30
 
 
-def test_wednesday_now_validates_clean_in_auto():
-    # Trading-ready AUTO (2026-12-09): login filled, cleared file bound.
-    # The provider limits stay unknown (null) and are recorded, not refused.
-    wed = ap.load_profile(
-        "wednesday-2026-12-09", DEFAULT_REGISTRY_PATH)
-    result = wed.validate()
-    assert result.ok is True
-    assert result.codes() == ()
-    assert result.unknowns == ("limits_provider",)
-
-
-def test_list_profiles_names_both():
-    assert ap.list_profiles(DEFAULT_REGISTRY_PATH) == [
-        "okx-demo", "wednesday-2026-12-09"]
+def test_list_profiles_names_the_shipped_profile():
+    assert ap.list_profiles(DEFAULT_REGISTRY_PATH) == ["okx-demo"]
 
 
 # ---------------------------------------------------------------------------
@@ -688,12 +676,11 @@ def test_cli_show_okx_demo_prints_watch_cadence(capsys):
     assert '"exchange": "okx"' in out
 
 
-def test_cli_list_names_both_profiles(capsys):
+def test_cli_list_names_the_shipped_profile(capsys):
     assert ap.main([
         "--registry", str(DEFAULT_REGISTRY_PATH), "--list"]) == 0
     out = capsys.readouterr().out
     assert "okx-demo" in out
-    assert "wednesday-2026-12-09" in out
 
 
 def test_cli_validate_paper_cex_exits_zero(tmp_path, capsys):

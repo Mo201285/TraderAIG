@@ -172,17 +172,17 @@ def _okx_demo_profile():
 def test_load_cex_profiles_reads_cex_only(tmp_path):
     root = _write_registry(tmp_path, {
         "okx-demo": _okx_demo_profile(),
-        "wednesday-2026-12-09": {
+        "december-2026-12": {
             "venue": "mt5", "server": "FTTrading-Server",
-            "login": "<login>", "symbols_offered": None,
+            "login": "1556265", "symbols_offered": None,
             "execution_mode": "advisory", "limits_provider": None,
             "limits_owner": {"risk_per_trade": 0.01, "daily_loss": 0.03,
                              "max_drawdown": 0.10},
             "sizing_base": {"base": "equity", "risk_per_trade": 0.01,
                             "nominal_cap_pct": 0.06},
             "cleared_file": None, "session": {
-                "start": "2026-12-09T12:00:00Z",
-                "end": "2026-12-10T12:00:00Z", "mode": "monitoring-only"},
+                "start": "2026-12-01T12:00:00Z",
+                "end": "2026-12-31T21:00:00Z", "mode": "monitoring-only"},
             "competition_id": None,
         },
     })

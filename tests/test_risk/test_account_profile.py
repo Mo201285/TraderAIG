@@ -8,17 +8,16 @@
     provider limits (unknown recorded, malformed refused), sizing
     base, cleared file (null rules, wrong-venue file, unscoped,
     missing), session window, competition id;
-(c) the Wednesday profile: loads from the shipped registry with
-    every known field, and validates clean in trading-ready AUTO
-    (login filled, cleared file bound, provider limits unknown);
+(c) an auto profile: validates clean in trading-ready AUTO (login
+    filled, cleared file bound, provider limits unknown), with the
+    owner trailing drawdown rule;
 (d) loader: registry errors, unknown profile, unknown field,
     stored dd_rule;
 (e) live check (fake mt5): placeholder refuses before the terminal
     is touched, happy path discovers symbols, wrong login/server,
     init/info/symbols failures;
 (f) CLI: --list, --validate exit codes, --verify-live on a
-    placeholder profile (synthetic; the shipped Wednesday profile
-    is trading-ready now).
+    placeholder profile (synthetic).
 """
 from __future__ import annotations
 
@@ -77,12 +76,6 @@ def profile(**overrides):
 def valid():
     """A profile that must validate clean."""
     return profile()
-
-
-def wednesday():
-    """The shipped Wednesday profile, from the shipped registry."""
-    return ap.load_profile(
-        "wednesday-2026-12-09", DEFAULT_REGISTRY_PATH)
 
 
 class FakeMt5:
@@ -205,44 +198,29 @@ def test_is_monitoring_only():
 
 
 # ---------------------------------------------------------------------------
-# (c) the Wednesday profile, from the shipped registry
+# (c) an auto profile (synthetic -- the shipped Wednesday profile is gone)
 # ---------------------------------------------------------------------------
 
-def test_wednesday_profile_loads_with_every_known_field():
-    wed = wednesday()
-    assert wed.name == "wednesday-2026-12-09"
-    assert wed.venue == "mt5"
-    assert wed.server == "FTTrading-Server"
-    assert wed.login == "1900722"
-    assert wed.symbols_offered is None
-    assert wed.execution_mode == "auto"
-    assert wed.limits_provider is None
-    assert wed.limits_owner == {
-        "per_trade_pct": 1.0, "daily_pct": 3.0, "trailing_dd_pct": 10.0}
-    assert wed.sizing_base == {
-        "basis": "equity", "risk_per_trade_pct": 1.0,
-        "nominal_cap_pct": 6.0}
-    assert wed.cleared_file == "../files/wednesday-day-of-checklist/cleared_strategies.json"
-    assert wed.session == {
-        "start": "2026-12-09T12:00:00Z",
-        "end": "2026-12-10T12:00:00Z",
-        "mode": "trading",
-    }
-    assert wed.competition_id is None
-    assert wed.is_monitoring_only is False
 
-
-def test_wednesday_profile_validates_clean_with_provider_unknown():
-    # Trading-ready AUTO (2026-12-09): login filled, cleared file bound.
+def test_auto_profile_validates_clean_with_provider_unknown(tmp_path):
+    # Trading-ready AUTO: login filled, cleared file bound.
     # The provider limits stay unknown (null) and are recorded, not refused.
-    result = wednesday().validate()
+    own = _write_cleared(tmp_path, {
+        "account": "35609990", "broker": "FundedNext",
+        "venue": "mt5", "server": "FundedNext-Server3",
+        "cleared": []})
+    result = profile(execution_mode="auto", limits_provider=None,
+                     cleared_file=own,
+                     session={"start": "2026-12-09T12:00:00Z",
+                              "end": "2026-12-10T12:00:00Z",
+                              "mode": "trading"}).validate()
     assert result.ok is True
     assert result.codes() == ()
     assert result.unknowns == ("limits_provider",)
 
 
-def test_wednesday_dd_rule_is_owner_trailing_with_provider_unknown():
-    rule = wednesday().effective_dd_rule()
+def test_auto_profile_dd_rule_is_owner_trailing_with_provider_unknown():
+    rule = profile(limits_provider=None).effective_dd_rule()
     assert rule == {
         "kind": "trailing", "pct": 10.0,
         "basis": "owner", "provider": "unknown",
@@ -590,13 +568,12 @@ def _write_registry(tmp_path, profiles, version=1):
     return path
 
 
-def test_load_registry_lists_the_shipped_profiles():
-    assert ap.list_profiles(DEFAULT_REGISTRY_PATH) == [
-        "okx-demo", "wednesday-2026-12-09"]
+def test_load_registry_lists_the_shipped_profile():
+    assert ap.list_profiles(DEFAULT_REGISTRY_PATH) == ["okx-demo"]
 
 
 def test_load_unknown_profile_names_the_known_ones():
-    with pytest.raises(ProfileError, match="wednesday-2026-12-09"):
+    with pytest.raises(ProfileError, match="okx-demo"):
         ap.load_profile("no-such-profile", DEFAULT_REGISTRY_PATH)
 
 
@@ -626,7 +603,7 @@ def test_load_registry_empty_profiles_raises(tmp_path):
 
 def test_from_dict_unknown_field_raises():
     data = dict(BASE)
-    data["program"] = "Wednesday Clash"
+    data["program"] = "December Clash"
     with pytest.raises(ProfileError, match="unknown field"):
         AccountProfile.from_dict(data, "test")
 
@@ -731,14 +708,7 @@ def test_live_check_symbols_discover_failure_refuses():
 def test_cli_list_exits_zero(capsys):
     assert ap.main([
         "--registry", str(DEFAULT_REGISTRY_PATH), "--list"]) == 0
-    assert "wednesday-2026-12-09" in capsys.readouterr().out
-
-
-def test_cli_validate_wednesday_exits_zero(capsys):
-    assert ap.main([
-        "--registry", str(DEFAULT_REGISTRY_PATH),
-        "--profile", "wednesday-2026-12-09", "--validate"]) == 0
-    assert "valid: yes" in capsys.readouterr().out
+    assert "okx-demo" in capsys.readouterr().out
 
 
 def test_cli_validate_valid_profile_exits_zero(tmp_path, capsys):
@@ -752,8 +722,7 @@ def test_cli_validate_valid_profile_exits_zero(tmp_path, capsys):
 
 def test_cli_verify_live_placeholder_exits_two_without_mt5(tmp_path, capsys):
     # The placeholder refuses before any terminal is touched, so
-    # this runs on Linux with no MetaTrader5 installed. The shipped
-    # Wednesday profile is trading-ready now, so the placeholder
+    # this runs on Linux with no MetaTrader5 installed. The placeholder
     # profile is synthetic (written to a tmp registry).
     registry = _write_registry(
         tmp_path, {"placeholder": dict(BASE, login="<login>")})

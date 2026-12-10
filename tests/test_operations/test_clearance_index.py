@@ -1,4 +1,4 @@
-"""The unified read-only clearance index: one reader, four files, the
+"""The unified read-only clearance index: one reader, three files, the
 December gap stated, and the venue intersection deciding USDCNH.
 """
 import json
@@ -55,7 +55,7 @@ def _entry(strategy_id, asset, status="active"):
     }
 
 
-# -- the four real files ------------------------------------------------------
+# -- the three real files ------------------------------------------------------
 
 EXPECTED_ACTIVE_IDS = {
     # FundingPips (8)
@@ -68,8 +68,6 @@ EXPECTED_ACTIVE_IDS = {
     "xauusd:ict_liquidity_sweep_reversal:v6",
     "xauusd:ict_liquidity_sweep_reversal:v7",
     # FundedNext (1) -- audusd ict v1 again, on a different account
-    # Wednesday (1)
-    "audusd:ict_liquidity_sweep_reversal:v3",
     # CEX (5)
     "btcusdt:ict_fvg_continuation:v2",
     "btcusdt:ob_mitigation:v3",
@@ -79,12 +77,12 @@ EXPECTED_ACTIVE_IDS = {
 }
 
 
-def test_index_reads_the_four_real_files():
+def test_index_reads_the_three_real_files():
     index = ci.load_clearance_index()
     assert index.problems == []
     assert all(f.ok for f in index.files)
-    assert len(index.files) == 4
-    assert index.active_count == 15
+    assert len(index.files) == 3
+    assert index.active_count == 14
     assert index.revoked_count == 0
     assert set(index.active_strategy_ids()) == EXPECTED_ACTIVE_IDS
 
@@ -93,7 +91,6 @@ def test_index_counts_per_account():
     index = ci.load_clearance_index()
     assert len(index.entries_for_account("101377873")) == 8
     assert len(index.entries_for_account("35609990")) == 1
-    assert len(index.entries_for_account("1900722")) == 1
     assert len(index.entries_for_account("okx-demo")) == 5
     assert index.entries_for_account("1556265") == []
 
@@ -101,7 +98,7 @@ def test_index_counts_per_account():
 def test_index_counts_per_venue():
     index = ci.load_clearance_index()
     assert len(index.entries_for_venue("match-trader")) == 8
-    assert len(index.entries_for_venue("mt5")) == 2
+    assert len(index.entries_for_venue("mt5")) == 1
     assert len(index.entries_for_venue("cex")) == 5
 
 

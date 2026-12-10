@@ -6,12 +6,9 @@ recommendation -> step-8 pre-trade check -> step-9 sizing in
 measure mode -- and to the chart-alerts step (b) boundary, the
 alert event it will emit.
 
-The three evaluators that exist today live in three places with
-three shapes (FundedNext ``scripts/fundednext_recommend.py``,
-uncommitted in ``device-eval-fn``; FundingPips
-``hidden_files/fundingpips_recommend.py`` on the VM; the Wednesday
-retest ``scripts/run_retest_wednesday_dec9.py``, a retest harness,
-not a live evaluator). The design keeps one evaluator per venue in
+The two evaluators that exist today live in two places with two
+shapes (FundedNext ``scripts/fundednext_recommend.py``; FundingPips
+``hidden_files/fundingpips_recommend.py`` on the VM). The design keeps one evaluator per venue in
 practice -- the transports differ (MT5 terminal vs Match-Trader
 REST/MCP) and the venue terms differ (competition caps, commission
 net-EV) -- so this module does NOT rewrite them. It is the one
@@ -45,7 +42,7 @@ Execution modes (design §2): ``advisory`` accounts get
 recommendations; ``auto`` accounts get none -- the engine is the
 loop output, and the chain verifies profile + cleared file only
 and records the mode decision. It attaches to no terminal for an
-auto account (the Wednesday terminal does not exist yet).
+auto account.
 
 Hard rules, all inherited, none re-decided here:
 
@@ -265,8 +262,8 @@ def measure_stamp_offset(last_bar_time_s: int, now_utc_s: float) -> int:
     server time; ``now_utc_s`` floored to the minute is the same
     instant in UTC. The difference is the offset, rounded to the
     nearest hour (MT5 servers use whole-hour offsets). Carried
-    verbatim from the FundedNext evaluator / Wednesday retest
-    fetch (same terminal, same measure). Match-Trader stamps are
+    verbatim from the FundedNext evaluator fetch (same terminal,
+    same measure). Match-Trader stamps are
     UTC milliseconds: offset 0, no measure.
     """
     minute_start = (int(now_utc_s) // 60) * 60
@@ -939,10 +936,9 @@ class Mt5VenueAdapter(VenueAdapter):
     with warmup, live tick + specs, USD-per-lot conversion.
 
     Generalized from the FundedNext evaluator
-    (``scripts/fundednext_recommend.py``) and the Wednesday
-    retest fetch (``scripts/run_retest_wednesday_dec9.py``):
-    same connect/discover/fetch/spread/usd-per-lot, parameterized
-    by the account dict instead of hardcoded to FundedNext.
+    (``scripts/fundednext_recommend.py``): same
+    connect/discover/fetch/spread/usd-per-lot, parameterized by the
+    account dict instead of hardcoded to FundedNext.
     The account dict carries: login, server, broker, venue,
     terminal_path, and optionally baseline (start equity),
     commission_per_lot, competition_max_lots {forex, other},

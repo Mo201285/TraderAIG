@@ -248,12 +248,15 @@ class MT5Adapter:
         """The registry id for this terminal's `(login, server)`, or "".
 
         Identity is the pair: the same login on another server is another
-        account. Resolved once per process and cached, because `sync_positions`
+        account. Resolved once per process and cached once it succeeds,
+        because `sync_positions`
         tags every position with it and a per-cycle registry read would put a
         database round-trip inside the reconciliation loop. A registry that
         cannot be read is "unknown", not a guessed id -- an empty tag is treated
         as "belongs to this adapter" by the scoped close logic, which is the
-        pre-existing single-account behaviour.
+        pre-existing single-account behaviour. An empty resolution is never
+        cached: a transient registry outage is re-resolved on the next call
+        instead of poisoning the process for life.
 
         An adapter built with an explicit ``account_id`` returns it
         directly (its identity is a construction fact, not a lookup).
@@ -261,7 +264,12 @@ class MT5Adapter:
         if self._account_id_override:
             return self._account_id_override
         cached = getattr(self, "_account_id_cache", None)
-        if cached is not None:
+        if cached:
+            # A resolved id stays cached; an empty one is never stored,
+            # so a transient lookup failure is re-resolved on the next
+            # call instead of poisoning the process for life (2026-12-11:
+            # worker 1708 cached "" at startup during PG recovery and
+            # refused every engine start since).
             return cached
         login = int(self.login or 0)
         server = str(self.server or "")
@@ -275,7 +283,8 @@ class MT5Adapter:
                     resolved = str(row.get("account_id") or "")
             except Exception:  # noqa: BLE001 - identity is optional metadata
                 resolved = ""
-        self._account_id_cache = resolved
+        if resolved:
+            self._account_id_cache = resolved
         return resolved
 
     def forget_account_identity(self) -> None:

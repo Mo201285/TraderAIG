@@ -1035,6 +1035,23 @@ class HostSupervisor:
             if state["escalated"]:
                 self._announce_escalation(key, service, events)
             return state
+        if not (probe and probe.get("connected")):
+            # The probe cannot see the worker. That is not a death: a
+            # timeout on a slow-but-alive worker reads exactly the same
+            # (2026-12-11: the supervision loop spawned a twin on the
+            # still-held port right after the restart command had
+            # refused for the same reason). Confirm with the pid/port
+            # signal before starting a replacement beside a worker
+            # that may still be alive. A blocked spawn consumes no
+            # attempt: it is a refusal, not a failure.
+            pid, port = self._recorded_worker_pid_port(account)
+            if not self._worker_is_gone(pid, port):
+                state["detail"] = (
+                    "worker may still be attached: the probe is silent "
+                    "but the recorded pid/port is still held; not "
+                    "starting a second worker")
+                state["recovery_attempts"] = self._budget.attempts(key, now)
+                return state
         self._budget.record(key, now)
         # A worker start is doomed when the backend owns the terminal:
         # it would refuse at attach and burn an attempt. Hand the lock
@@ -1464,8 +1481,66 @@ class HostSupervisor:
             return outcome, detail
         return "ok", "; ".join(results)
 
+    def _recorded_worker_pid_port(
+            self, account: Dict[str, Any]) -> Tuple[Optional[int],
+                                                    Optional[int]]:
+        """(pid, port) recorded for the worker, or (None, None).
+
+        Read BEFORE the stop clears the durable runtime: the pid/port
+        are the second signal that confirms the worker is really gone.
+        A supervisor without a runtime view yields nothing, and the
+        caller then falls back to the probe alone (the legacy shape).
+        """
+        try:
+            runtime = self._supervisor_for(account).runtime(
+                account["account_id"])
+        except Exception:  # noqa: BLE001 - no runtime view, probe only
+            return None, None
+        if not isinstance(runtime, dict):
+            return None, None
+        try:
+            pid = runtime.get("pid")
+            pid = int(pid) if pid is not None else None
+        except (TypeError, ValueError):
+            pid = None
+        try:
+            port = runtime.get("port")
+            port = int(port) if port is not None else None
+        except (TypeError, ValueError):
+            port = None
+        return pid, port
+
+    def _worker_is_gone(self, pid: Optional[int],
+                        port: Optional[int]) -> bool:
+        """Second signal for stop confirmation: pid liveness, then port.
+
+        A probe that cannot read the worker (a timeout on a slow worker
+        reads exactly like a dead one: connected False) must never
+        declare the worker stopped on its own. The worker is gone when
+        its port is free -- a live worker holds its port, so a recorded
+        pid that is still alive beside a free port is a recycled pid,
+        not the worker. With no recorded port the pid alone decides,
+        and with neither the probe stands (the legacy supervisor shape).
+        """
+        if port is not None:
+            owner = self._port_owner(port)
+            if owner is not None:
+                # Someone holds the port: the old worker or a twin
+                # that raced in. Either way it is not gone.
+                return False
+            # The port is free: no worker is serving on it. A recorded
+            # pid that is still alive beside a free port is a recycled
+            # pid, not the worker -- the worker is gone.
+            return True
+        if pid is not None and _pid_alive(pid):
+            return False
+        return True
+
     def _stop_worker_now(self, account: Dict[str, Any],
                          events: List[Dict[str, Any]]):
+        # Capture the recorded pid/port BEFORE the stop clears the
+        # runtime: they are the second signal that confirms the stop.
+        pid, port = self._recorded_worker_pid_port(account)
         try:
             self._supervisor_for(account).stop(
                 account["account_id"],
@@ -1474,10 +1549,27 @@ class HostSupervisor:
             return "failed", f"worker stop failed: {exc}"
         for _ in range(15):
             probe = self._probe_worker(account)
-            if not probe or not probe.get("connected"):
+            if probe and probe.get("connected"):
+                self._sleep(2.0)
+                continue
+            # The probe no longer answers. That alone is not a death: a
+            # timeout on a slow-but-alive worker reads exactly the same
+            # (2026-12-11: a 5 s probe read timed out on a worker that
+            # answers in 3-11 s, and the restart spawned a twin on the
+            # still-held port). Confirm with the pid/port signal first.
+            if self._worker_is_gone(pid, port):
                 return "ok", "worker stopped"
             self._sleep(2.0)
-        return "failed", "worker session still attached after the stop"
+        # The loop ran out. Distinguish the two ways it can end: the
+        # probe still answers (the worker is definitely attached) from
+        # the probe having gone silent while the pid/port is still held
+        # (the stop is unconfirmed, not a success).
+        probe = self._probe_worker(account)
+        if probe and probe.get("connected"):
+            return "failed", "worker session still attached after the stop"
+        return ("failed",
+                "worker stop could not be confirmed: the probe no longer "
+                "answers but the worker process/port is still held")
 
     def _do_worker(self, action: str, cmd: Dict[str, Any],
                    account: Dict[str, Any],
@@ -1499,6 +1591,7 @@ class HostSupervisor:
         self._set_desired(key, True)
         self._budget.reset(key)
         self._escalated_announced.discard(key)
+        pid, port = self._recorded_worker_pid_port(account)
         outcome, detail = self._stop_worker_now(account, events)
         if outcome != "ok":
             # The stop did not take effect. Re-probe once: a worker
@@ -1514,9 +1607,31 @@ class HostSupervisor:
                         f"worker still attached: "
                         f"identity={probe.get('identity')}; "
                         f"{probe.get('detail', '')}")
+            if not self._worker_is_gone(pid, port):
+                # The probe cannot prove death either (a timeout on a
+                # slow worker reads the same as a dead one): never
+                # spawn a replacement beside a worker that may still
+                # be alive.
+                return ("failed",
+                        f"worker restart failed at stop: {detail}; "
+                        "worker could not be confirmed stopped")
         state = self._ensure_worker(account, self._clock(), events)
         if state.get("healthy"):
             return "ok", f"worker restarted: {state.get('detail', '')}"
+        if str(state.get("action", "")).startswith("started pid="):
+            # A new worker was spawned but the attach grace expired
+            # while it was still coming up: a timeout in that window
+            # is not a failed restart. Re-probe once before judging
+            # it (a slow attach -- the stale-identity case is not
+            # fixed by a re-probe).
+            self._sleep(2.0)
+            probe = self._probe_worker(account)
+            if (probe and probe.get("connected")
+                    and probe.get("account_matches")
+                    and probe.get("identity")):
+                return ("ok",
+                        f"worker restarted: {state.get('detail', '')} "
+                        "(slow attach confirmed on re-probe)")
         return ("failed",
                 f"worker not healthy after restart: "
                 f"{state.get('detail', '')}")

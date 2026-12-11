@@ -1171,7 +1171,7 @@ class LiveEngine:
                           "policy could not be verified "
                           f"({type(exc).__name__}: {exc})")
                 self._errors.append(
-                    f"{kind} start refused: account risk policy could "
+                    f"{kind} start refused: account risk policy could not "
                     f"be verified ({type(exc).__name__}: {exc})")
                 if getattr(self, "_disconnect_on_stop", True):
                     self._adapter.disconnect()

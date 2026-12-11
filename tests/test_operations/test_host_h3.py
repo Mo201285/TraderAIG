@@ -8,12 +8,14 @@ and publishes every outcome against the command's id.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from types import SimpleNamespace
 
 sys.path.insert(0, ".")
 
-from operations.host import HostSupervisor  # noqa: E402
+from operations.host import (ATTACH_GRACE_SECONDS,  # noqa: E402
+                             ATTACH_POLL_SECONDS, HostSupervisor)
 
 ACCOUNT = {"account_id": "account-id", "login": "1234",
            "server": "Broker-Challenge", "status": "active"}
@@ -590,3 +592,135 @@ def test_stop_all_reports_failure_when_a_worker_stop_fails(tmp_path):
     result = _results(tmp_path, "cmd-1")
     assert result["outcome"] == "failed"
     assert "still attached" in result["detail"]
+
+
+class _SlowProbeWorld(_World):
+    """A worker that stays alive but stops answering the probe: stop()
+    never lands, and every probe after it times out -- the 2026-12-11
+    shape (pid 5536 kept running old code while the Host spawned twins
+    on its held port)."""
+
+    def __init__(self):
+        super().__init__()
+        self._deaf = False
+
+    def probe(self, *args, **kwargs):
+        if self._deaf:
+            return None  # a timeout reads exactly like a dead worker
+        return dict(HEALTHY_PROBE) if self.attached else None
+
+    def supervisor(self):
+        world = self
+
+        class _Supervisor:
+            def start(self, account_id):
+                world.calls.append("worker_start")
+                world.attached = True
+                world._deaf = False
+                return {"pid": 777, "account_id": account_id}
+
+            def stop(self, account_id, reason=""):
+                world.calls.append("worker_stop")
+                world._deaf = True
+                # Deliberately no detach: the worker stays alive.
+                return {"stopped": True}
+
+            def runtime(self, account_id):
+                # The recorded pid is this test process: alive.
+                return {"pid": os.getpid(), "port": 8100,
+                        "account_id": account_id}
+
+        return _Supervisor()
+
+
+def test_restart_does_not_spawn_a_twin_when_the_probe_times_out_on_a_live_worker(
+        tmp_path):
+    """2026-12-11: a probe read timed out on a worker that answers in
+    3-11 s; the Host declared it stopped and spawned a twin on the
+    still-held port. A silent probe is not a death: the pid/port signal
+    must confirm the worker is gone before a replacement is spawned."""
+    world = _SlowProbeWorld()
+    host = _host(tmp_path, world,
+                 port_owner=lambda port: os.getpid() if port == 8100
+                 else None)
+    host.run_once()  # baseline: healthy
+
+    _write_command(tmp_path, action="restart")
+    host.run_once()
+
+    assert world.calls == ["worker_stop"], "no replacement was spawned"
+    result = _results(tmp_path, "cmd-1")
+    assert result["outcome"] == "failed"
+    assert "could not be confirmed stopped" in result["detail"]
+    assert world.attached is True, "the old worker is still running"
+
+
+def test_stop_reports_failure_when_the_probe_times_out_on_a_live_worker(
+        tmp_path):
+    """The stop command returns the stop outcome directly: an unconfirmed
+    stop is a failure, never a false "ok"."""
+    world = _SlowProbeWorld()
+    host = _host(tmp_path, world,
+                 port_owner=lambda port: os.getpid() if port == 8100
+                 else None)
+    host.run_once()
+
+    _write_command(tmp_path)
+    host.run_once()
+
+    assert world.calls == ["worker_stop"]
+    result = _results(tmp_path, "cmd-1")
+    assert result["outcome"] == "failed"
+    assert "could not be confirmed" in result["detail"]
+    assert world.attached is True, "the old worker is still running"
+
+
+class _SlowAttachWorld(_World):
+    """A worker that answers only after its attach grace expires: the
+    first probes after start time out, then it comes up. A restart must
+    be re-checked before it is judged failed (2026-12-11 04:36: a
+    restart reported "failed" on a health-check timeout although it had
+    succeeded)."""
+
+    def __init__(self):
+        super().__init__()
+        self._deaf_polls = 0
+
+    def probe(self, *args, **kwargs):
+        if self._deaf_polls > 0:
+            self._deaf_polls -= 1
+            return None
+        return dict(HEALTHY_PROBE) if self.attached else None
+
+    def supervisor(self):
+        world = self
+
+        class _Supervisor:
+            def start(self, account_id):
+                world.calls.append("worker_start")
+                world.attached = True
+                # Deaf for exactly the attach grace's polls.
+                world._deaf_polls = max(
+                    1, int(ATTACH_GRACE_SECONDS // ATTACH_POLL_SECONDS))
+                return {"pid": 777, "account_id": account_id}
+
+            def stop(self, account_id, reason=""):
+                world.calls.append("worker_stop")
+                world.attached = False
+                return {"stopped": True}
+
+        return _Supervisor()
+
+
+def test_restart_recovers_when_the_new_worker_attaches_late(tmp_path):
+    world = _SlowAttachWorld()
+    host = _host(tmp_path, world)
+    host.run_once()  # baseline: healthy
+
+    _write_command(tmp_path, action="restart")
+    host.run_once()
+
+    assert world.calls == ["worker_stop", "worker_start"]
+    result = _results(tmp_path, "cmd-1")
+    assert result["outcome"] == "ok"
+    assert "slow attach confirmed on re-probe" in result["detail"]

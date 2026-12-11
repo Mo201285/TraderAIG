@@ -201,3 +201,21 @@ def test_verify_account_for_start_uses_the_adapter_without_a_worker(
     engine._verify_account_for_start()
 
     assert adapter.sync_account_calls == 1
+
+
+def test_live_start_refusal_error_says_could_not_be_verified():
+    """The start-refusal error must read "could not be verified": the
+    relayed text dropped the "not" (2026-12-11: the 1848210 engine's
+    409 read "could be verified"). The paper path reaches the same
+    policy proof without the live arming gate."""
+    def _resolver(account_id):
+        raise RuntimeError("MT5 account identity is unavailable")
+
+    engine = LiveEngine(symbols=["XAUUSD"], adapter=_Adapter(), paper=True,
+                        risk_policy_resolver=_resolver,
+                        disconnect_on_stop=False)
+    assert engine.start() is False
+    errors = engine.status()["errors"]
+    assert errors, "the refusal is recorded on the engine"
+    assert "policy could not be verified" in errors[-1]
+    assert "policy could be verified" not in errors[-1]

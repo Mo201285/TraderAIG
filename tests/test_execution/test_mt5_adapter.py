@@ -1275,3 +1275,28 @@ def test_account_sync_reads_broker_from_terminal_company(monkeypatch, adapter):
     assert acc is not None
     assert acc.broker == "FakeBroker"
     assert state.get_account().broker == "FakeBroker"
+
+
+def test_account_id_empty_resolution_is_not_cached(monkeypatch):
+    """A registry outage at startup must not poison the process: an empty
+    resolution is re-resolved on the next call, and a later success is
+    cached (the 2026-12-11 shape: worker 1708 cached "" during PG
+    recovery and refused every engine start since)."""
+    calls = {"n": 0}
+
+    class _Registry:
+        def for_login(self, venue, login, server):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return None  # the registry cannot be read yet
+            return {"account_id": "59198dfd6c9d46c0b20b506af18bd559"}
+
+    monkeypatch.setattr("accounts.registry.AccountRegistry", _Registry)
+    adapter = MT5Adapter(login=1848210, server="FTTrading-Server",
+                         password="pw")
+    assert adapter.account_id() == ""
+    assert adapter.account_id() == "59198dfd6c9d46c0b20b506af18bd559"
+    assert calls["n"] == 2, "the empty first call was re-resolved"
+    # The success is cached: no third registry read.
+    assert adapter.account_id() == "59198dfd6c9d46c0b20b506af18bd559"
+    assert calls["n"] == 2

@@ -107,6 +107,7 @@ from operations.manual_pretrade_check import (
     check_recommendation,
     record_check,
 )
+from operations.mirror import timeframe_seconds
 from operations.position_sizing import (
     build_sizing_record,
     compute_size,
@@ -850,14 +851,24 @@ class VenueAdapter(ABC):
         ChainError; an empty dict is a fact -- every strategy is
         then skipped as not offered, not a failure."""
 
+    #: Timeframes this adapter can fetch venue bars for. The
+    #: evaluator chain only ever asks for M1; the outcome job may
+    #: ask for more (M15 for December alerts). An adapter
+    #: declares what it supports here and refuses anything else
+    #: instead of fetching the wrong timeframe's bars.
+    SUPPORTED_TIMEFRAMES: Tuple[str, ...] = ("M1",)
+
     @abstractmethod
     def fetch_bars(
             self, symbol: str, limit: int = BARS_M1,
             now_s: Optional[float] = None,
+            timeframe: str = "M1",
     ) -> Tuple[List[VenueBar], int]:
-        """Newest completed venue bars, ascending, UTC times,
-        forming bar dropped. Returns (bars, offset_s). A stale
-        or missing feed raises ChainError -- never "no signal"."""
+        """Newest completed venue bars on ``timeframe`` (M1 unless
+        the caller asks for one of SUPPORTED_TIMEFRAMES),
+        ascending, UTC times, forming bar dropped. Returns (bars,
+        offset_s). A stale or missing feed raises ChainError --
+        never "no signal"."""
 
     @abstractmethod
     def spread_snapshot(self, symbol: str) -> Dict[str, Any]:
@@ -948,6 +959,11 @@ class Mt5VenueAdapter(VenueAdapter):
 
     venue = "mt5"
 
+    #: Timeframes this adapter can fetch venue bars for (the
+    #: outcome job asks for M15 for December alerts; the
+    #: evaluator chain only ever asks for M1).
+    SUPPORTED_TIMEFRAMES: Tuple[str, ...] = ("M1", "M15")
+
     def __init__(self, mt5: Any = None,
                  signal: Optional[SignalBackend] = None) -> None:
         super().__init__(signal=signal or RepoSignalBackend())
@@ -1027,14 +1043,32 @@ class Mt5VenueAdapter(VenueAdapter):
     def fetch_bars(
             self, symbol: str, limit: int = BARS_M1,
             now_s: Optional[float] = None,
+            timeframe: str = "M1",
     ) -> Tuple[List[VenueBar], int]:
-        """Newest M1 venue bars, forming bar dropped, ascending,
-        UTC times. Warmup: the terminal's bar cache goes cold
-        for symbols nobody selected recently -- select, then
-        retry up to 3 times, sleeping 30s between tries, until
-        the last bar is fresh. A feed whose last bar is stale
-        after warmup is a failed read, never "no signal"."""
+        """Newest venue bars on ``timeframe`` (M1/M15), forming
+        bar dropped, ascending, UTC times. Warmup: the terminal's
+        bar cache goes cold for symbols nobody selected recently
+        -- select, then retry up to 3 times, sleeping 30s between
+        tries, until the last bar is fresh. A feed whose last bar
+        is stale after warmup is a failed read, never "no
+        signal". The forming bar is dropped by the timeframe's
+        own length (a bar is complete at its close): 60s for M1
+        -- the decided m10 margin, unchanged -- 900s for M15.
+        The stamp-offset measure still holds for M15: offsets
+        are whole hours, and the forming bar's open is at most
+        one bar length from the minute floor, inside the
+        rounding."""
         mt5 = self._terminal()
+        tf = str(timeframe or "").strip().upper()
+        if tf == "M1":
+            tf_const = mt5.TIMEFRAME_M1
+        elif tf == "M15":
+            tf_const = mt5.TIMEFRAME_M15
+        else:
+            raise ChainError(
+                ChainReasonCode.BARS_UNAVAILABLE,
+                f"{symbol}: unsupported timeframe {timeframe!r} for "
+                f"MT5 bars (supported: M1, M15)")
         now = time.time() if now_s is None else float(now_s)
         info = mt5.symbol_info(symbol)
         if info is None:
@@ -1054,7 +1088,7 @@ class Mt5VenueAdapter(VenueAdapter):
                 time.sleep(WARMUP_WAIT_S)
                 now = now + WARMUP_WAIT_S
             rates = mt5.copy_rates_from_pos(
-                symbol, mt5.TIMEFRAME_M1, 0, limit)
+                symbol, tf_const, 0, limit)
             if rates is None or len(rates) == 0:
                 last_error = ("copy_rates_from_pos returned no bars: "
                               f"{mt5.last_error()}")
@@ -1074,9 +1108,10 @@ class Mt5VenueAdapter(VenueAdapter):
                 f"tries -- terminal feed is blind, refusing to "
                 f"evaluate on old bars")
         bars: List[VenueBar] = []
+        margin = timeframe_seconds(tf)
         for row in rates:
             ts_server = int(row["time"])
-            if ts_server + FORMING_MARGIN_S > now_server:
+            if ts_server + margin > now_server:
                 continue  # forming bar: not a completed signal bar
             bars.append(VenueBar(
                 time=float(ts_server - offset_s),
@@ -1087,7 +1122,7 @@ class Mt5VenueAdapter(VenueAdapter):
         if len(bars) < MIN_COMPLETED_BARS:
             raise ChainError(
                 ChainReasonCode.BARS_TOO_FEW,
-                f"{symbol}: only {len(bars)} completed M1 bars "
+                f"{symbol}: only {len(bars)} completed {tf} bars "
                 f"(need >= {MIN_COMPLETED_BARS} for features)")
         bars.sort(key=lambda b: b.time)
         return bars, offset_s
@@ -1307,11 +1342,18 @@ class MatchTraderVenueAdapter(VenueAdapter):
     def fetch_bars(
             self, symbol: str, limit: int = BARS_M1,
             now_s: Optional[float] = None,
+            timeframe: str = "M1",
     ) -> Tuple[List[VenueBar], int]:
         """Newest M1 venue bars, forming bar dropped, ascending,
         UTC times. Match-Trader stamps are UTC milliseconds:
         offset 0, no measure. A last bar older than 900s is a
-        failed read, never "no signal"."""
+        failed read, never "no signal". M1 only: any other
+        timeframe is refused, never fetched as M1 bars."""
+        if str(timeframe or "").strip().upper() != "M1":
+            raise ChainError(
+                ChainReasonCode.BARS_UNAVAILABLE,
+                f"{symbol}: unsupported timeframe {timeframe!r} for "
+                f"Match-Trader bars (supported: M1)")
         now = time.time() if now_s is None else float(now_s)
         body = self._call(
             self._require_rest(), "candles", "--symbol", symbol,
@@ -1652,11 +1694,17 @@ class CexVenueAdapter(VenueAdapter):
     def fetch_bars(
             self, symbol: str, limit: int = BARS_M1,
             now_s: Optional[float] = None,
+            timeframe: str = "M1",
     ) -> Tuple[List[VenueBar], int]:
         """Newest M1 OKX history candles, forming bar dropped,
         ascending, real UTC times. Offset is always 0 (design
         §8.4: no MT5 server offset). A last bar older than 900s
         is a failed read, never "no signal"."""
+        if str(timeframe or "").strip().upper() != "M1":
+            raise ChainError(
+                ChainReasonCode.BARS_UNAVAILABLE,
+                f"{symbol}: unsupported timeframe {timeframe!r} for "
+                f"OKX bars (supported: M1)")
         venue = self._require_venue()
         inst = self._inst_for(symbol)
         now = time.time() if now_s is None else float(now_s)

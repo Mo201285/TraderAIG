@@ -515,7 +515,10 @@ class ChainBarSource:
     MatchTraderVenueAdapter, "cex" through CexVenueAdapter on OKX
     public candles (never Twelve Data). One venue key is one
     server feed: two accounts on the same venue/server share the
-    venue's bars.
+    venue's bars. MT5 venues serve M1 and M15 (December alerts
+    are M15); every other venue serves M1 only. An alert on a
+    timeframe its venue cannot fetch is skipped, never measured
+    on another timeframe's bars.
     """
 
     def __init__(self, adapters: Dict[str, Tuple[Any, Dict[str, Any]]]
@@ -524,19 +527,22 @@ class ChainBarSource:
 
     def fetch_bars(self, venue: str, symbol: str, timeframe: str, *,
                    after: float, now: float) -> List[Dict[str, Any]]:
-        if str(timeframe or "").strip().upper() != "M1":
-            raise OutcomeError(
-                "unsupported timeframe for outcome bars: %s" % timeframe)
         pair = self._adapters.get(str(venue or "").strip().lower())
         if pair is None:
             raise OutcomeError(
                 "bar_source_unavailable: no adapter wired for venue %s"
                 % venue)
         adapter, account = pair
+        tf = str(timeframe or "").strip().upper()
+        supported = getattr(adapter, "SUPPORTED_TIMEFRAMES", ("M1",))
+        if tf not in tuple(str(t).strip().upper() for t in supported):
+            raise OutcomeError(
+                "unsupported timeframe for outcome bars: %s" % timeframe)
         try:
             adapter.connect(account)
             bars, _offset = adapter.fetch_bars(
-                str(symbol).upper(), limit=300, now_s=float(now))
+                str(symbol).upper(), limit=300, now_s=float(now),
+                timeframe=tf)
         except Exception as exc:  # noqa: BLE001 -- a bar read that
             # fails is a skipped alert, never an invented outcome.
             raise OutcomeError("bars_unavailable: %s" % exc) from exc

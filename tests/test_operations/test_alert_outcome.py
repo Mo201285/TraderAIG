@@ -23,6 +23,7 @@ import sys
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -889,15 +890,23 @@ def test_gateway_refuses_an_unusable_alerts_response():
 
 
 class _FakeAdapter:
-    def __init__(self, bars):
+    #: Timeframes this fake can fetch, like the real adapters.
+    SUPPORTED_TIMEFRAMES = ("M1", "M15")
+
+    def __init__(self, bars, supported=None):
         self.bars = list(bars)
         self.connected = []
+        self.timeframes = []
+        if supported is not None:
+            self.SUPPORTED_TIMEFRAMES = tuple(supported)
 
     def connect(self, account):
         self.connected.append(account)
         return {"login": account.get("login")}
 
-    def fetch_bars(self, symbol, limit=300, now_s=None):
+    def fetch_bars(self, symbol, limit=300, now_s=None,
+                   timeframe="M1"):
+        self.timeframes.append(timeframe)
         return list(self.bars), 0.0
 
 
@@ -917,12 +926,128 @@ def test_chain_bar_source_refuses_an_unwired_venue():
         source.fetch_bars("match-trader", "AUDUSD", "M1", after=0.0, now=BASE + 300)
 
 
-def test_chain_bar_source_refuses_a_non_m1_timeframe():
+def test_chain_bar_source_refuses_an_unsupported_timeframe():
     source = ChainBarSource(
         {"match-trader": (_FakeAdapter([]), {})})
     with pytest.raises(OutcomeError, match="unsupported timeframe"):
         source.fetch_bars("match-trader", "AUDUSD", "H1", after=0.0, now=BASE + 300)
 
+
+def test_chain_bar_source_serves_m15_bars_for_mt5():
+    adapter = _FakeAdapter(_bar_dicts(n=5, start=BASE - 300) + [
+        _bar(BASE + 60, 0.6565, 0.65655, 0.65649, 0.6565)])
+    source = ChainBarSource(
+        {"mt5": (adapter, {"login": "1556265"})})
+    bars = source.fetch_bars("mt5", "AUDUSD", "M15", after=BASE - 60,
+                             now=BASE + 300)
+    assert [bar["time"] for bar in bars] == [BASE + 60]
+    assert adapter.timeframes == ["M15"]
+    assert adapter.connected == [{"login": "1556265"}]
+
+
+def test_chain_bar_source_refuses_m15_for_an_m1_only_adapter():
+    adapter = _FakeAdapter([], supported=("M1",))
+    source = ChainBarSource(
+        {"cex": (adapter, {"login": "okx-demo"})})
+    with pytest.raises(OutcomeError, match="unsupported timeframe"):
+        source.fetch_bars("cex", "BTCUSDT", "M15", after=0.0,
+                          now=BASE + 300)
+    assert adapter.timeframes == []
+
+
+
+class _FakeMt5:
+    """Minimal MetaTrader5 stand-in with M1/M15 bars, ending at
+    the forming bar. Bars are UTC-stamped (offset 0)."""
+
+    TIMEFRAME_M1 = 1
+    TIMEFRAME_M15 = 15
+
+    def __init__(self, now, login="1556265",
+                 server="FTTrading-Server"):
+        self.now = float(now)
+        self._login = login
+        self._server = server
+        self.copy_calls = []
+        self.init_paths = []
+
+    def initialize(self, path=None):
+        self.init_paths.append(path)
+        return True
+
+    def last_error(self):
+        return (1, "Success")
+
+    def account_info(self):
+        return SimpleNamespace(login=self._login, server=self._server,
+                               balance=100000.0, equity=100000.0)
+
+    def symbol_info(self, symbol):
+        return SimpleNamespace(name=symbol)
+
+    def symbol_select(self, symbol, enable):
+        return True
+
+    def copy_rates_from_pos(self, symbol, timeframe, pos, count):
+        self.copy_calls.append((symbol, timeframe, pos, count))
+        step = 60 if timeframe == self.TIMEFRAME_M1 else 900
+        last_open = (int(self.now) // step) * step
+        rows = []
+        for i in range(count):
+            ts = last_open - (count - 1 - i) * step
+            rows.append({"time": ts, "open": 46800.0,
+                         "high": 46805.0, "low": 46795.0,
+                         "close": 46800.0, "tick_volume": 5,
+                         "real_volume": 0})
+        return rows
+
+
+def _mt5_account():
+    return {"login": "1556265", "server": "FTTrading-Server",
+            "terminal_path": "C:\\terminal64.exe"}
+
+
+def test_real_mt5_adapter_fetches_m15_bars_and_drops_the_forming_bar():
+    from operations.evaluator_chain import Mt5VenueAdapter
+
+    mt5 = _FakeMt5(now=BASE + 2700)
+    adapter = Mt5VenueAdapter(mt5=mt5)
+    adapter.connect(_mt5_account())
+    bars, offset = adapter.fetch_bars("BTCUSD", limit=40,
+                                      now_s=BASE + 2700,
+                                      timeframe="M15")
+    assert mt5.copy_calls == [("BTCUSD", 15, 0, 40)]
+    assert offset == 0
+    # The forming M15 bar (opened BASE+2400) is dropped; the 39
+    # completed bars are 900s apart, ending at BASE+1500.
+    assert [bar.time for bar in bars] == [
+        BASE - 32700 + i * 900 for i in range(39)]
+
+
+def test_real_mt5_adapter_still_fetches_m1_bars():
+    from operations.evaluator_chain import Mt5VenueAdapter
+
+    # M1 is the default: no timeframe argument, same call the
+    # evaluator chain has always made. (A separate fake at the
+    # matching now: the fake terminal generates bars ending at
+    # its construction-time now.)
+    mt5 = _FakeMt5(now=BASE + 300)
+    adapter = Mt5VenueAdapter(mt5=mt5)
+    adapter.connect(_mt5_account())
+    bars_m1, offset = adapter.fetch_bars(
+        "BTCUSD", limit=40, now_s=BASE + 300)
+    assert mt5.copy_calls == [("BTCUSD", 1, 0, 40)]
+    assert offset == 0
+    assert [bar.time for bar in bars_m1] == [
+        BASE - 2040 + i * 60 for i in range(39)]
+
+
+def test_real_mt5_adapter_refuses_an_unsupported_timeframe():
+    from operations.evaluator_chain import ChainError, Mt5VenueAdapter
+
+    adapter = Mt5VenueAdapter(mt5=_FakeMt5(now=BASE + 300))
+    with pytest.raises(ChainError, match="unsupported timeframe"):
+        adapter.fetch_bars("BTCUSD", timeframe="H1")
 
 
 # ---------------------------------------------------------------------------
@@ -1095,6 +1220,49 @@ def test_december_shaped_record_settles_whatever_its_runner():
     assert settled["status"] == "lost"
     assert settled["outcome"]["r"] == -1.0
     assert settled["runner"] == "evaluator-chain:december"
+
+
+def test_december_m15_alert_is_measured_from_m15_venue_bars():
+    # The live case: a December M15 alert in the register (the
+    # bridge pushes M15 recommendations) is measured from M15
+    # venue bars, not skipped as an unsupported timeframe.
+    bars = _bars(n=300, start=BASE - 300 * 900, step=900.0)
+    record = _record(
+        strategy_id="btcusd:ict_liquidity_sweep_reversal:v3",
+        symbol="BTCUSD", direction="long",
+        entry=46869.9, entry_range=[46860.0, 46880.0],
+        entry_bar_time=_iso(bars[-1].time),
+        stop_loss=46600.0, sl_distance=269.9,
+        take_profit_1=47141.6, take_profit_2=47400.0,
+        lots=0.06, risk_usd=1000.0, account="1556265",
+        venue="mt5", server="FTTrading-Server",
+        source="evaluator-chain:december",
+        bar_window_ref={
+            "venue": "mt5", "symbol": "BTCUSD",
+            "timeframe": "M15", "from": _iso(bars[0].time),
+            "to": _iso(bars[-1].time), "bars": len(bars),
+        },
+    )
+    window = _window(record, bars=_bar_dicts(
+        n=300, start=BASE - 300 * 900, step=900.0))
+    mirror = _FakeMirror([record], {record["alert_id"]: window})
+    # The real ChainBarSource (not the _FakeBars stand-in), so
+    # this test fails on the old M1-only gate and passes once
+    # M15 is served: the adapter is a fake, the gate is real.
+    adapter = _FakeAdapter([
+        _bar(BASE + 900, 46870.0, 46875.0, 46865.0, 46870.0),
+        _bar(BASE + 1800, 46870.0, 46875.0, 46590.0, 46850.0),
+    ])
+    bars_source = ChainBarSource(
+        {"mt5": (adapter, {"login": "1556265"})})
+    job = OutcomeJob(mirror, bars_source)
+    summary = job.run_once(now=BASE + 2700)
+    assert summary == {"checked": 1, "settled": 1, "entered": 0,
+                       "unchanged": 0, "skipped": []}
+    assert adapter.timeframes == ["M15"]
+    settled = mirror.settled[0][1]
+    assert settled["status"] == "lost"
+    assert settled["outcome"]["r"] == -1.0
 
 
 def test_job_never_measures_a_revoked_record():

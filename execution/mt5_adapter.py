@@ -456,7 +456,7 @@ class MT5Adapter:
 
         account = AccountState(
             login=ai.login,
-            broker=str(getattr(ai, "broker", "")),
+            broker=str(getattr(ai, "company", "")),
             balance=ai.balance,
             equity=ai.equity,
             margin=ai.margin,

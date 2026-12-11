@@ -35,12 +35,13 @@ None (and logs the reason) so the engine can never brick on an
 emission.
 """
 
-import logging
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence
 
-logger = logging.getLogger(__name__)
+from core.logging import get_logger
+
+logger = get_logger("operations.december_recommendation")
 
 SOURCE = "evaluator-chain:december"
 

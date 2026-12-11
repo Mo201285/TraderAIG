@@ -216,7 +216,7 @@ def test_run_sync_cycle_observes_the_synced_account(svc, adapter, monkeypatch):
     """Wiring: the polling cycle folds the synced account into the baseline."""
     fake = SimpleNamespace(
         account_info=lambda: SimpleNamespace(
-            login=123456, broker="FakeBroker", balance=100000.0,
+            login=123456, company="FakeBroker", balance=100000.0,
             equity=100100.0, margin=0.0, margin_free=100100.0,
             leverage=100, currency="USD", server="Broker-Demo"),
     )

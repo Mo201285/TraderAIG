@@ -136,7 +136,7 @@ def test_session_attach_without_credentials(monkeypatch, adapter):
     monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
     monkeypatch.setattr(adapter, "_terminal_running", lambda: True)
     fake.account_info = lambda: SimpleNamespace(
-        login=1363114, broker="FakeBroker", balance=100000.0, equity=100000.0,
+        login=1363114, company="FakeBroker", balance=100000.0, equity=100000.0,
         margin=0.0, margin_free=100000.0, leverage=1, currency="USD",
         server="FTTrading-Server")
 
@@ -174,7 +174,7 @@ def test_account_sync_mirrors_into_canonical_state(monkeypatch, adapter):
     fake = _make_fake_mt5()
     monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
     fake.account_info = lambda: SimpleNamespace(
-        login=123456, broker="FakeBroker", balance=10000.0, equity=10100.0,
+        login=123456, company="FakeBroker", balance=10000.0, equity=10100.0,
         margin=500.0, margin_free=9600.0, leverage=100, currency="USD",
         server="Broker-Demo")
     adapter._initialized = True
@@ -187,6 +187,7 @@ def test_account_sync_mirrors_into_canonical_state(monkeypatch, adapter):
     assert s.equity == 10100.0
     assert s.leverage == 100
     assert s.currency == "USD"
+    assert s.broker == "FakeBroker"
 
 
 def test_fetch_candles_maps_real_rates(monkeypatch, adapter):
@@ -1254,3 +1255,23 @@ def test_session_attach_skips_verification_without_expected_identity(monkeypatch
 
     assert adapter.connect() is True
     assert adapter.attach_mode is True
+
+def test_account_sync_reads_broker_from_terminal_company(monkeypatch, adapter):
+    """Regression: real MT5 account_info carries no "broker" field --
+    the broker is the terminal's company name. A fake shaped like the
+    real terminal (company present, no broker attribute) must still
+    populate the canonical broker, or December recommendations never
+    emit (build_december_recommendation fails closed on empty broker)."""
+    _live_creds(monkeypatch)
+    fake = _make_fake_mt5()
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    fake.account_info = lambda: SimpleNamespace(
+        login=123456, company="FakeBroker", balance=10000.0, equity=10100.0,
+        margin=500.0, margin_free=9600.0, leverage=100, currency="USD",
+        server="Broker-Demo")
+    adapter._initialized = True
+
+    acc = adapter.sync_account()
+    assert acc is not None
+    assert acc.broker == "FakeBroker"
+    assert state.get_account().broker == "FakeBroker"

@@ -433,3 +433,25 @@ def test_pipeline_emit_carries_evaluation_candles():
                         "volume", "tick_volume"):
                 assert hasattr(bar, key)
         assert validate_alert_event(payload["alert_event"]) is None
+
+def test_build_emits_with_terminal_company_broker():
+    """The terminal reports the broker as its company name
+    ("FT Trading Ltd."), not the clearance file's "FTTrading"
+    abbreviation; the builder only needs a non-empty broker, so the
+    record emits carrying the terminal's value."""
+    rec = _build(account=_account(broker="FT Trading Ltd."))
+    assert rec is not None
+    problems, _notes = validate_recommendation(rec)
+    assert problems == []
+    assert rec["broker"] == "FT Trading Ltd."
+
+
+def test_recommendation_logger_is_the_core_logger():
+    """The builder's lines must reach the worker logs: the module logger
+    is the core AsyncLogger, not a plain stdlib logger (whose records
+    the worker logging path drops)."""
+    from core.logging import get_logger
+
+    import operations.december_recommendation as rec_mod
+
+    assert rec_mod.logger is get_logger("operations.december_recommendation")

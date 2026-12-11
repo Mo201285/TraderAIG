@@ -482,3 +482,13 @@ def test_worker_ensure_engine_registers_bridge(monkeypatch, tmp_path):
             bridge.stop()
             _bridges.pop(account_id, None)
             _disabled.discard(account_id)
+
+def test_bridge_logger_is_the_core_logger():
+    """The bridge's lines must reach the worker logs: the module logger
+    is the core AsyncLogger, not a plain stdlib logger (whose records
+    the worker logging path drops)."""
+    from core.logging import get_logger
+
+    import operations.december_bridge as bridge_mod
+
+    assert bridge_mod.logger is get_logger("operations.december_bridge")

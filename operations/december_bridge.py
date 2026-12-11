@@ -32,16 +32,16 @@ skipped as ``already_pushed``.
 
 from __future__ import annotations
 
-import logging
 import pathlib
 import queue
 import threading
 from typing import Any, Dict, Optional
 
 from core.events import EventType, bus
+from core.logging import get_logger
 from operations.alert_push import AlertPushError, AlertPusher
 
-logger = logging.getLogger(__name__)
+logger = get_logger("operations.december_bridge")
 
 #: What the mirror records as the publisher of December bridge pushes.
 PUBLISHED_BY = "TAIG-December-Bridge"

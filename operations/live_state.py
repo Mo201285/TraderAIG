@@ -34,6 +34,16 @@ LIVE_STATE_SCHEMA = 1
 LIVE_STATE_TOKEN_ENV = "TRADERAIG_LIVE_STATE_TOKEN"
 LIVE_STATE_CLOUD_URL_ENV = "TRADERAIG_LIVE_STATE_CLOUD_URL"
 
+# The cloud's service token (AUTH_SERVICE_TOKEN on the cloud)
+# authenticates mirror reads (GET /mirror/*): the bridge Bearer
+# token is refused 401 on those routes, while
+# service_token_allowed is true for every GET. The cloud service
+# token differs from the device's own AUTH_SERVICE_TOKEN, so it
+# has its own env var; enrolment is an operator step, like the
+# bridge token -- this code never generates, prints, or stores
+# the value.
+LIVE_STATE_CLOUD_SERVICE_TOKEN_ENV = "TRADERAIG_CLOUD_SERVICE_TOKEN"
+
 # Durable observability logs (review step 15, C16/C25): the
 # scheduled push/poll tasks ignore stdout, so each run appends
 # one JSONL line per account / resolved request to logs/.
@@ -242,14 +252,22 @@ class LiveStateClient:
     Stdlib urllib only. All calls carry the provisioned bridge token as
     a Bearer header. `opener` is injectable for tests (a fake opener
     returning canned responses); production uses urllib's default.
+    Mirror reads (GET /mirror/*) authenticate with the cloud
+    service token (X-Service-Token) instead: the bridge Bearer
+    token is refused 401 on those routes, while the service token
+    passes every GET. The cloud service token differs from the
+    device's own service token, so it arrives as `service_token`,
+    never from AUTH_SERVICE_TOKEN.
     """
 
     def __init__(self, base_url: str, token: str, *, timeout: float = 10.0,
-                 opener: Any = None) -> None:
+                 opener: Any = None,
+                 service_token: Optional[str] = None) -> None:
         self._base_url = str(base_url or "").rstrip("/")
         self._token = str(token or "")
         self._timeout = float(timeout)
         self._opener = opener
+        self._service_token = str(service_token or "")
 
     def _request(self, method: str, path: str,
                  payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -258,7 +276,23 @@ class LiveStateClient:
                 if payload is not None else None)
         request = urllib.request.Request(url, data=body, method=method)
         request.add_header("Content-Type", "application/json")
-        request.add_header("Authorization", f"Bearer {self._token}")
+        clean_path = path.split("?")[0]
+        if method.upper() == "GET" and clean_path.startswith("/mirror/"):
+            # Mirror reads authenticate with the cloud service token
+            # (X-Service-Token): the bridge Bearer token is refused
+            # 401 on GET /mirror/*, while service_token_allowed is
+            # true for every GET. The token is the CLOUD service
+            # token, which differs from the device's own
+            # AUTH_SERVICE_TOKEN -- never fall back to the bridge
+            # token here: that reproduces the live 401 instead of
+            # failing clearly.
+            if not self._service_token:
+                raise LiveStateError(
+                    "mirror read service token is not configured "
+                    f"({LIVE_STATE_CLOUD_SERVICE_TOKEN_ENV})")
+            request.add_header("X-Service-Token", self._service_token)
+        else:
+            request.add_header("Authorization", f"Bearer {self._token}")
         try:
             opener = self._opener or urllib.request.build_opener()
             with opener.open(request, timeout=self._timeout) as response:

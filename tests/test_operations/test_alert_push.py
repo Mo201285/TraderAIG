@@ -10,6 +10,7 @@ never stored in the record.
 
 import json
 import sys
+import urllib.error
 from datetime import datetime, timezone
 
 import pytest
@@ -24,7 +25,10 @@ from operations.alert_push import (  # noqa: E402
     validate_alert_event,
 )
 from operations.evaluator_chain import VenueBar  # noqa: E402
-from operations.live_state import LiveStateClient  # noqa: E402
+from operations.live_state import (  # noqa: E402
+    LiveStateClient,
+    LiveStateError,
+)
 from operations.mirror import (  # noqa: E402
     build_alert_record,
     build_alert_window,
@@ -510,6 +514,141 @@ def test_client_append_alert_window_wraps_payload():
     assert body["payload"]["alert_id"] == _event()["alert_id"]
     assert body["payload"]["bars"] == bars
 
+
+
+# ---------------------------------------------------------------------------
+# Client: mirror reads use the cloud service token
+# ---------------------------------------------------------------------------
+
+
+class _MiddlewareOpener:
+    """Fake cloud middleware for mirror reads.
+
+    GET /mirror/* returns 200 only when the X-Service-Token header
+    carries the expected cloud service token; anything else is refused
+    401, exactly as the live cloud refused the bridge Bearer token.
+    """
+
+    def __init__(self, expected_service_token, responses):
+        self.expected = expected_service_token
+        self.responses = list(responses)
+        self.requests = []
+
+    def open(self, request, timeout=None):
+        self.requests.append(request)
+        headers = {k.lower(): v for k, v in request.headers.items()}
+        clean = request.full_url.split("?")[0]
+        if "/mirror/" in clean and request.get_method() == "GET":
+            if headers.get("x-service-token") != self.expected:
+                raise urllib.error.HTTPError(
+                    request.full_url, 401, "Unauthorized", {}, None)
+        return _FakeResponse(self.responses.pop(0))
+
+
+def _headers(request):
+    return {k.lower(): v for k, v in request.headers.items()}
+
+
+SERVICE_TOKEN = "fake-cloud-service-token"
+
+
+def test_client_fetch_alerts_uses_cloud_service_token():
+    """Mirror reads authenticate with the cloud service token.
+
+    Old behaviour: LiveStateClient sent only the bridge Bearer token
+    on every call, GETs included, so the cloud refused
+    GET /mirror/alerts with 401 "malformed session token" and the
+    outcome job could not read the register at all. Mirror GETs now
+    carry X-Service-Token; the Bearer token is not sent on them.
+    """
+    opener = _MiddlewareOpener(SERVICE_TOKEN, [
+        {"alerts": [{"alert_id": "audusd:v1:long:1796000000"}]}])
+    client = LiveStateClient("https://api.example.invalid",
+                             token=TOKEN, timeout=5, opener=opener,
+                             service_token=SERVICE_TOKEN)
+    assert client.fetch_alerts(statuses=("open", "entered")) == {
+        "alerts": [{"alert_id": "audusd:v1:long:1796000000"}]}
+    assert [c.full_url for c in opener.requests] == [
+        "https://api.example.invalid/mirror/alerts?status=open,entered",
+    ]
+    headers = _headers(opener.requests[0])
+    assert headers.get("x-service-token") == SERVICE_TOKEN
+    assert "authorization" not in headers
+
+
+def test_client_fetch_alert_window_uses_cloud_service_token():
+    opener = _MiddlewareOpener(SERVICE_TOKEN, [
+        {"state": "open", "payload": {"alert_id": "a1", "bars": []}}])
+    client = LiveStateClient("https://api.example.invalid",
+                             token=TOKEN, timeout=5, opener=opener,
+                             service_token=SERVICE_TOKEN)
+    assert client.fetch_alert_window("a1") == {
+        "state": "open", "payload": {"alert_id": "a1", "bars": []}}
+    assert [c.full_url for c in opener.requests] == [
+        "https://api.example.invalid/mirror/alert-window?alert_id=a1",
+    ]
+    headers = _headers(opener.requests[0])
+    assert headers.get("x-service-token") == SERVICE_TOKEN
+    assert "authorization" not in headers
+
+
+def test_client_mirror_get_without_service_token_fails_clearly():
+    """A mirror GET without the service token fails before any call.
+
+    Old behaviour: the client sent the bridge Bearer token and the
+    cloud refused it 401, so the outcome job failed with a bare
+    "refused with HTTP 401". The missing token is now named.
+    """
+    calls = []
+
+    class _NoCallOpener:
+        def open(self, request, timeout=None):
+            calls.append(request)
+            raise AssertionError("no network call must be attempted")
+
+    client = LiveStateClient("https://api.example.invalid",
+                             token=TOKEN, timeout=5, opener=_NoCallOpener())
+    with pytest.raises(LiveStateError,
+                       match="TRADERAIG_CLOUD_SERVICE_TOKEN"):
+        client.fetch_alerts(statuses=("open", "entered"))
+    assert calls == []
+
+
+def test_client_post_still_uses_bridge_bearer_with_service_token():
+    """Control: POSTs keep the bridge Bearer token.
+
+    The service token is for mirror reads only; the alert POSTs keep
+    the exemption the 401 fix added, authenticated by the bridge
+    token, and never gain an X-Service-Token header.
+    """
+    opener = _FakeOpener([{"ok": True, "received_at": 1234567.0}])
+    client = LiveStateClient("https://api.example.invalid",
+                             token=TOKEN, timeout=5, opener=opener,
+                             service_token=SERVICE_TOKEN)
+    record = build_alert_record(_event(), published_by="device",
+                                collected_at=BASE)
+    assert client.push_alert_record(record) == {
+        "ok": True, "received_at": 1234567.0}
+    headers = _headers(opener.requests[0])
+    assert headers.get("authorization") == "Bearer %s" % TOKEN
+    assert "x-service-token" not in headers
+
+
+def test_client_pending_requests_get_still_uses_bridge_bearer():
+    """Control: non-mirror GETs keep the bridge Bearer token.
+
+    GET /live-state/grant-requests/pending is a device route in
+    LIVE_STATE_DEVICE_ROUTES; it authenticates with the bridge token
+    today and must not switch to the service token.
+    """
+    opener = _FakeOpener([{"requests": []}])
+    client = LiveStateClient("https://api.example.invalid",
+                             token=TOKEN, timeout=5, opener=opener,
+                             service_token=SERVICE_TOKEN)
+    assert client.fetch_pending_requests() == []
+    headers = _headers(opener.requests[0])
+    assert headers.get("authorization") == "Bearer %s" % TOKEN
+    assert "x-service-token" not in headers
 
 # ---------------------------------------------------------------------------
 # Pusher: edge-triggered, once per alert_id, fail-closed, partial retry

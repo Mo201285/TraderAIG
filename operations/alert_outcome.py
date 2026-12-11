@@ -70,7 +70,10 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from operations.alert_push import _parse_iso
-from operations.live_state import LiveStateClient
+from operations.live_state import (
+    LIVE_STATE_CLOUD_SERVICE_TOKEN_ENV,
+    LiveStateClient,
+)
 from operations.mirror import (
     MIRROR_VENUES,
     OPEN_ALERT_STATUSES,
@@ -447,7 +450,14 @@ class MirrorGateway:
             raise OutcomeError(
                 "transport_unconfigured: TRADERAIG_LIVE_STATE_CLOUD_URL "
                 "and TRADERAIG_LIVE_STATE_TOKEN are both required")
-        return cls(LiveStateClient(base_url, token, timeout=timeout))
+        service_token = os.getenv(
+            LIVE_STATE_CLOUD_SERVICE_TOKEN_ENV, "").strip()
+        if not service_token:
+            raise OutcomeError(
+                "transport_unconfigured: TRADERAIG_CLOUD_SERVICE_TOKEN "
+                "is required for mirror reads")
+        return cls(LiveStateClient(base_url, token, timeout=timeout,
+                                  service_token=service_token))
 
     def list_open_alerts(self) -> List[Dict[str, Any]]:
         try:

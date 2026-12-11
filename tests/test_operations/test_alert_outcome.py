@@ -18,7 +18,10 @@ a revoked record is never measured. A gap fill already beyond a
 target counts that target as hit at entry (step 4 decision).
 """
 
+import json
 import sys
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 
 import pytest
@@ -1153,6 +1156,95 @@ def test_cli_without_bridge_env_fails_closed(monkeypatch):
     monkeypatch.delenv("TRADERAIG_LIVE_STATE_TOKEN", raising=False)
     assert main([]) == 2
 
+
+
+# ---------------------------------------------------------------------------
+# MirrorGateway.from_env: the cloud service token for mirror reads
+# ---------------------------------------------------------------------------
+
+
+def _gateway_env(monkeypatch):
+    monkeypatch.setenv("TRADERAIG_LIVE_STATE_CLOUD_URL",
+                       "https://api.example.invalid")
+    monkeypatch.setenv("TRADERAIG_LIVE_STATE_TOKEN", TOKEN)
+    monkeypatch.setenv("TRADERAIG_CLOUD_SERVICE_TOKEN",
+                       "fake-cloud-service-token")
+
+
+def test_gateway_from_env_requires_cloud_service_token(monkeypatch):
+    """The outcome job fails closed without the cloud service token.
+
+    Old behaviour: MirrorGateway.from_env required only the cloud URL
+    and the bridge token, so the job started and then every register
+    read was refused 401 and the pass failed on mirror_unavailable.
+    The cloud service token is now required up front, named.
+    """
+    monkeypatch.setenv("TRADERAIG_LIVE_STATE_CLOUD_URL",
+                       "https://api.example.invalid")
+    monkeypatch.setenv("TRADERAIG_LIVE_STATE_TOKEN", TOKEN)
+    monkeypatch.delenv("TRADERAIG_CLOUD_SERVICE_TOKEN", raising=False)
+    with pytest.raises(OutcomeError,
+                       match="TRADERAIG_CLOUD_SERVICE_TOKEN"):
+        MirrorGateway.from_env()
+
+
+class _GatewayFakeResponse:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def read(self):
+        return json.dumps(self._payload).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class _GatewayMiddlewareOpener:
+    """Fake cloud middleware: mirror GETs need the service token."""
+
+    def __init__(self, expected_service_token, responses):
+        self.expected = expected_service_token
+        self.responses = list(responses)
+        self.requests = []
+
+    def open(self, request, timeout=None):
+        self.requests.append(request)
+        headers = {k.lower(): v for k, v in request.headers.items()}
+        if request.get_method() == "GET":
+            if headers.get("x-service-token") != self.expected:
+                raise urllib.error.HTTPError(
+                    request.full_url, 401, "Unauthorized", {}, None)
+        return _GatewayFakeResponse(self.responses.pop(0))
+
+
+def test_gateway_list_open_alerts_reads_with_service_token(monkeypatch):
+    """End to end: from_env -> client -> middleware -> alerts.
+
+    The exact live failure, replayed: the outcome job's first step,
+    list_open_alerts, GETs /mirror/alerts. With the cloud service
+    token enrolled, the read lands 200 and the alerts come back.
+    Old behaviour: the client sent only the bridge Bearer token, the
+    middleware refused 401, and the gateway raised
+    OutcomeError("mirror_unavailable: ...").
+    """
+    record = _record()
+    opener = _GatewayMiddlewareOpener("fake-cloud-service-token", [
+        {"alerts": [{"payload": record}]}])
+    _gateway_env(monkeypatch)
+    monkeypatch.setattr(urllib.request, "build_opener",
+                        lambda: opener)
+    gateway = MirrorGateway.from_env()
+    assert gateway.list_open_alerts() == [record]
+    assert [c.full_url for c in opener.requests] == [
+        "https://api.example.invalid/mirror/alerts?status=open,entered",
+    ]
+    headers = {k.lower(): v
+               for k, v in opener.requests[0].headers.items()}
+    assert headers.get("x-service-token") == "fake-cloud-service-token"
+    assert "authorization" not in headers
 
 # ---------------------------------------------------------------------------
 # API: POST /mirror/alert/outcome

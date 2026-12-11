@@ -352,8 +352,7 @@ class LiveStateClient:
         (chart-alerts §2.2, step (c)). The append is idempotent
         and refuses past 1000 bars, never truncates."""
         return self._request("POST", "/mirror/alert-window/append", {
-            "alert_id": alert_id,
-            "bars": list(bars),
+            "payload": {"alert_id": alert_id, "bars": list(bars)},
             "source": "device",
         })
 

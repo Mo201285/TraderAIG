@@ -485,6 +485,32 @@ def test_client_push_alert_window_and_record():
     assert len(body["payload"]["bars"]) == 300
 
 
+def test_client_append_alert_window_wraps_payload():
+    """The outcome job's append carries the mirror envelope.
+
+    Old behaviour: append_alert_window posted a flat body
+    (alert_id, bars, source) with no "payload" wrapper, so the
+    handler's _mirror_envelope refused it with 400 "payload is
+    required" and the outcome job failed every append. Like every
+    other push method, it now wraps the content in "payload".
+    """
+    opener = _FakeOpener([{"ok": True, "bars": 302}])
+    client = LiveStateClient("https://api.example.invalid", token=TOKEN,
+                             timeout=5, opener=opener)
+    bars = _bar_dicts(n=2)
+    assert client.append_alert_window(_event()["alert_id"], bars) == {
+        "ok": True, "bars": 302}
+    assert [c.full_url for c in opener.requests] == [
+        "https://api.example.invalid/mirror/alert-window/append",
+    ]
+    assert opener.requests[0].get_header("Authorization") == (
+        "Bearer %s" % TOKEN)
+    body = json.loads(opener.requests[0].data.decode("utf-8"))
+    assert body["source"] == "device"
+    assert body["payload"]["alert_id"] == _event()["alert_id"]
+    assert body["payload"]["bars"] == bars
+
+
 # ---------------------------------------------------------------------------
 # Pusher: edge-triggered, once per alert_id, fail-closed, partial retry
 # ---------------------------------------------------------------------------

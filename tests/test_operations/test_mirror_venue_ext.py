@@ -8,6 +8,7 @@ Twelve Data bars, venue bars live in the mirror tables only, and the
 alert window is the single source of truth for outcome measurement.
 """
 
+import json
 import sys
 import time
 
@@ -15,6 +16,7 @@ import pytest
 
 sys.path.insert(0, ".")
 
+from operations.live_state import LiveStateClient  # noqa: E402
 from operations.mirror import (  # noqa: E402
     MIRROR_ALERT_WINDOW_MAX_BARS,
     MIRROR_MAX_SNAPSHOTS,
@@ -481,6 +483,97 @@ def test_api_alert_window_round_trip_append_and_missing(api_client,
                           params={"alert_id": "no-such-alert"}).json()
     assert body["payload"] is None
     assert body["state"] == "missing"
+
+
+def test_api_append_accepts_live_state_client_body(api_client,
+                                                   _persistence):
+    """The outcome job's append reaches the handler.
+
+    The body is built by the real LiveStateClient and replayed
+    through the real handler: wrapped in the "payload" envelope,
+    the append lands (200) and the bar count grows. Old
+    behaviour: the client posted a flat body, so the handler
+    refused it with 400 "payload is required" and the outcome
+    job failed every append.
+    """
+    alert_id = "audusd:v6:long:1796000000"
+    now = time.time()
+    window = build_alert_window(
+        alert_id, "match-trader", "AUDUSD", "M1", _bars(n=3, step=60.0),
+        issued_at=now - 60.0, published_by="TAIG-FundingPips-Evaluator",
+        collected_at=now - 60.0)
+    window["bars"][-1]["time"] = now - 30.0
+    window["bars"][-2]["time"] = now - 90.0
+    window["bars"][-3]["time"] = now - 150.0
+    window["window_start"] = now - 150.0
+    window["last_bar_time"] = now - 30.0
+    window["window_end"] = now - 30.0
+    window["fresh_until"] = now - 30.0 + 120.0
+    window["content_hash"] = content_hash(window)
+    assert validate_alert_window(window) is None
+    resp = api_client.post(
+        "/mirror/alert-window",
+        json={"payload": window, "received_at": now, "source": "device"},
+        headers=_auth_headers())
+    assert resp.status_code == 200, resp.text
+
+    captured = {}
+
+    class _CapturingResponse:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def read(self):
+            return json.dumps(self._payload).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class _CapturingOpener:
+        def open(self, request, timeout=None):
+            captured["body"] = json.loads(request.data.decode("utf-8"))
+            captured["url"] = request.full_url
+            return _CapturingResponse({"ok": True, "bars": 4})
+
+    client = LiveStateClient("https://api.example.invalid", token=TOKEN,
+                             opener=_CapturingOpener())
+    new_bar = {"time": now + 30.0, "open": 0.6551, "high": 0.6561,
+               "low": 0.6541, "close": 0.6555, "volume": 10.0,
+               "tick_volume": 5.0}
+    assert client.append_alert_window(alert_id, [new_bar]) == {
+        "ok": True, "bars": 4}
+    assert captured["url"] == (
+        "https://api.example.invalid/mirror/alert-window/append")
+
+    resp = api_client.post(
+        "/mirror/alert-window/append",
+        json=captured["body"],
+        headers=_auth_headers())
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["bars"] == 4
+
+    body = api_client.get("/mirror/alert-window",
+                          params={"alert_id": alert_id}).json()
+    assert len(body["payload"]["bars"]) == 4
+
+
+def test_api_append_flat_body_without_payload_wrapper_is_400(
+        api_client, _persistence):
+    """Control: the old flat append body is still refused 400.
+
+    The envelope requires a "payload" dict; a body with alert_id
+    and bars at the top level never reaches the append logic.
+    """
+    resp = api_client.post(
+        "/mirror/alert-window/append",
+        json={"alert_id": "audusd:v6:long:1796000000",
+              "bars": _bars(), "source": "device"},
+        headers=_auth_headers())
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"] == "payload is required"
 
 
 def test_api_alert_window_post_without_token_is_401(api_client,

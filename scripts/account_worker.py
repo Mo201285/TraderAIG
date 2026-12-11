@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 import os
 import pathlib
@@ -67,6 +68,9 @@ if str(_root) not in sys.path:
     sys.path.insert(0, str(_root))
 
 from accounts import worker_lifecycle  # noqa: E402 - observability sidecar only
+
+
+logger = logging.getLogger(__name__)
 
 
 #: The account whose credentials this worker should attach. Set by the
@@ -810,6 +814,19 @@ class WorkerState:
             reconciliation_evidence=_WorkerSyncEvidence(self),
             signal_source=signal_source_from_entry(entry))
         self._engine = engine
+        # -- December bridge (recommendations system): subscribe this
+        # worker to recommendation.issued so approved December
+        # recommendations reach the cloud register. The bridge never
+        # raises and never blocks the engine; a missing bridge env
+        # only disables it with one log line.
+        try:
+            from operations.december_bridge import ensure_december_bridge
+
+            ensure_december_bridge(self.account_id,
+                                   login=entry.get("login"))
+        except Exception:  # noqa: BLE001 -- the bridge is advisory
+            logger.exception(
+                "december bridge failed to start; continuing without it")
         return engine
 
     def engine_status(self) -> Dict[str, Any]:

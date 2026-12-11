@@ -26,6 +26,7 @@ from core.pipeline import TradingLoop
 from decision.thesis import Thesis, ThesisStatus, TradeCandidate
 from execution.engine import ExecutionStatus, OrderTicket
 from learning.experience import ExperienceLedger
+from operations.alert_push import validate_alert_event
 from operations.december_recommendation import (
     build_december_recommendation,
 )
@@ -380,3 +381,55 @@ def test_pipeline_emits_nothing_for_vetoed_candidate():
     for record in fresh_ledger.all():
         assert not (isinstance(record.metadata, dict)
                     and "recommendation" in record.metadata)
+
+
+def test_pipeline_emit_carries_evaluation_candles():
+    """The bus payload carries the very bars the record was built on.
+
+    The December bridge pushes the alert with its evaluation window;
+    re-fetching would be a different window, so the emit must carry
+    the candles. Freshness is the pusher's check, not the emit's: the
+    demo bars are anchored in the past, so this test asserts the
+    structural match only.
+    """
+    from datetime import datetime
+
+    def _parse_iso(text):
+        return datetime.fromisoformat(
+            text.replace("Z", "+00:00")).timestamp()
+
+    _reset_state()
+    executor = _FakeExecutor()
+    loop = TradingLoop(
+        "XAUUSD", enable_execution=True, executor=executor,
+        strategy_prior_resolver=_fake_prior,
+        ledger_ref=ExperienceLedger(), account_id="dec-test-3")
+    seen = []
+    bus.subscribe(EventType.RECOMMENDATION_ISSUED, seen.append)
+    try:
+        candles = make_demo_candles("XAUUSD", n=120)
+        _run_loop(loop, candles)
+    finally:
+        bus.unsubscribe(EventType.RECOMMENDATION_ISSUED, seen.append)
+    assert seen, "no RECOMMENDATION_ISSUED event on the bus"
+    # The pipeline window grows as bars arrive (the first approval
+    # lands ~bar 51), so the count is whatever the record was built
+    # on -- the invariant is that the carried candles ARE that
+    # window, for every emission.
+    for event in seen:
+        payload = event.payload
+        assert "candles" in payload, \
+            "emit must carry the evaluation candles"
+        emitted = payload["candles"]
+        ref = payload["recommendation"]["bar_window_ref"]
+        assert len(emitted) == ref["bars"]
+        assert len(emitted) >= 1
+        # Demo bars carry fractional seconds; the ref is
+        # second-precision (real venue bars are whole seconds).
+        assert int(emitted[0].time) == _parse_iso(ref["from"])
+        assert int(emitted[-1].time) == _parse_iso(ref["to"])
+        for bar in emitted:
+            for key in ("time", "open", "high", "low", "close",
+                        "volume", "tick_volume"):
+                assert hasattr(bar, key)
+        assert validate_alert_event(payload["alert_event"]) is None

@@ -887,7 +887,10 @@ class TradingLoop:
         decision record by the caller and emitted on the bus as a
         ``recommendation.issued`` event (with the alert event the
         chain produces, ``{**rec, "status": "open"}`` -- the
-        ``build_alert_event`` seam). It never gates, checks, sizes
+        ``build_alert_event`` seam). The payload also carries the
+        evaluation candles (``candles``) the record was built on,
+        for the December bridge (the bridge enqueues them; it never
+        re-fetches). It never gates, checks, sizes
         or governs anything: a candidate the builder cannot
         describe emits nothing, and a builder failure is logged
         and swallowed so the engine can never brick on an
@@ -913,7 +916,12 @@ class TradingLoop:
                 type=EventType.RECOMMENDATION_ISSUED,
                 source="core.pipeline",
                 payload={"recommendation": rec,
-                         "alert_event": {**rec, "status": "open"}}))
+                         "alert_event": {**rec, "status": "open"},
+                         # The December bridge needs the very bars the
+                         # record was built on (re-fetching would be a
+                         # different window); the handler enqueues them,
+                         # it never re-fetches.
+                         "candles": list(candles)}))
         except Exception:  # noqa: BLE001 -- the bus must never
             # brick the engine either; the record is kept.
             log.exception(

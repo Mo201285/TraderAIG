@@ -127,6 +127,10 @@ WEBHOOK_OPEN_EXCLUDES = frozenset({"/webhooks/deliveries"})
 # live-state POST: the device has no session and authenticates with the
 # same bridge token (TRADERAIG_LIVE_STATE_TOKEN); the route itself
 # authenticates it (503 unconfigured, 401 invalid).
+# The five alert POSTs (alert-window, alert-window/append, alert,
+# alert/outcome, alert/revoke) belong here too: the December bridge pushes
+# them with the same token, and each handler authenticates it via
+# _mirror_envelope before any write.
 # The routes are declared as importable constants (webhook precedent) so the
 # policy-coverage test can mirror the exemption without calling the policy
 # itself: a policy asserted only against itself is a comment, not a control.
@@ -136,6 +140,11 @@ LIVE_STATE_DEVICE_ROUTES = frozenset({
     ("GET", "/market/candles"),
     ("POST", "/mirror/lab-summary"),
     ("POST", "/mirror/venue-candles"),
+    ("POST", "/mirror/alert-window"),
+    ("POST", "/mirror/alert-window/append"),
+    ("POST", "/mirror/alert"),
+    ("POST", "/mirror/alert/outcome"),
+    ("POST", "/mirror/alert/revoke"),
 })
 # The resolve route carries a variable request id: POST
 # /live-state/grant-requests/<request_id>/resolve. None marks the variable

@@ -215,6 +215,27 @@ def test_the_open_path_list_is_pinned_and_no_longer_than_it_needs_to_be(client):
         assert auth_svc.requires_session("POST", path) is True, path
 
 
+def test_mirror_alert_posts_are_device_authenticated():
+    """The December bridge pushes alert POSTs with its own token.
+
+    POST /mirror/alert-window, /mirror/alert-window/append, /mirror/alert,
+    /mirror/alert/outcome and /mirror/alert/revoke are device-authenticated
+    like the lab-summary and venue-candles POSTs: the middleware must not
+    demand a session for them, because the device has no session and each
+    handler authenticates the bridge token itself via _mirror_envelope
+    (503 unconfigured, 401 invalid). The mirror GETs stay session-gated.
+    """
+    from governance.auth import auth as auth_svc
+
+    for path in ("/mirror/alert-window", "/mirror/alert-window/append",
+                 "/mirror/alert", "/mirror/alert/outcome",
+                 "/mirror/alert/revoke"):
+        assert auth_svc.requires_session("POST", path) is False, path
+    for path in ("/mirror/alert", "/mirror/alerts",
+                 "/mirror/alert-window", "/mirror/register"):
+        assert auth_svc.requires_session("GET", path) is True, path
+
+
 def test_removed_firebase_and_recovery_routes_are_gone(client):
     """Firebase sign-in and Firebase-gated recovery were removed with the
     light-mountain-364518 project: the routes must not exist at all, not

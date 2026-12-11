@@ -16,10 +16,12 @@ sys.path.insert(0, ".")
 
 from operations.mirror import (  # noqa: E402
     MIRROR_MAX_SNAPSHOTS,
+    build_alert_window,
     build_lab_summary,
     build_venue_candles,
     content_hash,
     mirror_state,
+    validate_alert_window,
     validate_lab_summary,
     validate_venue_candles,
 )
@@ -394,6 +396,117 @@ def test_mirror_post_with_wrong_token_is_401(api_client, _persistence,
         "/mirror/lab-summary",
         json={"payload": payload, "source": "device"},
         headers=_auth_headers("not-the-token"))
+    assert resp.status_code == 401, resp.text
+
+
+# ---------------------------------------------------------------------------
+# Mirror alert POSTs under enforcement: the December bridge's token
+# ---------------------------------------------------------------------------
+#
+# The five alert POSTs are device-authenticated routes: with enforcement on,
+# a valid bridge token must reach the handler -- the middleware must not
+# refuse it with 401 for want of a session. The handler itself still
+# authenticates the token, and the mirror GETs stay session-gated. These
+# tests flip enforcement on explicitly: the test process default is off
+# (tests/conftest.py sets TRADERAIG_AUTH=0), so without it the middleware
+# never runs and the old behaviour would pass unnoticed.
+
+
+ALERT_POST_ROUTES = (
+    "/mirror/alert-window",
+    "/mirror/alert-window/append",
+    "/mirror/alert",
+    "/mirror/alert/outcome",
+    "/mirror/alert/revoke",
+)
+
+
+def _bare_client():
+    """A client with no credential at all: exactly what the bridge sends
+    is added per request (Authorization: Bearer <bridge token>)."""
+    from fastapi.testclient import TestClient
+
+    from operations.api import app
+
+    return TestClient(app)
+
+
+def _enforce(monkeypatch):
+    monkeypatch.setenv("TRADERAIG_AUTH", "1")
+
+
+@pytest.mark.parametrize("route", ALERT_POST_ROUTES)
+def test_mirror_alert_post_reaches_handler_under_enforcement(
+        monkeypatch, route):
+    """A valid bridge token reaches the handler for every alert POST.
+
+    The envelope is empty, so the handler refuses it with 400 -- but a 400
+    proves the middleware let the request through: on the old scope the
+    same request was refused 401 for want of a session before the handler
+    ever saw it.
+    """
+    _enforce(monkeypatch)
+    resp = _bare_client().post(
+        route,
+        json={"payload": {}, "received_at": time.time(),
+              "source": "device"},
+        headers=_auth_headers())
+    assert resp.status_code == 400, resp.text
+
+
+def test_mirror_alert_window_round_trip_under_enforcement(
+        monkeypatch, _persistence):
+    """End to end: a real window push lands with enforcement on."""
+    _enforce(monkeypatch)
+    now = time.time()
+    alert_id = "btcusd:v3:long:%d" % int(now)
+    bars = [
+        {"time": now - 1800.0 + i * 900.0, "open": 46000.0 + i,
+         "high": 46100.0 + i, "low": 45900.0 + i, "close": 46050.0 + i,
+         "volume": 10.0, "tick_volume": 5.0}
+        for i in range(3)
+    ]
+    window = build_alert_window(
+        alert_id, "mt5", "BTCUSD", "M15", bars,
+        issued_at=now - 1800.0, published_by="device",
+        collected_at=now - 1800.0)
+    assert validate_alert_window(window) is None
+    resp = _bare_client().post(
+        "/mirror/alert-window",
+        json={"payload": window, "received_at": now, "source": "device"},
+        headers=_auth_headers())
+    assert resp.status_code == 200, resp.text
+
+
+def test_mirror_alert_post_with_wrong_token_is_401_under_enforcement(
+        monkeypatch):
+    """The exemption opens the route to the bridge token, not to anyone."""
+    _enforce(monkeypatch)
+    resp = _bare_client().post(
+        "/mirror/alert",
+        json={"payload": {}, "received_at": time.time(),
+              "source": "device"},
+        headers=_auth_headers("not-the-token"))
+    assert resp.status_code == 401, resp.text
+
+
+def test_mirror_alert_get_stays_session_gated_under_enforcement(
+        monkeypatch):
+    """Mirror GETs are reads: the bridge token alone must not open them."""
+    _enforce(monkeypatch)
+    resp = _bare_client().get(
+        "/mirror/alert", params={"alert_id": "nope"},
+        headers=_auth_headers())
+    assert resp.status_code == 401, resp.text
+
+
+def test_unrelated_post_stays_refused_under_enforcement(monkeypatch):
+    """The scope widened by exactly five routes: any other POST still
+    refuses a bare bridge token."""
+    _enforce(monkeypatch)
+    resp = _bare_client().post(
+        "/mt5/connect", json={},
+        headers=_auth_headers())
     assert resp.status_code == 401, resp.text
 
 

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from sqlalchemy import Float, Integer, String
+from sqlalchemy import Boolean, Float, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .db import Base
@@ -45,3 +45,32 @@ class AuthRateAttemptRecord(Base):
                                     autoincrement=True)
     key: Mapped[str] = mapped_column(String(255), index=True)
     at: Mapped[float] = mapped_column(Float, index=True)
+
+class CognitoIdentityRecord(Base):
+    """One verified Cognito subject bound to one local user.
+
+    Same shape and same uniqueness as the earlier Firebase identity record:
+    one row per local user (`user_id` unique) and one per Cognito subject
+    (`cognito_sub` primary key). The subject is the Cognito ``sub`` claim of
+    the ID token -- never an access token, which carries no email. The old
+    `firebase_identities` rows are left untouched by this table; reusing them
+    would 409, because a Firebase UID is never a Cognito ``sub``.
+
+    It stores no credential -- no password, no refresh token, no ID token.
+    The ``sub``, email and provider are identifiers, and the row is only ever
+    read after `governance.cognito_auth` has verified a token signed by
+    Amazon. Nothing in the trade path consults this table: being able to sign
+    in is not being allowed to trade, and the Risk Governor still decides the
+    latter.
+    """
+
+    __tablename__ = "cognito_identities"
+
+    cognito_sub: Mapped[str] = mapped_column(String(128), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String(64), unique=True, index=True)
+    email: Mapped[str] = mapped_column(String(255), default="")
+    sign_in_provider: Mapped[str] = mapped_column(String(64), default="")
+    email_verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[float] = mapped_column(Float, default=_now_ts)
+    last_login_at: Mapped[float] = mapped_column(Float, default=_now_ts)

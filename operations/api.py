@@ -32,6 +32,7 @@ from execution.mt5_adapter import mt5_adapter
 from governance.auth import (AuthError, Session, auth, current_caller,
                               reset_current_caller, set_current_caller)
 from governance.api_tokens import api_tokens, looks_like_api_token
+from governance import cognito_auth, cognito_login
 from governance.identity import (
     Entitlement,
     RiskPolicy,
@@ -344,9 +345,17 @@ app.add_middleware(
         "http://localhost:8443",
         "http://127.0.0.1:5173",
         "http://localhost:5173",
+        "https://d3hjgigs1uzgvq.cloudfront.net",
+        # CloudFront origin (distribution E7C3JUZ6AI9XD, created 2026-11-26).
+        # The regex below also allows any *.cloudfront.net origin; this
+        # explicit entry pins the exact origin. Without it the published
+        # site cannot call this API from a browser at all (preflight
+        # refuses with "Disallowed CORS origin"), so the restored Cognito
+        # routes below would stay unreachable from the login panel.
     ],
     allow_origin_regex=(
-        r"http://(127\.0\.0\.1|localhost):\d+"
+        r"https://([A-Za-z0-9-]+\.)*cloudfront\.net"
+        r"|http://(127\.0\.0\.1|localhost):\d+"
     ),
     allow_credentials=True,
     allow_methods=["*"],
@@ -7111,6 +7120,89 @@ def auth_rate_limit_policy() -> Dict:
     """
     return {"ok": True, **_auth_attempt_limiter().policy(),
             "trade_authority": "risk/governor.py"}
+
+
+@app.get("/auth/cognito/policy")
+def cognito_policy() -> Dict:
+    """What Cognito login this deployment will accept, stated honestly.
+
+    Open by necessity -- a caller cannot hold a session before signing in -- and
+    safe to be: it names configuration, never a key or a token. `configured:
+    false` is the truthful answer on a deployment that has not set
+    `COGNITO_USER_POOL_ID` / `COGNITO_CLIENT_ID`, and the dashboard shows that
+    instead of a sign-in form that cannot work.
+    """
+    return {"ok": True, **cognito_auth.policy()}
+
+
+@app.post("/auth/cognito")
+def cognito_session(payload: Dict, request: Request) -> Dict:
+    """Exchange a Cognito ID token for the deployment's own session token.
+
+    Cognito authenticates the person; this API still authorises them. The ID
+    token is verified HERE, server-side, before anything is created or linked --
+    a client-supplied email or sub is never read as identity. On success the
+    response is deliberately the same shape as `POST /auth/login`,
+    because every route behind this one understands that
+    session and nothing else. Only an ID token is accepted: an access token
+    carries no email and is refused by the verifier.
+
+    A new Cognito account becomes a `free` / `pending` local user: registered,
+    not entitled, not armed. Contributions of accounts and credentials stay in
+    onboarding, behind their own gates.
+
+    Verification costs a JWKS lookup, so the failure budget is checked before it
+    and keyed by source IP only -- a sub cannot be trusted until after the token
+    is verified, and unverified claims make a spoofable limiter key. Bad tokens
+    and rejected logins both spend the budget.
+    """
+    limiter = _auth_attempt_limiter()
+    keys = _auth_rate_keys("cognito", request)
+    retry = limiter.is_limited(*keys)
+    if retry is not None:
+        identity.record_audit("api", "auth.cognito.throttled", "User",
+                              "unknown", {})
+        return _auth_rate_refuse(retry)
+    token = payload.get("id_token")
+    try:
+        claims = cognito_auth.verify_id_token(token)
+    except cognito_auth.CognitoAuthError as exc:
+        limiter.record_failure(*keys)
+        # The token itself is never recorded -- not even truncated. The reason is
+        # enough to diagnose a misconfigured deployment without turning the audit
+        # trail into a credential store.
+        identity.record_audit(
+            "api", "auth.cognito.failed", "User", "unknown",
+            {"reason": exc.detail})
+        raise HTTPException(status_code=exc.status_code,
+                            detail=exc.detail) from None
+
+    try:
+        result = cognito_login.login(claims)
+    except cognito_login.CognitoLoginError as exc:
+        limiter.record_failure(*keys)
+        identity.record_audit(
+            "api", "auth.cognito.failed", "User",
+            claims.sub, {"reason": exc.detail,
+                         "provider": claims.sign_in_provider})
+        raise HTTPException(status_code=exc.status_code,
+                            detail=exc.detail) from None
+
+    token_out, session = auth.issue(result.user.user_id)
+    identity.record_audit(
+        "api", "auth.cognito.ok", "User", result.user.user_id,
+        {"provider": claims.sign_in_provider,
+         "created": result.created,
+         "linked_by_email": result.linked_by_email})
+    return {
+        "token": token_out,
+        "token_type": "Bearer",
+        "user_id": result.user.user_id,
+        "email": result.user.email,
+        "plan": result.user.plan.value,
+        "session": session.as_dict(),
+        "cognito": result.as_dict(),
+    }
 
 
 @app.post("/auth/logout")

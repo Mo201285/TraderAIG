@@ -198,6 +198,8 @@ def test_the_open_path_list_is_pinned_and_no_longer_than_it_needs_to_be(client):
     assert set(OPEN_PATHS) == {
         "/auth/login",          # cannot authenticate with a session you lack
         "/auth/password",       # the credential bootstrap; the route decides
+        "/auth/cognito",        # same: a Cognito ID token is exchanged for a session
+        "/auth/cognito/policy",  # states whether Cognito is configured; no secret
         "/system/health",       # liveness point only: an anonymous caller sees
                                 # {ok, overall, generated_at} and nothing else
         "/payments/webhook",    # provider-signed callback, no session ever

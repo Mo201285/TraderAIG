@@ -85,6 +85,8 @@ TOKEN_VERSION = "v1"
 OPEN_PATHS = frozenset({
     "/auth/login",
     "/auth/password",
+    "/auth/cognito",
+    "/auth/cognito/policy",
     "/system/health",
     "/payments/webhook",
     "/site",
@@ -178,6 +180,10 @@ def _live_state_device_route(method: str, path: str) -> bool:
 # host) this scope has no effect, because nothing is gated; with it ON, a service
 # token satisfies the session requirement ONLY on these rails, and every other
 # mutation needs a real session.
+# NOTE (cognito-migration): `/auth/cognito` and `/auth/cognito/policy` are
+# deliberately NOT added to SERVICE_TOKEN_PATHS below. They are user login
+# routes, not machine rails: a service token must never be able to mint a
+# user session.
 SERVICE_TOKEN_PATHS = frozenset({
     "/mt5/connect",
     "/mt5/disconnect",

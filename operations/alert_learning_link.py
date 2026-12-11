@@ -73,7 +73,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from operations.learning_core import (  # noqa: E402
     build_lesson, previous_utc_day, utc_day_bounds,
 )
-from operations.live_state import LiveStateClient  # noqa: E402
+from operations.live_state import (  # noqa: E402
+    LIVE_STATE_CLOUD_SERVICE_TOKEN_ENV,
+    LiveStateClient,
+)
 from operations.mirror import (  # noqa: E402
     MEASURED_ALERT_STATUSES,
     SETTLED_ALERT_STATUSES,
@@ -890,7 +893,14 @@ class LinkGateway:
             raise LinkError(
                 "transport_unconfigured: TRADERAIG_LIVE_STATE_CLOUD_URL "
                 "and TRADERAIG_LIVE_STATE_TOKEN are both required")
-        return cls(LiveStateClient(base_url, token, timeout=timeout))
+        service_token = os.getenv(
+            LIVE_STATE_CLOUD_SERVICE_TOKEN_ENV, "").strip()
+        if not service_token:
+            raise LinkError(
+                "transport_unconfigured: TRADERAIG_CLOUD_SERVICE_TOKEN "
+                "is required for mirror reads")
+        return cls(LiveStateClient(base_url, token, timeout=timeout,
+                                   service_token=service_token))
 
     def list_settled_alerts(self) -> List[Dict[str, Any]]:
         try:

@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import json
 import sys
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -643,6 +645,98 @@ def test_gateway_from_env_missing_raises(monkeypatch):
     monkeypatch.delenv("TRADERAIG_LIVE_STATE_TOKEN", raising=False)
     with pytest.raises(LinkError, match="transport_unconfigured"):
         LinkGateway.from_env()
+
+
+# ---------------------------------------------------------------------------
+# LinkGateway.from_env: the cloud service token for mirror reads
+# ---------------------------------------------------------------------------
+
+
+def _link_gateway_env(monkeypatch):
+    monkeypatch.setenv("TRADERAIG_LIVE_STATE_CLOUD_URL",
+                       "https://api.example.invalid")
+    monkeypatch.setenv("TRADERAIG_LIVE_STATE_TOKEN", "fake-bridge-token")
+    monkeypatch.setenv("TRADERAIG_CLOUD_SERVICE_TOKEN",
+                       "fake-cloud-service-token")
+
+
+def test_link_gateway_from_env_requires_cloud_service_token(monkeypatch):
+    """The link fails closed without the cloud service token.
+
+    Old behaviour: LinkGateway.from_env required only the cloud URL
+    and the bridge token, so the link started and then every register
+    read was refused 401 and the pass failed on mirror_unavailable.
+    The cloud service token is now required up front, named.
+    """
+    monkeypatch.setenv("TRADERAIG_LIVE_STATE_CLOUD_URL",
+                       "https://api.example.invalid")
+    monkeypatch.setenv("TRADERAIG_LIVE_STATE_TOKEN", "fake-bridge-token")
+    monkeypatch.delenv("TRADERAIG_CLOUD_SERVICE_TOKEN", raising=False)
+    with pytest.raises(LinkError,
+                       match="TRADERAIG_CLOUD_SERVICE_TOKEN"):
+        LinkGateway.from_env()
+
+
+class _LinkGatewayFakeResponse:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def read(self):
+        return json.dumps(self._payload).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class _LinkGatewayMiddlewareOpener:
+    """Fake cloud middleware: mirror GETs need the service token."""
+
+    def __init__(self, expected_service_token, responses):
+        self.expected = expected_service_token
+        self.responses = list(responses)
+        self.requests = []
+
+    def open(self, request, timeout=None):
+        self.requests.append(request)
+        headers = {k.lower(): v for k, v in request.headers.items()}
+        if request.get_method() == "GET":
+            if headers.get("x-service-token") != self.expected:
+                raise urllib.error.HTTPError(
+                    request.full_url, 401, "Unauthorized", {}, None)
+        return _LinkGatewayFakeResponse(self.responses.pop(0))
+
+
+def test_link_gateway_list_settled_alerts_reads_with_service_token(
+        monkeypatch):
+    """End to end: from_env -> client -> middleware -> alerts.
+
+    The exact live failure, replayed: the link's first step,
+    list_settled_alerts, GETs /mirror/alerts. With the cloud service
+    token enrolled, the read lands 200 and the alerts come back.
+    Old behaviour: from_env never passed a service token to the
+    client, so the read failed closed (mirror_unavailable)
+    instead of landing 200 -- before the read fix, the same
+    missing wiring surfaced as the live 401.
+    """
+    payload = _won(alert_id="a1")
+    opener = _LinkGatewayMiddlewareOpener("fake-cloud-service-token", [
+        {"ok": True, "alerts": [{"payload": payload}], "count": 1}])
+    _link_gateway_env(monkeypatch)
+    monkeypatch.setattr(urllib.request, "build_opener",
+                        lambda: opener)
+    gateway = LinkGateway.from_env()
+    assert gateway.list_settled_alerts() == [payload]
+    assert [c.full_url for c in opener.requests] == [
+        "https://api.example.invalid/mirror/alerts?status=won,lost,"
+        "expired_open,expired_untouched,indeterminate",
+    ]
+    headers = {k.lower(): v
+               for k, v in opener.requests[0].headers.items()}
+    assert headers.get("x-service-token") == "fake-cloud-service-token"
+    assert "authorization" not in headers
 
 
 # ---------------------------------------------------------------------------

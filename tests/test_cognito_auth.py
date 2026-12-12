@@ -467,6 +467,64 @@ def test_route_exchanges_a_verified_token_for_a_local_session(monkeypatch):
     assert second.json()["cognito"]["created"] is False
 
 
+def test_app_startup_rehydrates_identity_so_existing_link_signs_in(monkeypatch):
+    """Old behaviour: an app booted as `uvicorn operations.api:app` served
+    with an empty user map (rehydration lived only in `main.py`, which that
+    boot never runs), so an existing-link Cognito login was refused
+    409 `linked_account_missing` even though the user row and link existed.
+    The lifespan now rehydrates identity at startup, so the same boot
+    resolves the linked user and signs in.
+    """
+    import persistence.db as db_mod
+    from governance import identity as identity_module
+    from operations.api import app
+    from persistence.repositories import UserRepository
+
+    session = bind_test_session()
+
+    def _persist(user, subscription=None):
+        UserRepository(session).save(user, subscription=subscription)
+
+    monkeypatch.setattr(identity_module, "_persist_user", _persist)
+    local = identity.create_user(
+        "startup-rehydrate@example.com", "Startup Rehydrate")
+    CognitoIdentityRepository(session).link(
+        cognito_sub="sub-startup-rehydrate",
+        user_id=local.user_id,
+        email="startup-rehydrate@example.com",
+        sign_in_provider="Google",
+        email_verified=True,
+    )
+
+    # A fresh `uvicorn operations.api:app` process: durable rows exist, the
+    # in-memory user map starts empty.
+    identity._users.clear()
+    identity._subscriptions.clear()
+    assert identity.get_user(local.user_id) is None
+
+    monkeypatch.setattr(db_mod, "make_live_session", bind_test_session)
+    monkeypatch.setattr(db_mod, "persistence_enabled", lambda: True)
+    monkeypatch.setattr(
+        "persistence.repositories_auth.make_live_session", bind_test_session)
+    claims = CognitoIdentity(
+        sub="sub-startup-rehydrate",
+        email="startup-rehydrate@example.com",
+        email_verified=True, display_name="Startup Rehydrate",
+        sign_in_provider="Google", issued_at=time.time(),
+        expires_at=time.time() + 3600)
+    monkeypatch.setattr(
+        cognito_auth, "verify_id_token", lambda token, **kwargs: claims)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/auth/cognito", json={"id_token": "client-token"})
+
+    assert response.status_code == 200, response.text
+    assert identity.get_user(local.user_id) is not None
+    assert response.json()["user_id"] == local.user_id
+    assert response.json()["cognito"]["created"] is False
+
+
 def test_route_refuses_a_bad_token_without_creating_anything(monkeypatch):
     from operations.api import app
 

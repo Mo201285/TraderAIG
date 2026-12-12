@@ -99,11 +99,11 @@ def test_an_empty_list_says_which_of_two_reasons_it_is(client, two_accounts,
                                                         monkeypatch):
     """"No principal" and "no accounts" look identical without this.
 
-    Identity rehydrates in `main.py`, so a host booted as `uvicorn
-    operations.api:app` -- which is how the smoke script boots -- reaches this
-    route with an empty user map. That returns an empty list for a reason that has
-    nothing to do with the registry, and an operator reading `[]` would conclude
-    the accounts do not exist and go looking in the wrong place.
+    Identity rehydrates at API startup, so a host whose startup restored no
+    persisted user reaches this route with an empty user map. That returns an
+    empty list for a reason that has nothing to do with the registry, and an
+    operator reading `[]` would conclude the accounts do not exist and go
+    looking in the wrong place.
     """
     monkeypatch.setattr("operations.api.identity.principal_user_id", lambda: None)
     body = client.get("/accounts").json()

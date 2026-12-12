@@ -90,7 +90,20 @@ async def _lifespan(_app: FastAPI):
     idempotent, and it is opt-in: without `TRADERAIG_MARKET_BRIDGE=1` nothing
     is started. Never raises — a market poller must not block the boot, and the
     poller is a daemon thread so it never delays shutdown either.
+
+    Identity rehydration also lives here, not only in `main.py`: the cloud
+    unit boots `uvicorn operations.api:app` directly, so `main.py` never
+    runs there and the in-memory user map stayed empty -- every existing-link
+    Cognito login was refused `linked_account_missing` as if the account had
+    been deleted. `rehydrate()` is fail-soft (persistence off or a load
+    failure returns 0 without clearing the map) and reloads from the
+    database, so the second call on a `main.py` boot is harmless.
     """
+    try:
+        restored = identity.rehydrate()
+        log.info(f"Governance rehydrated: users={restored}")
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"Governance rehydrate failed (continuing in-memory): {exc}")
     mission_runner = None
     try:
         from research.missions.runner import (
@@ -1648,9 +1661,8 @@ def list_accounts() -> Dict:
                 "" if principal else
                 "no acting principal could be resolved, so this list is empty "
                 "because nobody could be shown to own anything -- not because "
-                "the registry is empty. Identity rehydrates in main.py, so a "
-                "host booted as `uvicorn operations.api:app` reaches this route "
-                "with an empty user map."),
+                "the registry is empty. Identity rehydrates at API startup, "
+                "so an empty user map means no persisted user was restored."),
             "isolation": {"caller_authenticated": isolation.enforced(),
                           "checked": "account is owned by the acting principal",
                           "not_checked": "who the caller is"}}

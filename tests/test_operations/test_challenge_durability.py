@@ -62,10 +62,9 @@ class Backend:
             # naming it makes the acting identity deterministic after restart
             # (the first-user fallback would be an accidental contract).
             "IDENTITY_PRIMARY_EMAIL": DURABILITY_OWNER_EMAIL,
-            # `main.py` is the production entrypoint that calls
-            # `identity.rehydrate()` before handing the app to uvicorn. A bare
-            # `uvicorn operations.api:app` skips it, so a restart "proved" that
-            # persisted baselines survived while the acting principal had not.
+            # `main.py` is the production entrypoint; identity rehydrates in
+            # `main.py` and again in the API lifespan, so a restart restores
+            # the acting principal alongside the persisted baselines.
             "API_HOST": "127.0.0.1",
             "API_PORT": str(self.port),
         })

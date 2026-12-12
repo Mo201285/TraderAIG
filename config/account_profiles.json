@@ -18,14 +18,14 @@
         "risk_per_trade_pct": 1.0,
         "nominal_cap_pct": 6.0
       },
-      "cleared_file": null,
+      "cleared_file": "../files/cex-venue-retest/cleared_strategies.json",
       "session": {
         "mode": "24/7"
       },
       "competition_id": null,
       "exchange": "okx",
       "mode": "testnet",
-      "credentials_ref": null,
+      "credentials_ref": "cex.okx.demo",
       "market_type": "spot",
       "symbols": null,
       "fees": null,

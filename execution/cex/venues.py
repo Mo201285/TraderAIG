@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import http.client
 import json
+import math
 import os
 import shutil
 import socket
@@ -165,6 +166,40 @@ def _truncate(decimals: int, value: float) -> str:
     return f"{value:.{decimals}f}"
 
 
+def _okx_fee_cost_fraction(value: Any) -> Optional[float]:
+    """One OKX maker/taker fee value as a cost fraction, or None.
+
+    OKX sign convention: a NEGATIVE fee is the fee charged to the
+    account, so the cost fraction is the magnitude -- the signed
+    fee read on 2026-12-12 (OKX Demo activation) returned maker
+    -0.0008 and taker -0.001, i.e. 0.08% maker / 0.10% taker
+    charged. A positive value is already a magnitude and is kept
+    as-is; either way the returned fraction is non-negative and
+    the OKX sign never propagates past this boundary. This
+    interpretation lives ONLY here, at the OKX adapter boundary:
+    no other venue's fees are reinterpreted (Binance/Bybit do not
+    implement ``fetch_trade_fee`` at all today, and a negative
+    fee reaching the evaluator from any other source still
+    refuses FEES_UNKNOWN there).
+
+    Missing, empty, boolean, unparsable, or non-finite values are
+    None -- unknown, never defaulted. A genuine zero (``0``,
+    ``"0.0"``, ``"-0"``) is 0.0: known-zero, distinct from
+    unknown.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(out):
+        return None
+    return abs(out)
+
+
 class VenueAdapter:
     """Shared contract for CEX venue adapters.
 
@@ -300,8 +335,10 @@ class VenueAdapter:
         """Maker/taker fee tier for one instrument. Returns
         ``{"ok": True, "symbol", "maker", "taker"}`` or
         ``{"ok": False, "error", "symbol"}`` — a missing fee is
-        unknown, never defaulted. Subclasses implement; the base
-        refuses."""
+        unknown, never defaulted. Returned maker/taker are
+        non-negative cost fractions: each subclass interprets its
+        own venue's sign convention at its boundary, never the
+        caller. Subclasses implement; the base refuses."""
         raise NotImplementedError
 
     def fetch_candles(self, symbol: str, timeframe: str = "M15",
@@ -559,10 +596,19 @@ class OKXVenue(VenueAdapter):
     def fetch_trade_fee(self, symbol: str) -> Dict[str, Any]:
         """Maker/taker fee tier for one instrument (authenticated).
 
-        GET /api/v5/account/trade-fee — needs keys; paper mode has no
+        GET /api/v5/account/trade-fee -- needs keys; paper mode has no
         account fee tier, so it reports unknown rather than inventing
-        one. Returns ``{"ok": True, "symbol", "maker", "taker"}`` or
-        ``{"ok": False, "error", "symbol"}``."""
+        one. Returns ``{"ok": True, "symbol", "maker", "taker"}`` with
+        maker/taker as non-negative cost fractions, or
+        ``{"ok": False, "error", "symbol"}`` when the tier is unknown.
+
+        Sign interpretation happens here, at the OKX boundary, and
+        nowhere else: OKX reports charged fees negative-signed
+        (2026-12-12 live signed read: maker -0.0008, taker -0.001),
+        so ``_okx_fee_cost_fraction`` takes the magnitude. A missing
+        or invalid maker/taker is unknown (fail-closed), never a
+        defaulted zero; a genuine zero is known-zero.
+        """
         if self._mode == self.PAPER:
             return {"ok": False,
                     "error": "paper mode has no account fee tier",
@@ -578,13 +624,19 @@ class OKXVenue(VenueAdapter):
                                       f"okx code {data.get('code')}"),
                     "symbol": symbol}
         row = data["data"][0]
-        try:
-            return {"ok": True, "symbol": symbol,
-                    "maker": float(row.get("maker", 0.0)),
-                    "taker": float(row.get("taker", 0.0))}
-        except (TypeError, ValueError):
+        if not isinstance(row, dict):
             return {"ok": False, "error": "okx fee row unparsable",
                     "symbol": symbol}
+        maker = _okx_fee_cost_fraction(row.get("maker"))
+        taker = _okx_fee_cost_fraction(row.get("taker"))
+        if maker is None or taker is None:
+            return {"ok": False,
+                    "error": ("okx fee row unparsable: maker/taker "
+                              "missing or invalid -- fee tier "
+                              "unknown, never defaulted"),
+                    "symbol": symbol}
+        return {"ok": True, "symbol": symbol,
+                "maker": maker, "taker": taker}
 
     def _headers(self, method: str, path: str, body: Optional[str]) -> Dict[str, str]:
         # OKX requires the timestamp as ISO-8601 UTC (millisecond precision);

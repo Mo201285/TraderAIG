@@ -24,6 +24,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from execution.cex.venues import OKXVenue  # noqa: E402
 from operations.account_profile import AccountProfile  # noqa: E402
 from operations.cex_evaluator import (  # noqa: E402
     build_cex_account,
@@ -664,6 +665,69 @@ def test_chain_fees_unknown_refuses_with_fees_unknown(tmp_path):
         ChainReasonCode.FEES_UNKNOWN.value)
     assert "fees unknown" in row["refusal_reason"]
     assert "net EV" in row["refusal_reason"]
+
+
+def _real_okx_venue(fee_row):
+    """A real OKXVenue (testnet) for the fee read, with the
+    instrument/bar/ticker/balance reads stubbed from the fake.
+    Only ``fetch_trade_fee`` runs for real, over a stubbed
+    transport returning ``fee_row`` -- explicit dummy keys, no
+    vault read, no network."""
+    fake = FakeOKXVenue(mode="testnet")
+    venue = OKXVenue(mode="testnet", api_key="k", api_secret="s",
+                     passphrase="p")
+    venue.fetch_instruments = fake.fetch_instruments
+    venue.fetch_history_candles = fake.fetch_history_candles
+    venue.fetch_ticker = fake.fetch_ticker
+    venue.fetch_balances = fake.fetch_balances
+    venue._request = lambda *a, **kw: {"code": "0", "data": [fee_row]}
+    return venue
+
+
+def test_chain_okx_negative_fee_sign_net_ev_numbers(tmp_path):
+    """The 2026-12-12 live OKX tier (maker -0.0008, taker -0.001,
+    negative = charged) through the real adapter: taker magnitude
+    0.10% on 1.0 lot at 90,000 -> round-trip commission
+    2 x 0.001 x 1.0 x 90,000 = 180; gross EV 0.489R x 1,000 risk
+    = 489; net EV 309. Before the fix this refused FEES_UNKNOWN."""
+    venue = _real_okx_venue(
+        {"instId": "BTC-USDT", "maker": "-0.0008", "taker": "-0.001"})
+    result, _ = _run(tmp_path, venue=venue)
+    assert result.global_refusal is None
+    assert len(result.recommendations) == 1
+    rec = result.recommendations[0]
+    assert rec.lots == pytest.approx(1.0)
+    assert rec.risk_usd == pytest.approx(1000.0)
+    assert rec.commission_usd == pytest.approx(180.0)
+    assert rec.net_ev_usd == pytest.approx(309.0)
+
+
+def test_chain_okx_missing_fee_still_refuses_fees_unknown(tmp_path):
+    """A fee row with no taker is unknown, not zero: the chain
+    still refuses FEES_UNKNOWN (fail-closed preserved)."""
+    venue = _real_okx_venue(
+        {"instId": "BTC-USDT", "maker": "-0.0008"})
+    result, _ = _run(tmp_path, venue=venue)
+    assert result.recommendations == []
+    row = result.evaluated[0]
+    assert row["refusal_code"] == (
+        ChainReasonCode.FEES_UNKNOWN.value)
+
+
+def test_chain_negative_fee_outside_okx_boundary_still_refuses(
+        tmp_path):
+    """Sign interpretation lives only at the OKX adapter boundary.
+    A negative taker arriving from any other source (here a fake
+    venue bypassing the adapter) is still unknown to the
+    evaluator -- the fix is not a silent bypass downstream."""
+    venue = FakeOKXVenue(
+        fees={"ok": True, "symbol": "BTC-USDT",
+              "maker": -0.0008, "taker": -0.001})
+    result, _ = _run(tmp_path, venue=venue)
+    assert result.recommendations == []
+    row = result.evaluated[0]
+    assert row["refusal_code"] == (
+        ChainReasonCode.FEES_UNKNOWN.value)
 
 
 def test_chain_live_without_consent_refuses(tmp_path):

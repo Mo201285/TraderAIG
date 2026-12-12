@@ -34,7 +34,11 @@ from core.contracts import Candle, PositionStatus, TradeDirection  # noqa: E402
 from core.state import PositionState  # noqa: E402
 from execution.cex import venues as venues_mod  # noqa: E402
 from execution.cex.gateway import CexGateway  # noqa: E402
-from execution.cex.venues import OKXVenue  # noqa: E402
+from execution.cex.venues import (  # noqa: E402
+    BinanceVenue,
+    BybitVenue,
+    OKXVenue,
+)
 from operations.account_profile import AccountProfile  # noqa: E402
 from operations.cex_engine import CexLiveEngine  # noqa: E402
 from operations.cex_registry_bind import (  # noqa: E402
@@ -282,8 +286,91 @@ def test_okx_fetch_trade_fee_parses_the_tier(monkeypatch):
     venue._request = lambda *a, **kw: {"code": "0", "data": [
         {"instId": "BTC-USDT", "maker": "-0.0002", "taker": "0.0005"}]}
     result = venue.fetch_trade_fee("BTC-USDT")
+    # The returned tier is a cost magnitude: the OKX negative sign
+    # (fee charged) is interpreted at the adapter boundary, so the
+    # maker -0.0002 reads back as 0.0002, never -0.0002.
     assert result == {"ok": True, "symbol": "BTC-USDT",
-                      "maker": -0.0002, "taker": 0.0005}
+                      "maker": 0.0002, "taker": 0.0005}
+
+
+def _okx_venue_with_fee_row(row):
+    """A real OKXVenue (testnet) whose transport returns one fee
+    row. Explicit dummy keys: no vault read, no network."""
+    venue = OKXVenue(mode="testnet", api_key="k", api_secret="s",
+                     passphrase="p")
+    venue._request = lambda *a, **kw: {"code": "0", "data": [row]}
+    return venue
+
+
+def test_okx_fetch_trade_fee_negative_sign_is_the_magnitude():
+    """2026-12-12 live evidence: the signed OKX Demo fee read
+    returned maker -0.0008 / taker -0.001 (negative = charged).
+    The tier must read back as the 0.08% / 0.10% magnitudes --
+    before the fix the negative taker reached the evaluator,
+    which treats a negative fee as unknown (FEES_UNKNOWN)."""
+    venue = _okx_venue_with_fee_row(
+        {"instId": "BTC-USDT", "maker": "-0.0008", "taker": "-0.001"})
+    assert venue.fetch_trade_fee("BTC-USDT") == {
+        "ok": True, "symbol": "BTC-USDT",
+        "maker": 0.0008, "taker": 0.001}
+
+
+def test_okx_fetch_trade_fee_zero_is_known_zero():
+    """A genuine zero fee is known-zero (ok, 0.0), distinct from
+    unknown -- including OKX's signed spelling "-0"."""
+    venue = _okx_venue_with_fee_row(
+        {"instId": "BTC-USDT", "maker": "0", "taker": "0.0"})
+    assert venue.fetch_trade_fee("BTC-USDT") == {
+        "ok": True, "symbol": "BTC-USDT", "maker": 0.0, "taker": 0.0}
+    venue = _okx_venue_with_fee_row(
+        {"instId": "BTC-USDT", "maker": "-0", "taker": 0})
+    assert venue.fetch_trade_fee("BTC-USDT") == {
+        "ok": True, "symbol": "BTC-USDT", "maker": 0.0, "taker": 0.0}
+
+
+@pytest.mark.parametrize("row", [
+    {"instId": "BTC-USDT"},                                  # both missing
+    {"instId": "BTC-USDT", "maker": "-0.0008"},              # taker missing
+    {"instId": "BTC-USDT", "taker": "-0.001"},               # maker missing
+    {"instId": "BTC-USDT", "maker": None, "taker": "-0.001"},
+    {"instId": "BTC-USDT", "maker": "", "taker": "-0.001"},
+    {"instId": "BTC-USDT", "maker": "abc", "taker": "-0.001"},
+    {"instId": "BTC-USDT", "maker": "-0.0008", "taker": "nan"},
+    {"instId": "BTC-USDT", "maker": "-0.0008", "taker": "inf"},
+    {"instId": "BTC-USDT", "maker": True, "taker": "-0.001"},
+    "BTC-USDT",                                              # row not a dict
+])
+def test_okx_fetch_trade_fee_missing_or_invalid_is_unknown(row):
+    """Missing/invalid fees stay unknown (fail-closed): never a
+    defaulted zero, never a guessed tier."""
+    venue = _okx_venue_with_fee_row(row)
+    result = venue.fetch_trade_fee("BTC-USDT")
+    assert result["ok"] is False
+    assert result["symbol"] == "BTC-USDT"
+
+
+def test_discover_fees_okx_negative_sign_becomes_magnitude():
+    """Discovery over the real OKX adapter: the binding's fees are
+    the magnitudes, so nothing downstream ever sees the sign."""
+    venue = _okx_venue_with_fee_row(
+        {"instId": "BTC-USDT", "maker": "-0.0008", "taker": "-0.001"})
+    fees, unknown = discover_cex_fees(venue, ["BTC-USDT"])
+    assert fees == {"BTC-USDT": {"maker": 0.0008, "taker": 0.001}}
+    assert unknown == ()
+
+
+@pytest.mark.parametrize("venue_cls", [BinanceVenue, BybitVenue])
+def test_other_venues_fetch_trade_fee_unchanged_unknown(venue_cls):
+    """The sign interpretation is OKX-only. Binance/Bybit do not
+    implement fetch_trade_fee (base contract refuses), so their
+    fees stay unknown in discovery -- unchanged behaviour, no
+    OKX convention applied to another venue."""
+    venue = venue_cls(mode="paper", api_key="k", api_secret="s")
+    with pytest.raises(NotImplementedError):
+        venue.fetch_trade_fee("BTCUSDT")
+    fees, unknown = discover_cex_fees(venue, ["BTCUSDT"])
+    assert fees == {}
+    assert unknown == ("BTCUSDT",)
 
 
 def test_discover_instruments_never_raises_and_dedupes():

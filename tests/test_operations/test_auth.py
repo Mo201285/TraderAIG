@@ -855,10 +855,12 @@ def test_enforcement_off_when_explicitly_disabled_and_says_so(client, monkeypatc
     from governance.auth import auth as auth_svc
     headers = {"Authorization": f"Bearer {auth_svc.issue(uid)[0]}"}
 
-    # An anonymous caller sees only the liveness set now; the "off" posture
-    # is reported to an authenticated reader, not to the world.
-    assert set(client.get("/system/health").json()) == {
-        "ok", "overall", "generated_at"}
+    # An anonymous caller sees the liveness set plus one boolean: the
+    # gate's posture is world-readable as auth.enforcement_enabled only
+    # -- no tenancy, no principal, no venue state.
+    anon = client.get("/system/health").json()
+    assert set(anon) == {"ok", "overall", "generated_at", "auth"}
+    assert anon["auth"] == {"enforcement_enabled": False}
     health = client.get("/system/health", headers=headers).json()
 
     assert health["auth"]["enforcement_enabled"] is False
@@ -896,11 +898,13 @@ def test_with_enforcement_on_a_post_without_a_token_is_refused(client, monkeypat
     assert res.status_code == 401
     assert "TRADERAIG_AUTH=1" in res.json()["enforcement"]
 
-    # An anonymous caller sees only the liveness set now: the gate's
-    # posture is no longer world-readable, and `authenticated` is never
-    # asserted about a caller that presented nothing.
-    assert set(client.get("/system/health").json()) == {
-        "ok", "overall", "generated_at"}
+    # An anonymous caller sees the liveness set plus one boolean: the
+    # gate's posture is world-readable as auth.enforcement_enabled only,
+    # and `authenticated` is never asserted about a caller that presented
+    # nothing.
+    anon = client.get("/system/health").json()
+    assert set(anon) == {"ok", "overall", "generated_at", "auth"}
+    assert anon["auth"] == {"enforcement_enabled": True}
 
     # ...and the same endpoint reports True to a caller that DID sign in
     token = client.post("/auth/login", json={
@@ -974,10 +978,12 @@ def test_reads_require_a_credential_when_enforcement_is_on(client, monkeypatch):
     assert health["tenancy"]["data_isolated_per_user"] is False
 
     # /system/health stays reachable (200) for an anonymous caller, but as a
-    # liveness point only -- the gate's posture is no longer world-readable.
+    # liveness point plus one boolean -- the gate's posture is world-readable
+    # as auth.enforcement_enabled only; the tenancy report stays gated.
     anon = client.get("/system/health")
     assert anon.status_code == 200
-    assert set(anon.json()) == {"ok", "overall", "generated_at"}
+    assert set(anon.json()) == {"ok", "overall", "generated_at", "auth"}
+    assert anon.json()["auth"] == {"enforcement_enabled": True}
 
 
 def test_the_machine_token_may_read(client, monkeypatch):

@@ -65,11 +65,14 @@ TOKEN_VERSION = "v1"
 # Routes that must stay reachable WITHOUT a session while enforcement is on.
 # Each one is a deliberate exception, not an oversight:
 #   /auth/*        - you cannot authenticate with a session you do not have yet
-#   /system/health - liveness only: the handler answers an anonymous caller
-#                       with {ok, overall, generated_at} and nothing else, so
-#                       a watchdog or a human can see the box is up without
-#                       being handed the auth/tenancy model or live venue
-#                       state. The full report needs a session (or a service
+#   /system/health - liveness plus one boolean: the handler answers
+#                       an anonymous caller with {ok, overall,
+#                       generated_at} plus auth: {enforcement_enabled}
+#                       and nothing else, so a watchdog or a human
+#                       can see the box is up and whether the session
+#                       gate is on, without being handed the
+#                       auth/tenancy model or live venue state. The
+#                       full report needs a session (or a service
 #                       token, or loopback).
 #   /payments/webhook - a payment provider calls this signed callback, has no
 #                       session and never will; it is verified by HMAC instead

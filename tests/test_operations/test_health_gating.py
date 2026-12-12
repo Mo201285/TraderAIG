@@ -2,11 +2,13 @@
 
 Device port of the cloud test_health_gating.py (same contract, device
 differences noted):
-- GET /system/health answers an anonymous caller with liveness only
-  ({ok, overall, generated_at}); the full report needs a session, a service
-  token, a developer token, or loopback. On this box the full report carries
-  LIVE venue state (MT5 availability, reconciliation passes, history sync),
-  so the strip matters more here, not less.
+- GET /system/health answers an anonymous caller with liveness plus one
+  boolean ({ok, overall, generated_at} plus auth: {enforcement_enabled});
+  the full report needs a session, a service token, a developer token, or
+  loopback. On this box the full report carries LIVE venue state (MT5
+  availability, reconciliation passes, history sync), so the strip matters
+  more here, not less. The one boolean names no principal, no tenancy
+  model and no venue state.
 - GET /openapi.json, /docs, /redoc, /auth/session, /auth/rate-limit need a
   session (a service token also reads); anonymous callers get 401.
 - GET /auth/firebase/policy stays open HERE: Firebase is still live on the
@@ -91,12 +93,23 @@ def test_anonymous_health_is_liveness_only(client):
     res = client.get("/system/health")
     assert res.status_code == 200
     body = res.json()
-    assert set(body.keys()) == {"ok", "overall", "generated_at"}
+    assert set(body.keys()) == {"ok", "overall", "generated_at", "auth"}
     assert isinstance(body["ok"], bool)
     assert body["overall"] in ("Healthy", "Degraded", "Disconnected", "Error")
-    for leaked in ("components", "tenancy", "auth", "governance",
+    # The liveness response carries exactly one auth field: whether the
+    # session gate is on. Everything else stays stripped.
+    assert body["auth"] == {"enforcement_enabled": True}
+    for leaked in ("components", "tenancy", "governance",
                    "mt5_history_sync"):
         assert leaked not in body, leaked
+
+
+def test_anonymous_health_reports_enforcement_off(monkeypatch, client):
+    """With TRADERAIG_AUTH=0 the liveness boolean is False, not absent."""
+    monkeypatch.setenv("TRADERAIG_AUTH", "0")
+    body = client.get("/system/health").json()
+    assert set(body.keys()) == {"ok", "overall", "generated_at", "auth"}
+    assert body["auth"] == {"enforcement_enabled": False}
 
 
 def test_authenticated_health_is_full(client, operator):

@@ -58,9 +58,11 @@ def test_tenant_route_requires_session_without_env(two_tenants):
     assert block["reads_gated"] is True
     assert block["authenticated"] is True
     assert client.get("/account", headers=_bearer(token)).status_code == 200
-    # ...and an anonymous caller sees only the liveness set, never the report.
-    assert set(client.get("/system/health").json()) == {
-        "ok", "overall", "generated_at"}
+    # ...and an anonymous caller sees the liveness set plus one boolean,
+    # never the tenancy report.
+    anon = client.get("/system/health").json()
+    assert set(anon) == {"ok", "overall", "generated_at", "auth"}
+    assert anon["auth"] == {"enforcement_enabled": True}
 
 
 def test_reference_reads_stay_open_under_multi_tenant(two_tenants):

@@ -204,10 +204,11 @@ def test_health_reports_off_when_explicitly_disabled(client, monkeypatch):
     assert res.status_code == 201
     headers = {"Authorization":
                f"Bearer {auth_svc.issue(res.json()['user_id'])[0]}"}
-    # An anonymous caller sees only the liveness set; the "off" posture is
-    # reported to an authenticated reader.
-    assert set(client.get("/system/health").json()) == {
-        "ok", "overall", "generated_at"}
+    # An anonymous caller sees the liveness set plus one boolean: the
+    # "off" posture is world-readable as auth.enforcement_enabled only.
+    anon = client.get("/system/health").json()
+    assert set(anon) == {"ok", "overall", "generated_at", "auth"}
+    assert anon["auth"] == {"enforcement_enabled": False}
     health = client.get("/system/health", headers=headers).json()
     assert health["auth"]["enforcement_enabled"] is False
     assert "NOT enforced" in health["tenancy"]["auth_enforcement"]

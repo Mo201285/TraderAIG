@@ -939,16 +939,22 @@ def system_health(request: Request) -> Dict:
     }
     if _health_full_for(request):
         return full
-    # Anonymous caller (no valid credential, not loopback): liveness only.
-    # The full report names the auth/tenancy model, the service-token rails
-    # and LIVE venue state (MT5 availability, reconciliation passes, history
-    # sync, experience counts), and the unauthenticated callers of this box
-    # only need to know it is up — so they get {ok, overall, generated_at}
-    # and nothing else. Authenticated callers (session, service token,
-    # developer token) and loopback keep the full report; the gate is the
-    # credential, not the path.
+    # Anonymous caller (no valid credential, not loopback): liveness
+    # plus one boolean. The full report names the auth/tenancy model,
+    # the service-token rails and LIVE venue state (MT5 availability,
+    # reconciliation passes, history sync, experience counts), and the
+    # unauthenticated callers of this box only need to know it is up
+    # and whether the session gate is on -- so they get {ok, overall,
+    # generated_at} plus auth: {enforcement_enabled} and nothing else.
+    # Authenticated callers (session, service token, developer token)
+    # and loopback keep the full report; the gate is the credential,
+    # not the path. One boolean names no principal, no tenancy model,
+    # no venue state and no token rails, so it cannot leak who or what
+    # is behind the gate -- it only lets the login page say whether
+    # the gate is on before anyone has a session.
     return {"ok": full["ok"], "overall": full["overall"],
-            "generated_at": full["generated_at"]}
+            "generated_at": full["generated_at"],
+            "auth": {"enforcement_enabled": full["auth"]["enforcement_enabled"]}}
 
 
 def _mt5_history_sync_status() -> Dict[str, Any]:

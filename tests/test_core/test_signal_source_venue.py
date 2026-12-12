@@ -350,6 +350,8 @@ def test_engine_default_is_cloud_and_sets_no_preference():
     assert plane.source_preferences() == {}
     assert engine.status()["signal_source"] == "cloud"
     assert engine.status()["signal_source_preferences"] == {}
+    # No window yet: the actual owner is honestly None, not "cloud".
+    assert engine.status()["window_sources"] == {"BTCUSD/M15": None}
 
 
 def test_engine_venue_pins_m15_and_h1():
@@ -363,6 +365,44 @@ def test_engine_venue_pins_m15_and_h1():
     assert status["signal_source"] == "venue"
     assert status["signal_source_preferences"] == {
         "BTCUSD/M15": "mt5", "BTCUSD/H1": "mt5"}
+    assert status["window_sources"] == {
+        "BTCUSD/M15": None, "BTCUSD/H1": None}
+
+
+def test_engine_status_exposes_actual_window_source_after_fallback():
+    """2026-12-12 regression: a configured-cloud engine whose window
+    fell back to venue bars after a transient cloud failure must say
+    so in status -- signal_source (configured) stays "cloud" while
+    window_sources (actual) reads "mt5" -- and must return to cloud
+    once the cloud feed recovers, without a restart."""
+    plane = MarketPlane(min_pull_interval=0.0, fallback_retry_interval=0.0)
+    engine = _make_engine(plane)
+    # The constructor registers the real feeds; replace them with fakes
+    # before any read so no network/terminal is involved.
+    cloud = _FakeFetcher(error=RuntimeError("HTTP 504"))
+    plane.register_feed("cloud", cloud)
+    plane.register_feed("twelvedata",
+                        _FakeFetcher(error=RuntimeError("no key")))
+    plane.register_feed("mt5", _FakeFetcher(bars=_bars(close=46000.0)))
+    plane.register_feed("cex",
+                        _FakeFetcher(error=RuntimeError("crypto only")))
+
+    plane.read("BTCUSD", "M15", 10)
+    status = engine.status()
+    assert status["signal_source"] == "cloud"
+    assert status["window_sources"] == {"BTCUSD/M15": "mt5"}
+    assert plane.window("BTCUSD", "M15").fallback_from == "cloud"
+
+    # Cloud recovers: two consecutive successful probes return the
+    # window, and status tracks the actual owner back to cloud.
+    cloud._error = None
+    cloud._bars = _bars(close=44000.0)
+    plane.read("BTCUSD", "M15", 10)
+    assert engine.status()["window_sources"] == {"BTCUSD/M15": "mt5"}
+    plane.read("BTCUSD", "M15", 10)
+    status = engine.status()
+    assert status["signal_source"] == "cloud"
+    assert status["window_sources"] == {"BTCUSD/M15": "cloud"}
 
 
 def test_engine_venue_invalid_signal_source_raises():

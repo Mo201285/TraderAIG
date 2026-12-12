@@ -28,6 +28,12 @@ Design rules (institutional, not clever):
     recorded (`shadowed`) and never replaces live data.
   * Honest freshness: every quote/window reports `fresh` / `stale` / `missing`
     from real timestamps. Nothing is reported healthy because a file exists.
+  * No silent sticky fallback: when a pull falls back past a failed
+    higher-ranked feed, the window records what it fell back from, the
+    re-own is logged at warning level, and the window periodically probes
+    the highest-ranked feed and returns to it once recovery is confirmed
+    (see `DEFAULT_FALLBACK_RETRY_SECONDS`). A transient feed failure must
+    never silently change the effective signal source until a restart.
   * Never brick the trading path: feed pulls and bridge reads are best-effort,
     failures are logged and return empty, exactly like the durable boards.
   * Isolation: the module exposes a singleton for the live process, but the
@@ -80,6 +86,19 @@ SOURCE_PRIORITY: Dict[str, int] = {
     "backtest": 10,
     "demo": 10,
 }
+
+# Fallback expiry (2026-12-12 incident: a one-off cloud-candle HTTP 504
+# re-owned a December window to venue bars, where it then stayed silently
+# for ~7.5 hours because the owner is always tried first and the
+# highest-ranked feed was never retried). A window that fell back past a
+# failed higher-ranked feed now probes the highest-ranked feed at most
+# once per retry interval and returns to it only after that many
+# *consecutive* successful probes. The interval bounds how often the
+# window can change source; the consecutive-success requirement means one
+# lucky answer from a flapping feed never moves the window, and
+# alternating success/failure never re-owns at all.
+DEFAULT_FALLBACK_RETRY_SECONDS: float = 300.0
+DEFAULT_FALLBACK_RECOVERY_SUCCESSES: int = 2
 
 
 def _now() -> float:
@@ -189,6 +208,17 @@ class FeedWindow:
     seq: int = 0
     shadowed: List[Dict[str, Any]] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
+    # Fallback state: set only when a pull fell back past a failed
+    # higher-ranked feed (never for a window that merely happens to be
+    # owned by a lower-ranked publisher). `fallback_from` is the
+    # highest-ranked feed whose recovery is awaited; "" means the window
+    # is not on fallback. The probe schedule and the consecutive-success
+    # count live on the window so snapshot/status can report them and a
+    # reset/prune drops them with the window.
+    fallback_from: str = ""
+    fallback_since: float = 0.0
+    fallback_next_retry_at: float = 0.0
+    fallback_recovery_successes: int = 0
 
     @property
     def last_bar_time(self) -> float:
@@ -240,6 +270,11 @@ class FeedWindow:
                          if self.bars else None),
             "shadowed_sources": self.shadowed[-5:],
             "errors": self.errors[-3:],
+            "fallback_from": self.fallback_from or None,
+            "fallback_since": self.fallback_since or None,
+            "fallback_next_retry_at": self.fallback_next_retry_at or None,
+            "fallback_recovery_successes":
+                self.fallback_recovery_successes,
         }
 
 
@@ -339,7 +374,11 @@ class MarketPlane:
     def __init__(self, *, max_bars: int = 600, max_windows: int = 64,
                  max_shadow: int = 5, max_errors: int = 5,
                  stale_quote_seconds: float = DEFAULT_STALE_QUOTE_SECONDS,
-                 min_pull_interval: float = 5.0) -> None:
+                 min_pull_interval: float = 5.0,
+                 fallback_retry_interval: float =
+                 DEFAULT_FALLBACK_RETRY_SECONDS,
+                 fallback_recovery_successes: int =
+                 DEFAULT_FALLBACK_RECOVERY_SUCCESSES) -> None:
         self._lock = threading.RLock()
         self._windows: Dict[Tuple[str, str, str], FeedWindow] = {}
         self._last_pull_at: Dict[Tuple[str, str, str], float] = {}
@@ -361,6 +400,10 @@ class MarketPlane:
         self._max_errors = max_errors
         self._stale_quote_seconds = stale_quote_seconds
         self._min_pull_interval = float(min_pull_interval)
+        self._fallback_retry_interval = max(
+            0.0, float(fallback_retry_interval))
+        self._fallback_recovery_successes = max(
+            1, int(fallback_recovery_successes))
         self._publishes = 0
         self._reads = 0
         self._pulls = 0
@@ -579,11 +622,60 @@ class MarketPlane:
                 | {symbol for item_scope, symbol, _ in self._windows
                    if item_scope == scope})
 
+    # -- window ownership: re-own logging + fallback state ---------------
+    @staticmethod
+    def _clear_fallback(win: FeedWindow) -> None:
+        win.fallback_from = ""
+        win.fallback_since = 0.0
+        win.fallback_next_retry_at = 0.0
+        win.fallback_recovery_successes = 0
+
+    @staticmethod
+    def _log_reown(win: FeedWindow, old_source: str, new_source: str,
+                   cause: str) -> None:
+        """A window changing owner is always visible, never silent.
+
+        The 2026-12-12 defect was not the fallback itself (serving venue
+        bars beats serving nothing) but that nobody could see it: status
+        kept reporting the configured source and no log line named the
+        change. Every owner change now logs at warning level with the
+        symbol/timeframe, old -> new owner, and the cause. There is no
+        feed-health alert emitter in the plane to route through (the
+        governor's feed-health check is candidate-time, not an event
+        source), so the warning log is the mechanism.
+        """
+        if old_source and new_source and old_source != new_source:
+            log.warning(
+                "market plane: window %s %s re-owned %s -> %s (%s)",
+                win.symbol, win.timeframe, old_source, new_source,
+                cause or "owner change")
+
+    def _note_owner(self, win: FeedWindow, old_source: str,
+                    new_source: str, cause: str,
+                    pinned: bool = False) -> None:
+        """Record an owner assignment: log a change, maintain fallback.
+
+        A pinned window is a governance decision, not a fallback, so the
+        pin clears fallback state. Publishing from the feed the window
+        fell back from (or a higher-ranked one) ends the fallback;
+        publishing from the fallback owner itself, or from a feed still
+        below the awaited one, preserves it.
+        """
+        self._log_reown(win, old_source, new_source, cause)
+        if pinned:
+            self._clear_fallback(win)
+        elif win.fallback_from and (
+                new_source == win.fallback_from
+                or source_rank(new_source)
+                > source_rank(win.fallback_from)):
+            self._clear_fallback(win)
+
     # -- candles (bars): full-series publish ----------------------------
     def publish_candles(self, symbol: str, timeframe: str,
                         candles: Sequence[Candle], source: str = "mt5",
                         *, fetched_at: Optional[float] = None,
                         account_scope: str = "", reown: bool = False,
+                        reown_reason: str = "",
                         ) -> Optional[FeedWindow]:
         """Publish a real bar window for (symbol, timeframe) from a live feed.
 
@@ -630,8 +722,16 @@ class MarketPlane:
             if win is None:
                 win = FeedWindow(symbol=sym, timeframe=tf)
                 self._windows[key] = win
+            old_source = win.source
             win.bars = bars[-self._max_bars:]
             win.source = source or win.source or "unknown"
+            cause = reown_reason or (
+                "source preference pin" if pref is not None
+                else "higher-ranked publish"
+                if source_rank(win.source) > source_rank(old_source)
+                else "re-own publish")
+            self._note_owner(win, old_source, win.source, cause,
+                             pinned=pref is not None)
             win.version += 1
             win.fetched_at = float(fetched_at) if fetched_at else _now()
             self._seq += 1
@@ -698,7 +798,13 @@ class MarketPlane:
                     continue  # out-of-order frame: never rewrite history
             if accepted:
                 del win.bars[:-self._max_bars]
+                old_source = win.source
                 win.source = source or win.source or "unknown"
+                self._note_owner(
+                    win, old_source, win.source,
+                    "source preference pin" if pref is not None
+                    else "streaming append",
+                    pinned=pref is not None)
                 win.version += 1
                 win.fetched_at = float(fetched_at) if fetched_at else _now()
                 self._seq += 1
@@ -891,6 +997,37 @@ class MarketPlane:
                 canonical_symbol(symbol),
                 canonical_timeframe(timeframe)))
 
+    def window_sources(self, symbols: Optional[Sequence[str]] = None,
+                       timeframes: Optional[Sequence[str]] = None, *,
+                       account_scope: str = "",
+                       ) -> Dict[str, Optional[str]]:
+        """Actual window owner per "SYMBOL/TIMEFRAME" (None = no window).
+
+        This is the truth status surfaces must report alongside any
+        *configured* source: a configured "cloud" engine whose window
+        fell back to venue bars reads {"BTCUSD/M15": "mt5"} here, so
+        status can never claim cloud while serving venue bars. With no
+        symbols/timeframes, every existing window in the scope is
+        reported; with them, exactly that grid (missing windows are
+        None, never guessed).
+        """
+        scope = str(account_scope or "").strip()
+        with self._lock:
+            if symbols is None and timeframes is None:
+                return {f"{sym}/{tf}": (win.source or None)
+                        for (item_scope, sym, tf), win
+                        in sorted(self._windows.items())
+                        if item_scope == scope}
+            out: Dict[str, Optional[str]] = {}
+            for symbol in symbols or []:
+                sym = canonical_symbol(symbol)
+                for timeframe in timeframes or []:
+                    tf = canonical_timeframe(timeframe)
+                    win = self._windows.get((scope, sym, tf))
+                    out[f"{sym}/{tf}"] = (
+                        (win.source or None) if win is not None else None)
+            return out
+
     def candles(self, symbol: str, timeframe: str,
                 limit: Optional[int] = None, *,
                 account_scope: str = "") -> List[Candle]:
@@ -967,12 +1104,27 @@ class MarketPlane:
                 return False
             owner_registered = win.source in feeds if win is not None else False
             pref = self._preference_for(account_scope, symbol, timeframe)
+            # Fallback expiry: a window that fell back past a failed
+            # higher-ranked feed is due a recovery probe once its retry
+            # time arrives, even while its fallback bars are fresh and
+            # current -- freshness of the *wrong* source must not make
+            # the fallback permanent. (The min-pull throttle above still
+            # bounds probe frequency from below.)
+            fallback_due = bool(
+                pref is None and win is not None and win.bars
+                and win.fallback_from and win.source
+                and win.source != win.fallback_from
+                and now >= win.fallback_next_retry_at
+                and any(source_rank(feed) > source_rank(win.source)
+                        for feed in feeds))
         if win is None or not win.bars:
             return True
         # A pinned window owned by another source must be re-pulled from
         # the pinned feed: the pin, not the owner, decides the source.
         if (pref is not None and win is not None and win.source
                 and win.source.lower() != pref):
+            return True
+        if fallback_due:
             return True
         # A window owned by a publishing producer that is NOT a registered
         # feed (e.g. `bridge:file` appending frames) must still be able to yield
@@ -1011,10 +1163,16 @@ class MarketPlane:
         On failure the pull tries the next-ranked feed, so a dead primary
         never starves the window while a lower-ranked feed holds real
         history. The fallback publish re-owns the window — visibly, in
-        `win.source` and the window's error record — and the window then
-        stays with the fallback until a restart re-pulls from the
-        highest-ranked feed. Provenance is never faked: the window's source
-        is always the feed whose bars it actually holds.
+        `win.source`, the window's error record, and a warning log line —
+        and the window records what it fell back from. The fallback then
+        *expires*: once its retry time arrives, a pull first probes the
+        highest-ranked feed and returns the window to it after
+        `fallback_recovery_successes` consecutive successful probes,
+        probing at most once per `fallback_retry_interval`. A transient
+        failure therefore cannot change the effective signal source
+        indefinitely, and a flapping primary cannot thrash the window.
+        Provenance is never faked: the window's source is always the
+        feed whose bars it actually holds.
         """
         with self._lock:
             feeds = {source: fetcher for (scope, source), fetcher
@@ -1024,6 +1182,7 @@ class MarketPlane:
         if not feeds:
             return None
         ranked = sorted(feeds, key=lambda s: (source_rank(s), s), reverse=True)
+        highest = ranked[0]
         pref = self._preference_for(account_scope, symbol, timeframe)
         if pref is not None:
             if pref not in feeds:
@@ -1046,21 +1205,80 @@ class MarketPlane:
             # that this window now belongs to the pinned feed).
             candidates = [pref]
             reown_flags = [owner != pref]
-        elif owner in feeds:
+            for index, source in enumerate(candidates):
+                window = self._fetch_into(
+                    source, feeds[source], symbol, timeframe, count, now,
+                    account_scope, reown=reown_flags[index],
+                    reown_reason="source preference pin",
+                )
+                if window is not None:
+                    return window
+            return None
+
+        # Fallback recovery probe: due, unpinned, and a higher-ranked
+        # feed than the fallback owner is registered. Probe the
+        # highest-ranked feed only -- stepping back up through
+        # intermediate feeds would re-own the window (and change its
+        # bars) once per step for no benefit.
+        probed = ""
+        with self._lock:
+            win = self._windows.get((account_scope, symbol, timeframe))
+            owner = win.source if win is not None else ""
+            probe_due = bool(
+                win is not None and win.fallback_from and owner
+                and owner != highest
+                and source_rank(highest) > source_rank(owner)
+                and now >= win.fallback_next_retry_at)
+            if probe_due and win.fallback_from != highest:
+                # The registry changed under the fallback (e.g. the
+                # awaited feed was unregistered): await the current
+                # highest-ranked feed, and restart the success count --
+                # successes against another feed prove nothing here.
+                win.fallback_from = highest
+                win.fallback_recovery_successes = 0
+        if probe_due:
+            probed = highest
+            window = self._probe_recovery(
+                highest, feeds[highest], symbol, timeframe, count, now,
+                account_scope, owner)
+            if window is not None:
+                return window
+            # Unconfirmed or failed probe: fall through to the normal
+            # owner-first pull below, excluding the probed feed so one
+            # pull never fetches it twice and an unconfirmed success
+            # cannot re-own through the fallback chain.
+
+        if owner in feeds:
             candidates = [owner] + [s for s in ranked if s != owner]
-            reown_flags = [False] + [True] * (len(candidates) - 1)
         else:
             # Highest rank wins; a rank tie resolves by name so the pull target
             # is never left to dict ordering.
-            candidates = ranked
-            reown_flags = [False] + [True] * (len(candidates) - 1)
+            candidates = list(ranked)
+        if probed:
+            candidates = [s for s in candidates if s != probed]
+        failed = []
         for index, source in enumerate(candidates):
+            if failed and source != highest:
+                reason = (
+                    f"fallback after {', '.join(failed)} failed; "
+                    f"will retry {highest} every "
+                    f"{self._fallback_retry_interval:.0f}s")
+            elif failed and owner and owner != source:
+                reason = ("recovery to highest-ranked feed after "
+                          f"{', '.join(failed)} failed")
+            else:
+                reason = ""
             window = self._fetch_into(
                 source, feeds[source], symbol, timeframe, count, now,
-                account_scope, reown=reown_flags[index],
+                account_scope, reown=index > 0,
+                reown_reason=reason,
             )
             if window is not None:
+                self._note_pull_outcome(
+                    window, owner_before=owner, source=source,
+                    highest=highest, failed=failed, now=now)
                 return window
+            failed.append(source)
             if index + 1 < len(candidates):
                 log.warning(
                     "market plane: feed %s failed for %s %s; trying the next feed",
@@ -1068,11 +1286,101 @@ class MarketPlane:
                 )
         return None
 
-    def _fetch_into(self, source: str, fetcher: CandleFetcher, symbol: str,
+    def _probe_recovery(self, source: str, fetcher: CandleFetcher,
+                        symbol: str, timeframe: str, count: int,
+                        now: float, account_scope: str,
+                        owner: str) -> Optional[FeedWindow]:
+        """One recovery probe of the highest-ranked feed.
+
+        Returns the re-owned window only once recovery is confirmed
+        (`fallback_recovery_successes` consecutive successful probes);
+        otherwise returns None and the caller serves/pulls the fallback
+        owner as usual. A successful-but-unconfirmed probe's bars are
+        deliberately not published: publishing them would move the
+        window on a single lucky answer from a possibly flapping feed.
+        """
+        bars = self._fetch_bars(source, fetcher, symbol, timeframe,
+                                count, now, account_scope)
+        if bars:
+            with self._lock:
+                win = self._windows.get((account_scope, symbol, timeframe))
+                successes = 1
+                if win is not None:
+                    win.fallback_recovery_successes += 1
+                    successes = win.fallback_recovery_successes
+                    if successes < self._fallback_recovery_successes:
+                        win.fallback_next_retry_at = (
+                            now + self._fallback_retry_interval)
+            if successes >= self._fallback_recovery_successes:
+                return self.publish_candles(
+                    symbol, timeframe, list(bars), source=source,
+                    fetched_at=now, account_scope=account_scope,
+                    reown=True,
+                    reown_reason=(
+                        f"fallback recovery confirmed: {source} succeeded "
+                        f"{successes} consecutive probe(s)"))
+            log.warning(
+                "market plane: window %s %s fallback recovery probe %s "
+                "succeeded (%d/%d); staying on fallback %s until "
+                "recovery is confirmed",
+                symbol, timeframe, source, successes,
+                self._fallback_recovery_successes, owner)
+            return None
+        with self._lock:
+            win = self._windows.get((account_scope, symbol, timeframe))
+            if win is not None:
+                win.fallback_recovery_successes = 0
+                win.fallback_next_retry_at = (
+                    now + self._fallback_retry_interval)
+        log.warning(
+            "market plane: window %s %s fallback recovery probe %s "
+            "failed; staying on fallback %s, next retry in %.0fs",
+            symbol, timeframe, source, owner,
+            self._fallback_retry_interval)
+        return None
+
+    def _note_pull_outcome(self, win: FeedWindow, *, owner_before: str,
+                           source: str, highest: str,
+                           failed: List[str], now: float) -> None:
+        """Maintain fallback state after a successful pull.
+
+        Reaching the highest-ranked feed ends any fallback. Succeeding
+        only after a higher-ranked feed failed in this pull *enters*
+        fallback (awaiting the highest-ranked feed). An owner refresh
+        with no failure preserves whatever state the window already had
+        -- in particular a lower-ranked owner that was published, not
+        fallen back to, never acquires fallback state.
+        """
+        with self._lock:
+            if source == highest:
+                self._clear_fallback(win)
+                return
+            if not any(source_rank(feed) > source_rank(source)
+                       for feed in failed):
+                return
+            newly = not win.fallback_from
+            if newly:
+                win.fallback_since = now
+            win.fallback_from = highest
+            win.fallback_recovery_successes = 0
+            win.fallback_next_retry_at = now + self._fallback_retry_interval
+            if newly and not owner_before:
+                # Initial acquisition from a fallback has no previous
+                # owner, so the re-own log cannot name it; log the
+                # fallback entry explicitly instead of silently.
+                log.warning(
+                    "market plane: window %s %s acquired from fallback "
+                    "%s after %s failed; will retry %s every %.0fs",
+                    win.symbol, win.timeframe, source,
+                    ", ".join(failed), highest,
+                    self._fallback_retry_interval)
+
+    def _fetch_bars(self, source: str, fetcher: CandleFetcher, symbol: str,
                     timeframe: str, count: int,
                     now: float,
-                    account_scope: str = "", reown: bool = False,
-                    ) -> Optional[FeedWindow]:
+                    account_scope: str = "",
+                    ) -> Optional[List[Candle]]:
+        """Fetch bars without publishing (None = the feed failed)."""
         with self._lock:
             key = (account_scope, symbol, timeframe)
             self._last_pull_at[key] = now
@@ -1094,9 +1402,22 @@ class MarketPlane:
             return None
         with self._lock:
             self._pulls += 1
-        return self.publish_candles(symbol, timeframe, list(bars or []),
+        return list(bars or [])
+
+    def _fetch_into(self, source: str, fetcher: CandleFetcher, symbol: str,
+                    timeframe: str, count: int,
+                    now: float,
+                    account_scope: str = "", reown: bool = False,
+                    reown_reason: str = "",
+                    ) -> Optional[FeedWindow]:
+        bars = self._fetch_bars(source, fetcher, symbol, timeframe,
+                                count, now, account_scope)
+        if bars is None:
+            return None
+        return self.publish_candles(symbol, timeframe, bars,
                                     source=source, fetched_at=now,
-                                    account_scope=account_scope, reown=reown)
+                                    account_scope=account_scope, reown=reown,
+                                    reown_reason=reown_reason)
 
     def refresh(self, symbol: str, timeframe: str, count: int = 300,
                 source: Optional[str] = None, *,
@@ -1439,6 +1760,12 @@ class MarketPlaneScope:
     def window(self, symbol: str, timeframe: str) -> Optional[FeedWindow]:
         return self.plane.window(symbol, timeframe,
                                  account_scope=self.account_scope)
+
+    def window_sources(self, symbols: Optional[Sequence[str]] = None,
+                       timeframes: Optional[Sequence[str]] = None,
+                       ) -> Dict[str, Optional[str]]:
+        return self.plane.window_sources(
+            symbols, timeframes, account_scope=self.account_scope)
 
     def candles(self, symbol: str, timeframe: str,
                 limit: Optional[int] = None) -> List[Candle]:

@@ -1330,6 +1330,32 @@ class LiveEngine:
         log.info("LiveEngine stopped")
 
     # -- Status ---------------------------------------------------------
+    def _window_sources(self, plane: Any) -> Dict[str, Optional[str]]:
+        """Actual window owner per symbol/timeframe, from the plane.
+
+        `signal_source` is the *configured* source; this is the truth
+        next to it. On 2026-12-12 a configured-cloud engine served
+        venue bars for ~7.5 hours after a transient cloud failure
+        re-owned its windows, while status kept reporting "cloud"
+        because the window owner was never exposed. A missing window
+        reports None -- never the configured source as a guess.
+        Fail-soft: a plane without the read (or a broken one) yields {}
+        rather than breaking status.
+        """
+        if plane is None:
+            return {}
+        timeframes = [self._timeframe]
+        if self._htf_timeframe and self._htf_timeframe != self._timeframe:
+            timeframes.append(self._htf_timeframe)
+        try:
+            sources = plane.window_sources(self._symbols, timeframes)
+        except Exception:  # noqa: BLE001 - status must never fail on this
+            return {}
+        if not isinstance(sources, dict):
+            return {}
+        return {str(key): (str(value) if value else None)
+                for key, value in sources.items()}
+
     def status(self) -> Dict:
         plane = getattr(self, "_plane", None)
         base = self._adapter.status()
@@ -1345,6 +1371,9 @@ class LiveEngine:
             "signal_source": getattr(self, "_signal_source", "cloud"),
             "signal_source_preferences": (
                 plane.source_preferences() if plane is not None else []),
+            # Actual window owners, beside the configured signal_source
+            # above: the two differing is exactly a live fallback.
+            "window_sources": self._window_sources(plane),
             "errors": self._errors[-5:],
             "running": bool(self._thread and self._thread.is_alive()),
             "last_stop": self._last_stop or self._read_last_stop(),

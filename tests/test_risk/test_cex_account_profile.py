@@ -19,10 +19,11 @@
     + null refused, own file passes, wrong-venue / stated-server
     refuse;
 (f) the shipped okx-demo profile: loads from the shipped registry
-    and refuses on exactly its two pending inputs;
+    bound to its credentials reference and adopted cleared file,
+    and validates clean;
 (g) live check: a CEX profile refuses verify_wrong_venue before
     the terminal is touched;
-(h) CLI: --validate on okx-demo exits 2, --show prints the derived
+(h) CLI: --validate on okx-demo exits 0, --show prints the derived
     watch cadence, --list names the shipped profile.
 """
 from __future__ import annotations
@@ -599,12 +600,13 @@ def test_okx_demo_loads_from_shipped_registry():
     assert demo.sizing_base == {
         "basis": "equity", "risk_per_trade_pct": 1.0,
         "nominal_cap_pct": 6.0}
-    assert demo.cleared_file is None
+    assert demo.cleared_file == (
+        "../files/cex-venue-retest/cleared_strategies.json")
     assert demo.session == {"mode": "24/7"}
     assert demo.competition_id is None
     assert demo.exchange == "okx"
     assert demo.mode == "testnet"
-    assert demo.credentials_ref is None
+    assert demo.credentials_ref == "cex.okx.demo"
     assert demo.market_type == "spot"
     assert demo.symbols is None
     assert demo.fees is None
@@ -612,11 +614,10 @@ def test_okx_demo_loads_from_shipped_registry():
     assert demo.is_monitoring_only is False
 
 
-def test_okx_demo_refuses_on_its_two_pending_inputs_only():
+def test_okx_demo_validates_clean_with_bound_inputs():
     result = okx_demo().validate()
-    assert result.ok is False
-    assert result.codes() == (
-        "credentials_ref_required", "cleared_file_required")
+    assert result.ok is True
+    assert result.codes() == ()
     assert result.unknowns == ("fees", "limits_provider")
 
 
@@ -661,11 +662,14 @@ def test_live_check_mt5_still_discovers_symbols():
 # (h) CLI
 # ---------------------------------------------------------------------------
 
-def test_cli_validate_okx_demo_exits_two(capsys):
+def test_cli_validate_okx_demo_exits_zero(capsys):
     assert ap.main([
         "--registry", str(DEFAULT_REGISTRY_PATH),
-        "--profile", "okx-demo", "--validate"]) == 2
-    assert "credentials_ref_required" in capsys.readouterr().out
+        "--profile", "okx-demo", "--validate"]) == 0
+    out = capsys.readouterr().out
+    assert "valid: yes" in out
+    assert "credentials_ref_required" not in out
+    assert "cleared_file_required" not in out
 
 
 def test_cli_show_okx_demo_prints_watch_cadence(capsys):

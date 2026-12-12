@@ -103,8 +103,11 @@ MONEY_EPSILON = 0.005
 #: "recommendation_outcome" is the recommendations step-5 proposal
 #: source: drafts built from measured recommendation outcomes, always
 #: status "proposed" until governance moves them.
+#: "alpha_decay" is the institutional-balance decay monitor source:
+#: descriptive live-vs-documented EV checks, proposed only, never
+#: an automatic demotion.
 LESSON_SOURCES = ("daily_review", "weekly_verdict", "sprint",
-                  "manual", "recommendation_outcome")
+                  "manual", "recommendation_outcome", "alpha_decay")
 
 
 class LessonStatus(str, Enum):

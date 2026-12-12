@@ -193,6 +193,7 @@ PROFILE_FIELDS = (
     "fees",
     "contract",
     "watch_cadence",
+    "institutional_balance",
 )
 
 #: Fields a profile file must carry are judged by validate(), not
@@ -464,6 +465,19 @@ class AccountProfile:
         drift from the mode."""
         return effective_watch_cadence_minutes(self.execution_mode)
 
+    def institutional_balance(self) -> Dict[str, Any]:
+        """The unified institutional-balance shadow attachment,
+        derived from venue/execution facts at read time -- never
+        stored, so every existing and future profile carries the
+        approach by construction with no copy to drift or opt out.
+        Shadow/propose-only: it changes no live size or decision."""
+        from operations.institutional_balance import (
+            attachment_for_account,
+        )
+
+        return attachment_for_account(
+            venue=self.venue, execution_mode=self.execution_mode)
+
     @property
     def is_monitoring_only(self) -> bool:
         """True when the session mode is monitoring-only."""
@@ -507,6 +521,7 @@ class AccountProfile:
             "fees": self.fees,
             "contract": self.contract,
             "watch_cadence": self.effective_watch_cadence(),
+            "institutional_balance": self.institutional_balance(),
         }
 
     @classmethod
@@ -537,6 +552,12 @@ class AccountProfile:
                 f"profile {name!r} stores 'watch_cadence': the watch "
                 f"cadence is derived from execution_mode at read "
                 f"time and must not be stored")
+        if "institutional_balance" in data:
+            raise ProfileError(
+                f"profile {name!r} stores 'institutional_balance': "
+                f"the unified shadow attachment is derived from "
+                f"venue/execution facts at read time and must not "
+                f"be stored")
         symbols = data.get("symbols_offered")
         if symbols is not None and not isinstance(symbols, (list, tuple)):
             raise ProfileError(

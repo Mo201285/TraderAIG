@@ -1000,6 +1000,7 @@ def test_cli_match_trader_without_transport_exits_2(tmp_path, capsys):
     entry = profile.to_dict()
     entry.pop("dd_rule", None)
     entry.pop("watch_cadence", None)
+    entry.pop("institutional_balance", None)
     registry = {"version": 1, "profiles": {"test-chain": entry}}
     reg_path = _write(tmp_path, "profiles.json", registry)
     account_path = _write(tmp_path, "mt-account.json", _mt_account())

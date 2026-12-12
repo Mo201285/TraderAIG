@@ -113,6 +113,13 @@ def _monotonic_delivery_ts() -> float:
 
 
 def _row_to_account(row: AccountRecord) -> Dict[str, Any]:
+    # Unified institutional-balance shadow attachment, derived at
+    # read time for every account row -- existing accounts and every
+    # future registration alike, through this single funnel.  It is
+    # propose-only and stored nowhere, so it cannot drift or be
+    # opted out of per account.
+    from operations.institutional_balance import attachment_for_account
+
     return {
         "account_id": row.account_id,
         "venue": row.venue,
@@ -129,6 +136,8 @@ def _row_to_account(row: AccountRecord) -> Dict[str, Any]:
         "binding_source": row.binding_source,
         "created_at": row.created_at,
         "updated_at": row.updated_at,
+        "institutional_balance": attachment_for_account(
+            venue=row.venue),
     }
 
 

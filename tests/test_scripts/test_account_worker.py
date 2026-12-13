@@ -384,6 +384,82 @@ def test_shutdown_requires_auth_and_stops_the_worker_state():
         httpd.server_close()
 
 
+def test_post_routes_drain_the_body_before_replying():
+    """No POST reply may race ahead of the request body (CI #485).
+
+    The 401/503/202/404 paths used to reply without reading the body;
+    closing with unread bytes in the socket buffer resets the connection
+    on Windows and the client sees ConnectionAbortedError instead of the
+    reply. Sending the body in two parts proves the drain: while only
+    half the body has arrived, no reply may come back.
+    """
+    import select
+    import socket
+    from http.server import ThreadingHTTPServer
+
+    def post_in_two_parts(port, path, headers=()):
+        body = b"x" * 8192
+        lines = [
+            f"POST {path} HTTP/1.0",
+            "Host: 127.0.0.1",
+            f"Content-Length: {len(body)}",
+            *headers,
+            "",
+            "",
+        ]
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            sock.sendall("\r\n".join(lines).encode() + body[:4096])
+            ready, _, _ = select.select([sock], [], [], 0.5)
+            assert not ready, "handler replied before draining the body"
+            sock.sendall(body[4096:])
+            response = b""
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                response += chunk
+        return int(response.split()[1])
+
+    auth = ("Authorization: Bearer <redacted>",)
+
+    # Shutdown unavailable (no callback): 503 after the drain.
+    state = aw.WorkerState("acct-1")
+    state.attach(_FakeAdapter(connect_ok=True))
+    httpd = ThreadingHTTPServer(
+        ("127.0.0.1", 0), aw.build_handler(state, token="<redacted>"))
+    httpd.daemon_threads = True
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        port = httpd.server_address[1]
+        assert post_in_two_parts(port, "/worker/shutdown", auth) == 503
+        assert not state._stop.is_set()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    # Unauthorized 401, unknown route 404, shutdown 202.
+    state = aw.WorkerState("acct-1")
+    state.attach(_FakeAdapter(connect_ok=True))
+    shutdown_called = threading.Event()
+    httpd = ThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        aw.build_handler(state, token="<redacted>",
+                         shutdown=shutdown_called.set))
+    httpd.daemon_threads = True
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        port = httpd.server_address[1]
+        assert post_in_two_parts(port, "/worker/shutdown") == 401
+        assert not state._stop.is_set()
+        assert post_in_two_parts(port, "/worker/nope", auth) == 404
+        assert post_in_two_parts(port, "/worker/shutdown", auth) == 202
+        assert state._stop.is_set()
+        assert shutdown_called.wait(timeout=2)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 # -- main -----------------------------------------------------------------
 
 

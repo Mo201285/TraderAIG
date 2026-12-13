@@ -958,6 +958,28 @@ def build_handler(state: WorkerState, *, token: str = "",
             self.end_headers()
             self.wfile.write(body)
 
+        def _drain_body(self) -> None:
+            """Consume the request body before replying without reading it.
+
+            Replying and then closing (HTTP/1.0) with body bytes still in
+            the socket buffer makes Windows reset the connection, and the
+            client can see ConnectionAbortedError instead of the reply
+            (the flaky shutdown test, CI #485). Draining first -- bounded,
+            so a bogus Content-Length cannot pin the handler -- lets the
+            reply arrive cleanly. Routes that parse JSON already consume
+            the body in `_read_json`; this is for the routes that do not.
+            """
+            try:
+                remaining = int(self.headers.get("Content-Length", "0") or 0)
+            except (TypeError, ValueError):
+                return
+            remaining = min(max(remaining, 0), 1024 * 1024)
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 65536))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+
         def do_GET(self) -> None:  # noqa: N802 - http.server API
             if not self._authorized():
                 return self._send(401, {"ok": False, "error": "unauthorized"})
@@ -1007,15 +1029,18 @@ def build_handler(state: WorkerState, *, token: str = "",
 
         def do_POST(self) -> None:  # noqa: N802 - http.server API
             if not self._authorized():
+                self._drain_body()
                 return self._send(401, {"ok": False, "error": "unauthorized"})
             path = self.path.rstrip("/")
             if path in ("/worker/shutdown", "/shutdown"):
                 if shutdown is None:
+                    self._drain_body()
                     return self._send(503, {
                         "ok": False, "error": "shutdown_unavailable"})
                 # stop first: the client asserts on the stop event
                 # after reading the 202, so sending first is a race.
                 state.stop()
+                self._drain_body()
                 self._send(202, {
                     "ok": True,
                     "account_id": state.account_id,
@@ -1071,6 +1096,7 @@ def build_handler(state: WorkerState, *, token: str = "",
                 result = state.engine_stop(str(body.get("reason") or ""),
                                            str(body.get("caller") or ""))
                 return self._send(int(result.get("status") or 200), result)
+            self._drain_body()
             return self._send(404, {"ok": False, "error": "unknown route",
                                     "routes": ["/worker/health",
                                                "/worker/positions",

@@ -13,6 +13,39 @@ from logging.handlers import RotatingFileHandler
 from typing import Optional
 
 from .config import settings
+from .log_scrub import scrub_secrets
+
+
+class SecretScrubFilter(logging.Filter):
+    """Redact credentials from every record before any sink sees it.
+
+    Covers the message, %-args, and the formatted traceback
+    (``log.exception``), so a secret embedded in an exception string --
+    e.g. a curl command line inside ``subprocess.TimeoutExpired`` --
+    cannot reach console or file. Scrubbing is fail-safe and never
+    drops the record.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            if isinstance(record.msg, str):
+                record.msg = scrub_secrets(record.msg)
+            if isinstance(record.args, tuple):
+                record.args = tuple(
+                    scrub_secrets(arg) if isinstance(arg, (str, Exception))
+                    else arg for arg in record.args)
+            elif isinstance(record.args, dict):
+                record.args = {
+                    key: scrub_secrets(val)
+                    if isinstance(val, (str, Exception)) else val
+                    for key, val in record.args.items()}
+            if record.exc_info and not record.exc_text:
+                import traceback
+                record.exc_text = scrub_secrets(
+                    "".join(traceback.format_exception(*record.exc_info)))
+        except Exception:  # noqa: BLE001 - logging must never crash callers
+            pass
+        return True
 
 
 class SafeRotatingFileHandler(RotatingFileHandler):
@@ -109,6 +142,7 @@ class AsyncLogger:
 
         console = logging.StreamHandler()
         console.setFormatter(fmt)
+        console.addFilter(SecretScrubFilter())
         self._logger.addHandler(console)
 
         # File handler behind the async queue when logs dir is writable.
@@ -124,7 +158,9 @@ class AsyncLogger:
             file_handler.setFormatter(fmt)
             # Route file records through the async queue.
             self._async = AsyncLogQueue(file_handler, self._logger.level)
-            self._logger.addHandler(_QueueHandler(self._async))
+            queue_handler = _QueueHandler(self._async)
+            queue_handler.addFilter(SecretScrubFilter())
+            self._logger.addHandler(queue_handler)
         except OSError:
             self._logger.warning("Log directory not writable; file logging disabled.")
 

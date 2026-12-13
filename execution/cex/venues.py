@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 from core.config import settings
+from core.log_scrub import scrub_secrets
 from core.logging import get_logger
 
 
@@ -119,8 +120,14 @@ def _request_curl(url: str, method: str, headers: Dict[str, str],
     if data is not None:
         cmd += ["--data-binary", data.decode("utf-8")]
     cmd.append(url)
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", timeout=timeout + 5, check=False)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace",
+                              timeout=timeout + 5, check=False)
+    except subprocess.TimeoutExpired:
+        # TimeoutExpired stringifies the full command line, including
+        # credential headers; never let it propagate (2026-12-13 leak).
+        raise OSError(f"curl timed out after {timeout + 5}s") from None
     code = 0
     body = (proc.stdout or "").rsplit("\n", 1)
     if len(body) == 2 and proc.returncode == 0:
@@ -139,8 +146,9 @@ def _request_curl(url: str, method: str, headers: Dict[str, str],
     else:
         detail = (body or "").strip()[:300] or (proc.stderr or "").strip()[:300]
     if code:
-        return {"error": f"HTTP {code}: {detail}"}
-    raise OSError((proc.stderr or "").strip()[:300] or f"curl exit {proc.returncode}")
+        return {"error": scrub_secrets(f"HTTP {code}: {detail}")}
+    raise OSError(scrub_secrets((proc.stderr or "").strip()[:300])
+                  or f"curl exit {proc.returncode}")
 
 
 class VenueLockedError(RuntimeError):
@@ -225,6 +233,12 @@ class VenueAdapter:
         self._last_error: str = ""
         self._connected_at: Optional[float] = None
 
+    def _scrub(self, text) -> str:
+        """Redact this venue's own credentials (and generic secrets)."""
+        return scrub_secrets(text, known_values=[
+            self._api_key, self._api_secret,
+            getattr(self, "_passphrase", "")])
+
     # -- Gate ----------------------------------------------------------
     @property
     def mode(self) -> str:
@@ -283,12 +297,14 @@ class VenueAdapter:
             try:
                 out = _request_curl(url, method, hdrs, data)
             except OSError as exc:
-                log.warning(f"{self.name} curl transport failed, urllib fallback: {exc}")
+                log.warning(f"{self.name} curl transport failed, "
+                            f"urllib fallback: {self._scrub(exc)}")
             else:
                 if "error" in out:
-                    self._last_error = f"{self.name} {out['error']}"
+                    self._last_error = self._scrub(
+                        f"{self.name} {out['error']}")
                     log.warning(f"{self.name} request failed: {self._last_error}")
-                    return out
+                    return {"error": self._last_error}
                 return out
         return self._request_urllib(method, url, hdrs, data)
 
@@ -301,11 +317,14 @@ class VenueAdapter:
                 raw = resp.read().decode("utf-8")
                 return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as exc:
-            self._last_error = f"{self.name} HTTP {exc.code}: {exc.read().decode('utf-8')[:300]}"
+            self._last_error = self._scrub(
+                f"{self.name} HTTP {exc.code}: "
+                f"{exc.read().decode('utf-8', 'replace')[:300]}")
             log.warning(f"{self.name} request failed: {self._last_error}")
             return {"error": self._last_error}
         except Exception as exc:  # noqa: BLE001
-            self._last_error = f"{self.name} transport error: {exc}"
+            self._last_error = self._scrub(
+                f"{self.name} transport error: {exc}")
             log.warning(f"{self.name} request failed: {self._last_error}")
             return {"error": self._last_error}
 

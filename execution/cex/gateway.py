@@ -13,6 +13,7 @@ from typing import Any, Dict, Optional
 from core.config import settings
 from core.contracts import OrderStatus, OrderType, PositionStatus, TradeDirection
 from core.events import Event, EventType, bus
+from core.log_scrub import scrub_secrets
 from core.logging import get_logger
 from core.state import OrderState, PositionState, state
 from decision.candidate import TradeCandidate
@@ -731,7 +732,8 @@ class CexGateway:
             "venue": self._venue.name,
             "mode_requested": self._venue.mode,
             "gate_live_allowed": settings.cex.live_allowed,
-            "last_error": self._last_error or self._venue._last_error,
+            "last_error": scrub_secrets(
+                self._last_error or self._venue._last_error),
             "open_orders": len(state.orders),
         })
         return base

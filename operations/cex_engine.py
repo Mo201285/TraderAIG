@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from core.config import settings
 from core.logging import get_logger
+from core.log_scrub import scrub_secrets
 from core.market_plane import MarketPlane, canonical_symbol, market_plane
 from core.pipeline import TradingLoop
 from core.state import MarketState, state
@@ -143,13 +144,13 @@ class CexLiveEngine:
         if not self._paper:
             valid, error = self._executor.validate_account_binding()
             if not valid:
-                self._errors.append(error)
+                self._errors.append(scrub_secrets(error))
                 log.error("CexLiveEngine account binding failed: %s", error)
                 return False
             if not self._executor.restore_open_positions():
                 error = self._executor.status().get("last_error") or (
                     "CEX open positions could not be restored")
-                self._errors.append(error)
+                self._errors.append(scrub_secrets(error))
                 log.error("CexLiveEngine position restore failed: %s", error)
                 return False
             self._executor.reconcile_close_intents()
@@ -161,7 +162,7 @@ class CexLiveEngine:
             return True
         except Exception as exc:  # noqa: BLE001
             log.error(f"CexLiveEngine connect failed: {exc}")
-            self._errors.append(str(exc))
+            self._errors.append(scrub_secrets(str(exc)))
             return False
 
     @property
@@ -176,7 +177,7 @@ class CexLiveEngine:
         if self._venue.locked:
             log.error("CexLiveEngine: venue locked — refusing to run a live "
                       "loop against a gate that would reject every order")
-            self._errors.append("venue_locked")
+            self._errors.append(scrub_secrets("venue_locked"))
             return -1
         # Live gate re-check (design §8.5, joint م8): consent can be
         # withdrawn while the loop runs; a live cycle refuses the
@@ -184,12 +185,12 @@ class CexLiveEngine:
         if self._venue.mode == "live" and not self._venue.live_armed:
             log.error("CexLiveEngine: live consent missing — refusing live "
                       "cycle (mode live, venue not live_armed)")
-            self._errors.append("cex_live_consent_required")
+            self._errors.append(scrub_secrets("cex_live_consent_required"))
             return -1
         valid, error = self._executor.validate_account_binding()
         if not valid:
             log.error("CexLiveEngine: %s", error)
-            self._errors.append(error)
+            self._errors.append(scrub_secrets(error))
             return -1
 
         self._executor.reconcile_close_intents()
@@ -227,7 +228,7 @@ class CexLiveEngine:
                     loup.on_new_candle(list(candles[-120:]))
             except Exception as exc:  # noqa: BLE001
                 log.error(f"CexLiveEngine cycle({sym}) failed: {exc}")
-                self._errors.append(str(exc))
+                self._errors.append(scrub_secrets(str(exc)))
 
         self._cycles += 1
         self._last_cycle_at = datetime.now(timezone.utc).strftime(
@@ -356,7 +357,7 @@ class CexLiveEngine:
             tick = self._venue.fetch_ticker(sym)
         except Exception as exc:  # noqa: BLE001
             log.warning(f"CexLiveEngine ticker({sym}) failed: {exc}")
-            self._errors.append(f"ticker:{sym}:{exc}")
+            self._errors.append(scrub_secrets(f"ticker:{sym}:{exc}"))
             return None
         if not isinstance(tick, dict) or not tick.get("ok"):
             return None
@@ -376,7 +377,7 @@ class CexLiveEngine:
         try:
             macro_updater.refresh()
         except Exception as exc:  # noqa: BLE001
-            self._errors.append(f"macro:{exc}")
+            self._errors.append(scrub_secrets(f"macro:{exc}"))
 
     def _cycle_paper(self) -> int:
         """Watch mode: venue feed in, paper fills out, no venue orders."""
@@ -418,7 +419,7 @@ class CexLiveEngine:
                 self._paper_desks[sym].mark(candles[-1])
             except Exception as exc:  # noqa: BLE001
                 log.error(f"CexLiveEngine paper cycle({sym}) failed: {exc}")
-                self._errors.append(str(exc))
+                self._errors.append(scrub_secrets(str(exc)))
 
         self._cycles += 1
         self._last_cycle_at = datetime.now(timezone.utc).strftime(
@@ -451,7 +452,7 @@ class CexLiveEngine:
         result = self._venue.fetch_balances()
         if not result.get("ok"):
             error = str(result.get("error") or "venue balance read failed")
-            self._errors.append(f"balance_seed:{error}")
+            self._errors.append(scrub_secrets(f"balance_seed:{error}"))
             log.error("CEX paper account balance read failed (%s): %s",
                       self._venue.name, error)
             return False
@@ -475,7 +476,7 @@ class CexLiveEngine:
         # so no venue account is touched without consent.
         if (not self._paper and self._venue.mode == "live"
                 and not self._venue.live_armed):
-            self._errors.append("cex_live_consent_required")
+            self._errors.append(scrub_secrets("cex_live_consent_required"))
             log.error("CexLiveEngine: live consent missing — refusing to "
                       "start the live loop (mode live, venue not "
                       "live_armed)")
@@ -491,7 +492,7 @@ class CexLiveEngine:
                     self.cycle()
                 except Exception as exc:  # noqa: BLE001
                     log.error(f"CexLiveEngine loop: {exc}")
-                    self._errors.append(str(exc))
+                    self._errors.append(scrub_secrets(str(exc)))
                 elapsed = time.time() - started
                 self._stop.wait(max(1.0, interval - elapsed))
 
@@ -519,7 +520,7 @@ class CexLiveEngine:
             "symbols": self._symbols,
             "timeframe": self._timeframe,
             "htf_timeframe": self._htf_timeframe,
-            "errors": self._errors[-5:],
+            "errors": [scrub_secrets(e) for e in self._errors[-5:]],
             "running": bool(self._thread and self._thread.is_alive()),
         })
         if self._profile is not None:

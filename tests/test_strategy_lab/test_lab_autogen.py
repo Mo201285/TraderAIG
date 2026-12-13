@@ -563,6 +563,42 @@ def test_loop_asset_set_is_twenty_two_crypto_forex_plus_metal():
             "euraud", "gbpaud"} <= set(autogen.LOOP_ASSETS)
 
 
+def test_default_assets_include_mt5_and_cex_legs():
+    # The scheduled wrapper passes no --assets, so the default is
+    # what runs: both legs, 22 MT5 + btcusdt/ethusdt = 24. While
+    # the CEX leg was opt-in only, the 2026-12-13 cycle ran the
+    # MT5 leg alone and registered zero CEX entries.
+    assert len(autogen.DEFAULT_ASSETS) == 24
+    assert autogen.DEFAULT_ASSETS[:22] == autogen.LOOP_ASSETS
+    assert set(autogen.DEFAULT_ASSETS[22:]) == {"btcusdt", "ethusdt"}
+    assert set(autogen.DEFAULT_ASSETS) == (
+        set(autogen.LOOP_ASSETS) | set(autogen.CEX_ASSETS))
+
+
+def test_run_cycle_default_selects_both_legs(tmp_path):
+    now = 1_767_000_000.0
+    _seed_registry(tmp_path)
+
+    def fetch(symbol, count):
+        # CEX bars are true UTC; MT5 bars run on the stamped clock.
+        last = now if symbol.endswith("USDT") else (
+            now + autogen.STAMP_OFFSET)
+        return [{"time": float(last - (count - 1 - i) * 60),
+                 "open": 1.0, "high": 1.0, "low": 1.0,
+                 "close": 1.0} for i in range(count)]
+
+    code, summary = autogen.run_cycle(
+        tmp_path, REPO_ROOT, Path("python.exe"),
+        count=3, dry_run=True, now=now,
+        fetch_fn=fetch, lab_fn=_fake_lab_factory())
+    assert code == 0
+    assert set(summary["assets"]) == set(autogen.DEFAULT_ASSETS)
+    assert summary["evaluated_assets"] == 24
+    assert summary["assets"]["btcusdt"]["venue"] == "cex"
+    assert summary["assets"]["ethusdt"]["venue"] == "cex"
+    assert summary["assets"]["btcusd"]["venue"] == "mt5"
+
+
 # ------------------------------------------------------------ CEX leg (§15)
 
 def _fake_cex_fetch_factory(now):

@@ -76,6 +76,14 @@ LOOP_ASSETS: Tuple[str, ...] = (
 # bind (joint م8) and the autogen read the same vocabulary.
 from research.strategy_lab.contracts import CEX_ASSET_TO_INST as CEX_ASSETS
 
+# The default cycle set: BOTH legs. The scheduled wrapper passes
+# no --assets, so the default is what actually runs -- while the
+# CEX leg was opt-in only it never ran (2026-12-13 cycle: MT5
+# leg only, zero CEX entries, no error). An explicit --assets
+# still selects exactly the named subset, and --venue alone
+# selects that leg. 22 MT5 + btcusdt/ethusdt = 24 assets.
+DEFAULT_ASSETS: Tuple[str, ...] = LOOP_ASSETS + tuple(CEX_ASSETS)
+
 CRYPTO_ASSETS = frozenset(
     ("btcusd", "ethusd", "xrpusd", "solusd", "bnbusd"))
 
@@ -103,8 +111,8 @@ WARMING_RETRY_DELAY_S = 10.0
 LAB_TIMEOUT_S = 600
 ARCHIVE_KEEP_CYCLES = 8
 REGISTRY_WARN_ENTRIES = 800
-# Structural bound: the grid is 40 variants/asset, so 22 assets can hold
-# at most 880 distinct strategy_ids. The loop warns at 800 and never
+# Structural bound: the grid is 40 variants/asset, so 24 assets can hold
+# at most 960 distinct strategy_ids. The loop warns at 800 and never
 # deletes a registry entry; retention past the bound is a governance call.
 REGISTRY_BOUND_ENTRIES = 1000
 
@@ -487,16 +495,25 @@ def run_cycle(data_dir: Path, repo_root: Path, venv_python: Path,
     are recorded in the summary and never abort the cycle.
     """
     data_dir = Path(data_dir)
-    selected = [str(a).strip().lower()
-                for a in (assets if assets is not None else LOOP_ASSETS)]
+    venue_norm = (str(venue).strip().lower()
+                  if venue is not None else None)
+    if assets is not None:
+        raw_assets = assets
+    elif venue_norm == "cex":
+        raw_assets = tuple(CEX_ASSETS)
+    elif venue_norm == "mt5":
+        raw_assets = LOOP_ASSETS
+    else:
+        raw_assets = DEFAULT_ASSETS
+    selected = [str(a).strip().lower() for a in raw_assets]
     selected = [a for a in selected if a]
     allowed = set(LOOP_ASSETS) | set(CEX_ASSETS)
     bad = [a for a in selected if a not in allowed]
     if bad:
         raise ValueError(
             "assets outside the auto-generation set: %s" % bad)
-    if venue is not None:
-        venue = str(venue).strip().lower()
+    if venue_norm is not None:
+        venue = venue_norm
         if venue not in ("mt5", "cex"):
             raise ValueError("unknown venue: %s" % venue)
         wrong = [a for a in selected
@@ -661,7 +678,8 @@ def main(argv=None) -> int:
                     "(required unless --dry-run)")
     ap.add_argument("--assets", type=str, default=None,
                     help="comma-separated asset subset of the loop set "
-                    "(default: all %d)" % len(LOOP_ASSETS))
+                    "(default: all %d, MT5 + CEX legs)"
+                    % len(DEFAULT_ASSETS))
     ap.add_argument("--venue", type=str, default=None,
                     choices=["mt5", "cex"],
                     help="venue leg to run (default: derived from "

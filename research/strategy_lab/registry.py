@@ -191,6 +191,8 @@ def entry_from_dict(d: Dict) -> StrategyRegistryEntry:
         instrument_type=str(
             d.get("instrument_type") or "unknown").strip().lower(),
         venue=venue,
+        cost_model=(dict(d["cost_model"])
+                    if isinstance(d.get("cost_model"), dict) else None),
     )
 
 
@@ -208,6 +210,7 @@ class StrategyRegistry:
                  validation: Optional[ValidationReport] = None,
                  instrument_type: str = "unknown",
                  venue: str = "mt5",
+                 cost_model: Optional[Dict] = None,
                  ) -> StrategyRegistryEntry:
         requested_type = str(instrument_type or "unknown").strip().lower()
         requested_venue = str(venue or "mt5").strip().lower()
@@ -264,6 +267,8 @@ class StrategyRegistry:
             if current_venue not in (VENUE_MT5, VENUE_CEX):
                 entry.venue = requested_venue
             entry.history.append(f"registered#{initial.value}")
+            if cost_model is not None:
+                self._apply_cost_tag(entry, cost_model)
             self._save()
             return entry
         if (requested_type == TOKENIZED_EQUITY_INSTRUMENT_TYPE
@@ -286,10 +291,46 @@ class StrategyRegistry:
             history=[f"registered#{initial.value}"],
             instrument_type=requested_type,
             venue=requested_venue,
+            cost_model=(dict(cost_model)
+                        if isinstance(cost_model, dict) else None),
         )
+        if entry.cost_model is not None:
+            from .cost_model import cost_history_line
+            entry.history.append(cost_history_line(entry.cost_model))
         self._entries[strategy_id] = entry
         self._save()
         return entry
+
+    @staticmethod
+    def _apply_cost_tag(entry: StrategyRegistryEntry,
+                        cost_model: Dict) -> bool:
+        """Store a fee-assumption tag on an entry; history names it.
+
+        Label only, never a stage move. Re-tagging with the same
+        assumption is a no-op (no duplicate history line); a
+        changed assumption replaces the tag and is recorded, so
+        the entry's net numbers always carry the latest context
+        and the change itself stays auditable.
+        """
+        from .cost_model import cost_history_line
+
+        tag = dict(cost_model)
+        if entry.cost_model == tag:
+            return False
+        entry.cost_model = tag
+        entry.history.append(cost_history_line(tag))
+        return True
+
+    def tag_cost_model(self, strategy_id: str,
+                       cost_model: Dict) -> bool:
+        """Tag one entry with its fee assumption (see _apply_cost_tag)."""
+        entry = self._entries.get(strategy_id)
+        if entry is None:
+            return False
+        changed = self._apply_cost_tag(entry, cost_model)
+        if changed:
+            self._save()
+        return changed
 
     def refresh_instrument_type(self, strategy_id: str) -> Optional[str]:
         """Re-derive one entry's instrument type from its asset symbol.

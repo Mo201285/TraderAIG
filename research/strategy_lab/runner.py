@@ -10,6 +10,9 @@ Rules that keep it honest:
 - Stop competes with target intrabar; a tie resolves to the stop.
 - Nothing reads the future: every feature used is resolved on bars <= entry.
 - cost_r is subtracted from each realized R (spread/slippage headroom).
+- fee_rate (CEX leg) charges each trade its own round-trip fee in R
+  via cost_model.fee_r(entry, sl_dist) -- per trade, never a flat
+  per-asset average, which understates the mean fee paid.
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ from .contracts import (
     TradeObservation,
     TriggerModel,
 )
+from .cost_model import fee_r as _fee_r
 from .features import FeatureRow
 from .genome import VariantSpec
 from .models import family_for
@@ -60,9 +64,13 @@ class _Position:
 
     def realize(self, exit_price: float, reason: ExitReason,
                 candles: Sequence[Candle], split_index, cost_r, variant,
-                walkforward_window: int = 0) -> TradeObservation:
+                walkforward_window: int = 0,
+                fee_rate: float = 0.0) -> TradeObservation:
         signed = 1.0 if self.direction == "long" else -1.0
-        realized = (exit_price - self.entry) / self.sl_dist * signed - cost_r
+        trade_fee_r = (_fee_r(self.entry, self.sl_dist, fee_rate)
+                       if fee_rate else 0.0)
+        realized = ((exit_price - self.entry) / self.sl_dist * signed
+                    - cost_r - trade_fee_r)
         return TradeObservation(
             experiment_id=variant.strategy_id,
             strategy_id=variant.strategy_id,
@@ -97,6 +105,7 @@ class _Position:
             exit_price=round(exit_price, 6),
             direction=self.direction,
             sl_dist=round(self.sl_dist, 6),
+            fee_r=round(trade_fee_r, 6),
         )
 
 
@@ -113,8 +122,12 @@ class RunResult:
 class StrategyRunner:
     """Deterministic per-variant replay sweep."""
 
-    def __init__(self, cost_r: float = 0.0) -> None:
+    def __init__(self, cost_r: float = 0.0,
+                 fee_rate: float = 0.0) -> None:
         self.cost_r = cost_r
+        # Per-side fee rate (CEX leg); 0.0 = no fee model (MT5 leg
+        # behaviour is byte-identical to before this parameter).
+        self.fee_rate = fee_rate
 
     def run(
         self,
@@ -217,7 +230,8 @@ class StrategyRunner:
                         pos.mae = max(pos.mae, bar_i.high - pos.entry)
                     obs.append(pos.realize(exit_price, reason, candles[: i + 1],
                                            split_index, self.cost_r, variant,
-                                           walkforward_window))
+                                           walkforward_window,
+                                           fee_rate=self.fee_rate))
                     equity.append(round(equity[-1] + obs[-1].r_multiple, 4))
                     pos = None
                 i += 1
@@ -275,7 +289,8 @@ class StrategyRunner:
             last = candles[-1]
             obs.append(pos.realize(last.close, ExitReason.END_OF_SAMPLE,
                                    candles, split_index, self.cost_r, variant,
-                                   walkforward_window))
+                                   walkforward_window,
+                                   fee_rate=self.fee_rate))
             equity.append(round(equity[-1] + obs[-1].r_multiple, 4))
 
         return RunResult(
@@ -296,6 +311,7 @@ def run_variant(
     oos_ratio: float = 0.3,
     cost_r: float = 0.0,
     run_id: str = "manual",
+    fee_rate: float = 0.0,
 ) -> RunResult:
     """Convenience: extract features and sweep one variant across the series.
 
@@ -308,6 +324,7 @@ def run_variant(
     engine.load_series(candles)
     _, _, split = engine.split_series(oos_ratio)
     rows = extract_features(candles, variant.asset, windows, None, minute_of_day)
-    return StrategyRunner(cost_r=cost_r).run(candles, rows, variant,
+    return StrategyRunner(cost_r=cost_r, fee_rate=fee_rate).run(
+        candles, rows, variant,
                                              run_id=run_id, split_index=split,
                                              walkforward_window=0)

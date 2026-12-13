@@ -356,6 +356,10 @@ class TradeObservation:
     # cost can be computed from the realized trades without
     # re-running the replay (see runner._Position.sl_dist).
     sl_dist: float = 0.0
+    # Per-trade fee cost actually charged against this trade, in R
+    # (CEX leg: cost_model.fee_r from the trade's own stop/entry;
+    # 0.0 where no fee model applied, e.g. the MT5 leg).
+    fee_r: float = 0.0
 
     def as_dict(self) -> dict:
         d = vars(self).copy()
@@ -414,6 +418,9 @@ class StrategyRegistryEntry:
     live_performance: Optional[Dict] = field(default_factory=dict)
     instrument_type: str = "unknown"
     venue: str = "mt5"
+    # Fee assumption the entry was evaluated under (CEX leg:
+    # cost_model.cost_tag; None where no fee model applied).
+    cost_model: Optional[Dict] = None
 
     def as_dict(self) -> dict:
         return {
@@ -428,4 +435,6 @@ class StrategyRegistryEntry:
             else self.validation.as_dict(),
             "history": list(self.history),
             "live_performance": self.live_performance,
+            "cost_model": (None if self.cost_model is None
+                           else dict(self.cost_model)),
         }

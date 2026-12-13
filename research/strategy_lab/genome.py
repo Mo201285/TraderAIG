@@ -136,6 +136,12 @@ def _trigger_set_for(family: StrategyFamily) -> str:
     return "reversal"
 
 
+# Higher-timeframe context per generation frame (CEX leg): the
+# signal, execution and measurement all live on the generation
+# frame; the HTF is context only, one step above it.
+_HTF_FOR_FRAME = {"M15": "H1", "H1": "H4"}
+
+
 def generate_variants(
     family: StrategyFamily,
     asset: str,
@@ -144,15 +150,34 @@ def generate_variants(
     setup_tf: str = "M15",
     trigger_tf: str = "M1",
     extra_specs: Sequence[VariantSpec] = (),
+    timeframe: Optional[str] = None,
 ) -> List[StrategyVariant]:
-    """Materialize every spec in the grid into deduped StrategyVariants."""
+    """Materialize every spec in the grid into deduped StrategyVariants.
+
+    With ``timeframe`` (the CEX M15/H1 generation frames), setup
+    and trigger both live on that frame and the timeframe is
+    tagged into the strategy_id (``...:v3:m15``), so identity and
+    fingerprint can never mix frames. Without it, identity is
+    exactly the historical M1-trigger form -- MT5 and existing
+    CEX entries keep their ids and hashes.
+    """
+    frame = str(timeframe).strip().upper() if timeframe else None
+    if frame is not None:
+        if frame not in _HTF_FOR_FRAME:
+            raise ValueError(
+                "unsupported generation timeframe %r; expected one "
+                "of %s" % (timeframe, ", ".join(sorted(_HTF_FOR_FRAME))))
+        htf_tf = _HTF_FOR_FRAME[frame]
+        setup_tf = frame
+        trigger_tf = frame
     grid = grid or default_grid(family)
     specs = list(grid.specs) + list(extra_specs)
     out: List[StrategyVariant] = []
     seen: set = set()
     for i, spec in enumerate(specs):
         definition = StrategyDefinition(
-            strategy_id=f"{asset.lower()}:{family.value}:v{i}",
+            strategy_id=(f"{asset.lower()}:{family.value}:v{i}"
+                         + (f":{frame.lower()}" if frame else "")),
             family=family,
             asset=asset,
             htf_tf=htf_tf,
@@ -176,6 +201,7 @@ def generate_variants(
 def matrix_variants(
     matrix_family_ids: Iterable[str],
     asset: str,
+    timeframe: Optional[str] = None,
 ) -> List[StrategyVariant]:
     """Build lab variants for matrix family ids (drops unmapped ids).
 
@@ -189,5 +215,5 @@ def matrix_variants(
         if family is None or family in seen_families:
             continue
         seen_families.add(family)
-        out.extend(generate_variants(family, asset))
+        out.extend(generate_variants(family, asset, timeframe=timeframe))
     return out

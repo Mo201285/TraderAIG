@@ -75,6 +75,7 @@ LOOP_ASSETS: Tuple[str, ...] = (
 # a string transform. The table lives in contracts so the registry
 # bind (joint م8) and the autogen read the same vocabulary.
 from research.strategy_lab.contracts import CEX_ASSET_TO_INST as CEX_ASSETS
+from research.strategy_lab.cost_model import CEX_TIMEFRAMES
 
 # The default cycle set: BOTH legs. The scheduled wrapper passes
 # no --assets, so the default is what actually runs -- while the
@@ -111,10 +112,11 @@ WARMING_RETRY_DELAY_S = 10.0
 LAB_TIMEOUT_S = 600
 ARCHIVE_KEEP_CYCLES = 8
 REGISTRY_WARN_ENTRIES = 800
-# Structural bound: the grid is 40 variants/asset, so 24 assets can hold
-# at most 960 distinct strategy_ids. The loop warns at 800 and never
-# deletes a registry entry; retention past the bound is a governance call.
-REGISTRY_BOUND_ENTRIES = 1000
+# Structural bound: the grid is 40 variants/asset-frame, so 22 MT5
+# assets + 2 CEX assets x 2 frames (M15/H1) can hold at most 1040
+# distinct strategy_ids. The loop warns at 800 and never deletes a
+# registry entry; retention past the bound is a governance call.
+REGISTRY_BOUND_ENTRIES = 1040
 
 DEFAULT_VENV_PYTHON = Path(
     r"C:\projac\TraderAIG\.venv\Scripts\python.exe")
@@ -239,8 +241,14 @@ OKX_PAGE_SIZE = 300
 OKX_PAGE_PACING_S = 0.15
 
 
-def fetch_okx_candles(symbol: str, count: int) -> List[Dict]:
-    """Fetch M1 bars for one CEX asset from OKX public history-candles.
+def fetch_okx_candles(symbol: str, count: int,
+                      timeframe: str = "M15") -> List[Dict]:
+    """Fetch bars for one CEX asset from OKX public history-candles.
+
+    Generation frames are M15/H1 (wider-stop design: no CEX frame
+    below M15 is generated); the venue maps the label to its bar
+    interval and refuses nothing here -- an unknown label falls
+    back inside the venue, so callers pass CEX_TIMEFRAMES only.
 
     ``symbol`` is the lab asset (``btcusdt``); the OKX instrument id
     comes from CEX_ASSETS. Pages ``after`` = the oldest timestamp
@@ -269,7 +277,7 @@ def fetch_okx_candles(symbol: str, count: int) -> List[Dict]:
     before_ms: Optional[int] = None
     while len(bars) < want:
         page = venue.fetch_history_candles(
-            inst_id, "M1", OKX_PAGE_SIZE, before_ms=before_ms)
+            inst_id, timeframe, OKX_PAGE_SIZE, before_ms=before_ms)
         if not page:
             break
         for bar in page:
@@ -406,7 +414,8 @@ def release_lock(lock_path: Path) -> None:
 def run_lab_subprocess(repo_root: Path, venv_python: Path, csv_path: Path,
                        asset: str, data_dir: Path,
                        timeout: int = LAB_TIMEOUT_S,
-                       venue: str = "mt5") -> Dict:
+                       venue: str = "mt5",
+                       timeframe: str = "M1") -> Dict:
     """Run one asset through the lab with the generation guard on.
 
     Returns ``{"returncode", "tail"}``; a timeout is returncode 124.
@@ -417,7 +426,8 @@ def run_lab_subprocess(repo_root: Path, venv_python: Path, csv_path: Path,
            str(Path(repo_root) / "scripts" / "strategy_lab_run.py"),
            "--source", "csv", "--csv-path", str(csv_path),
            "--assets", asset.lower(), "--output-dir", str(data_dir),
-           "--generation-guard", "--quiet", "--venue", venue]
+           "--generation-guard", "--quiet", "--venue", venue,
+           "--timeframe", timeframe]
     try:
         proc = subprocess.run(cmd, cwd=str(repo_root), capture_output=True,
                               text=True, timeout=timeout)
@@ -430,7 +440,8 @@ def run_lab_subprocess(repo_root: Path, venv_python: Path, csv_path: Path,
 
 
 def archive_asset_results(data_dir: Path, cycle_id: str, asset: str,
-                          started_at: float) -> List[str]:
+                          started_at: float,
+                          timeframe: str = "M1") -> List[str]:
     """Copy a finished asset's results into the cycle archive.
 
     Only files the lab actually rewrote in this run (mtime at/after the
@@ -438,6 +449,10 @@ def archive_asset_results(data_dir: Path, cycle_id: str, asset: str,
     previous asset's ``results.json`` as this asset's.
     """
     dest = Path(data_dir) / "autogen" / cycle_id / asset.lower()
+    if str(timeframe).upper() != "M1":
+        # CEX frames archive side by side; neither overwrites the
+        # other's results.json.
+        dest = dest / str(timeframe).lower()
     dest.mkdir(parents=True, exist_ok=True)
     archived = []
     for name in ("results.json", "observations_%s.jsonl" % asset.lower()):
@@ -548,63 +563,114 @@ def run_cycle(data_dir: Path, repo_root: Path, venv_python: Path,
             symbol = asset.upper()
             asset_venue = (venue if venue is not None else
                          ("cex" if asset in CEX_ASSETS else "mt5"))
+            # CEX generation frames are M15+H1 (wider-stop design:
+            # no CEX frame below M15 is generated; fees are charged
+            # per trade inside the lab and narrow-stop variants are
+            # rejected there by name). The MT5 leg stays M1, one
+            # frame, exactly as before.
+            frames = CEX_TIMEFRAMES if asset_venue == "cex" else ("M1",)
             t_asset = time.time()
-            try:
-                if asset_venue == "cex" and fetch_fn is None:
-                    candles = fetch_okx_candles(symbol, count)
-                else:
-                    candles = fetch(symbol, count)
-                info = check_bar_window(
-                    candles, asset, count, now=now,
-                    clock_offset_s=(0 if asset_venue == "cex"
-                                    else STAMP_OFFSET))
-            except Exception as exc:  # noqa: BLE001 - per-asset skip
-                per_asset[asset] = {"status": "skipped",
-                                    "reason": str(exc),
-                                    "venue": asset_venue}
-                print("%s: SKIPPED (%s)" % (symbol, exc), flush=True)
-                continue
-            csv_path = write_bars_csv(bars_dir / ("%s.csv" % asset),
-                                      candles)
-            before = _registry_snapshot(data_dir)
-            lab_started = time.time()
-            try:
-                result = lab(repo_root, venv_python, csv_path, asset,
-                             data_dir, venue=asset_venue)
-            except Exception as exc:  # noqa: BLE001 - per-asset failure
-                per_asset[asset] = {"status": "failed",
-                                    "reason": str(exc),
-                                    "bars": info,
-                                    "venue": asset_venue}
-                print("%s: LAB FAILED (%s)" % (symbol, exc), flush=True)
-                continue
-            if result.get("returncode") != 0:
-                per_asset[asset] = {"status": "failed",
-                                    "reason": result.get("tail", ""),
-                                    "bars": info,
-                                    "venue": asset_venue}
-                print("%s: LAB FAILED (rc=%s)"
-                      % (symbol, result.get("returncode")), flush=True)
-                continue
-            archived = archive_asset_results(data_dir, cycle_id, asset,
-                                             lab_started)
-            after = _registry_snapshot(data_dir)
-            new = sorted(sid for sid, (a, _s) in after.items()
-                         if sid not in before and a == symbol)
-            promoted = sorted(
-                sid for sid, (a, stage) in after.items()
-                if sid in before and before[sid][1] != stage
-                and a == symbol)
-            per_asset[asset] = {"status": "evaluated", "bars": info,
-                                "new_registered": new,
-                                "venue": asset_venue,
-                                "promoted_to_candidate": promoted,
-                                "archived": archived,
-                                "elapsed_s": round(time.time() - t_asset, 1)}
-            evaluated += 1
-            print("%s: evaluated (%d bars, %d new, %d promoted)"
-                  % (symbol, info["count"], len(new), len(promoted)),
-                  flush=True)
+            per_frame: Dict[str, Dict] = {}
+            for frame in frames:
+                label = ("%s %s" % (symbol, frame)
+                         if asset_venue == "cex" else symbol)
+                try:
+                    if asset_venue == "cex" and fetch_fn is None:
+                        candles = fetch_okx_candles(
+                            symbol, count, timeframe=frame)
+                    else:
+                        candles = fetch(symbol, count)
+                    info = check_bar_window(
+                        candles, asset, count, now=now,
+                        clock_offset_s=(0 if asset_venue == "cex"
+                                        else STAMP_OFFSET))
+                except Exception as exc:  # noqa: BLE001 - per-frame skip
+                    per_frame[frame] = {"status": "skipped",
+                                        "reason": str(exc),
+                                        "venue": asset_venue,
+                                        "timeframe": frame}
+                    print("%s: SKIPPED (%s)" % (label, exc), flush=True)
+                    continue
+                csv_name = ("%s.csv" % asset if frame == "M1" else
+                            "%s_%s.csv" % (asset, frame.lower()))
+                csv_path = write_bars_csv(bars_dir / csv_name, candles)
+                before = _registry_snapshot(data_dir)
+                lab_started = time.time()
+                try:
+                    if asset_venue == "cex":
+                        result = lab(repo_root, venv_python, csv_path,
+                                     asset, data_dir, venue=asset_venue,
+                                     timeframe=frame)
+                    else:
+                        result = lab(repo_root, venv_python, csv_path,
+                                     asset, data_dir, venue=asset_venue)
+                except Exception as exc:  # noqa: BLE001 - per-frame failure
+                    per_frame[frame] = {"status": "failed",
+                                        "reason": str(exc),
+                                        "bars": info,
+                                        "venue": asset_venue,
+                                        "timeframe": frame}
+                    print("%s: LAB FAILED (%s)" % (label, exc),
+                          flush=True)
+                    continue
+                if result.get("returncode") != 0:
+                    per_frame[frame] = {"status": "failed",
+                                        "reason": result.get("tail", ""),
+                                        "bars": info,
+                                        "venue": asset_venue,
+                                        "timeframe": frame}
+                    print("%s: LAB FAILED (rc=%s)"
+                          % (label, result.get("returncode")),
+                          flush=True)
+                    continue
+                archived = archive_asset_results(
+                    data_dir, cycle_id, asset, lab_started,
+                    timeframe=frame)
+                after = _registry_snapshot(data_dir)
+                new = sorted(sid for sid, (a, _s) in after.items()
+                             if sid not in before and a == symbol)
+                promoted = sorted(
+                    sid for sid, (a, stage) in after.items()
+                    if sid in before and before[sid][1] != stage
+                    and a == symbol)
+                per_frame[frame] = {
+                    "status": "evaluated", "bars": info,
+                    "new_registered": new,
+                    "venue": asset_venue,
+                    "timeframe": frame,
+                    "promoted_to_candidate": promoted,
+                    "archived": archived,
+                    "elapsed_s": round(time.time() - t_asset, 1)}
+                print("%s: evaluated (%d bars, %d new, %d promoted)"
+                      % (label, info["count"], len(new), len(promoted)),
+                      flush=True)
+            if asset_venue != "cex":
+                # MT5 summary shape is unchanged (single M1 frame).
+                entry = per_frame["M1"]
+                per_asset[asset] = {
+                    k: v for k, v in entry.items() if k != "timeframe"}
+            else:
+                statuses = [f["status"] for f in per_frame.values()]
+                status = ("evaluated" if "evaluated" in statuses else
+                          "failed" if "failed" in statuses else "skipped")
+                per_asset[asset] = {
+                    "status": status,
+                    "venue": asset_venue,
+                    "timeframes": per_frame,
+                    "new_registered": sorted(
+                        sid for f in per_frame.values()
+                        for sid in f.get("new_registered", [])),
+                    "promoted_to_candidate": sorted(
+                        sid for f in per_frame.values()
+                        for sid in f.get("promoted_to_candidate", [])),
+                    "elapsed_s": round(time.time() - t_asset, 1)}
+                if status != "evaluated":
+                    per_asset[asset]["reason"] = "; ".join(
+                        "%s: %s" % (tf, f.get("reason", ""))
+                        for tf, f in per_frame.items()
+                        if f.get("reason"))
+            if per_asset[asset]["status"] == "evaluated":
+                evaluated += 1
         registry_after = len(read_registry_entries(data_dir))
         deleted = prune_archives(data_dir)
         summary = {
@@ -686,7 +752,8 @@ def main(argv=None) -> int:
                     "--assets; a venue that mismatches an asset is "
                     "refused)")
     ap.add_argument("--count", type=int, default=BAR_COUNT,
-                    help="M1 bars per asset (default %d)" % BAR_COUNT)
+                    help="bars per asset-frame: MT5 M1, CEX M15+H1 "
+                    "(default %d)" % BAR_COUNT)
     ap.add_argument("--dry-run", action="store_true",
                     help="full cycle against a fresh temp data dir seeded "
                     "with a synthetic registry; never touches the live "

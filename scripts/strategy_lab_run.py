@@ -42,6 +42,14 @@ from research.strategy_lab.contracts import (  # noqa: E402
     ValidationReport,
     classify_venue,
 )
+from research.strategy_lab.cost_model import (  # noqa: E402
+    CEX_TIMEFRAMES,
+    DEFAULT_FEE_MODE,
+    STOP_TOO_NARROW_REASON,
+    cost_tag,
+    fee_rate_for,
+    geometry_gate,
+)
 from research.strategy_lab.features import extract_features  # noqa: E402
 from research.strategy_lab.genome import matrix_variants  # noqa: E402
 from research.strategy_lab.observations import ObservationRecorder  # noqa: E402
@@ -116,7 +124,8 @@ def _sync_registry_entry(registry: StrategyRegistry, sid: str,
                          variant_hash: str, family: StrategyFamily,
                          asset: str, report: ValidationReport,
                          generation_guard: bool = False,
-                         venue: str = "mt5") -> None:
+                         venue: str = "mt5",
+                         cost_model: Optional[Dict] = None) -> None:
     """Register/refresh a strategy's entry from the current run's evidence.
 
     Always attaches the latest validation so the registry never carries a
@@ -157,7 +166,7 @@ def _sync_registry_entry(registry: StrategyRegistry, sid: str,
             return
         if existing is None:
             registry.register(sid, variant_hash, family, asset,
-                               venue=venue)
+                               venue=venue, cost_model=cost_model)
         else:
             # Pre-existing rows were registered before the classifier
             # existed (or before it could read their asset), so their
@@ -168,6 +177,11 @@ def _sync_registry_entry(registry: StrategyRegistry, sid: str,
             # untouched; the change is a label only, never a stage.
             registry.refresh_instrument_type(sid)
             registry.refresh_venue(sid)
+            if cost_model is not None:
+                # Fee-assumption context for the net numbers below;
+                # a label only, never a stage move. Governed
+                # entries returned above under the guard, untouched.
+                registry.tag_cost_model(sid, cost_model)
         registry.attach_validation(sid, report)
         entry = registry.get(sid)
         if report.passed and entry:
@@ -390,10 +404,23 @@ def _assign_folds(observations, candles, split_ratio: float = 0.8, n_folds: int 
 # ---------------------------------------------------------------------------
 
 def run_asset(asset: str, candles: List[Candle], windows, minute_of_day,
-              cost_r: float = 0.0, progress_cb=None) -> Dict:
-    """Run all matrix variants for one asset; returns dict with all outputs."""
+              cost_r: float = 0.0, progress_cb=None,
+              venue: str = "mt5", timeframe: str = "M1",
+              fee_mode: str = DEFAULT_FEE_MODE) -> Dict:
+    """Run all matrix variants for one asset; returns dict with all outputs.
+
+    On the CEX leg every trade is charged its own round-trip fee
+    in R (cost_model.fee_r, taker by default) inside the replay,
+    so EV/PF/DD/OOS/WF/MC are all net from birth; M15/H1 frames
+    tag the timeframe into variant identity. The MT5 leg passes
+    fee_rate=0 and historical identity -- unchanged.
+    """
     symbol_upper = asset.upper()
-    variants = matrix_variants(MATRIX_FAMILIES.keys(), symbol_upper)
+    is_cex = str(venue or "mt5").strip().lower() == "cex"
+    frame = str(timeframe or "M1").strip().upper()
+    variants = matrix_variants(
+        MATRIX_FAMILIES.keys(), symbol_upper,
+        timeframe=frame if (is_cex and frame in CEX_TIMEFRAMES) else None)
     if not variants:
         return {"error": "no variants", "trades": 0}
 
@@ -401,7 +428,9 @@ def run_asset(asset: str, candles: List[Candle], windows, minute_of_day,
     if not rows:
         return {"error": "no features (series too short?)", "trades": 0}
 
-    runner = StrategyRunner(cost_r=cost_r)
+    runner = StrategyRunner(
+        cost_r=cost_r,
+        fee_rate=fee_rate_for(fee_mode) if is_cex else 0.0)
     recorder = ObservationRecorder()
     all_obs: List[TradeObservation] = []
     family_stats: Dict[str, Dict] = {}
@@ -436,6 +465,7 @@ def run_asset(asset: str, candles: List[Candle], windows, minute_of_day,
         "family_stats": family_stats,
         "observations": all_obs,
         "recorder": recorder,
+        "cost_model": cost_tag(fee_mode) if is_cex else None,
     }
 
 
@@ -445,7 +475,8 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
             assets: Optional[Sequence[str]] = None,
             interval: str = "1min",
             generation_guard: bool = False,
-            venue: str = "mt5", timeframe: str = "M1") -> Dict:
+            venue: str = "mt5", timeframe: str = "M1",
+            fee_mode: str = DEFAULT_FEE_MODE) -> Dict:
     """Full pipeline across the selected assets (default: ASSETS).
 
     With ``generation_guard`` the run is an automated generation cycle:
@@ -471,6 +502,13 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
     if not selected:
         raise ValueError("no assets selected for the lab run")
 
+    is_cex = str(venue or "mt5").strip().lower() == "cex"
+    frame = str(timeframe or "M1").strip().upper()
+    # Resolve (and validate) the fee mode before any asset runs:
+    # an unknown mode refuses the run, never silently costs free.
+    tag = cost_tag(fee_mode) if is_cex else None
+    geometry_rejections: List[Dict] = []
+
     asset_outputs: Dict[str, Dict] = {}
     all_reports: List[ValidationReport] = []
 
@@ -491,7 +529,8 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
         if progress_cb:
             progress_cb(f"Running {sym} ({len(candles)} bars)...")
         out = run_asset(asset, candles, windows, minute_of_day, cost_r,
-                        progress_cb)
+                        progress_cb, venue=venue, timeframe=timeframe,
+                        fee_mode=fee_mode)
         asset_outputs[asset] = out
 
         if "error" in out:
@@ -509,16 +548,42 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
         # variants costs one registry rewrite instead of ~72.
         with registry.batch_saves():
             for sid, obs_list in obs_by_strat.items():
-                variant = next((v for v in matrix_variants(MATRIX_FAMILIES.keys(), sym)
-                                if v.definition.strategy_id == sid), None)
+                variant = next(
+                    (v for v in matrix_variants(
+                        MATRIX_FAMILIES.keys(), sym,
+                        timeframe=(frame if (is_cex
+                                             and frame in CEX_TIMEFRAMES)
+                                   else None))
+                     if v.definition.strategy_id == sid), None)
                 if variant is None:
                     continue
+                if is_cex:
+                    # Geometry gate before validation: a variant
+                    # whose median stop cannot carry the round-trip
+                    # fee is rejected by name and consumes no gate
+                    # evaluation. Its (net) evidence still syncs at
+                    # research/candidate under the guard as usual.
+                    gate = geometry_gate(obs_list)
+                    if not gate["passed"]:
+                        geometry_rejections.append(
+                            {"strategy_id": sid, **gate})
+                        report = ValidationReport(
+                            strategy_id=sid, asset=sym,
+                            samples=len(obs_list), passed=False,
+                            gates={STOP_TOO_NARROW_REASON: False})
+                        all_reports.append(report)
+                        _sync_registry_entry(
+                            registry, sid, variant.variant_hash,
+                            variant.family, sym, report,
+                            generation_guard=generation_guard,
+                            venue=venue, cost_model=tag)
+                        continue
                 report = lab.evaluate(sid, sym, obs_list, drawdown=drawdown_policy)
                 all_reports.append(report)
                 _sync_registry_entry(registry, sid, variant.variant_hash,
                                      variant.family, sym, report,
                                      generation_guard=generation_guard,
-                                     venue=venue)
+                                     venue=venue, cost_model=tag)
 
         # Export observations to jsonl (fresh per run; append is a crash hazard)
         obs_path = out_dir / f"observations_{asset}.jsonl"
@@ -571,6 +636,10 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
         "timeframe": timeframe,
         "start_pos": start_pos,
         "cost_r": cost_r,
+        "venue": venue,
+        "fee_mode": fee_mode if is_cex else None,
+        "cost_model": tag,
+        "geometry_rejections": geometry_rejections,
         "elapsed_seconds": elapsed,
         "drawdown_policy": drawdown_policy.as_dict(),
         "assets": {},
@@ -663,6 +732,11 @@ def main(argv=None) -> int:
                     help="CSV file path when --source csv")
     ap.add_argument("--cost-r", type=float, default=0.0,
                     help="spread/slippage cost in R per trade")
+    ap.add_argument("--fee-mode", type=str, default=DEFAULT_FEE_MODE,
+                    choices=["taker", "maker"],
+                    help="CEX fee assumption charged per trade in R "
+                    "(default taker 0.10%%/side; maker is a "
+                    "sensitivity only)")
     ap.add_argument("--output-dir", type=Path, default=DATA_DIR)
     ap.add_argument("--assets", type=str, default=None,
                     help="comma-separated asset subset (default: all of ASSETS); "
@@ -695,6 +769,7 @@ def main(argv=None) -> int:
         generation_guard=args.generation_guard,
         venue=args.venue,
         timeframe=timeframe,
+        fee_mode=args.fee_mode,
     )
     print_summary(summary)
     return 0

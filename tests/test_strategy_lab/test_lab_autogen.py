@@ -462,7 +462,7 @@ def _fake_fetch_factory(now):
 
 def _fake_lab_factory():
     def lab(repo_root, venv_python, csv_path, asset, data_dir,
-              venue="mt5"):
+              venue="mt5", timeframe="M1"):
         reg = StrategyRegistry(str(Path(data_dir) / "registry.json"))
         reg.load()
         sid = "%s:autogen_fake:v1" % asset.lower()
@@ -728,11 +728,13 @@ def test_run_cycle_cex_asset_tags_venue_and_passes_it_to_lab(tmp_path):
     _seed_registry(tmp_path)
     seen = {}
 
-    def lab_spy(repo_root, venv_python, csv_path, asset, data_dir, venue="mt5"):
+    def lab_spy(repo_root, venv_python, csv_path, asset, data_dir,
+                venue="mt5", timeframe="M1"):
         seen["venue"] = venue
+        seen.setdefault("timeframes", []).append(timeframe)
         inner = _fake_lab_factory()
         return inner(repo_root, venv_python, csv_path, asset, data_dir,
-                     venue=venue)
+                     venue=venue, timeframe=timeframe)
 
     code, summary = autogen.run_cycle(
         tmp_path, REPO_ROOT, Path("python.exe"),
@@ -742,6 +744,9 @@ def test_run_cycle_cex_asset_tags_venue_and_passes_it_to_lab(tmp_path):
     assert summary["assets"]["btcusdt"]["status"] == "evaluated"
     assert summary["assets"]["btcusdt"]["venue"] == "cex"
     assert seen["venue"] == "cex"
+    # CEX generation frames are M15+H1, never M1 (wider-stop design).
+    assert seen["timeframes"] == ["M15", "H1"]
+    assert set(summary["assets"]["btcusdt"]["timeframes"]) == {"M15", "H1"}
     reg = StrategyRegistry(str(tmp_path / "registry.json"))
     reg.load()
     assert reg.get("btcusdt:autogen_fake:v1").venue == "cex"
@@ -785,7 +790,8 @@ def test_run_all_venue_cex_registers_cex_entries(tmp_path):
     summary = run_all(source="csv", count=3000,
                       csv_path=tmp_path / "btcusdt.csv",
                       output_dir=tmp_path, assets=["btcusdt"],
-                      generation_guard=True, venue="cex")
+                      generation_guard=True, venue="cex",
+                      timeframe="M15")
     assert summary["assets"]["btcusdt"]["bar_count"] == 3000
     reg = StrategyRegistry(tmp_path / "registry.json")
     reg.load()
@@ -793,6 +799,11 @@ def test_run_all_venue_cex_registers_cex_entries(tmp_path):
     assert entries
     assert all(e.venue == "cex" for e in entries)
     assert all(e.asset == "BTCUSDT" for e in entries)
+    # Timeframe identity + fee-assumption tag on every CEX entry.
+    assert all(e.strategy_id.endswith(":m15") for e in entries)
+    assert all(e.cost_model is not None
+               and e.cost_model["fee_mode"] == "taker"
+               for e in entries)
 
 
 def test_sync_registry_entry_venue_mismatch_raises():

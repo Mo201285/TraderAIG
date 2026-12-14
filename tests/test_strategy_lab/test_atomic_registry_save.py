@@ -332,7 +332,8 @@ def test_batch_saves_writes_once_for_register_attach_promote(tmp_path):
     with mock.patch.object(registry_module, "_atomic_write_json",
                            side_effect=_counting_write(calls)):
         with reg.batch_saves():
-            reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD")
+            reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
+                         timeframe="M15")
             reg.attach_validation("s1", _passing_report("s1"))
             reg.promote("s1", _passing_report("s1"))
     assert len(calls) == 1
@@ -389,11 +390,11 @@ def test_sync_registry_entry_writes_once_per_variant(tmp_path):
     calls = []
     with mock.patch.object(registry_module, "_atomic_write_json",
                            side_effect=_counting_write(calls)):
-        _sync_registry_entry(reg, "xauusd:ob_mitigation:v0", "h",
+        _sync_registry_entry(reg, "xauusd:ob_mitigation:v0:m15", "h",
                              StrategyFamily.OB_MITIGATION, "XAUUSD",
-                             _passing_report("xauusd:ob_mitigation:v0"))
+                             _passing_report("xauusd:ob_mitigation:v0:m15"))
     assert len(calls) == 1
-    entry = reg.get("xauusd:ob_mitigation:v0")
+    entry = reg.get("xauusd:ob_mitigation:v0:m15")
     assert entry.stage is PromotionStage.CANDIDATE
     assert entry.validation is not None and entry.validation.passed
 

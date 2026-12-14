@@ -91,7 +91,20 @@ class ValidationLab:
 
     def evaluate(self, strategy_id: str, asset: str,
                  observations: Sequence[TradeObservation],
-                 drawdown: Optional[DrawdownPolicy] = None) -> ValidationReport:
+                 drawdown: Optional[DrawdownPolicy] = None,
+                 timeframe: Optional[str] = None) -> ValidationReport:
+        # The report carries the frame its evidence was measured
+        # on: explicit, else the observations' single trigger
+        # frame, else None (unrecorded -- the legacy condition).
+        # Costs are already inside r_multiple (fee_r / spread_r
+        # deducted in the replay), so every gate below is net.
+        report_timeframe = (
+            str(timeframe).strip().upper() if timeframe else None)
+        if report_timeframe is None:
+            frames = {str(o.trigger_tf or "").strip().upper()
+                      for o in observations if o.trigger_tf}
+            if len(frames) == 1:
+                report_timeframe = frames.pop()
         cfg = self.config
         dp = drawdown or DrawdownPolicy()
         stats = aggregate_observations(observations)
@@ -165,4 +178,5 @@ class ValidationLab:
                 "max_drawdown_r": round(dd, 4),
                 "ok": dd_ok,
             },
+            timeframe=report_timeframe,
         )

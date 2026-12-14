@@ -119,7 +119,10 @@ EVIDENCE_REQUIRED_FIELDS = (
     "variant_hash_match", "verdicts_file", "verdicts_sha256", "window_utc",
 )
 
-_STRATEGY_ID_RE = re.compile(r"^[a-z0-9]+:[a-z0-9_]+:v[0-9]+$")
+# Legacy id asset:family:vN; tagged generation id
+# asset:family:vN:m15|h1 (lab-live ICT alignment 2026-12-14).
+_STRATEGY_ID_RE = re.compile(
+    r"^[a-z0-9]+:[a-z0-9_]+:v[0-9]+(:(m15|h1))?$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _FRACTION_RE = re.compile(r"^[0-9]+/[0-9]+$")
 _SYMBOL_RE = re.compile(r"^[A-Z0-9]+$")
@@ -466,7 +469,8 @@ def validate_clearance_file(data: Any) -> Tuple[List[str], List[str]]:
                 and (not isinstance(strategy_id, str)
                      or not _STRATEGY_ID_RE.match(strategy_id))):
             problems.append(f"{prefix} 'strategy_id' must look like "
-                            "'asset:family:v1'")
+                            "'asset:family:v1' or "
+                            "'asset:family:v1:m15'")
         asset = entry.get("asset")
         if (asset is not None
                 and (not isinstance(asset, str)

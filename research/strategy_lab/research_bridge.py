@@ -592,7 +592,8 @@ class ResearchStrategyBridge:
         entry: StrategyRegistryEntry = self._registry.register(
             proposal.strategy_id, variant_hash, proposal.family,
             proposal.asset, initial=PromotionStage.RESEARCH,
-            venue=venue or classify_venue(proposal.asset))
+            venue=venue or classify_venue(proposal.asset),
+            timeframe=proposal.trigger_tf)
         binding = self._store.record(proposal, entry.stage)
         return {"strategy_id": proposal.strategy_id,
                 "stage": entry.stage.value,
@@ -713,7 +714,8 @@ def run_research_validation(proposal: ResearchStrategyProposal, *,
     if registry.get(strategy_id) is None:
         registry.register(strategy_id, variant.variant_hash, definition.family,
                           definition.asset.upper(),
-                          venue=venue or classify_venue(definition.asset))
+                          venue=venue or classify_venue(definition.asset),
+                          timeframe=definition.trigger_tf)
     registry.attach_validation(strategy_id, report)
     promoted = False
     if report.passed:

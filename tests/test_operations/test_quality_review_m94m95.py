@@ -28,8 +28,8 @@ from operations.quality import (
     ownership_snapshot,
 )
 
-strategy_v0 = "xauusd:ict_liquidity_sweep_reversal:v0"
-strategy_v1 = "xauusd:ict_liquidity_sweep_reversal:v1"
+strategy_v0 = "xauusd:ict_liquidity_sweep_reversal:v0:m15"
+strategy_v1 = "xauusd:ict_liquidity_sweep_reversal:v1:m15"
 
 
 def _passing_report(strategy_id=strategy_v0):
@@ -40,7 +40,7 @@ def _passing_report(strategy_id=strategy_v0):
         TradeObservation(
             experiment_id="e", strategy_id=strategy_id,
             family=StrategyFamily.OB_MITIGATION, variant_hash="h",
-            asset="XAUUSD", htf_tf="H1", setup_tf="M15", trigger_tf="M1",
+            asset="XAUUSD", htf_tf="H1", setup_tf="M15", trigger_tf="M15",
             session="london", weekday=2, regime="bullish/normal",
             volatility_bucket=VolatilityBucket.MEDIUM,
             spread_bucket=SpreadBucket.NORMAL,
@@ -226,7 +226,7 @@ def test_review_loop_reports_tokenized_equity_reinstatement_veto():
     report = _passing_report(strategy_id)
     registry.register(
         strategy_id, "h", StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL,
-        "AAPL")
+        "AAPL", timeframe="M15")
     registry.promote(strategy_id)
     registry.promote(strategy_id, validation=report)
     registry.promote(strategy_id)
@@ -251,7 +251,7 @@ def test_review_loop_vetoes_unknown_instrument_before_paper():
     # unknown-instrument research-only guard.
     registry.register(
         strategy_id, "h", StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL,
-        "FOO")
+        "FOO", timeframe="M15")
     assert registry.promote(strategy_id)
     assert registry.promote(strategy_id, validation=report)
     loop = ReviewLoop(registry, engine_guard=lambda _asset: False)

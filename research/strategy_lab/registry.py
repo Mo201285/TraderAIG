@@ -170,7 +170,22 @@ def entry_from_dict(d: Dict) -> StrategyRegistryEntry:
     is derived from the asset (all pre-venue rows are MT5-leg); a
     stored-but-invalid venue stays ``unknown`` -- fail-closed, never
     silently re-derived.
+
+    Timeframe (lab-live ICT alignment): a stored ``timeframe`` is
+    kept as recorded; a missing one reads as ``legacy_m1_trigger``
+    -- the entry was validated on the historical M15-setup /
+    M1-trigger form with no frame in its identity. The stage is
+    frozen exactly as stored (no demotion, no relabel of history);
+    promotion and clearance of a legacy entry are blocked by name
+    until a tagged M15/H1 revalidation exists as a new entry.
     """
+    from .cost_model import LEGACY_TIMEFRAME
+    stored_frame = str(d.get("timeframe") or "").strip()
+    entry_timeframe = (
+        LEGACY_TIMEFRAME
+        if not stored_frame
+        or stored_frame.lower() == LEGACY_TIMEFRAME
+        else stored_frame.upper())
     venue_raw = str(d.get("venue") or "").strip().lower()
     if venue_raw in (VENUE_MT5, VENUE_CEX, VENUE_MATCH_TRADER):
         venue = venue_raw
@@ -193,6 +208,7 @@ def entry_from_dict(d: Dict) -> StrategyRegistryEntry:
         venue=venue,
         cost_model=(dict(d["cost_model"])
                     if isinstance(d.get("cost_model"), dict) else None),
+        timeframe=entry_timeframe,
     )
 
 
@@ -211,9 +227,23 @@ class StrategyRegistry:
                  instrument_type: str = "unknown",
                  venue: str = "mt5",
                  cost_model: Optional[Dict] = None,
+                 timeframe: Optional[str] = None,
                  ) -> StrategyRegistryEntry:
         requested_type = str(instrument_type or "unknown").strip().lower()
         requested_venue = str(venue or "mt5").strip().lower()
+        # Generation frame: explicit wins; otherwise the tagged
+        # suffix of the strategy_id; otherwise legacy. A legacy
+        # entry may register (history is recorded honestly) but can
+        # never promote or clear -- see promotion_block_reason.
+        from .cost_model import (
+            LEGACY_TIMEFRAME, timeframe_of_strategy_id)
+        requested_frame = str(timeframe or "").strip().upper()
+        if not requested_frame:
+            requested_frame = (
+                timeframe_of_strategy_id(strategy_id)
+                or LEGACY_TIMEFRAME)
+        elif requested_frame.lower() == LEGACY_TIMEFRAME:
+            requested_frame = LEGACY_TIMEFRAME
         if requested_venue not in (VENUE_MT5, VENUE_CEX):
             raise ValueError(
                 "venue must be 'mt5' or 'cex', got %r" % venue)
@@ -254,6 +284,19 @@ class StrategyRegistry:
                     raise ValueError(
                         "strategies with unknown instrument_type cannot "
                         "register at a live-eligible stage")
+                # Re-registering at a higher stage is a promotion;
+                # a legacy entry cannot take it (see
+                # promotion_block_reason). Initial registration of
+                # a new entry at a recorded stage stays provenance.
+                from .cost_model import (
+                    promotion_block_reason_for_timeframe)
+                frame_reason = promotion_block_reason_for_timeframe(
+                    entry.timeframe or requested_frame)
+                if frame_reason:
+                    raise ValueError(
+                        "%s: %s cannot move to %s without a tagged "
+                        "M15/H1 revalidation"
+                        % (frame_reason, strategy_id, initial.value))
                 entry.stage = initial
             if requested_type != UNKNOWN_INSTRUMENT_TYPE:
                 entry.instrument_type = requested_type
@@ -266,6 +309,17 @@ class StrategyRegistry:
                     f"with {requested_venue!r}")
             if current_venue not in (VENUE_MT5, VENUE_CEX):
                 entry.venue = requested_venue
+            current_frame = str(entry.timeframe or "").strip()
+            if (current_frame and current_frame != LEGACY_TIMEFRAME
+                    and requested_frame != LEGACY_TIMEFRAME
+                    and current_frame.upper() != requested_frame):
+                raise ValueError(
+                    f"strategy {strategy_id} already has timeframe "
+                    f"{entry.timeframe!r}; refusing to replace it "
+                    f"with {requested_frame!r} -- a tagged "
+                    "revalidation is a new entry, never a relabel")
+            if not current_frame:
+                entry.timeframe = requested_frame
             entry.history.append(f"registered#{initial.value}")
             if cost_model is not None:
                 self._apply_cost_tag(entry, cost_model)
@@ -293,6 +347,7 @@ class StrategyRegistry:
             venue=requested_venue,
             cost_model=(dict(cost_model)
                         if isinstance(cost_model, dict) else None),
+            timeframe=requested_frame,
         )
         if entry.cost_model is not None:
             from .cost_model import cost_history_line
@@ -448,7 +503,34 @@ class StrategyRegistry:
         if (venue not in (VENUE_MT5, VENUE_CEX)
                 and target in (PromotionStage.PAPER, PromotionStage.PRODUCTION)):
             return "venue_unknown_research_only"
+        # Lab-live ICT alignment: a legacy (untagged M1-trigger)
+        # entry's stage is frozen as recorded. Any promotion --
+        # including reinstatement to a formerly held stage -- is
+        # blocked by name until a tagged M15/H1 revalidation
+        # exists as a new entry. Demotion/quarantine stay open:
+        # governance can always move a legacy entry down.
+        from .cost_model import promotion_block_reason_for_timeframe
+        frame_reason = promotion_block_reason_for_timeframe(
+            entry.timeframe)
+        if frame_reason:
+            return frame_reason
         return None
+
+    def clearance_block_reason(self, strategy_id: str) -> Optional[str]:
+        """Named veto on clearing this entry, if any.
+
+        Mirror of the promotion guard for the clearance file: a
+        legacy entry cannot become cleared on M1-trigger evidence;
+        clearance needs a tagged M15/H1 revalidation (a new entry).
+        An entry already cleared before the alignment (December
+        v1/v3) is untouched by this guard -- it blocks becoming
+        cleared, never reads or withdraws an existing clearance.
+        """
+        entry = self._entries.get(strategy_id)
+        if entry is None:
+            return None
+        from .cost_model import clearance_block_reason_for_timeframe
+        return clearance_block_reason_for_timeframe(entry.timeframe)
 
     def demote(self, strategy_id: str, reason: str) -> bool:
         """Demote any stage straight into QUARANTINED (governed sink)."""

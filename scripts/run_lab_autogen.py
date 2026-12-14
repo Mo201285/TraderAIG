@@ -75,7 +75,8 @@ LOOP_ASSETS: Tuple[str, ...] = (
 # a string transform. The table lives in contracts so the registry
 # bind (joint م8) and the autogen read the same vocabulary.
 from research.strategy_lab.contracts import CEX_ASSET_TO_INST as CEX_ASSETS
-from research.strategy_lab.cost_model import CEX_TIMEFRAMES
+from research.strategy_lab.cost_model import (
+    CEX_TIMEFRAMES, MT5_TIMEFRAMES)
 
 # The default cycle set: BOTH legs. The scheduled wrapper passes
 # no --assets, so the default is what actually runs -- while the
@@ -97,7 +98,7 @@ FUTURE_TOLERANCE_S = 300
 CRYPTO_MAX_AGE_S = 2 * 3600
 # Forex/metal close on weekends: 7 days covers a full weekend + holidays
 # while still refusing genuinely dead feeds (EURUSD last bar Aug 2024,
-# USDCAD M1 stopped Dec 3 ~13:00 UTC).
+# USDCAD bars stopped Dec 3 ~13:00 UTC).
 FOREX_MAX_AGE_S = 7 * 86400
 WORKER_PORTS: Tuple[int, ...] = (8101, 8100)
 FETCH_TIMEOUT_S = 60
@@ -112,11 +113,13 @@ WARMING_RETRY_DELAY_S = 10.0
 LAB_TIMEOUT_S = 600
 ARCHIVE_KEEP_CYCLES = 8
 REGISTRY_WARN_ENTRIES = 800
-# Structural bound: the grid is 40 variants/asset-frame, so 22 MT5
-# assets + 2 CEX assets x 2 frames (M15/H1) can hold at most 1040
-# distinct strategy_ids. The loop warns at 800 and never deletes a
-# registry entry; retention past the bound is a governance call.
-REGISTRY_BOUND_ENTRIES = 1040
+# Structural bound: the grid is 40 variants/asset-frame, so
+# (22 MT5 + 2 CEX) assets x 2 frames (M15/H1, both legs since the
+# 2026-12-14 lab-live ICT alignment) can hold at most 1920
+# distinct tagged strategy_ids, plus the frozen legacy entries.
+# The loop warns at 800 and never deletes a registry entry;
+# retention past the bound is a governance call.
+REGISTRY_BOUND_ENTRIES = 1920
 
 DEFAULT_VENV_PYTHON = Path(
     r"C:\projac\TraderAIG\.venv\Scripts\python.exe")
@@ -198,8 +201,12 @@ def _warming_retry_after(exc: urllib.error.HTTPError) -> Optional[float]:
 
 def fetch_worker_candles(symbol: str, count: int,
                          ports: Sequence[int] = WORKER_PORTS,
-                         timeout: int = FETCH_TIMEOUT_S) -> List[Dict]:
-    """Fetch M1 bars for one symbol from a December worker (retest path).
+                         timeout: int = FETCH_TIMEOUT_S,
+                         timeframe: str = "M15") -> List[Dict]:
+    """Fetch generation-frame bars for one symbol from a December worker.
+
+    Generation frames are M15/H1 (lab-live ICT alignment: no MT5
+    frame below M15 is generated); callers pass MT5_TIMEFRAMES.
 
     Tries the worker ports in order (:8101, then :8100). Any failure --
     unreachable, bad payload, short count -- tries the next port; all
@@ -209,8 +216,8 @@ def fetch_worker_candles(symbol: str, count: int,
     """
     last_error: Optional[Exception] = None
     for port in ports:
-        url = ("http://127.0.0.1:%d/candles?symbol=%s&timeframe=M1&count=%d"
-               % (port, symbol, count))
+        url = ("http://127.0.0.1:%d/candles?symbol=%s&timeframe=%s&count=%d"
+               % (port, symbol, timeframe, count))
         for attempt in (1, 2):
             try:
                 data = _http_get_json(url, timeout)
@@ -415,7 +422,7 @@ def run_lab_subprocess(repo_root: Path, venv_python: Path, csv_path: Path,
                        asset: str, data_dir: Path,
                        timeout: int = LAB_TIMEOUT_S,
                        venue: str = "mt5",
-                       timeframe: str = "M1") -> Dict:
+                       timeframe: str = "M15") -> Dict:
     """Run one asset through the lab with the generation guard on.
 
     Returns ``{"returncode", "tail"}``; a timeout is returncode 124.
@@ -441,18 +448,17 @@ def run_lab_subprocess(repo_root: Path, venv_python: Path, csv_path: Path,
 
 def archive_asset_results(data_dir: Path, cycle_id: str, asset: str,
                           started_at: float,
-                          timeframe: str = "M1") -> List[str]:
+                          timeframe: str = "M15") -> List[str]:
     """Copy a finished asset's results into the cycle archive.
 
     Only files the lab actually rewrote in this run (mtime at/after the
     run start) are archived -- a failed run must never archive the
-    previous asset's ``results.json`` as this asset's.
+    previous asset's ``results.json`` as this asset's. Frames
+    archive side by side (``<asset>/m15``, ``<asset>/h1``); neither
+    overwrites the other's results.json.
     """
     dest = Path(data_dir) / "autogen" / cycle_id / asset.lower()
-    if str(timeframe).upper() != "M1":
-        # CEX frames archive side by side; neither overwrites the
-        # other's results.json.
-        dest = dest / str(timeframe).lower()
+    dest = dest / str(timeframe).lower()
     dest.mkdir(parents=True, exist_ok=True)
     archived = []
     for name in ("results.json", "observations_%s.jsonl" % asset.lower()):
@@ -563,20 +569,24 @@ def run_cycle(data_dir: Path, repo_root: Path, venv_python: Path,
             symbol = asset.upper()
             asset_venue = (venue if venue is not None else
                          ("cex" if asset in CEX_ASSETS else "mt5"))
-            # CEX generation frames are M15+H1 (wider-stop design:
-            # no CEX frame below M15 is generated; fees are charged
-            # per trade inside the lab and narrow-stop variants are
-            # rejected there by name). The MT5 leg stays M1, one
-            # frame, exactly as before.
-            frames = CEX_TIMEFRAMES if asset_venue == "cex" else ("M1",)
+            # Generation frames are M15+H1 on both legs (CEX
+            # wider-stop design 2026-12-13; MT5 lab-live ICT
+            # alignment 2026-12-14): no frame below M15 is
+            # generated, costs are charged per trade inside the
+            # lab, and narrow-stop variants are rejected there by
+            # name. Legacy M1-trigger entries are frozen history.
+            frames = (CEX_TIMEFRAMES if asset_venue == "cex"
+                      else MT5_TIMEFRAMES)
             t_asset = time.time()
             per_frame: Dict[str, Dict] = {}
             for frame in frames:
-                label = ("%s %s" % (symbol, frame)
-                         if asset_venue == "cex" else symbol)
+                label = "%s %s" % (symbol, frame)
                 try:
                     if asset_venue == "cex" and fetch_fn is None:
                         candles = fetch_okx_candles(
+                            symbol, count, timeframe=frame)
+                    elif asset_venue != "cex" and fetch_fn is None:
+                        candles = fetch_worker_candles(
                             symbol, count, timeframe=frame)
                     else:
                         candles = fetch(symbol, count)
@@ -591,19 +601,14 @@ def run_cycle(data_dir: Path, repo_root: Path, venv_python: Path,
                                         "timeframe": frame}
                     print("%s: SKIPPED (%s)" % (label, exc), flush=True)
                     continue
-                csv_name = ("%s.csv" % asset if frame == "M1" else
-                            "%s_%s.csv" % (asset, frame.lower()))
+                csv_name = "%s_%s.csv" % (asset, frame.lower())
                 csv_path = write_bars_csv(bars_dir / csv_name, candles)
                 before = _registry_snapshot(data_dir)
                 lab_started = time.time()
                 try:
-                    if asset_venue == "cex":
-                        result = lab(repo_root, venv_python, csv_path,
-                                     asset, data_dir, venue=asset_venue,
-                                     timeframe=frame)
-                    else:
-                        result = lab(repo_root, venv_python, csv_path,
-                                     asset, data_dir, venue=asset_venue)
+                    result = lab(repo_root, venv_python, csv_path,
+                                 asset, data_dir, venue=asset_venue,
+                                 timeframe=frame)
                 except Exception as exc:  # noqa: BLE001 - per-frame failure
                     per_frame[frame] = {"status": "failed",
                                         "reason": str(exc),
@@ -644,31 +649,26 @@ def run_cycle(data_dir: Path, repo_root: Path, venv_python: Path,
                 print("%s: evaluated (%d bars, %d new, %d promoted)"
                       % (label, info["count"], len(new), len(promoted)),
                       flush=True)
-            if asset_venue != "cex":
-                # MT5 summary shape is unchanged (single M1 frame).
-                entry = per_frame["M1"]
-                per_asset[asset] = {
-                    k: v for k, v in entry.items() if k != "timeframe"}
-            else:
-                statuses = [f["status"] for f in per_frame.values()]
-                status = ("evaluated" if "evaluated" in statuses else
-                          "failed" if "failed" in statuses else "skipped")
-                per_asset[asset] = {
-                    "status": status,
-                    "venue": asset_venue,
-                    "timeframes": per_frame,
-                    "new_registered": sorted(
-                        sid for f in per_frame.values()
-                        for sid in f.get("new_registered", [])),
-                    "promoted_to_candidate": sorted(
-                        sid for f in per_frame.values()
-                        for sid in f.get("promoted_to_candidate", [])),
-                    "elapsed_s": round(time.time() - t_asset, 1)}
-                if status != "evaluated":
-                    per_asset[asset]["reason"] = "; ".join(
-                        "%s: %s" % (tf, f.get("reason", ""))
-                        for tf, f in per_frame.items()
-                        if f.get("reason"))
+            # Both legs run two frames; one summary shape.
+            statuses = [f["status"] for f in per_frame.values()]
+            status = ("evaluated" if "evaluated" in statuses else
+                      "failed" if "failed" in statuses else "skipped")
+            per_asset[asset] = {
+                "status": status,
+                "venue": asset_venue,
+                "timeframes": per_frame,
+                "new_registered": sorted(
+                    sid for f in per_frame.values()
+                    for sid in f.get("new_registered", [])),
+                "promoted_to_candidate": sorted(
+                    sid for f in per_frame.values()
+                    for sid in f.get("promoted_to_candidate", [])),
+                "elapsed_s": round(time.time() - t_asset, 1)}
+            if status != "evaluated":
+                per_asset[asset]["reason"] = "; ".join(
+                    "%s: %s" % (tf, f.get("reason", ""))
+                    for tf, f in per_frame.items()
+                    if f.get("reason"))
             if per_asset[asset]["status"] == "evaluated":
                 evaluated += 1
         registry_after = len(read_registry_entries(data_dir))
@@ -712,23 +712,24 @@ def seed_dry_run_registry(data_dir: Path) -> Dict:
     from research.strategy_lab.genome import matrix_variants
     from research.strategy_lab.registry import StrategyRegistry
 
-    variants = matrix_variants(MATRIX_FAMILIES.keys(), "BTCUSD")
+    variants = matrix_variants(MATRIX_FAMILIES.keys(), "BTCUSD",
+                               timeframe="M15")
     sids = [v.definition.strategy_id for v in variants[:3]]
     passing = ValidationReport(strategy_id=sids[0], asset="BTCUSD",
-                               passed=True,
+                               passed=True, timeframe="M15",
                                gates={"positive_ev": True,
                                       "profit_factor": True})
     registry = StrategyRegistry(str(Path(data_dir) / "registry.json"))
     registry.register(sids[0], "dryrun-paper",
-                      variants[0].family, "BTCUSD")
+                      variants[0].family, "BTCUSD", timeframe="M15")
     registry.promote(sids[0])
     registry.promote(sids[0], validation=passing)
     registry.promote(sids[0])
     registry.register(sids[1], "dryrun-candidate",
-                      variants[1].family, "BTCUSD")
+                      variants[1].family, "BTCUSD", timeframe="M15")
     registry.promote(sids[1])
     registry.register(sids[2], "dryrun-research",
-                      variants[2].family, "BTCUSD")
+                      variants[2].family, "BTCUSD", timeframe="M15")
     return {"paper": sids[0], "candidate": sids[1], "research": sids[2],
             "stages": {sid: registry.get(sid).stage.value for sid in sids}}
 
@@ -752,7 +753,7 @@ def main(argv=None) -> int:
                     "--assets; a venue that mismatches an asset is "
                     "refused)")
     ap.add_argument("--count", type=int, default=BAR_COUNT,
-                    help="bars per asset-frame: MT5 M1, CEX M15+H1 "
+                    help="bars per asset-frame: M15+H1 on both legs "
                     "(default %d)" % BAR_COUNT)
     ap.add_argument("--dry-run", action="store_true",
                     help="full cycle against a fresh temp data dir seeded "

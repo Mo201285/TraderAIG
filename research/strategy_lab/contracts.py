@@ -358,8 +358,13 @@ class TradeObservation:
     sl_dist: float = 0.0
     # Per-trade fee cost actually charged against this trade, in R
     # (CEX leg: cost_model.fee_r from the trade's own stop/entry;
-    # 0.0 where no fee model applied, e.g. the MT5 leg).
+    # 0.0 where no fee model applied).
     fee_r: float = 0.0
+    # Per-trade spread cost actually charged against this trade, in
+    # R (MT5 leg: cost_model.spread_r from the symbol's dated
+    # reference spread and the trade's own stop distance; 0.0 where
+    # no spread model applied, e.g. the CEX leg).
+    spread_r: float = 0.0
 
     def as_dict(self) -> dict:
         d = vars(self).copy()
@@ -393,6 +398,12 @@ class ValidationReport:
     passed: bool = False
     gates: Dict[str, bool] = field(default_factory=dict)
     drawdown_gate: Optional[Dict] = field(default=None)
+    # Generation frame the evidence was measured on (M15/H1 for a
+    # tagged entry). None on a pre-alignment report: its frame was
+    # never recorded, which is exactly the legacy condition -- the
+    # registry entry reads as legacy_m1_trigger and cannot promote
+    # or clear on this evidence.
+    timeframe: Optional[str] = None
 
     def as_dict(self) -> dict:
         d = vars(self).copy()
@@ -418,9 +429,16 @@ class StrategyRegistryEntry:
     live_performance: Optional[Dict] = field(default_factory=dict)
     instrument_type: str = "unknown"
     venue: str = "mt5"
-    # Fee assumption the entry was evaluated under (CEX leg:
-    # cost_model.cost_tag; None where no fee model applied).
+    # Cost assumption the entry was evaluated under (CEX leg:
+    # cost_model.cost_tag; MT5 leg: cost_model.spread_cost_tag;
+    # None where no cost model applied, e.g. a legacy entry).
     cost_model: Optional[Dict] = None
+    # Generation frame (M15/H1) for a tagged entry;
+    # "legacy_m1_trigger" for a pre-alignment entry read from a
+    # stored dict with no timeframe field. A legacy entry's stage
+    # is frozen as recorded and promotion/clearance are blocked by
+    # name until a tagged revalidation exists as a new entry.
+    timeframe: Optional[str] = None
 
     def as_dict(self) -> dict:
         return {
@@ -437,4 +455,5 @@ class StrategyRegistryEntry:
             "live_performance": self.live_performance,
             "cost_model": (None if self.cost_model is None
                            else dict(self.cost_model)),
+            "timeframe": self.timeframe,
         }

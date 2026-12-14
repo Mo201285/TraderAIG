@@ -492,7 +492,8 @@ def build_spec(spec: StrategySpec, registry: StrategyRegistry,
     entry: StrategyRegistryEntry = registry.register(
         build.strategy_id, variant.variant_hash, build.family, build.asset,
         initial=PromotionStage.RESEARCH,
-        venue=venue or classify_venue(build.asset))
+        venue=venue or classify_venue(build.asset),
+        timeframe=build.trigger_tf)
     row = store.record(spec, build, entry.stage) if store else None
     return {"strategy_id": build.strategy_id, "stage": entry.stage.value,
             "build": build.as_dict(), "entry": entry.as_dict(),

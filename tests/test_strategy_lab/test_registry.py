@@ -35,7 +35,7 @@ def _passing_report(strategy_id="s1"):
         TradeObservation(
             experiment_id="e", strategy_id=strategy_id,
             family=StrategyFamily.OB_MITIGATION, variant_hash="h",
-            asset="XAUUSD", htf_tf="H1", setup_tf="M15", trigger_tf="M1",
+            asset="XAUUSD", htf_tf="H1", setup_tf="M15", trigger_tf="M15",
             session="london", weekday=2, regime="bullish/normal",
             volatility_bucket=VolatilityBucket.MEDIUM,
             spread_bucket=SpreadBucket.NORMAL,
@@ -53,13 +53,15 @@ def _passing_report(strategy_id="s1"):
 
 def test_registry_register_and_validate_stage():
     reg = StrategyRegistry()
-    reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD")
+    reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
+                 timeframe="M15")
     assert reg.get("s1").stage is PromotionStage.RESEARCH
 
 
 def test_promote_requires_passing_report_at_validated():
     reg = StrategyRegistry()
-    reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD")
+    reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
+                 timeframe="M15")
     assert reg.promote("s1")                       # -> CANDIDATE
     assert reg.get("s1").stage is PromotionStage.CANDIDATE
     assert not reg.promote("s1", validation=None)  # no report -> blocked
@@ -71,7 +73,7 @@ def test_promote_requires_passing_report_at_validated():
 def test_full_promotion_ladder():
     reg = StrategyRegistry()
     reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
-                 instrument_type="commodity")
+                 instrument_type="commodity", timeframe="M15")
     report = _passing_report("s1")
     assert reg.promote("s1")                          # CANDIDATE
     assert reg.promote("s1", validation=report)      # VALIDATED
@@ -143,7 +145,8 @@ def test_unknown_instrument_can_be_validated_but_not_promoted_to_paper():
     report = _passing_report("legacy:unknown")
     # "FOO" is not classifiable (see the test above): the entry stays
     # "unknown" so the research-only guard can be exercised.
-    reg.register("legacy:unknown", "h", StrategyFamily.OB_MITIGATION, "FOO")
+    reg.register("legacy:unknown", "h", StrategyFamily.OB_MITIGATION, "FOO",
+                 timeframe="M15")
     assert reg.promote("legacy:unknown")
     assert reg.promote("legacy:unknown", validation=report)
     assert reg.get("legacy:unknown").stage is PromotionStage.VALIDATED
@@ -154,7 +157,8 @@ def test_unknown_instrument_can_be_validated_but_not_promoted_to_paper():
 
 def test_demote_to_quarantine_sink_and_terminal():
     reg = StrategyRegistry()
-    reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD")
+    reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
+                 timeframe="M15")
     reg.promote("s1")
     assert reg.demote("s1", "oos_ev_negative")
     assert reg.get("s1").stage is PromotionStage.QUARANTINED
@@ -166,7 +170,7 @@ def test_registry_persistence_roundtrip():
     tmp = os.path.join(tempfile.mkdtemp(), "registry.json")
     reg = StrategyRegistry(tmp)
     reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
-                 instrument_type="tokenized_equity")
+                 instrument_type="tokenized_equity", timeframe="M15")
     reg.promote("s1")
     reg.promote("s1", validation=_passing_report("s1"))
 
@@ -180,7 +184,8 @@ def test_registry_persistence_roundtrip():
 
 def test_registry_knows_its_entries():
     reg = StrategyRegistry()
-    reg.register("a", "h1", StrategyFamily.OB_MITIGATION, "XAUUSD")
+    reg.register("a", "h1", StrategyFamily.OB_MITIGATION, "XAUUSD",
+                 timeframe="M15")
     reg.register("b", "h2", StrategyFamily.ICT_FVG_CONTINUATION, "BTCUSD")
     assert len(reg.list()) == 2
     assert len(reg.list(stage=PromotionStage.RESEARCH)) == 2
@@ -190,7 +195,8 @@ def test_registry_knows_its_entries():
 
 def test_attach_validation():
     reg = StrategyRegistry()
-    reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD")
+    reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
+                 timeframe="M15")
     assert reg.attach_validation("s1", _passing_report("s1"))
     assert reg.get("s1").validation.samples == 40
 
@@ -206,7 +212,7 @@ def test_a_failing_report_quarantines_an_already_promoted_strategy():
     reg = StrategyRegistry()
     passing = _passing_report("s1")
     reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
-                 instrument_type="commodity")
+                 instrument_type="commodity", timeframe="M15")
     reg.attach_validation("s1", passing)
     reg.promote("s1")                              # -> CANDIDATE
     reg.promote("s1", validation=passing)          # -> VALIDATED
@@ -222,7 +228,8 @@ def test_a_failing_report_quarantines_an_already_promoted_strategy():
 
 def test_a_failing_report_does_not_quarantine_a_non_live_stage():
     reg = StrategyRegistry()
-    reg.register("r1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD")
+    reg.register("r1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
+                 timeframe="M15")
     reg.promote("r1")                              # -> CANDIDATE
     reg.attach_validation("r1", replace(_passing_report("r1"), passed=False))
     assert reg.get("r1").stage is PromotionStage.CANDIDATE
@@ -234,7 +241,7 @@ def _promoted_to_paper(reg, strategy_id="s1"):
     """A strategy that reached the stage a live order needs."""
     passing = _passing_report(strategy_id)
     reg.register(strategy_id, "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
-                 instrument_type="commodity")
+                 instrument_type="commodity", timeframe="M15")
     reg.attach_validation(strategy_id, passing)
     reg.promote(strategy_id)                       # -> CANDIDATE
     reg.promote(strategy_id, validation=passing)   # -> VALIDATED
@@ -280,7 +287,8 @@ def test_reinstatement_restores_the_stage_the_strategy_actually_held():
     """The stage comes from the strategy's own history, never from the caller."""
     reg = StrategyRegistry()
     passing = _passing_report("s1")
-    reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD")
+    reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
+                 timeframe="M15")
     reg.attach_validation("s1", passing)
     reg.promote("s1")                              # -> CANDIDATE
     reg.promote("s1", validation=passing)          # -> VALIDATED
@@ -382,7 +390,7 @@ def test_step_down_moves_exactly_one_stage():
     reg = StrategyRegistry()
     reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
                  initial=PromotionStage.PAPER, validation=_passing_report("s1"),
-                 instrument_type="commodity")
+                 instrument_type="commodity", timeframe="M15")
     assert reg.step_down("s1", "retest_failed")
     assert reg.get("s1").stage is PromotionStage.VALIDATED
     assert reg.get("s1").history[-1] == "demote#validated"
@@ -396,7 +404,7 @@ def test_step_down_full_ladder_then_bottom_refuses():
     reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
                  initial=PromotionStage.PRODUCTION,
                  validation=_passing_report("s1"),
-                 instrument_type="commodity")
+                 instrument_type="commodity", timeframe="M15")
     assert reg.step_down("s1", "r")  # production -> paper
     assert reg.get("s1").stage is PromotionStage.PAPER
     assert reg.step_down("s1", "r")  # paper -> validated
@@ -409,7 +417,8 @@ def test_step_down_full_ladder_then_bottom_refuses():
 
 def test_step_down_refuses_quarantined_and_unknown():
     reg = StrategyRegistry()
-    reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD")
+    reg.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
+                 timeframe="M15")
     reg.promote("s1")
     assert reg.demote("s1", "oos_ev_negative")
     assert reg.get("s1").stage is PromotionStage.QUARANTINED
@@ -477,7 +486,7 @@ def test_register_stores_cex_venue_and_round_trips(tmp_path):
 def _venue_rows():
     base = {"variant_hash": "h",
             "family": StrategyFamily.OB_MITIGATION.value,
-            "history": []}
+            "history": [], "timeframe": "M15"}
     return [
         {**base, "strategy_id": "btcusd:ob_mitigation:v0",
          "asset": "BTCUSD", "stage": "research",

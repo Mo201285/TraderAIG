@@ -154,12 +154,14 @@ def generate_variants(
 ) -> List[StrategyVariant]:
     """Materialize every spec in the grid into deduped StrategyVariants.
 
-    With ``timeframe`` (the CEX M15/H1 generation frames), setup
-    and trigger both live on that frame and the timeframe is
-    tagged into the strategy_id (``...:v3:m15``), so identity and
+    With ``timeframe`` (the M15/H1 generation frames, both legs
+    since the 2026-12-14 lab-live ICT alignment), setup and
+    trigger both live on that frame and the timeframe is tagged
+    into the strategy_id (``...:v3:m15``), so identity and
     fingerprint can never mix frames. Without it, identity is
-    exactly the historical M1-trigger form -- MT5 and existing
-    CEX entries keep their ids and hashes.
+    exactly the historical M1-trigger form -- that form now exists
+    only to reconstruct legacy definitions (evaluator hash
+    checks); no generation path produces it any more.
     """
     frame = str(timeframe).strip().upper() if timeframe else None
     if frame is not None:

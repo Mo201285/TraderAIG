@@ -31,7 +31,7 @@ def _passing_report(strategy_id="xauusd:ict_liquidity_sweep_reversal:v0"):
         TradeObservation(
             experiment_id="e", strategy_id=strategy_id,
             family=StrategyFamily.OB_MITIGATION, variant_hash="h",
-            asset="XAUUSD", htf_tf="H1", setup_tf="M15", trigger_tf="M1",
+            asset="XAUUSD", htf_tf="H1", setup_tf="M15", trigger_tf="M15",
             session="london", weekday=2, regime="bullish/normal",
             volatility_bucket=VolatilityBucket.MEDIUM,
             spread_bucket=SpreadBucket.NORMAL,
@@ -59,7 +59,8 @@ def lab_env(tmp_path, monkeypatch):
     registry.register(
         "xauusd:ict_liquidity_sweep_reversal:v0", "h",
         StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL, "FOO",
-        initial=PromotionStage.CANDIDATE, validation=report)
+        initial=PromotionStage.CANDIDATE, validation=report,
+        timeframe="M15")
     registry.promote  # ensure CANDIDATE persists without extra promotion
     stale = {
         "run_id": "run_stale",
@@ -186,7 +187,7 @@ def _obs_with_maxdd(dd_r, strategy_id="btcusd:ob_mitigation:v2", n=200):
         rows.append(TradeObservation(
             experiment_id="e", strategy_id=strategy_id,
             family=StrategyFamily.OB_MITIGATION, variant_hash="h",
-            asset="BTCUSD", htf_tf="H1", setup_tf="M15", trigger_tf="M1",
+            asset="BTCUSD", htf_tf="H1", setup_tf="M15", trigger_tf="M15",
             session="london", weekday=2, regime="bullish/normal",
             volatility_bucket=VolatilityBucket.MEDIUM,
             spread_bucket=SpreadBucket.NORMAL,
@@ -214,7 +215,7 @@ def _seed_drawdown_candidate(lab_env, strategy_id="btcusd:ob_mitigation:v2"):
     registry.load()
     registry.register(strategy_id, "h", StrategyFamily.OB_MITIGATION, "BTCUSD",
                       initial=PromotionStage.CANDIDATE, validation=report,
-                      instrument_type="crypto")
+                      instrument_type="crypto", timeframe="M15")
     (lab_env / "observations_btcusd.jsonl").write_text(
         "\n".join(json.dumps(o.as_dict()) for o in rows) + "\n",
         encoding="utf-8")

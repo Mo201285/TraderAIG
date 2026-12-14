@@ -145,7 +145,7 @@ def _report(sid, win):
         TradeObservation(
             experiment_id="e", strategy_id=sid,
             family=StrategyFamily.OB_MITIGATION, variant_hash="h",
-            asset="XAUUSD", htf_tf="H1", setup_tf="M15", trigger_tf="M1",
+            asset="XAUUSD", htf_tf="H1", setup_tf="M15", trigger_tf="M15",
             session="london", weekday=2, regime="bullish/normal",
             volatility_bucket=VolatilityBucket.MEDIUM,
             spread_bucket=SpreadBucket.NORMAL,
@@ -181,7 +181,7 @@ def test_sync_refreshes_existing_entry_validation(tmp_path):
 
 
 def test_sync_promotes_new_entry_on_passing_report(tmp_path):
-    sid = "btcusd:ob_mitigation:v2"
+    sid = "btcusd:ob_mitigation:v2:m15"
     reg = StrategyRegistry(str(tmp_path / "registry.json"))
     report = _report(sid, win=True)
     slr._sync_registry_entry(reg, sid, "h", StrategyFamily.OB_MITIGATION,
@@ -192,7 +192,7 @@ def test_sync_promotes_new_entry_on_passing_report(tmp_path):
 
 
 def test_sync_does_not_auto_advance_validated_or_live_stage_entries(tmp_path):
-    sid = "btcusd:ob_mitigation:v2"
+    sid = "btcusd:ob_mitigation:v2:m15"
     report = _report(sid, win=True)
     for stage in (
             PromotionStage.VALIDATED,

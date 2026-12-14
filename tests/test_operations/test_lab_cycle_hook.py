@@ -27,6 +27,7 @@ from persistence.repositories import MirrorRepository  # noqa: E402
 
 BASE = 1796000000.0
 V1 = "btcusd:ict_liquidity_sweep_reversal:v1"
+V1_TAGGED = "btcusd:ict_liquidity_sweep_reversal:v1:m15"
 V3 = "btcusd:ict_liquidity_sweep_reversal:v3"
 V7 = "usdcad:ict_liquidity_sweep_reversal:v7"
 
@@ -178,28 +179,29 @@ def test_adopt_adds_entry_to_the_file(tmp_path):
     path = tmp_path / "cleared.json"
     _write_doc(path, [])
     entry = hook.build_clearance_entry(
-        strategy_id=V1, asset="BTCUSD",
+        strategy_id=V1_TAGGED, asset="BTCUSD",
         family="ict_liquidity_sweep_reversal", decision="cleared",
         cleared_at="2026-12-10T00:00:00Z",
         cleared_by="governance (user decision)", evidence=_evidence(),
         venue="mt5")
     result = hook.adopt_clearance_entry(
         clearance_file="cleared.json", entry=entry, root=tmp_path)
-    assert result == {"ok": True, "action": "added", "strategy_id": V1,
+    assert result == {"ok": True, "action": "added",
+                      "strategy_id": V1_TAGGED,
                       "path": "cleared.json"}
     doc = _read_doc(path)
     assert len(doc["cleared"]) == 1
     assert doc["cleared"][0]["status"] == "active"
     assert doc["cleared"][0]["revoked_at"] is None
     index = ci.load_clearance_index(paths=["cleared.json"], root=tmp_path)
-    assert index.active_strategy_ids() == [V1]
+    assert index.active_strategy_ids() == [V1_TAGGED]
 
 
 def test_adopt_is_idempotent(tmp_path):
     path = tmp_path / "cleared.json"
     _write_doc(path, [])
     entry = hook.build_clearance_entry(
-        strategy_id=V1, asset="BTCUSD",
+        strategy_id=V1_TAGGED, asset="BTCUSD",
         family="ict_liquidity_sweep_reversal", decision="cleared",
         cleared_at="2026-12-10T00:00:00Z",
         cleared_by="governance (user decision)", evidence=_evidence(),
@@ -210,7 +212,7 @@ def test_adopt_is_idempotent(tmp_path):
         clearance_file="cleared.json", entry=entry, root=tmp_path)
     assert first["action"] == "added"
     assert second == {"ok": True, "action": "unchanged",
-                      "strategy_id": V1, "path": "cleared.json"}
+                      "strategy_id": V1_TAGGED, "path": "cleared.json"}
 
 
 def test_adopt_updates_evidence_but_keeps_clearance_date(tmp_path):
@@ -271,14 +273,14 @@ def test_sync_paper_stage_adopts(tmp_path):
     path = tmp_path / "cleared.json"
     _write_doc(path, [])
     result = hook.sync_registry_stage(
-        strategy_id=V1, stage="paper", evidence=_evidence(),
+        strategy_id=V1_TAGGED, stage="paper", evidence=_evidence(),
         clearance_file="cleared.json", root=tmp_path)
     assert result["ok"] is True
     assert result["action"] == "added"
     assert result["trigger"] == "lab cycle"
     assert result["stage"] == "paper"
     index = ci.load_clearance_index(paths=["cleared.json"], root=tmp_path)
-    assert index.active_strategy_ids() == [V1]
+    assert index.active_strategy_ids() == [V1_TAGGED]
 
 
 def test_sync_paper_stage_without_evidence_is_refused(tmp_path):

@@ -38,6 +38,7 @@ def _load_autogen():
 autogen = _load_autogen()
 
 PASS = ValidationReport(strategy_id="x", asset="BTCUSD", passed=True,
+                        timeframe="M15",
                         gates={"positive_ev": True,
                                "profit_factor": True})
 FAIL = ValidationReport(strategy_id="x", asset="BTCUSD", passed=False,
@@ -46,7 +47,7 @@ FAIL = ValidationReport(strategy_id="x", asset="BTCUSD", passed=False,
 
 def _seed(reg, sid, stage, report=None):
     reg.register(sid, "h", StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL,
-                 "BTCUSD")
+                 "BTCUSD", timeframe="M15")
     if stage in ("candidate", "validated", "paper", "quarantined"):
         reg.promote(sid)
     if stage in ("validated", "paper", "quarantined"):
@@ -60,6 +61,7 @@ def _seed(reg, sid, stage, report=None):
 
 def _report(sid, passed):
     return ValidationReport(strategy_id=sid, asset="BTCUSD", passed=passed,
+                            timeframe="M15",
                             gates={"positive_ev": passed})
 
 
@@ -67,22 +69,22 @@ def _report(sid, passed):
 
 def test_guard_new_passing_registers_as_candidate():
     reg = StrategyRegistry()
-    _sync_registry_entry(reg, "btcusd:ict_liquidity_sweep_reversal:v0",
+    _sync_registry_entry(reg, "btcusd:ict_liquidity_sweep_reversal:v0:m15",
                          "h", StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL,
-                         "BTCUSD", _report("btcusd:ict_liquidity_sweep_reversal:v0", True),
+                         "BTCUSD", _report("btcusd:ict_liquidity_sweep_reversal:v0:m15", True),
                          generation_guard=True)
     assert reg.get(
-        "btcusd:ict_liquidity_sweep_reversal:v0").stage is PromotionStage.CANDIDATE
+        "btcusd:ict_liquidity_sweep_reversal:v0:m15").stage is PromotionStage.CANDIDATE
 
 
 def test_guard_new_failing_registers_as_research():
     reg = StrategyRegistry()
-    _sync_registry_entry(reg, "btcusd:ict_liquidity_sweep_reversal:v0",
+    _sync_registry_entry(reg, "btcusd:ict_liquidity_sweep_reversal:v0:m15",
                          "h", StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL,
-                         "BTCUSD", _report("btcusd:ict_liquidity_sweep_reversal:v0", False),
+                         "BTCUSD", _report("btcusd:ict_liquidity_sweep_reversal:v0:m15", False),
                          generation_guard=True)
     assert reg.get(
-        "btcusd:ict_liquidity_sweep_reversal:v0").stage is PromotionStage.RESEARCH
+        "btcusd:ict_liquidity_sweep_reversal:v0:m15").stage is PromotionStage.RESEARCH
 
 
 def test_guard_research_promotes_to_candidate_only():
@@ -192,7 +194,8 @@ def test_run_all_guard_caps_new_entries_at_candidate(tmp_path):
 
 
 def test_run_all_guard_leaves_seeded_paper_untouched(tmp_path):
-    variants = matrix_variants(MATRIX_FAMILIES.keys(), "BTCUSD")
+    variants = matrix_variants(MATRIX_FAMILIES.keys(), "BTCUSD",
+                               timeframe="M15")
     paper_sid = variants[0].definition.strategy_id
     research_sid = variants[1].definition.strategy_id
     reg = StrategyRegistry(tmp_path / "registry.json")
@@ -439,7 +442,7 @@ def test_archive_asset_results_only_fresh_files(tmp_path):
                                              "btcusd", time.time() - 60)
     assert archived == ["observations_btcusd.jsonl"]
     assert (tmp_path / "autogen" / "20261207-030000" / "btcusd"
-            / "observations_btcusd.jsonl").exists()
+            / "m15" / "observations_btcusd.jsonl").exists()
 
 
 # ------------------------------------------------------------ full cycle
@@ -447,7 +450,7 @@ def test_archive_asset_results_only_fresh_files(tmp_path):
 def _seed_registry(data_dir, sid="seed:research:v1"):
     reg = StrategyRegistry(str(Path(data_dir) / "registry.json"))
     reg.register(sid, "h", StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL,
-                 "BTCUSD")
+                 "BTCUSD", timeframe="M15")
     return reg
 
 
@@ -462,7 +465,7 @@ def _fake_fetch_factory(now):
 
 def _fake_lab_factory():
     def lab(repo_root, venv_python, csv_path, asset, data_dir,
-              venue="mt5", timeframe="M1"):
+              venue="mt5", timeframe="M15"):
         reg = StrategyRegistry(str(Path(data_dir) / "registry.json"))
         reg.load()
         sid = "%s:autogen_fake:v1" % asset.lower()
@@ -491,9 +494,13 @@ def test_run_cycle_fake_feed_and_lab(tmp_path):
     assert summary["assets"]["ethusd"]["new_registered"] == [
         "ethusd:autogen_fake:v1"]
     assert (tmp_path / "autogen" / summary["cycle_id"] / "btcusd"
-            / "results.json").exists()
+            / "m15" / "results.json").exists()
+    assert (tmp_path / "autogen" / summary["cycle_id"] / "btcusd"
+            / "h1" / "results.json").exists()
+    assert set(summary["assets"]["btcusd"]["timeframes"]) == {
+        "M15", "H1"}
     assert (tmp_path / "autogen" / summary["cycle_id"] / "bars"
-            / "btcusd.csv").exists()
+            / "btcusd_m15.csv").exists()
     lines = (tmp_path / "autogen_runs.jsonl").read_text(
         encoding="utf-8").splitlines()
     assert len(lines) == 1
@@ -729,7 +736,7 @@ def test_run_cycle_cex_asset_tags_venue_and_passes_it_to_lab(tmp_path):
     seen = {}
 
     def lab_spy(repo_root, venv_python, csv_path, asset, data_dir,
-                venue="mt5", timeframe="M1"):
+                venue="mt5", timeframe="M15"):
         seen["venue"] = venue
         seen.setdefault("timeframes", []).append(timeframe)
         inner = _fake_lab_factory()
@@ -809,19 +816,19 @@ def test_run_all_venue_cex_registers_cex_entries(tmp_path):
 def test_sync_registry_entry_venue_mismatch_raises():
     reg = StrategyRegistry()
     with pytest.raises(ValueError, match="belongs to venue"):
-        _sync_registry_entry(reg, "btcusdt:ict_liquidity_sweep_reversal:v0",
+        _sync_registry_entry(reg, "btcusdt:ict_liquidity_sweep_reversal:v0:m15",
                              "h", StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL,
-                             "BTCUSDT", _report("btcusdt:ict_liquidity_sweep_reversal:v0", True),
+                             "BTCUSDT", _report("btcusdt:ict_liquidity_sweep_reversal:v0:m15", True),
                              generation_guard=True, venue="mt5")
-    assert reg.get("btcusdt:ict_liquidity_sweep_reversal:v0") is None
+    assert reg.get("btcusdt:ict_liquidity_sweep_reversal:v0:m15") is None
 
 
 def test_sync_registry_entry_cex_registers_with_venue():
     reg = StrategyRegistry()
-    _sync_registry_entry(reg, "btcusdt:ict_liquidity_sweep_reversal:v0",
+    _sync_registry_entry(reg, "btcusdt:ict_liquidity_sweep_reversal:v0:m15",
                          "h", StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL,
-                         "BTCUSDT", _report("btcusdt:ict_liquidity_sweep_reversal:v0", True),
+                         "BTCUSDT", _report("btcusdt:ict_liquidity_sweep_reversal:v0:m15", True),
                          generation_guard=True, venue="cex")
-    entry = reg.get("btcusdt:ict_liquidity_sweep_reversal:v0")
+    entry = reg.get("btcusdt:ict_liquidity_sweep_reversal:v0:m15")
     assert entry.venue == "cex"
     assert entry.stage is PromotionStage.CANDIDATE

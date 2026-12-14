@@ -4,7 +4,8 @@ Runs all matrix-variant combinations through the full pipeline:
   candles → features → runner → observations → validation → ranking → registry
 
 Sources:
-  mt5       – live terminal (25k M1 candles per asset)
+  mt5       – live terminal (candles per asset on the generation
+              frame, M15 by default)
   csv       – cached CSV files (same format as scripts/backtest.py)
   synthetic – deterministic random-walk for dry-run testing
   twelvedata – Twelve Data API (OHLCV for the provider's pairs; needs
@@ -43,12 +44,14 @@ from research.strategy_lab.contracts import (  # noqa: E402
     classify_venue,
 )
 from research.strategy_lab.cost_model import (  # noqa: E402
-    CEX_TIMEFRAMES,
     DEFAULT_FEE_MODE,
-    STOP_TOO_NARROW_REASON,
+    TAGGED_TIMEFRAMES,
     cost_tag,
     fee_rate_for,
     geometry_gate,
+    reference_spread,
+    spread_cost_tag,
+    spread_geometry_gate,
 )
 from research.strategy_lab.features import extract_features  # noqa: E402
 from research.strategy_lab.genome import matrix_variants  # noqa: E402
@@ -125,7 +128,8 @@ def _sync_registry_entry(registry: StrategyRegistry, sid: str,
                          asset: str, report: ValidationReport,
                          generation_guard: bool = False,
                          venue: str = "mt5",
-                         cost_model: Optional[Dict] = None) -> None:
+                         cost_model: Optional[Dict] = None,
+                         timeframe: Optional[str] = None) -> None:
     """Register/refresh a strategy's entry from the current run's evidence.
 
     Always attaches the latest validation so the registry never carries a
@@ -166,7 +170,8 @@ def _sync_registry_entry(registry: StrategyRegistry, sid: str,
             return
         if existing is None:
             registry.register(sid, variant_hash, family, asset,
-                               venue=venue, cost_model=cost_model)
+                               venue=venue, cost_model=cost_model,
+                               timeframe=timeframe)
         else:
             # Pre-existing rows were registered before the classifier
             # existed (or before it could read their asset), so their
@@ -301,7 +306,8 @@ def load_twelvedata(symbol: str, count: int,
     return candles
 
 
-def generate_synthetic(symbol: str, count: int, seed: int = 42) -> List[Candle]:
+def generate_synthetic(symbol: str, count: int, seed: int = 42,
+                       timeframe: str = "M15") -> List[Candle]:
     """Deterministic mean-reverting random walk."""
     rng = random.Random(seed)
     base = 2340.0 if "xau" in symbol.lower() else 64000.0
@@ -322,7 +328,7 @@ def generate_synthetic(symbol: str, count: int, seed: int = 42) -> List[Candle]:
         if h < max(o, c):
             h = max(o, c) + abs(rng.gauss(0, 1) * vol * 0.0001)
         candles.append(Candle(
-            symbol=symbol, timeframe="M1",
+            symbol=symbol, timeframe=timeframe,
             time=t0 + i * 60, open=o, high=h, low=l, close=c,
             volume=float(rng.randint(10, 200)),
             tick_volume=float(rng.randint(10, 200)),
@@ -337,7 +343,12 @@ def load_candles(source: str, symbol: str, count: int,
                  interval: str = "1min",
                  timeframe: str = "M1") -> List[Candle]:
     if source == "mt5":
-        return load_mt5(symbol, "M1", count, start_pos=start_pos)
+        # The generation frame is the caller's (M15/H1); the loader
+        # default stays M1 only for direct historical reads.
+        if not is_known_timeframe(timeframe):
+            raise ValueError(f"unknown timeframe {timeframe!r}")
+        return load_mt5(symbol, canonical_timeframe(timeframe), count,
+                        start_pos=start_pos)
     if source == "csv":
         if start_pos:
             raise ValueError("start_pos is supported only for source 'mt5'")
@@ -346,7 +357,7 @@ def load_candles(source: str, symbol: str, count: int,
         # The csv leg carries the caller's timeframe (the engine's M15
         # for a venue revalidation); it used to hardcode M1, which
         # silently evaluated a different bar series than the engine
-        # signals on. The mt5 leg stays M1 (its own terminal leg).
+        # signals on.
         # Strict: canonical_timeframe is a normalizer (junk -> default),
         # so an unknown spelling must fail here, never silently relabel
         # the bars.
@@ -354,7 +365,10 @@ def load_candles(source: str, symbol: str, count: int,
             raise ValueError(f"unknown timeframe {timeframe!r}")
         return load_csv(csv_path, symbol, canonical_timeframe(timeframe))
     if source == "synthetic":
-        return generate_synthetic(symbol, count)
+        return generate_synthetic(
+            symbol, count,
+            timeframe=(canonical_timeframe(timeframe)
+                       if is_known_timeframe(timeframe) else "M15"))
     if source == "twelvedata":
         if start_pos:
             raise ValueError("start_pos is supported only for source 'mt5'")
@@ -405,22 +419,32 @@ def _assign_folds(observations, candles, split_ratio: float = 0.8, n_folds: int 
 
 def run_asset(asset: str, candles: List[Candle], windows, minute_of_day,
               cost_r: float = 0.0, progress_cb=None,
-              venue: str = "mt5", timeframe: str = "M1",
+              venue: str = "mt5", timeframe: str = "M15",
               fee_mode: str = DEFAULT_FEE_MODE) -> Dict:
     """Run all matrix variants for one asset; returns dict with all outputs.
 
-    On the CEX leg every trade is charged its own round-trip fee
-    in R (cost_model.fee_r, taker by default) inside the replay,
-    so EV/PF/DD/OOS/WF/MC are all net from birth; M15/H1 frames
-    tag the timeframe into variant identity. The MT5 leg passes
-    fee_rate=0 and historical identity -- unchanged.
+    Both legs generate on M15/H1 only (lab-live ICT alignment
+    2026-12-14), setup = trigger = frame, timeframe tagged into
+    variant identity. On the CEX leg every trade is charged its
+    own round-trip fee in R (cost_model.fee_r, taker by default)
+    inside the replay; on the MT5 leg every trade is charged its
+    own spread cost in R (cost_model.spread_r from the symbol's
+    dated reference spread). EV/PF/DD/OOS/WF/MC are net from
+    birth on both legs. A non-generation frame (M1 included)
+    refuses by name, and an MT5 symbol with no reference spread
+    refuses by name -- never costed as zero.
     """
     symbol_upper = asset.upper()
     is_cex = str(venue or "mt5").strip().lower() == "cex"
-    frame = str(timeframe or "M1").strip().upper()
+    frame = str(timeframe or "M15").strip().upper()
+    if frame not in TAGGED_TIMEFRAMES:
+        raise ValueError(
+            "generation timeframe %r refused: lab generation is "
+            "M15/H1 only since 2026-12-14 (legacy M1-trigger "
+            "identity is reconstruction-only)" % (timeframe,))
+    spread = 0.0 if is_cex else reference_spread(symbol_upper)
     variants = matrix_variants(
-        MATRIX_FAMILIES.keys(), symbol_upper,
-        timeframe=frame if (is_cex and frame in CEX_TIMEFRAMES) else None)
+        MATRIX_FAMILIES.keys(), symbol_upper, timeframe=frame)
     if not variants:
         return {"error": "no variants", "trades": 0}
 
@@ -430,7 +454,8 @@ def run_asset(asset: str, candles: List[Candle], windows, minute_of_day,
 
     runner = StrategyRunner(
         cost_r=cost_r,
-        fee_rate=fee_rate_for(fee_mode) if is_cex else 0.0)
+        fee_rate=fee_rate_for(fee_mode) if is_cex else 0.0,
+        spread=spread)
     recorder = ObservationRecorder()
     all_obs: List[TradeObservation] = []
     family_stats: Dict[str, Dict] = {}
@@ -465,7 +490,9 @@ def run_asset(asset: str, candles: List[Candle], windows, minute_of_day,
         "family_stats": family_stats,
         "observations": all_obs,
         "recorder": recorder,
-        "cost_model": cost_tag(fee_mode) if is_cex else None,
+        "timeframe": frame,
+        "cost_model": (cost_tag(fee_mode) if is_cex
+                       else spread_cost_tag(symbol_upper, frame)),
     }
 
 
@@ -475,7 +502,7 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
             assets: Optional[Sequence[str]] = None,
             interval: str = "1min",
             generation_guard: bool = False,
-            venue: str = "mt5", timeframe: str = "M1",
+            venue: str = "mt5", timeframe: str = "M15",
             fee_mode: str = DEFAULT_FEE_MODE) -> Dict:
     """Full pipeline across the selected assets (default: ASSETS).
 
@@ -503,9 +530,16 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
         raise ValueError("no assets selected for the lab run")
 
     is_cex = str(venue or "mt5").strip().lower() == "cex"
-    frame = str(timeframe or "M1").strip().upper()
+    frame = str(timeframe or "M15").strip().upper()
+    if frame not in TAGGED_TIMEFRAMES:
+        raise ValueError(
+            "generation timeframe %r refused: lab generation is "
+            "M15/H1 only since 2026-12-14 (legacy M1-trigger "
+            "identity is reconstruction-only)" % (timeframe,))
     # Resolve (and validate) the fee mode before any asset runs:
     # an unknown mode refuses the run, never silently costs free.
+    # The MT5 cost tag is per symbol (its reference spread); the
+    # run-level tag names the model and its measurement date.
     tag = cost_tag(fee_mode) if is_cex else None
     geometry_rejections: List[Dict] = []
 
@@ -528,9 +562,18 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
             continue
         if progress_cb:
             progress_cb(f"Running {sym} ({len(candles)} bars)...")
-        out = run_asset(asset, candles, windows, minute_of_day, cost_r,
-                        progress_cb, venue=venue, timeframe=timeframe,
-                        fee_mode=fee_mode)
+        try:
+            out = run_asset(asset, candles, windows, minute_of_day,
+                            cost_r, progress_cb, venue=venue,
+                            timeframe=timeframe, fee_mode=fee_mode)
+        except (RuntimeError, ValueError) as exc:
+            # A refused asset (e.g. reference_spread_missing) is
+            # recorded by name and skipped; it never registers
+            # entries costed as free and never aborts the others.
+            asset_outputs[asset] = {"error": str(exc), "trades": 0}
+            if progress_cb:
+                progress_cb(f"  {sym}: skipped ({exc})")
+            continue
         asset_outputs[asset] = out
 
         if "error" in out:
@@ -547,43 +590,47 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
         # block (see StrategyRegistry.batch_saves), so an asset with 24
         # variants costs one registry rewrite instead of ~72.
         with registry.batch_saves():
+            asset_tag = out.get("cost_model") or tag
             for sid, obs_list in obs_by_strat.items():
                 variant = next(
                     (v for v in matrix_variants(
-                        MATRIX_FAMILIES.keys(), sym,
-                        timeframe=(frame if (is_cex
-                                             and frame in CEX_TIMEFRAMES)
-                                   else None))
+                        MATRIX_FAMILIES.keys(), sym, timeframe=frame)
                      if v.definition.strategy_id == sid), None)
                 if variant is None:
                     continue
-                if is_cex:
-                    # Geometry gate before validation: a variant
-                    # whose median stop cannot carry the round-trip
-                    # fee is rejected by name and consumes no gate
-                    # evaluation. Its (net) evidence still syncs at
-                    # research/candidate under the guard as usual.
-                    gate = geometry_gate(obs_list)
-                    if not gate["passed"]:
-                        geometry_rejections.append(
-                            {"strategy_id": sid, **gate})
-                        report = ValidationReport(
-                            strategy_id=sid, asset=sym,
-                            samples=len(obs_list), passed=False,
-                            gates={STOP_TOO_NARROW_REASON: False})
-                        all_reports.append(report)
-                        _sync_registry_entry(
-                            registry, sid, variant.variant_hash,
-                            variant.family, sym, report,
-                            generation_guard=generation_guard,
-                            venue=venue, cost_model=tag)
-                        continue
-                report = lab.evaluate(sid, sym, obs_list, drawdown=drawdown_policy)
+                # Geometry gate before validation, both legs: a
+                # variant whose median stop cannot carry its cost
+                # (CEX round-trip fee / MT5 reference spread) is
+                # rejected by name and consumes no gate evaluation.
+                # Its (net) evidence still syncs at
+                # research/candidate under the guard as usual.
+                gate = (geometry_gate(obs_list) if is_cex
+                        else spread_geometry_gate(obs_list, sym))
+                if not gate["passed"]:
+                    geometry_rejections.append(
+                        {"strategy_id": sid, **gate})
+                    report = ValidationReport(
+                        strategy_id=sid, asset=sym,
+                        samples=len(obs_list), passed=False,
+                        gates={gate["reason"]: False},
+                        timeframe=frame)
+                    all_reports.append(report)
+                    _sync_registry_entry(
+                        registry, sid, variant.variant_hash,
+                        variant.family, sym, report,
+                        generation_guard=generation_guard,
+                        venue=venue, cost_model=asset_tag,
+                        timeframe=frame)
+                    continue
+                report = lab.evaluate(sid, sym, obs_list,
+                                      drawdown=drawdown_policy,
+                                      timeframe=frame)
                 all_reports.append(report)
                 _sync_registry_entry(registry, sid, variant.variant_hash,
                                      variant.family, sym, report,
                                      generation_guard=generation_guard,
-                                     venue=venue, cost_model=tag)
+                                     venue=venue, cost_model=asset_tag,
+                                     timeframe=frame)
 
         # Export observations to jsonl (fresh per run; append is a crash hazard)
         obs_path = out_dir / f"observations_{asset}.jsonl"
@@ -638,7 +685,11 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
         "cost_r": cost_r,
         "venue": venue,
         "fee_mode": fee_mode if is_cex else None,
-        "cost_model": tag,
+        "cost_model": (tag if is_cex else {
+            "venue": "mt5",
+            "model": "per_trade_spread_r",
+            "timeframe": frame,
+        }),
         "geometry_rejections": geometry_rejections,
         "elapsed_seconds": elapsed,
         "drawdown_policy": drawdown_policy.as_dict(),
@@ -717,15 +768,15 @@ def main(argv=None) -> int:
     ap.add_argument("--source",
                     choices=["mt5", "csv", "synthetic", "twelvedata"],
                     default="synthetic")
-    ap.add_argument("--interval", type=str, default="1min",
+    ap.add_argument("--interval", type=str, default="15min",
                     help="Twelve Data interval (only for --source twelvedata; "
-                    "default 1min = M1)")
-    ap.add_argument("--timeframe", type=str, default="M1",
-                    help="bar timeframe the csv leg labels its bars with "
-                    "(default M1; use M15 to revalidate the engine's "
-                    "signal bars on venue candles)")
+                    "default 15min = M15, the generation frame)")
+    ap.add_argument("--timeframe", type=str, default="M15",
+                    help="generation frame (M15 or H1 only; default M15). "
+                    "M1 generation closed 2026-12-14: legacy "
+                    "M1-trigger identity is reconstruction-only")
     ap.add_argument("--count", type=int, default=3000,
-                    help="number of M1 candles per asset (mt5: fetch count)")
+                    help="number of candles per asset (mt5: fetch count)")
     ap.add_argument("--start-pos", type=int, default=0,
                     help="MT5 bar offset; use a disjoint historical window")
     ap.add_argument("--csv-path", type=Path, default=None,

@@ -39,7 +39,7 @@ def _passing_report(strategy_id="s1"):
         TradeObservation(
             experiment_id="e", strategy_id=strategy_id,
             family=StrategyFamily.OB_MITIGATION, variant_hash="h",
-            asset="XAUUSD", htf_tf="H1", setup_tf="M15", trigger_tf="M1",
+            asset="XAUUSD", htf_tf="H1", setup_tf="M15", trigger_tf="M15",
             session="london", weekday=2, regime="bullish/normal",
             volatility_bucket=VolatilityBucket.MEDIUM,
             spread_bucket=SpreadBucket.NORMAL,
@@ -73,7 +73,8 @@ def test_unproven_valuation_when_no_evidence(tmp_path):
 
 def test_valuation_from_passing_validation_is_bounded_and_explained(tmp_path):
     layer, registry, _ = _layer(tmp_path)
-    registry.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD")
+    registry.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
+                      timeframe="M15")
     registry.attach_validation("s1", _passing_report("s1"))
     registry.promote("s1")                       # -> CANDIDATE
     registry.promote("s1", validation=_passing_report("s1"))  # -> VALIDATED
@@ -89,13 +90,13 @@ def test_stage_weight_lowers_a_research_valuation(tmp_path):
     layer, registry, _ = _layer(tmp_path)
     report = _passing_report("s1")
     registry.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
-                      instrument_type="commodity")
+                      instrument_type="commodity", timeframe="M15")
     registry.attach_validation("s1", report)
     research_val = layer.value(registry.get("s1")).score
 
     production_report = _passing_report("s2")
     registry.register("s2", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
-                      instrument_type="commodity")
+                      instrument_type="commodity", timeframe="M15")
     registry.attach_validation("s2", production_report)
     for _ in range(4):
         assert registry.promote("s2", validation=production_report)
@@ -114,7 +115,8 @@ def test_quarantined_strategy_is_valued_at_zero(tmp_path):
 
 def test_live_performance_blends_into_valuation(tmp_path):
     layer, registry, _ = _layer(tmp_path)
-    registry.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD")
+    registry.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD",
+                      timeframe="M15")
     registry.promote("s1")
     registry.attach_live_performance("s1", {"realized_r": 6.0})
     valuation = layer.value(registry.get("s1"))
@@ -147,7 +149,8 @@ def test_metadata_persists_and_merges(tmp_path):
 def test_asset_view_combines_registry_metadata_and_valuation(tmp_path):
     layer, registry, _ = _layer(tmp_path)
     registry.register("s1", "h", StrategyFamily.OB_MITIGATION, "XAUUSD")
-    registry.register("s2", "h2", StrategyFamily.ICT_FVG_CONTINUATION, "BTCUSD")
+    registry.register("s2", "h2", StrategyFamily.ICT_FVG_CONTINUATION, "BTCUSD",
+                      timeframe="M15")
     registry.promote("s2")
     layer.attach_metadata("s2", {"owner": "ops"})
     asset = layer.asset("s2")

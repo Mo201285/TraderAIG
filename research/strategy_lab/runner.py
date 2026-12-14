@@ -13,6 +13,10 @@ Rules that keep it honest:
 - fee_rate (CEX leg) charges each trade its own round-trip fee in R
   via cost_model.fee_r(entry, sl_dist) -- per trade, never a flat
   per-asset average, which understates the mean fee paid.
+- spread (MT5 leg) charges each trade its own spread cost in R via
+  cost_model.spread_r(spread, sl_dist) from the symbol's dated
+  reference spread -- per trade, so a narrow-stop variant pays for
+  its geometry on every trade, exactly as the CEX leg pays fees.
 """
 
 from __future__ import annotations
@@ -30,6 +34,7 @@ from .contracts import (
     TriggerModel,
 )
 from .cost_model import fee_r as _fee_r
+from .cost_model import spread_r as _spread_r
 from .features import FeatureRow
 from .genome import VariantSpec
 from .models import family_for
@@ -65,12 +70,15 @@ class _Position:
     def realize(self, exit_price: float, reason: ExitReason,
                 candles: Sequence[Candle], split_index, cost_r, variant,
                 walkforward_window: int = 0,
-                fee_rate: float = 0.0) -> TradeObservation:
+                fee_rate: float = 0.0,
+                spread: float = 0.0) -> TradeObservation:
         signed = 1.0 if self.direction == "long" else -1.0
         trade_fee_r = (_fee_r(self.entry, self.sl_dist, fee_rate)
                        if fee_rate else 0.0)
+        trade_spread_r = (_spread_r(spread, self.sl_dist)
+                          if spread else 0.0)
         realized = ((exit_price - self.entry) / self.sl_dist * signed
-                    - cost_r - trade_fee_r)
+                    - cost_r - trade_fee_r - trade_spread_r)
         return TradeObservation(
             experiment_id=variant.strategy_id,
             strategy_id=variant.strategy_id,
@@ -106,6 +114,7 @@ class _Position:
             direction=self.direction,
             sl_dist=round(self.sl_dist, 6),
             fee_r=round(trade_fee_r, 6),
+            spread_r=round(trade_spread_r, 6),
         )
 
 
@@ -123,11 +132,17 @@ class StrategyRunner:
     """Deterministic per-variant replay sweep."""
 
     def __init__(self, cost_r: float = 0.0,
-                 fee_rate: float = 0.0) -> None:
+                 fee_rate: float = 0.0,
+                 spread: float = 0.0) -> None:
         self.cost_r = cost_r
-        # Per-side fee rate (CEX leg); 0.0 = no fee model (MT5 leg
-        # behaviour is byte-identical to before this parameter).
+        # Per-side fee rate (CEX leg); 0.0 = no fee model.
         self.fee_rate = fee_rate
+        # Reference spread in price units (MT5 leg); 0.0 = no
+        # spread model (behaviour byte-identical to before this
+        # parameter). The generation path always passes the
+        # symbol's dated reference spread and refuses a symbol
+        # that has none -- never a silent zero there.
+        self.spread = spread
 
     def run(
         self,
@@ -231,7 +246,8 @@ class StrategyRunner:
                     obs.append(pos.realize(exit_price, reason, candles[: i + 1],
                                            split_index, self.cost_r, variant,
                                            walkforward_window,
-                                           fee_rate=self.fee_rate))
+                                           fee_rate=self.fee_rate,
+                                           spread=self.spread))
                     equity.append(round(equity[-1] + obs[-1].r_multiple, 4))
                     pos = None
                 i += 1
@@ -290,7 +306,8 @@ class StrategyRunner:
             obs.append(pos.realize(last.close, ExitReason.END_OF_SAMPLE,
                                    candles, split_index, self.cost_r, variant,
                                    walkforward_window,
-                                   fee_rate=self.fee_rate))
+                                   fee_rate=self.fee_rate,
+                                   spread=self.spread))
             equity.append(round(equity[-1] + obs[-1].r_multiple, 4))
 
         return RunResult(
@@ -312,6 +329,7 @@ def run_variant(
     cost_r: float = 0.0,
     run_id: str = "manual",
     fee_rate: float = 0.0,
+    spread: float = 0.0,
 ) -> RunResult:
     """Convenience: extract features and sweep one variant across the series.
 
@@ -324,7 +342,8 @@ def run_variant(
     engine.load_series(candles)
     _, _, split = engine.split_series(oos_ratio)
     rows = extract_features(candles, variant.asset, windows, None, minute_of_day)
-    return StrategyRunner(cost_r=cost_r, fee_rate=fee_rate).run(
+    return StrategyRunner(cost_r=cost_r, fee_rate=fee_rate,
+                          spread=spread).run(
         candles, rows, variant,
                                              run_id=run_id, split_index=split,
                                              walkforward_window=0)

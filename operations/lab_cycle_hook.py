@@ -25,6 +25,16 @@ re-activated -- that is a governance decision, and the hook refuses
 it. Writes are atomic (temp file in the same directory, schema
 validated, ``os.replace``) and read back through the step-1 loader.
 
+LEGACY GUARD (lab-live ICT alignment 2026-12-14): a strategy with
+no tagged generation frame in its identity (``...:v3:m15`` /
+``...:v3:h1``) is a legacy M1-trigger entry; becoming cleared on
+that evidence is refused by name
+(``legacy_m1_trigger_clearance_blocked``) until a tagged M15/H1
+revalidation exists as a new entry. An entry already active in
+the file before the alignment (December v1/v3) may still be
+updated or withdrawn -- the guard blocks becoming cleared, it
+never touches an existing clearance.
+
 WITHDRAW (stage ``quarantined``, or stepped down below ``paper``
 while the file holds the entry active): the entry is marked
 ``revoked`` in the file (``revoked_at`` + ``revocation_reason``) AND
@@ -185,6 +195,22 @@ def adopt_clearance_entry(*, clearance_file: Any,
                            "re-activation needs a governance decision, "
                            "the hook never re-activates"
                            % stored.get("revoked_at"))}
+    # Legacy guard: only a tagged M15/H1 identity may become
+    # cleared. An already-active entry (pre-alignment clearance,
+    # e.g. December v1/v3) may still be updated in place.
+    from research.strategy_lab.cost_model import (
+        LEGACY_CLEARANCE_BLOCK_REASON, timeframe_of_strategy_id)
+    if (timeframe_of_strategy_id(strategy_id) is None
+            and not (stored is not None
+                     and stored.get("status") == "active")):
+        return {"ok": False, "action": "refused",
+                "strategy_id": strategy_id, "path": str(clearance_file),
+                "reason": ("%s: %s has no tagged M15/H1 generation "
+                           "frame; clearance needs a tagged "
+                           "revalidation, not legacy M1-trigger "
+                           "evidence"
+                           % (LEGACY_CLEARANCE_BLOCK_REASON,
+                              strategy_id))}
     new_entry = dict(entry)
     new_entry["status"] = "active"
     new_entry["revocation_reason"] = None
@@ -380,8 +406,9 @@ def sync_registry_stage(*, strategy_id: str, stage: str,
                                 "(registry validation + sensitivity); "
                                 "none supplied"))
         parts = strategy_id.split(":")
-        asset = asset or (parts[0] if len(parts) == 3 else None)
-        family = family or (parts[1] if len(parts) == 3 else None)
+        # Legacy id: asset:family:vN. Tagged id: asset:family:vN:m15.
+        asset = asset or (parts[0] if len(parts) in (3, 4) else None)
+        family = family or (parts[1] if len(parts) in (3, 4) else None)
         if not asset or not family:
             return dict(base, ok=False, action="refused",
                         reason=("asset/family could not be derived from "

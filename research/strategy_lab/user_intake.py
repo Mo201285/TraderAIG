@@ -647,7 +647,8 @@ def run_user_test(entry_id: str, asset: str, family: StrategyFamily,
 
     registry = StrategyRegistry(str(data_dir / "registry.json"))
     registry.load()
-    registry.register(strategy_id, variant.variant_hash, family, asset.upper())
+    registry.register(strategy_id, variant.variant_hash, family, asset.upper(),
+                      timeframe=trigger_tf)
     registry.attach_validation(strategy_id, report)
     if report.passed:
         registry.promote(strategy_id, report)  # RESEARCH -> CANDIDATE

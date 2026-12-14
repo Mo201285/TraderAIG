@@ -274,11 +274,13 @@ def _registry_with_validated(tmp_path):
             strategy_id=strategy_id, asset=asset, samples=37,
             win_rate=0.5, expected_value=0.489, profit_factor=2.39,
             oos_ev=1.14, walkforward_wins=4, walkforward_folds=4,
-            monte_carlo_survival=0.977, max_drawdown=1.2, passed=True)
+            monte_carlo_survival=0.977, max_drawdown=1.2, passed=True,
+            timeframe="M15")
         registry.register(
             strategy_id, "hash-%s" % strategy_id,
             StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL, asset,
-            initial=PromotionStage.RESEARCH, validation=report)
+            initial=PromotionStage.RESEARCH, validation=report,
+            timeframe="M15")
         assert registry.promote(strategy_id) is True
         # VALIDATED needs a passing report passed to promote itself.
         assert registry.promote(strategy_id, validation=report) is True

@@ -29,6 +29,7 @@ function userFromSession(email: string, plan: string, userId: string): User {
 
 export default function App() {
   const [screen, setScreen] = useState<Screen>("landing");
+  const [loginInitialMode, setLoginInitialMode] = useState<"signin" | "signup">("signin");
   const [lang, setLang] = useState<Language>("ar");
   const [user, setUser] = useState<User | null>(null);
   const [probed, setProbed] = useState(false);
@@ -147,8 +148,8 @@ export default function App() {
       return (
         <LandingPage
           lang={lang}
-          onOpenApp={() => setScreen("login")}
-          onRequestAccess={() => setScreen("login")}
+          onOpenApp={() => { setLoginInitialMode("signin"); setScreen("login"); }}
+          onRequestAccess={() => { setLoginInitialMode("signup"); setScreen("login"); }}
           onLangToggle={toggleLang}
         />
       );
@@ -160,7 +161,7 @@ export default function App() {
             lang={lang}
           />}
         >
-          <LoginPage lang={lang} onLangToggle={toggleLang} onLogin={handleLogin} />
+          <LoginPage lang={lang} onLangToggle={toggleLang} onLogin={handleLogin} initialMode={loginInitialMode} />
         </Suspense>
       );
     case "onboarding":

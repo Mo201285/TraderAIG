@@ -20,6 +20,7 @@ interface Props {
   onLogin: (user: User) => void;
   lang: Language;
   onLangToggle: () => void;
+  initialMode?: AuthMode;
 }
 
 const API_BASE = getApiBaseUrl();
@@ -112,7 +113,7 @@ type Method = "cognito" | "local";
  * verifies the ID token and issues the session, and every identity, plan and
  * entitlement displayed after signing in is read back from the API.
  */
-export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
+export default function LoginPage({ onLogin, lang, onLangToggle, initialMode }: Props) {
   const t: T = translations[lang];
   const isRtl = lang === "ar";
 
@@ -122,7 +123,7 @@ export default function LoginPage({ onLogin, lang, onLangToggle }: Props) {
   const [method, setMethod] = useState<Method>(
     cognitoConfigured ? "cognito" : "local",
   );
-  const [mode, setMode] = useState<AuthMode>("signin");
+  const [mode, setMode] = useState<AuthMode>(initialMode ?? "signin");
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");

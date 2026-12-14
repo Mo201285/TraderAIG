@@ -264,7 +264,7 @@ const C = {
       { q: "How are strategies validated?", a: "Deterministic replay over real M1 history, split in-sample/out-of-sample, grouped by regime and session, gated by trigger confirmations and risk review. Only survivors get promoted." },
       { q: "What does paper-first mean exactly?", a: "Approved strategies move through a promotion queue into a paper executor that respects the same risk policy as live — but trades no real capital." },
       { q: "Can I upgrade later?", a: "Yes. Your saved strategies, learning records, and audit history carry across tiers." },
-      { q: "How do I get access?", a: "Request access on the login screen. Institutional onboarding is reviewed manually." },
+      { q: "How do I get access?", a: "Create an account from the sign-in screen (name, email and password, then an email confirmation code). Your account starts free and inactive; institutional setup is reviewed manually after you sign in." },
     ],
     finalTitle: "Stop trading on vibes.",
     finalBody: "Start operating on process.",
@@ -337,7 +337,7 @@ const C = {
       { q: "كيف تُتحقق الاستراتيجيات؟", a: "إعادة تشغيل محدّدة على تاريخ M1 حقيقي، تقسيم داخل/خارج العينة، تجميع حسب النظام والجلسة، مرور عبر تأكيدات الإشارات ومراجعة المخاطر. فقط الناجي يُرقّى." },
       { q: "ماذا يعني الورق أولاً بالضبط؟", a: "الاستراتيجيات المعتمدة تمر عبر قائمة ترقية إلى منفذ ورقي يحترم نفس سياسة المخاطر كالتداول المباشر — لكن دون رأس مال حقيقي." },
       { q: "هل يمكنني الترقية لاحقاً؟", a: "نعم. استراتيجياتك وسجلات تعلمك ومسار تدقيقك تنتقل عبر الباقات." },
-      { q: "كيف أحصل على الوصول؟", a: "اطلب الوصول من شاشة تسجيل الدخول. الإعداد المؤسسي يُراجع يدوياً." },
+      { q: "كيف أحصل على الوصول؟", a: "أنشئ حسابك من شاشة تسجيل الدخول (الاسم والبريد وكلمة المرور ثم رمز تأكيد بالبريد). يبدأ حسابك مجانياً وغير مُفعَّل، والإعداد المؤسسي يُراجع يدوياً بعد تسجيل الدخول." },
     ],
     finalTitle: "توقف عن التداول على الأحاسيس.",
     finalBody: "ابدأ بالعمل على العملية.",
@@ -549,7 +549,7 @@ export default function LandingPage({ lang, onOpenApp, onRequestAccess, onLangTo
             <p>{t.heroSub}</p>
             <div className="cta-row">
               <Btn variant="primary" onClick={onOpenApp}>{t.heroCta}</Btn>
-              <button type="button" className="hero-secondary-link" onClick={onRequestAccess}>
+              <button type="button" className="hero-secondary-link" onClick={onOpenApp}>
                 {t.heroSecondary} {rtl ? "\u2190" : "\u2192"}
               </button>
             </div>
@@ -707,7 +707,7 @@ export default function LandingPage({ lang, onOpenApp, onRequestAccess, onLangTo
                     </li>
                   ))}
                 </ul>
-                <Btn variant={tier.featured ? "primary" : "ghost"} style={{ width: "100%" }}>
+                <Btn variant={tier.featured ? "primary" : "ghost"} style={{ width: "100%" }} onClick={onRequestAccess}>
                   {tier.cta}
                 </Btn>
               </Card>

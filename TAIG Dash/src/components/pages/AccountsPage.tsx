@@ -31,6 +31,7 @@ import {
   serverText,
 } from "../ui/shared";
 import { ErrorState } from "../../design";
+import ChallengeManager from "./ChallengeManager";
 import { toneColors } from "../../design/tokens";
 import { useData, api } from "../../lib/useData";
 import {
@@ -2620,6 +2621,10 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                         label={binding ? (en ? "BOUND" : "مرتبط") : (en ? "UNBOUND" : "غير مرتبط")}
                         color={binding ? "#22c55e" : "#f59e0b"}
                       />
+                      <StateChip
+                        label={`${en ? "RECORD" : "السجل"} · ${(row.status || "—").toUpperCase()}`}
+                        color="#94a3b8"
+                      />
                     </div>
                   ) : venueKey(row.venue) !== "mt5" ? (
                     <div style={{ fontSize: "0.68rem", color: "var(--muted-foreground)", marginTop: 6, fontFamily: ff(lang) }}>
@@ -2955,6 +2960,16 @@ export default function AccountsPage({ lang }: { lang: Language }) {
               : en ? "Competition policies are unavailable — the timeline shows only registered policies." : "سياسات المسابقات غير متاحة — يعرض الخط الزمني السياسات المسجلة فقط."}
           </div>
         )}
+      </div>
+      <div style={{ marginTop: "1.5rem" }}>
+        <SectionLabel lang={lang}>{en ? "Competition Management" : "إدارة المسابقات"}</SectionLabel>
+        <ChallengeManager
+          lang={lang}
+          accounts={rows}
+          accountsSource={accounts.source}
+          accountsError={accounts.error}
+          onChanged={() => setVersion((current) => current + 1)}
+        />
       </div>
 
     </div>

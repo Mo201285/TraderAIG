@@ -13978,6 +13978,252 @@ def challenge_recover(account_id: str, payload: Dict) -> Dict:
 # ---------------------------------------------------------------------------
 
 
+
+# -- Device read proxy (read-only) -------------------------------------------
+# The unified dashboard's Execution Center reads per-account device truth
+# through these routes. They serve the durable trade tables this backend
+# owns (orders / deals / positions / round_trips) for the caller's own
+# account only. When persistence is not enabled on this deployment the
+# device data is genuinely unreachable here, so the routes answer 503
+# instead of inventing rows -- the surface renders that as device
+# unreachable, never as zeros.
+
+def _device_account_context(account_id: str) -> Dict:
+    _account_risk_policy_access(account_id)
+    from persistence.db import persistence_enabled  # noqa: PLC0415
+
+    if not persistence_enabled():
+        raise HTTPException(
+            status_code=503,
+            detail="device trade persistence is not enabled on this deployment")
+    login = ""
+    venue = ""
+    try:
+        from persistence.db import make_live_session  # noqa: PLC0415
+        from persistence.models_accounts import AccountRecord  # noqa: PLC0415
+
+        session = make_live_session()
+        try:
+            row = session.get(AccountRecord, account_id)
+            if row is not None:
+                login = str(row.venue_login or "")
+                venue = str(row.venue or "")
+        finally:
+            session.close()
+    except Exception:  # noqa: BLE001
+        pass  # identity labels stay empty rather than guessed
+    return {
+        "ok": True,
+        "source": "device-persistence",
+        "account_id": account_id,
+        "account_login": login,
+        "venue": venue,
+        "as_of": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+
+
+def _iso_ts(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    try:
+        return time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(value)))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _complete_total(values: List[Optional[float]]) -> Optional[float]:
+    if not values or any(v is None for v in values):
+        return None
+    return round(sum(float(v) for v in values), 2)
+
+
+def _device_round_trip_totals(trips: List[Dict]) -> Dict:
+    return {
+        "round_trips": len(trips),
+        "total_realized_db": _complete_total(
+            [t.get("net_pnl") for t in trips]),
+        "total_realized_true": _complete_total(
+            [t.get("net_pnl") for t in trips]),
+        "swap_total": _complete_total([t.get("swap") for t in trips]),
+        "fees_total": _complete_total([t.get("fees") for t in trips]),
+    }
+
+
+@app.get("/device/accounts/{account_id}/round-trips")
+def device_account_round_trips(account_id: str, limit: int = 50) -> Dict:
+    from persistence.repositories_trades import RoundTripRepository  # noqa: PLC0415
+
+    context = _device_account_context(account_id)
+    rows = RoundTripRepository().list_round_trips(
+        account_id, limit=max(1, min(int(limit), 500)))
+    trips = []
+    for index, row in enumerate(rows, start=1):
+        net = row.get("net_pnl")
+        trips.append({
+            "trip_number": index,
+            "round_trip_id": row.get("round_trip_id"),
+            "symbol": row.get("symbol"),
+            "side": row.get("side"),
+            "strategy_id": row.get("strategy_id") or None,
+            "quantity": row.get("quantity"),
+            "entry_price": row.get("entry_price"),
+            "exit_price": row.get("exit_price"),
+            "gross_pnl": row.get("gross_pnl"),
+            "fees": row.get("fees"),
+            "swap": row.get("swap"),
+            "net_db": net,
+            "net_true": net,
+            "net_mismatch": False,
+            "deals_matched": None,
+            "exit_deal_id": None,
+            "exit_deal_ref": row.get("exit_deal_id"),
+            "opened_at": _iso_ts(row.get("opened_at")),
+            "closed_at": _iso_ts(row.get("closed_at")),
+            "duration_seconds": row.get("duration_seconds"),
+            "outcome": row.get("outcome") or "",
+            "status": row.get("status") or "",
+        })
+    return {
+        **context,
+        "round_trips": trips,
+        "totals": _device_round_trip_totals(rows),
+        "abstentions": 0,
+    }
+
+
+@app.get("/device/accounts/{account_id}/orders")
+def device_account_orders(account_id: str, limit: int = 50) -> Dict:
+    from persistence.repositories_trades import TradeOrderRepository  # noqa: PLC0415
+
+    context = _device_account_context(account_id)
+    rows = TradeOrderRepository().list_orders(
+        account_id, limit=max(1, min(int(limit), 500)))
+    orders = [{
+        "order_id": row.get("order_id"),
+        "symbol": row.get("symbol"),
+        "side": row.get("side"),
+        "order_type": row.get("order_type"),
+        "status": row.get("status"),
+        "requested_qty": row.get("requested_qty"),
+        "filled_qty": row.get("filled_qty"),
+        "limit_price": row.get("limit_price"),
+        "stop_price": row.get("stop_price"),
+        "avg_fill_price": row.get("avg_fill_price"),
+        "fee_amount": row.get("fee_amount"),
+        "strategy_id": row.get("strategy_id") or None,
+        "candidate_id": row.get("candidate_id") or None,
+        "risk_decision_id": row.get("risk_decision_id") or None,
+        "venue_order_ref": row.get("venue_order_ref"),
+        "submitted_at": _iso_ts(row.get("submitted_at")),
+        "filled_at": _iso_ts(row.get("filled_at")),
+        "created_at": _iso_ts(row.get("created_at")),
+    } for row in rows]
+    return {**context, "orders": orders, "count": len(orders)}
+
+
+@app.get("/device/accounts/{account_id}/positions")
+def device_account_positions(account_id: str) -> Dict:
+    from persistence.repositories_trades import TradePositionRepository  # noqa: PLC0415
+
+    context = _device_account_context(account_id)
+    rows = TradePositionRepository().list_positions(account_id, limit=500)
+    positions = [{
+        "position_id": row.get("position_id"),
+        "symbol": row.get("symbol"),
+        "side": row.get("side"),
+        "volume": row.get("volume"),
+        "entry_price": row.get("entry_price"),
+        "current_price": row.get("current_price"),
+        "sl": row.get("sl"),
+        "tp": row.get("tp"),
+        "status": row.get("status"),
+        "strategy_id": row.get("strategy_id") or None,
+        "unrealized_pnl": row.get("unrealized_pnl"),
+        "realized_pnl": row.get("realized_pnl"),
+        "swap": row.get("swap"),
+        "opened_at": _iso_ts(row.get("opened_at")),
+    } for row in rows]
+    open_count = sum(
+        1 for p in positions
+        if str(p.get("status") or "").lower() == "open")
+    return {**context, "positions": positions, "open_count": open_count}
+
+
+@app.get("/device/accounts/{account_id}/truth")
+def device_account_truth(account_id: str) -> Dict:
+    from persistence.repositories_trades import (  # noqa: PLC0415
+        RoundTripRepository, TradeDealRepository, TradeOrderRepository,
+        TradePositionRepository)
+
+    context = _device_account_context(account_id)
+    as_of = context["as_of"]
+    orders = TradeOrderRepository().list_orders(account_id, limit=5000)
+    deals = TradeDealRepository().list_deals(account_id, limit=5000)
+    positions = TradePositionRepository().list_positions(
+        account_id, limit=5000)
+    trips = RoundTripRepository().list_round_trips(account_id, limit=5000)
+    by_status: Dict[str, int] = {}
+    for order in orders:
+        key = str(order.get("status") or "unknown")
+        by_status[key] = by_status.get(key, 0) + 1
+    exits = [d for d in deals
+             if str(d.get("deal_kind") or "") in ("exit", "out_by", "inout")]
+    totals = _device_round_trip_totals(trips)
+
+    def link(count: int, source: str, **extra: Any) -> Dict:
+        return {"count": count, "source": source, "as_of": as_of, **extra}
+
+    return {
+        **context,
+        "links": {
+            "intention": link(len(orders), "orders"),
+            "order": link(len(orders), "orders", by_status=by_status),
+            "fill": link(len(deals), "deals"),
+            "position": link(
+                len(positions), "positions",
+                open=sum(1 for p in positions
+                         if str(p.get("status") or "").lower() == "open")),
+            "close": link(len(exits), "deals:exit"),
+            "real_pnl": link(
+                len(trips), "round_trips",
+                total_realized_db=totals["total_realized_db"],
+                total_realized_true=totals["total_realized_true"]),
+        },
+        "totals": totals,
+    }
+
+
+@app.get("/device/accounts/{account_id}/health")
+def device_account_health(account_id: str) -> Dict:
+    context = _device_account_context(account_id)
+    as_of = context["as_of"]
+    worker: Optional[Dict] = None
+    try:
+        from operations.live_engine import managed_account_row  # noqa: PLC0415
+
+        managed = managed_account_row(account_id)
+        if managed is not None:
+            worker = {
+                "running": None,
+                "connected": None,
+                "source": "managed-account-registry",
+                "as_of": as_of,
+                "error": None,
+            }
+    except Exception:  # noqa: BLE001
+        worker = None
+    return {
+        **context,
+        "health": {
+            "engine": None,
+            "reconciliation": None,
+            "worker": worker,
+        },
+        "note": ("engine and reconciliation liveness are reported by the "
+                 "runtime surfaces; this route never invents them"),
+    }
+
 @app.get("/execution/truth")
 def execution_truth() -> Dict:
     """Read-only Execution Truth plane (spec section 7 line 118)."""

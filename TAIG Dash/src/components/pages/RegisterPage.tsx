@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import type { Language } from "../../types";
 import { Btn, Card, PageHeader, SectionLabel, StateChip, ff, isRtl } from "../ui/shared";
+import { api } from "../../lib/api";
 
 /**
  * سجل التوصيات — the recommendations register, read from the public
@@ -183,9 +184,7 @@ export default function RegisterPage({ lang }: { lang: Language }) {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch("/register-snapshot.json", { cache: "no-store" });
-      if (!res.ok) throw new Error(String(res.status));
-      const data = (await res.json()) as Snapshot;
+      const data = await api.getRegisterSnapshot<Snapshot>();
       if (!data || typeof data !== "object" || !data.accounts) throw new Error("shape");
       setSnapshot(data);
       setFailed(false);

@@ -2954,17 +2954,10 @@ def test_fortraders_account_type_channel_is_curated_unverified_and_mt5_only():
     assert "const autoRegisterForTraders = Boolean(" in page
     assert "provider_product_type === forTradersProductType" in page
     assert "await api.onboardingApprove({" in page
-    assert "const saveAndStartForTradersWorker = async () =>" in page
-    worker_start = re.search(
-        r"const saveAndStartForTradersWorker = async \(\) => \{"
-        r"(?P<body>.*?)\n  \};",
-        page,
-        flags=re.S,
-    )
-    assert worker_start
-    assert "api.setAccountCredentials(" in worker_start.group("body")
-    assert "api.startAccountRuntime(" in worker_start.group("body")
-    assert "decision-desk/start" not in worker_start.group("body")
+    assert "api.setAccountCredentials(" in page
+    assert "api.startAccountRuntime(" not in page, (
+        "worker lifecycle is Host-only; the page must not start a worker")
+    assert "the Host starts the account worker" in page
     assert "decision desk" in page
     assert "async getForTradersAccountCatalog()" in service
     assert "/challenge/providers/fortraders/account-catalog" in service
@@ -3000,7 +2993,8 @@ def test_account_cards_separate_governance_period_from_record_status():
         _read(DASH / "components" / "pages" / "AccountsPage.tsx"))
     assert 'api.getChallengePolicies("", "")' in page
     assert 'api.getChallengePrograms()' in page
-    assert 'if (row.venue !== "mt5" || !row.program.trim()) return null;' in page
+    assert 'if (venueKey(row.venue) !== "mt5") return null;' in page
+    assert 'if (!(binding?.program ?? row.program ?? "").trim()) return null;' in page
     assert "policy.effective_until?.slice(0, 10)" in page
     assert "const versionCandidates = covering.length ? covering : serverCandidates;" in page
     assert 'label={`${en ? "RECORD" : "السجل"} · ${(row.status || "—").toUpperCase()}`}' in page
@@ -3090,31 +3084,26 @@ def test_account_decision_desk_start_is_confirmed_and_never_closes_positions():
 
 
 def test_account_worker_start_is_confirmed_and_uses_the_runtime_route():
+    """Worker lifecycle is Host-only in the unified surface.
+
+    The pre-unification page carried a confirmed start-worker action; the
+    Host supervises workers now and the runtime start route refuses
+    host_only, so the honest surface reports worker status read-only and
+    never offers the start. The service loader and its registered route
+    remain pinned so the rail itself cannot silently rot.
+    """
     page = _strip_comments(
         _read(DASH / "components" / "pages" / "AccountsPage.tsx"))
     service = _strip_comments(_read(DASH / "lib" / "api.ts"))
     server = _read(REPO / "operations" / "api.py")
     assert "async startAccountRuntime(" in service
-    assert '@app.post("/accounts/{account_id}/runtime/start")' in server
-    start = re.search(
-        r"async function startWorker\(\) \{(?P<body>.*?)\n  \}",
-        page,
-        flags=re.S,
-    )
-    assert start, "the account-worker action is missing"
-    assert start.group("body").index("window.confirm(") < start.group(
-        "body"
-    ).index("api.startAccountRuntime(")
-    assert "does not start the decision desk or submit an order" in start.group(
-        "body"
-    )
-    assert "process_alive !== true" in start.group("body")
-    assert 'trade_authority !== "risk/governor.py"' in start.group("body")
-    assert "workerStartable" in page
-    assert 'worker.status === "disconnected"' in page
-    assert "worker.pid == null" in page
     assert "`/accounts/${encodeURIComponent(accountId)}/runtime/start`" in service
     assert '@app.post("/accounts/{account_id}/runtime/start")' in server
+    assert "api.startAccountRuntime(" not in page, (
+        "worker lifecycle is Host-only; the page must not start a worker")
+    assert "async function startWorker()" not in page
+    assert "The account worker is started by the Host" in page
+    assert "worker lifecycle is not controlled from here" in page
     assert "strategy.id.slice(0, 8)" in page
     assert "strategy.variantHash?.slice(0, 12)" in page
 
@@ -3208,7 +3197,7 @@ def test_mt5_challenge_registration_options_come_from_live_policy_registry():
     assert "challengePolicyOptions" in page
     assert "policy.provider.trim()" in page
     assert "policy.program.trim()" in page
-    assert "policy.server?.trim()" in page
+    assert "serverText(policy.server)" in page
     assert "policy.policy_version" in page
     assert "policy.account_size_source" in page
     assert "drawdown?.source" in page

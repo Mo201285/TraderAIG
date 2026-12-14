@@ -406,7 +406,7 @@ if (import.meta.env.PROD && (!envApiUrl || /127\.0\.0\.1|localhost/.test(envApiU
     "VITE_API_URL must be set to the public cloud API for production builds; refusing loopback fallback.",
   );
 }
-let baseUrl = envApiUrl || (import.meta.env.PROD ? "" : "http://127.0.0.1:8000");
+let baseUrl = (import.meta.env.VITE_API_URL as string | undefined) || (import.meta.env.VITE_API_BASE_URL as string | undefined) || "http://127.0.0.1:8000";
 
 export function getApiBaseUrl(): string {
   const envUrl = (import.meta.env.VITE_API_URL as string | undefined) ||
@@ -3796,6 +3796,16 @@ export const api = {
       `/accounts/${encodeURIComponent(accountId)}/runtime/stop`,
       {},
     );
+  },
+  // The recommendations register snapshot is a static same-origin object
+  // published by the cloud publisher, not an API route; it is read through
+  // the service layer so no page touches the network directly.
+  async getRegisterSnapshot<T>(): Promise<T> {
+    const res = await fetch(`${window.location.origin}/register-snapshot.json`, {
+      cache: "no-store",
+    });
+    if (!res.ok) throw new Error(String(res.status));
+    return (await res.json()) as T;
   },
   async getAlerts(params: {
     status?: string;

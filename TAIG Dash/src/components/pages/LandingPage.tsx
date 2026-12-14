@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { motion, useInView, useReducedMotion } from "framer-motion";
+import { Canvas, useFrame, useThree } from "@react-three/fiber";
+import { Environment } from "@react-three/drei";
+import * as THREE from "three";
+import { toneColors } from "../../design/tokens";
 import type { Language } from "../../types";
-import { Btn, Card, SectionLabel, StateChip, isRtl } from "../ui/shared";
+import { Btn, Card, SectionLabel, StateChip, ff, isRtl } from "../ui/shared";
 
 interface Props {
   lang: Language;
@@ -10,10 +14,200 @@ interface Props {
   onLangToggle: () => void;
 }
 
+const CANDLE_COUNT = 30;
+const CANDLE_LAYOUT = Array.from({ length: CANDLE_COUNT }, (_, index) => {
+  const progress = index / (CANDLE_COUNT - 1);
+  const angle = progress * Math.PI * 5.5;
+  const radius = 1.08 - progress * 0.72;
+  const trend = Math.sin(index * 0.48) * 0.14;
+  const open = trend + Math.sin(index * 1.17) * 0.12;
+  const close = trend + Math.sin(index * 1.17 + 1.2) * 0.12;
+  const high = Math.max(open, close) + 0.12 + (index % 3) * 0.035;
+  const low = Math.min(open, close) - 0.1 - (index % 4) * 0.025;
+  const center = (high + low) / 2;
+
+  return {
+    x: Math.sin(angle) * radius,
+    y: -1.15 + progress * 2.3 + Math.sin(angle) * 0.12 + center,
+    z: Math.cos(angle) * radius * 0.48,
+    body: Math.max(Math.abs(close - open), 0.075),
+    bodyOffset: (open + close) / 2 - center,
+    wick: high - low,
+    isBull: close >= open,
+  };
+});
+
+const VORTEX_CURVES = [0, Math.PI].map((phase) =>
+  new THREE.CatmullRomCurve3(
+    Array.from({ length: 97 }, (_, index) => {
+      const progress = index / 96;
+      const angle = progress * Math.PI * 5.5 + phase;
+      const radius = 1.2 - progress * 0.84;
+      return new THREE.Vector3(
+        Math.sin(angle) * radius,
+        -1.3 + progress * 2.6,
+        Math.cos(angle) * radius * 0.48,
+      );
+    }),
+  ),
+);
+
+function AnimatedCandles({ reducedMotion }: { reducedMotion: boolean }) {
+  const group = useRef<THREE.Group>(null);
+  const pulseLight = useRef<THREE.PointLight>(null);
+  const pulseSpark = useRef<THREE.Group>(null);
+  const { width, height } = useThree((state) => state.size);
+  const horizontalScale = Math.min(1.8, Math.max(1, width / Math.max(height, 1) / 0.94));
+
+  useFrame((state) => {
+    if (!group.current || reducedMotion) return;
+
+    const pulseProgress = (state.clock.elapsedTime * 0.18) % 1;
+    const pulseCenter = pulseProgress * (CANDLE_COUNT - 1);
+    group.current.children.forEach((child, index) => {
+      const candle = CANDLE_LAYOUT[index];
+      if (!child || !candle) return;
+
+      const pulse = Math.max(0, 1 - Math.abs(index - pulseCenter));
+      const wickMesh = child.children[0] as THREE.Mesh | undefined;
+      const bodyMesh = child.children[1] as THREE.Mesh | undefined;
+      const wickMaterial = wickMesh?.material as THREE.MeshStandardMaterial | undefined;
+      const bodyMaterial = bodyMesh?.material as THREE.MeshStandardMaterial | undefined;
+      if (wickMaterial) wickMaterial.emissiveIntensity = 0.2 + pulse * 1.2;
+      if (bodyMaterial) bodyMaterial.emissiveIntensity = 0.24 + pulse * 1.8;
+    });
+
+    if (pulseLight.current) {
+      const lowerIndex = Math.floor(pulseCenter);
+      const upperIndex = Math.min(lowerIndex + 1, CANDLE_COUNT - 1);
+      const lower = CANDLE_LAYOUT[lowerIndex];
+      const upper = CANDLE_LAYOUT[upperIndex];
+      if (lower && upper) {
+        pulseLight.current.position.set(
+          THREE.MathUtils.lerp(lower.x, upper.x, pulseCenter - lowerIndex) * horizontalScale,
+          THREE.MathUtils.lerp(lower.y, upper.y, pulseCenter - lowerIndex),
+          THREE.MathUtils.lerp(lower.z, upper.z, pulseCenter - lowerIndex) + 0.3,
+        );
+        pulseSpark.current?.position.copy(pulseLight.current.position);
+      }
+    }
+  });
+
+  return (
+    <group position={[0, 0, 0.2]}>
+      <pointLight
+        ref={pulseLight}
+        position={[0, -1.15, 0.5]}
+        color={toneColors.ok}
+        intensity={1.6}
+        distance={2.2}
+        decay={2}
+      />
+      <group ref={pulseSpark} position={[0, -1.15, 0.5]}>
+        <mesh>
+          <sphereGeometry args={[0.11, 16, 16]} />
+          <meshBasicMaterial
+            color={toneColors.ok}
+            transparent
+            opacity={0.14}
+            blending={THREE.AdditiveBlending}
+            depthWrite={false}
+          />
+        </mesh>
+        <mesh>
+          <sphereGeometry args={[0.035, 12, 12]} />
+          <meshBasicMaterial color={toneColors.ok} toneMapped={false} />
+        </mesh>
+      </group>
+      <group ref={group} scale={[horizontalScale, 1, 1]}>
+        {CANDLE_LAYOUT.map((candle, index) => (
+          <group key={index} position={[candle.x, candle.y, candle.z]}>
+            <mesh scale={[1, candle.wick, 1]}>
+              <boxGeometry args={[0.025, 1, 0.025]} />
+              <meshStandardMaterial
+                color={candle.isBull ? toneColors.ok : toneColors.danger}
+                emissive={candle.isBull ? toneColors.ok : toneColors.danger}
+                emissiveIntensity={0.2}
+                metalness={0.2}
+                roughness={0.32}
+              />
+            </mesh>
+            <mesh position={[0, candle.bodyOffset, 0]} scale={[1, candle.body, 1]}>
+              <boxGeometry args={[0.08, 1, 0.08]} />
+              <meshStandardMaterial
+                color={candle.isBull ? toneColors.ok : toneColors.danger}
+                emissive={candle.isBull ? toneColors.ok : toneColors.danger}
+                emissiveIntensity={0.24}
+                metalness={0.1}
+                roughness={0.3}
+              />
+            </mesh>
+          </group>
+        ))}
+      </group>
+    </group>
+  );
+}
+
+function AnimatedVortex({ reducedMotion }: { reducedMotion: boolean }) {
+  const group = useRef<THREE.Group>(null);
+
+  useFrame((state) => {
+    if (!group.current || reducedMotion) return;
+    group.current.rotation.y = state.clock.elapsedTime * 0.08;
+  });
+
+  return (
+    <group ref={group}>
+      {VORTEX_CURVES.map((curve, index) => (
+        <group key={index} position={[0, 0, 0.2]}>
+          <mesh>
+            <tubeGeometry args={[curve, 120, 0.065, 6, false]} />
+            <meshBasicMaterial
+              color={index === 0 ? toneColors.info : toneColors.ok}
+              transparent
+              opacity={0.1}
+              blending={THREE.AdditiveBlending}
+              depthWrite={false}
+            />
+          </mesh>
+          <mesh>
+            <tubeGeometry args={[curve, 120, 0.022, 6, false]} />
+            <meshBasicMaterial
+              color={index === 0 ? toneColors.info : toneColors.ok}
+              transparent
+              opacity={0.62}
+              blending={THREE.AdditiveBlending}
+              depthWrite={false}
+            />
+          </mesh>
+        </group>
+      ))}
+    </group>
+  );
+}
+
+function CandlestickScene({ reducedMotion }: { reducedMotion: boolean }) {
+  return (
+    <group>
+      <AnimatedVortex reducedMotion={reducedMotion} />
+      <AnimatedCandles reducedMotion={reducedMotion} />
+    </group>
+  );
+}
+
 const C = {
   en: {
     nav: ["Platform", "Research", "Governance", "Execution", "Pricing"],
     badge: "EVIDENCE-DRIVEN TRADING SYSTEM",
+    visualTitle: "Governed workflow",
+    visualCaption: "Illustrative scene; no live account data",
+    evidencePillar: "Evidence",
+    evidenceValue: "Recorded sources",
+    researchPillar: "Research",
+    researchValue: "Testable theses",
+    governancePillar: "Governance",
+    governanceValue: "Review before promotion",
     heroTitlePrefix: "Where a trading decision is built ",
     heroTitleGold: "on evidence",
     heroTitleSuffix: ", not intuition.",
@@ -80,6 +274,14 @@ const C = {
   ar: {
     nav: ["المنصة", "البحث", "الحوكمة", "التنفيذ", "الأسعار"],
     badge: "نظام التداول القائم على الأدلة",
+    visualTitle: "سير عمل محكوم",
+    visualCaption: "مشهد توضيحي؛ لا يعرض بيانات حساب حيّة",
+    evidencePillar: "الأدلة",
+    evidenceValue: "مصادر مسجلة",
+    researchPillar: "البحث",
+    researchValue: "فرضيات قابلة للاختبار",
+    governancePillar: "الحوكمة",
+    governanceValue: "مراجعة قبل الترقية",
     heroTitlePrefix: "حيث يُبنى قرار التداول ",
     heroTitleGold: "على دليل",
     heroTitleSuffix: "، لا على حدس.",
@@ -270,6 +472,8 @@ export default function LandingPage({ lang, onOpenApp, onRequestAccess, onLangTo
   const reducedMotion = useReducedMotion() ?? false;
   const [openFaq, setOpenFaq] = useState<number | null>(0);
   const [activeStep, setActiveStep] = useState(0);
+  const sceneRef = useRef<HTMLDivElement>(null);
+  const sceneInView = useInView(sceneRef, { amount: 0.1 });
   const statsRef = useRef<HTMLElement | null>(null);
   const statsInView = useInView(statsRef, { once: true, margin: "-40px" });
 
@@ -348,6 +552,51 @@ export default function LandingPage({ lang, onOpenApp, onRequestAccess, onLangTo
               <button type="button" className="hero-secondary-link" onClick={onRequestAccess}>
                 {t.heroSecondary} {rtl ? "\u2190" : "\u2192"}
               </button>
+            </div>
+          </motion.div>
+
+          <motion.div
+            className="hero-visual glass-panel"
+            initial={reducedMotion ? false : { opacity: 0, scale: 0.96 }}
+            animate={{ opacity: 1, scale: 1 }}
+            transition={{ duration: reducedMotion ? 0 : 0.7, ease: "easeOut" }}
+          >
+            <div className="visual-pill-row">
+              <span style={{ fontFamily: rtl ? ff(lang) : "var(--font-mono)", letterSpacing: rtl ? 0 : undefined }}>
+                {t.visualTitle}
+              </span>
+              <span className="visual-illustration-label" style={{ fontFamily: ff(lang), letterSpacing: rtl ? 0 : undefined }}>
+                {t.visualCaption}
+              </span>
+            </div>
+            <div ref={sceneRef} className="scene-frame" aria-hidden="true">
+              <Canvas
+                camera={{ position: [0, 0, 4.4], fov: 48 }}
+                frameloop={reducedMotion || !sceneInView ? "demand" : "always"}
+                dpr={[1, 1.5]}
+                gl={{ alpha: true }}
+                style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }}
+              >
+                <ambientLight intensity={1.2} />
+                <directionalLight position={[2, 2, 2]} intensity={1.6} color={toneColors.info} />
+                <directionalLight position={[-2, -1, 2]} intensity={0.8} color={toneColors.ok} />
+                <Environment preset="city" />
+                <CandlestickScene reducedMotion={reducedMotion} />
+              </Canvas>
+            </div>
+            <div className="visual-pillars" aria-label={t.visualTitle}>
+              <div>
+                <span className="pillar-label" style={{ fontFamily: ff(lang), letterSpacing: rtl ? 0 : undefined }}>{t.evidencePillar}</span>
+                <strong style={{ fontFamily: ff(lang) }}>{t.evidenceValue}</strong>
+              </div>
+              <div>
+                <span className="pillar-label" style={{ fontFamily: ff(lang), letterSpacing: rtl ? 0 : undefined }}>{t.researchPillar}</span>
+                <strong style={{ fontFamily: ff(lang) }}>{t.researchValue}</strong>
+              </div>
+              <div>
+                <span className="pillar-label" style={{ fontFamily: ff(lang), letterSpacing: rtl ? 0 : undefined }}>{t.governancePillar}</span>
+                <strong style={{ fontFamily: ff(lang) }}>{t.governanceValue}</strong>
+              </div>
             </div>
           </motion.div>
         </section>

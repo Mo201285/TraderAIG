@@ -10,10 +10,18 @@ snapshot to the site bucket, and the space reads the snapshot URL.
 Sanitization is an allowlist, never a denylist: a field reaches
 the snapshot only if it is named here. Account credentials, owner
 emails, internal alert ids, runner/source identity, server names,
-lot sizes and risk amounts never leave. The account login stays:
-it is the grouping key the register displays, totals are per
-account and never combined (the December rule), and a login alone
-grants nothing. Internal alert ids become a truncated SHA-256
+lot sizes and risk amounts never leave. Account logins never
+leave either: the site bucket is CloudFront-public, so anyone
+with the snapshot URL can read it, and a short numeric login
+would be trivially recoverable even as a truncated hash (the
+candidate space is tiny). Each account group is keyed by a
+deterministic alias (``حساب-أ``, ``حساب-ب``, ... in sorted-login
+order) instead, totals stay per account and never combined
+(the December rule), and any login string appearing in free
+text is replaced by its alias. An alias is stable while the
+account set is unchanged; a new account that sorts earlier
+renumbers later aliases, which is display-only. Internal alert
+ids become a truncated SHA-256
 ``card_id`` so the space can dedupe/key cards without the raw id.
 
 The snapshot is read-only display data. It governs nothing: no
@@ -38,6 +46,20 @@ SNAPSHOT_SCHEMA = 1
 
 #: The publisher runs every 5 minutes; three missed runs is stale.
 STALE_AFTER_SECONDS = 900
+
+_ALIAS_LETTERS = "أبجدهوزحطيكلمنسعفصقرشتثخذضظغ"
+
+
+def account_alias(index: int) -> str:
+    """Deterministic display alias for the index-th account."""
+    if 0 <= index < len(_ALIAS_LETTERS):
+        return "حساب-" + _ALIAS_LETTERS[index]
+    return "حساب-%d" % (index + 1)
+
+
+def _alias_map(logins) -> Dict[str, str]:
+    return {str(login): account_alias(i)
+            for i, login in enumerate(logins)}
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _PATH_RE = re.compile(r"(?:[A-Za-z]:\\|/)[^\s\"']*")
@@ -80,12 +102,32 @@ def _iso_utc(moment: float) -> str:
         float(moment), tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _scrub_text(value: Any) -> Any:
-    """Free text with emails and filesystem paths removed."""
+def _scrub_text(value: Any,
+                aliases: Optional[Dict[str, str]] = None) -> Any:
+    """Free text with emails, paths and account logins removed.
+
+    Logins are replaced by their alias wherever they appear as a
+    standalone token, so a login quoted in a condition, reason or
+    readiness note cannot ride along. Nested lists/dicts are
+    scrubbed recursively; numbers pass through untouched.
+    """
+    if isinstance(value, dict):
+        return {_scrub_text(k, aliases): _scrub_text(v, aliases)
+                for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_scrub_text(v, aliases) for v in value]
     if not isinstance(value, str):
         return value
     text = _EMAIL_RE.sub("[redacted]", value)
-    return _PATH_RE.sub("[redacted]", text)
+    text = _PATH_RE.sub("[redacted]", text)
+    for login, alias in sorted((aliases or {}).items(),
+                               key=lambda kv: -len(kv[0])):
+        if not login:
+            continue
+        text = re.sub(
+            r"(?<![0-9A-Za-z_-])" + re.escape(login) +
+            r"(?![0-9A-Za-z_-])", alias, text)
+    return text
 
 
 def _card_id(payload: Dict[str, Any]) -> str:
@@ -97,55 +139,85 @@ def _card_id(payload: Dict[str, Any]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
-def _allow(source: Dict[str, Any], fields) -> Dict[str, Any]:
+def _allow(source: Dict[str, Any], fields,
+           aliases: Optional[Dict[str, str]] = None
+           ) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     for field in fields:
         if field in source and source[field] is not None:
-            out[field] = _scrub_text(source[field])
+            out[field] = _scrub_text(source[field], aliases)
     return out
 
 
-def sanitize_card(entry: Dict[str, Any]) -> Dict[str, Any]:
-    """One register entry -> one snapshot card (allowlist only)."""
+def _entry_logins(entry: Any) -> list:
+    """Account identifiers an entry carries (group key, payload)."""
+    found = []
+    if isinstance(entry, dict):
+        for holder in (entry, entry.get("payload")):
+            if isinstance(holder, dict):
+                acct = holder.get("account")
+                if acct is not None and str(acct) not in found:
+                    found.append(str(acct))
+    return found
+
+
+def sanitize_card(entry: Dict[str, Any],
+                  aliases: Optional[Dict[str, str]] = None
+                  ) -> Dict[str, Any]:
+    """One register entry -> one snapshot card (allowlist only).
+
+    ``aliases`` maps every login in the feed to its display
+    alias; without it the entry's own account is aliased alone,
+    so a direct call still never emits a login.
+    """
+    if aliases is None:
+        aliases = _alias_map(_entry_logins(entry))
     payload = entry.get("payload") if isinstance(entry, dict) else None
     if not isinstance(payload, dict):
         payload = entry if isinstance(entry, dict) else {}
-    card = _allow(payload, CARD_FIELDS)
+    card = _allow(payload, CARD_FIELDS, aliases)
     if "timeframe" not in card:
         ref = payload.get("bar_window_ref")
         if isinstance(ref, dict) and ref.get("timeframe"):
-            card["timeframe"] = str(ref["timeframe"])
+            card["timeframe"] = _scrub_text(
+                str(ref["timeframe"]), aliases)
     card["card_id"] = _card_id(payload)
     outcome = payload.get("outcome")
     if isinstance(outcome, dict):
-        card["outcome"] = _allow(outcome, OUTCOME_FIELDS)
+        card["outcome"] = _allow(outcome, OUTCOME_FIELDS, aliases)
     revocation = payload.get("revocation")
     if isinstance(revocation, dict):
-        card["revocation"] = _allow(revocation, REVOCATION_FIELDS)
+        card["revocation"] = _allow(
+            revocation, REVOCATION_FIELDS, aliases)
     readiness = entry.get("readiness") if isinstance(entry, dict) else None
     if isinstance(readiness, dict):
         card["readiness"] = {
-            "overall": str(readiness.get("overall") or "unknown"),
+            "overall": _scrub_text(
+                str(readiness.get("overall") or "unknown"), aliases),
             "conditions": {
-                str(k): str(v) for k, v in
+                _scrub_text(str(k), aliases):
+                _scrub_text(str(v), aliases) for k, v in
                 (readiness.get("conditions") or {}).items()
             },
         }
     countdown = entry.get("countdown") if isinstance(entry, dict) else None
     if isinstance(countdown, dict):
         card["countdown"] = {
-            "text": str(countdown.get("text") or "unknown"),
+            "text": _scrub_text(
+                str(countdown.get("text") or "unknown"), aliases),
             "expired": bool(countdown.get("expired")),
         }
     return card
 
 
-def sanitize_under_review(item: Dict[str, Any]) -> Dict[str, Any]:
+def sanitize_under_review(item: Dict[str, Any],
+                          aliases: Optional[Dict[str, str]] = None
+                          ) -> Dict[str, Any]:
     out = _allow(item if isinstance(item, dict) else {},
-                 UNDER_REVIEW_FIELDS)
+                 UNDER_REVIEW_FIELDS, aliases)
     evidence = out.get("evidence")
     if isinstance(evidence, dict):
-        out["evidence"] = _allow(evidence, EVIDENCE_FIELDS)
+        out["evidence"] = _allow(evidence, EVIDENCE_FIELDS, aliases)
     return out
 
 
@@ -160,13 +232,32 @@ def build_snapshot(feed: Dict[str, Any], *, now: Optional[float] = None
     """
     moment = float(now) if now is not None else time.time()
     feed = feed if isinstance(feed, dict) else {}
+    groups = feed.get("accounts") or {}
+    # Group keys first (sorted: alias order is deterministic and
+    # independent of feed ordering), then any stray account id an
+    # entry carries, so its login is scrubbed from free text too
+    # without renumbering the real groups.
+    ordered = sorted(str(acct) for acct in groups)
+    extras = set()
+    for group in groups.values():
+        if isinstance(group, dict):
+            for entry in (group.get("new") or []) + \
+                    (group.get("finished") or []):
+                extras.update(_entry_logins(entry))
+    ordered += sorted(extras.difference(ordered))
+    aliases = _alias_map(ordered)
     accounts: Dict[str, Any] = {}
-    for acct, group in (feed.get("accounts") or {}).items():
+    for acct in sorted(str(a) for a in groups):
+        group = groups.get(acct)
+        if group is None:
+            group = next((g for k, g in groups.items()
+                          if str(k) == acct), {})
         group = group if isinstance(group, dict) else {}
-        new_cards = [sanitize_card(e) for e in group.get("new") or []]
-        finished = [sanitize_card(e)
+        new_cards = [sanitize_card(e, aliases)
+                     for e in group.get("new") or []]
+        finished = [sanitize_card(e, aliases)
                     for e in group.get("finished") or []]
-        accounts[str(acct)] = {
+        accounts[aliases[acct]] = {
             "new": new_cards,
             "finished": finished,
             "counts": {"new": len(new_cards),
@@ -175,11 +266,12 @@ def build_snapshot(feed: Dict[str, Any], *, now: Optional[float] = None
     return {
         "snapshot_schema": SNAPSHOT_SCHEMA,
         "schema": feed.get("schema"),
-        "generated_at": feed.get("generated_at"),
+        "generated_at": _scrub_text(feed.get("generated_at"),
+                                     aliases),
         "published_at": _iso_utc(moment),
         "stale_after_seconds": STALE_AFTER_SECONDS,
         "accounts": accounts,
-        "under_review": [sanitize_under_review(i)
+        "under_review": [sanitize_under_review(i, aliases)
                          for i in feed.get("under_review") or []],
         "problems_count": len(feed.get("problems") or []),
     }

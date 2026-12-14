@@ -91,14 +91,15 @@ def test_snapshot_strips_sensitive_fields():
                    "abc123", "btcusd:ict:v3:long:12345",
                    "drop me", "drop-me-too", "registry.json",
                    "risk_usd", "lots", "commission_usd",
+                   "1556265", "1848210",
                    "bar_window_ref", "content_hash", "owner_email"):
         assert leaked not in text, leaked
-    card = snapshot["accounts"]["1556265"]["new"][0]
+    card = snapshot["accounts"]["حساب-أ"]["new"][0]
     assert card["symbol"] == "BTCUSD"
     assert card["timeframe"] == "M15"
     assert card["entry_range"] == [89990.0, 90010.0]
     assert len(card["card_id"]) == 16
-    outcome = snapshot["accounts"]["1556265"]["finished"][0]["outcome"]
+    outcome = snapshot["accounts"]["حساب-أ"]["finished"][0]["outcome"]
     assert outcome["r"] == -1.0
     assert "entry_bar" not in outcome
     assert snapshot["problems_count"] == 1
@@ -107,14 +108,16 @@ def test_snapshot_strips_sensitive_fields():
 
 def test_snapshot_preserves_per_account_counts_never_combined():
     snapshot = build_snapshot(_feed(), now=BASE)
-    assert snapshot["accounts"]["1556265"]["counts"] == {
+    assert snapshot["accounts"]["حساب-أ"]["counts"] == {
         "new": 1, "finished": 1}
-    assert snapshot["accounts"]["1848210"]["counts"] == {
+    assert snapshot["accounts"]["حساب-ب"]["counts"] == {
         "new": 0, "finished": 1}
     assert "total" not in json.dumps(snapshot).lower()
-    # One account's cards never carry the other account's login.
-    assert "1848210" not in json.dumps(
-        snapshot["accounts"]["1556265"])
+    # Logins never leave; groups are keyed by alias only.
+    assert set(snapshot["accounts"]) == {"حساب-أ", "حساب-ب"}
+    text = json.dumps(snapshot, ensure_ascii=False)
+    assert "1556265" not in text
+    assert "1848210" not in text
     assert snapshot["generated_at"] == "2026-12-14T02:00:00Z"
     assert snapshot["stale_after_seconds"] == STALE_AFTER_SECONDS
 
@@ -167,3 +170,42 @@ def test_empty_feed_snapshot_is_honest():
     assert snapshot["accounts"] == {}
     assert snapshot["generated_at"] is None
     assert snapshot["problems_count"] == 1
+
+
+def test_login_aliases_stable_distinct_and_counts_preserved():
+    first = build_snapshot(_feed(), now=BASE)
+    second = build_snapshot(_feed(), now=BASE + 300)
+    assert list(first["accounts"]) == list(second["accounts"])
+    assert len(set(first["accounts"])) == 2
+    for alias in first["accounts"]:
+        assert (first["accounts"][alias]["counts"]
+                == second["accounts"][alias]["counts"])
+
+
+def test_login_in_free_text_replaced_by_alias_everywhere():
+    feed = _feed()
+    feed["accounts"]["1556265"]["new"][0]["payload"]["condition"] = (
+        "account 1556265 waits; mirror 1848210 flat")
+    feed["accounts"]["1556265"]["new"][0]["readiness"] = {
+        "overall": "1556265 ready",
+        "conditions": {"login 1556265": "1848210 not required"},
+    }
+    feed["accounts"]["1556265"]["new"][0]["countdown"] = {
+        "text": "1556265 expires soon", "expired": False}
+    feed["under_review"][0]["family"] = "ict 1556265"
+    snapshot = build_snapshot(feed, now=BASE)
+    text = json.dumps(snapshot, ensure_ascii=False)
+    assert "1556265" not in text
+    assert "1848210" not in text
+    card = snapshot["accounts"]["حساب-أ"]["new"][0]
+    assert "حساب-أ" in card["condition"]
+    assert "حساب-ب" in card["condition"]
+    assert card["readiness"]["overall"] == "حساب-أ ready"
+    assert card["countdown"]["text"] == "حساب-أ expires soon"
+
+
+def test_sanitize_card_direct_call_hides_own_login():
+    entry = _entry("1556265", condition="login 1556265 thin margin")
+    card = sanitize_card(entry)
+    assert "1556265" not in json.dumps(card, ensure_ascii=False)
+    assert card["condition"] == "login حساب-أ thin margin"

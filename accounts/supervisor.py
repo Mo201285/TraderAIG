@@ -17,7 +17,11 @@ two apart is deliberate:
 * `AccountSupervisor` records which process serves which account, in
   `account_connections` (`pid`/`port`/`instance`, F5's additive columns), so a
   restart can reconcile an orphan rather than leak it. `start()` adopts a
-  live worker already serving the account on its recorded port instead of
+  live worker already serving the account on its recorded port -- or on a
+  neighbouring candidate port when the recorded port went stale under
+  memory pressure (2026-12-13/14: live workers sat on :8102/:8104 while
+  the record named dead pids on :8100/:8101, and every replacement spawn
+  collided with the orphan) -- instead of
   spawning a replacement that would die at attach on the terminal the
   orphan already owns.
 
@@ -353,7 +357,8 @@ class AccountSupervisor:
         is not idempotent, it is two engines trading one account.
 
         Before planning a launch, a live worker already serving this account
-        on its recorded port is *adopted* instead (`_try_adopt`): the Host
+        on its recorded or a neighbouring candidate port is *adopted*
+        instead (`_try_adopt`): the Host
         may have died and restarted while the worker survived, and spawning a
         replacement would die at attach on the terminal the orphan already
         owns. Adoption records the live pid and returns it with
@@ -434,26 +439,50 @@ class AccountSupervisor:
                 "cannot adopt a worker")
         return {**self.runtime(account_id), "adopted": True}
 
+    def adopt_existing(self, account_id: str) -> Optional[Dict[str, Any]]:
+        """Adopt a live worker for this account if one answers, else None.
+
+        The Host's memory-pressure guard calls this before deferring a
+        replacement spawn: adoption is free (no new process), so it must
+        be attempted even when spawning is deferred. Identity rules are
+        `_try_adopt`'s; a foreign login raises, never adopts.
+        """
+        existing = self.runtime(account_id)
+        recorded_pid = existing.get("pid")
+        if recorded_pid and pid_alive(recorded_pid):
+            return None
+        return self._try_adopt(account_id, existing)
+
     def _try_adopt(self, account_id: str,
                    existing: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """Adopt a live worker on the account's recorded port, if one answers.
+        """Adopt a live worker for this account, if one answers.
 
-        Returns the adopted runtime, or None when nothing adoptable is there
-        (no recorded port, no listener, a listener that is not this
-        account's worker, or a worker whose terminal is not attached) -- the
-        caller then plans a fresh launch as before. Raises `SupervisorError`
-        only for a live worker attached to a *different* login/server: a
-        foreign session is a human matter, never adopted and never killed,
-        and the refusal names it so the Host logs a truthful start failure
-        instead of another attach failure.
+        Candidates, in order: the recorded port (probed exactly as
+        before), then neighbouring ports in the supervisor's range
+        (base..base+8) that actually have a listener. The widened scan
+        exists because under memory pressure the Host's probes timed
+        out, replacements were spawned beside live orphans, and the
+        durable record ended up naming a dead pid on the old port
+        while the live worker served two ports higher
+        (2026-12-13/14) -- a recorded-port-only probe could never
+        find it, so every recovery cycle spawned another twin.
 
-        The pid comes from the port's listener (`tools.tradraig.pid_on_port`,
-        the same helper the Host uses for :8000), never from the HTTP
-        payloads -- the worker does not report its own pid. The listener is
-        adopted only together with the identity the HTTP probe verified:
-        the process on the port must answer `/worker/health` with this
-        account_id and `attached: true`, and `/worker/account` with the
-        configured login/server. Either check failing means "not ours".
+        Returns the adopted runtime, or None when nothing adoptable
+        answers (no recorded port, no listener, a listener that is
+        not this account's worker, or a worker whose terminal is not
+        attached) -- the caller then plans a fresh launch as before.
+        Raises `SupervisorError` only for a live worker that claims
+        this account_id but is attached to a *different* login/server:
+        a foreign session is a human matter, never adopted and never
+        killed. A neighbouring worker answering for a *different
+        account_id* is simply skipped -- it is another account's
+        worker, not a foreign session on this account.
+
+        The pid comes from the port's listener
+        (`tools.tradraig.pid_on_port`), never from the HTTP payloads.
+        Adoption requires `/worker/health` with this account_id and
+        `attached: true`, plus `/worker/account` with the configured
+        login/server. Either check failing means "not ours".
         """
         port = (existing.get("port")
                 if existing.get("known_connection") else None)
@@ -480,6 +509,25 @@ class AccountSupervisor:
         expected_server = str(values.get("server") or "").strip()
         if not expected_login or not expected_server:
             return None
+        base, count = port_range()
+        candidates = [port] + [
+            candidate
+            for candidate in range(base, min(base + 9, base + count))
+            if candidate != port and port_in_use(candidate)
+        ]
+        for candidate in candidates:
+            adopted = self._adopt_on_port(
+                account_id, candidate,
+                expected_login=expected_login,
+                expected_server=expected_server)
+            if adopted is not None:
+                return adopted
+        return None
+
+    def _adopt_on_port(self, account_id: str, port: int, *,
+                       expected_login: str,
+                       expected_server: str) -> Optional[Dict[str, Any]]:
+        """Identity-verified adoption attempt on one candidate port."""
         try:
             health = self._worker_request(
                 account_id, port, "/worker/health", method="GET")

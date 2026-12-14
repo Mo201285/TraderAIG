@@ -91,6 +91,75 @@ ATTACH_GRACE_SECONDS = 30.0
 ATTACH_POLL_SECONDS = 5.0
 HANDOVER_WAIT_SECONDS = 20.0
 
+#: Memory-pressure guard (2026-12-13/14): with 50-88 MB free of 2 GB
+#: the Host's probes timed out, live workers read as dead, and every
+#: recovery cycle spawned a duplicate beside the orphan it could not
+#: see -- worsening the pressure that caused the blindness. Below
+#: this much free physical memory the Host defers *replacement*
+#: spawns (named ``memory_pressure_spawn_deferred``), keeps probing
+#: and adopting (both free), and escalates visibly instead of
+#: compounding the pressure. A first-ever start is never blocked:
+#: with nothing running there is no orphan to duplicate. An explicit
+#: operator command is a human decision and bypasses the guard.
+#: 150 MB is roughly three worker/backend processes of headroom on
+#: the 2 GB device; overridable per deployment.
+DEFAULT_MIN_FREE_MEMORY_MB = 150.0
+MEMORY_PRESSURE_REASON = "memory_pressure_spawn_deferred"
+#: Consecutive silent-probe cycles (pid/port still held) before the
+#: state escalates: a timeout is not a death, but persistent silence
+#: under pressure must be visible, not silently retried forever.
+SILENT_PROBE_ESCALATION_CYCLES = 3
+
+
+def free_memory_mb() -> Optional[float]:
+    """Free physical memory in MB, or None when unreadable.
+
+    Windows: GlobalMemoryStatusEx via ctypes (no subprocess -- the
+    guard must work exactly when spawning processes is the problem).
+    Linux: MemAvailable from /proc/meminfo. Unreadable means the
+    guard stands down (None never defers): a broken probe must not
+    stop supervision.
+    """
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _MemoryStatus(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = _MemoryStatus()
+            status.dwLength = ctypes.sizeof(_MemoryStatus)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(
+                    ctypes.byref(status)):
+                return None
+            return status.ullAvailPhys / (1024.0 * 1024.0)
+        with open("/proc/meminfo", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / 1024.0
+    except Exception:  # noqa: BLE001 - a probe, not a verdict
+        return None
+    return None
+
+
+def _min_free_memory_mb() -> float:
+    try:
+        raw = float(os.getenv(
+            "TRADERAIG_HOST_MIN_FREE_MEMORY_MB", "") or 0.0)
+    except ValueError:
+        raw = 0.0
+    return raw if raw > 0 else DEFAULT_MIN_FREE_MEMORY_MB
+
 STATE_FILENAME = "host_state.json"
 EVENTS_FILENAME = "host_events.jsonl"
 COMMANDS_FILENAME = "host_commands.jsonl"
@@ -282,6 +351,8 @@ class HostSupervisor:
                  engine_stop: Optional[Callable[[], bool]] = None,
                  engine_start: Optional[Callable[[str], bool]] = None,
                  port_owner: Optional[Callable[[int], Optional[int]]] = None,
+                 free_memory: Optional[Callable[[], Optional[float]]] = None,
+                 min_free_memory_mb: Optional[float] = None,
                  backend_kill: Optional[Callable[[], bool]] = None,
                  sleep: Optional[Callable[[float], None]] = None,
                  clock: Optional[Callable[[], float]] = None,
@@ -316,6 +387,12 @@ class HostSupervisor:
         self._engine_probe_takes_account = _callable_takes_argument(
             engine_probe) if engine_probe is not None else False
         self._backend_kill_fn = backend_kill
+        self._free_memory_fn = free_memory or free_memory_mb
+        self._min_free_memory_mb = (
+            float(min_free_memory_mb) if min_free_memory_mb
+            else _min_free_memory_mb())
+        self._silent_probe_cycles: Dict[str, int] = {}
+        self._backend_spawn_attempted = False
         self._last_kill_detail = ""
         self._last_engine_start_refusal = ""
         self._sleep = sleep or time.sleep
@@ -970,8 +1047,49 @@ class HostSupervisor:
             "recovery budget exhausted; the Host will not retry "
             "until the window passes"))
 
+    def _memory_pressure(self) -> Optional[float]:
+        """Free MB when below the guard threshold, else None.
+
+        None also when memory is unreadable: the guard stands down
+        rather than blocking supervision on a broken probe.
+        """
+        try:
+            free = self._free_memory_fn()
+        except Exception:  # noqa: BLE001 - probe only
+            return None
+        if free is None:
+            return None
+        free = float(free)
+        return free if free < self._min_free_memory_mb else None
+
+    def _defer_for_memory(self, key: str, service: str, free_mb: float,
+                          state: Dict[str, Any],
+                          events: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Defer a replacement spawn under memory pressure, visibly.
+
+        No recovery attempt is consumed: this is a refusal, not a
+        failure, and the budget must still be there when memory
+        recovers. The event fires once per pressure episode.
+        """
+        state["healthy"] = False
+        state["escalated"] = True
+        state["action"] = MEMORY_PRESSURE_REASON
+        state["detail"] = (
+            f"{MEMORY_PRESSURE_REASON}: {free_mb:.0f} MB free is below "
+            f"the {self._min_free_memory_mb:.0f} MB guard; not spawning "
+            "a replacement beside a worker/backend the probe may "
+            "simply be unable to see under pressure")
+        state["free_memory_mb"] = round(free_mb, 1)
+        announce_key = f"memory:{key}"
+        if announce_key not in self._escalated_announced:
+            self._escalated_announced.add(announce_key)
+            events.append(self._event(
+                MEMORY_PRESSURE_REASON, service, state["detail"]))
+        return state
+
     def _ensure_worker(self, account: Dict[str, Any], now: float,
-                       events: List[Dict[str, Any]]) -> Dict[str, Any]:
+                       events: List[Dict[str, Any]],
+                       operator: bool = False) -> Dict[str, Any]:
         service = f"worker:{account['account_id'][:8]}"
         key = f"worker:{account['account_id']}"
         if account.get("enabled") is False:
@@ -1019,6 +1137,8 @@ class HostSupervisor:
         }
         if healthy:
             self._escalated_announced.discard(key)
+            self._escalated_announced.discard(f"memory:{key}")
+            self._silent_probe_cycles.pop(key, None)
             return state
         # A live session on the WRONG account is a human matter: never
         # kill it, never start a second worker beside it.
@@ -1046,12 +1166,65 @@ class HostSupervisor:
             # attempt: it is a refusal, not a failure.
             pid, port = self._recorded_worker_pid_port(account)
             if not self._worker_is_gone(pid, port):
+                # Timeout is not death. Count consecutive silent
+                # cycles and escalate visibly after a few, with the
+                # memory reading that explains the silence -- but
+                # never spawn beside a held pid/port.
+                cycles = self._silent_probe_cycles.get(key, 0) + 1
+                self._silent_probe_cycles[key] = cycles
+                free_mb = self._memory_pressure()
                 state["detail"] = (
                     "worker may still be attached: the probe is silent "
-                    "but the recorded pid/port is still held; not "
-                    "starting a second worker")
+                    f"({cycles} consecutive cycle(s)) but the recorded "
+                    "pid/port is still held; not starting a second "
+                    "worker")
+                if free_mb is not None:
+                    state["detail"] += (
+                        f"; {free_mb:.0f} MB free (memory pressure "
+                        "makes probes time out on live workers)")
+                    state["free_memory_mb"] = round(free_mb, 1)
+                state["silent_probe_cycles"] = cycles
+                if cycles >= SILENT_PROBE_ESCALATION_CYCLES:
+                    state["escalated"] = True
                 state["recovery_attempts"] = self._budget.attempts(key, now)
                 return state
+            self._silent_probe_cycles.pop(key, None)
+            if pid is not None or port is not None:
+                # A replacement spawn: first try adoption (free, and
+                # the widened scan finds orphans on neighbouring
+                # ports), then the memory guard. A first-ever start
+                # (nothing recorded) is never deferred -- there is
+                # no orphan to duplicate. Operator commands bypass.
+                supervisor = self._supervisor_for(account)
+                adopt_existing = getattr(supervisor, "adopt_existing", None)
+                if callable(adopt_existing):
+                    try:
+                        adopted = adopt_existing(account["account_id"])
+                    except Exception as exc:  # noqa: BLE001 - evidence
+                        state["escalated"] = True
+                        state["action"] = f"adoption refused: {exc}"
+                        events.append(self._event(
+                            "escalated", service, state["action"]))
+                        state["recovery_attempts"] = \
+                            self._budget.attempts(key, now)
+                        return state
+                    if adopted:
+                        state["healthy"] = True
+                        state["identity"] = adopted.get("identity")
+                        state["detail"] = (
+                            "adopted live worker pid="
+                            f"{adopted.get('pid')} on port "
+                            f"{adopted.get('port')}")
+                        state["action"] = state["detail"]
+                        events.append(self._event(
+                            "adopted", service, state["detail"]))
+                        self._escalated_announced.discard(f"memory:{key}")
+                        return state
+                if not operator:
+                    free_mb = self._memory_pressure()
+                    if free_mb is not None:
+                        return self._defer_for_memory(
+                            key, service, free_mb, state, events)
         self._budget.record(key, now)
         # A worker start is doomed when the backend owns the terminal:
         # it would refuse at attach and burn an attempt. Hand the lock
@@ -1104,7 +1277,8 @@ class HostSupervisor:
         return state
 
     def _ensure_backend(self, now: float,
-                        events: List[Dict[str, Any]]) -> Dict[str, Any]:
+                        events: List[Dict[str, Any]],
+                        operator: bool = False) -> Dict[str, Any]:
         service = "backend"
         if not self._desired_on(service):
             answering = bool(self._ensure_module().backend_healthy())
@@ -1125,6 +1299,7 @@ class HostSupervisor:
         }
         if healthy:
             self._escalated_announced.discard(service)
+            self._escalated_announced.discard(f"memory:{service}")
             return state
         # A slow health endpoint under load is not a dead backend:
         # re-probe once, and never spawn a second backend while :8000
@@ -1152,7 +1327,18 @@ class HostSupervisor:
             if state["escalated"]:
                 self._announce_escalation(service, service, events)
             return state
+        if not operator and self._backend_spawn_attempted:
+            # Replacement backend spawn under memory pressure: the
+            # first attempt is never blocked (nothing answering and
+            # no listener -- there is no duplicate to create), but
+            # repeated spawns into a starved box compound the
+            # pressure that made the backend unreadable.
+            free_mb = self._memory_pressure()
+            if free_mb is not None:
+                return self._defer_for_memory(
+                    service, service, free_mb, state, events)
         self._budget.record(service, now)
+        self._backend_spawn_attempted = True
         try:
             pid = ensure.start_backend()
             ok = bool(ensure.wait_healthy())
@@ -1579,7 +1765,8 @@ class HostSupervisor:
             self._set_desired(key, True)
             self._budget.reset(key)
             self._escalated_announced.discard(key)
-            state = self._ensure_worker(account, self._clock(), events)
+            state = self._ensure_worker(account, self._clock(), events,
+                                        operator=True)
             if state.get("healthy"):
                 return "ok", f"worker running: {state.get('detail', '')}"
             return ("failed",
@@ -1615,7 +1802,8 @@ class HostSupervisor:
                 return ("failed",
                         f"worker restart failed at stop: {detail}; "
                         "worker could not be confirmed stopped")
-        state = self._ensure_worker(account, self._clock(), events)
+        state = self._ensure_worker(account, self._clock(), events,
+                                    operator=True)
         if state.get("healthy"):
             return "ok", f"worker restarted: {state.get('detail', '')}"
         if str(state.get("action", "")).startswith("started pid="):
@@ -1642,7 +1830,8 @@ class HostSupervisor:
             self._set_desired("backend", True)
             self._budget.reset("backend")
             self._escalated_announced.discard("backend")
-            state = self._ensure_backend(self._clock(), events)
+            state = self._ensure_backend(self._clock(), events,
+                                         operator=True)
             if state.get("healthy"):
                 return "ok", "backend running on :8000"
             return ("failed",
@@ -1679,7 +1868,8 @@ class HostSupervisor:
         if action == "stop":
             return "ok", "backend stopped" + (
                 f"; {engine_note}" if engine_note else "")
-        state = self._ensure_backend(self._clock(), events)
+        state = self._ensure_backend(self._clock(), events,
+                                     operator=True)
         if state.get("healthy"):
             return "ok", "backend restarted on :8000" + (
                 f"; {engine_note}" if engine_note else "")

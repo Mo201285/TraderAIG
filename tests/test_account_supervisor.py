@@ -553,7 +553,10 @@ def _live_worker_request(account_id, *, login="TEST-ACCT-1",
     """A fake `_worker_request` answering as the live orphan worker."""
 
     def fake(acc_id, port, path, *, method, payload=None):
-        assert port == ADOPT_PORT
+        if port != ADOPT_PORT:
+            # Widened adoption scan probing a neighbouring listener:
+            # nothing adoptable answers there in these tests.
+            raise SupervisorError("unreachable")
         if path == "/worker/health":
             return {"ok": True, "role": "mt5_account_worker",
                     "account_id": acc_id, "attached": attached,
@@ -846,3 +849,91 @@ def test_port_in_use_detects_a_listener_and_a_bound_socket():
         bound.close()
 
     assert port_in_use(bound_port) is False
+
+
+# -- widened adoption scan (2026-12-13/14 stale-record incident) -----------
+# The durable record named a dead pid on :8100 while the live worker
+# served on :8102; a recorded-port-only probe could never find it, so
+# every recovery cycle spawned another twin. Adoption now scans
+# neighbouring candidate ports with a listener, identity-verified.
+
+def _neighbour_stack(stack, monkeypatch, *, neighbour_login="TEST-ACCT-1",
+                     neighbour_account_id=None):
+    registry, connections, credentials = stack
+    account = _mt5_account(registry, None, credentials)
+    _record_dead_runtime(connections, account["account_id"], port=8100)
+    calls = {"spawn": 0, "pid_on_port": []}
+
+    def spawn(plan):
+        calls["spawn"] += 1
+        return 7777
+
+    sup = AccountSupervisor(registry=registry, connections=connections,
+                            credentials=credentials, spawn=spawn)
+    owner_id = neighbour_account_id or account["account_id"]
+
+    def fake(acc_id, port, path, *, method, payload=None):
+        if port == 8100:
+            raise SupervisorError("unreachable")
+        assert port == 8102, f"unexpected adoption probe port {port}"
+        if path == "/worker/health":
+            return {"ok": True, "role": "mt5_account_worker",
+                    "account_id": owner_id, "attached": True}
+        if path == "/worker/account":
+            return {"ok": True, "account_id": owner_id,
+                    "account": {"login": neighbour_login,
+                                "server": "FTTrading-Server"},
+                    "identity": {"venue_login": neighbour_login,
+                                 "venue_server": "FTTrading-Server"}}
+        raise AssertionError(f"unexpected worker path {path!r}")
+
+    monkeypatch.setattr(AccountSupervisor, "_worker_request",
+                        staticmethod(fake))
+    monkeypatch.setattr("accounts.supervisor.port_in_use",
+                        lambda port: port == 8102)
+    import tools.tradraig as tradraig
+
+    def pid_on_port(port):
+        calls["pid_on_port"].append(port)
+        return LIVE_PID
+
+    monkeypatch.setattr(tradraig, "pid_on_port", pid_on_port)
+    monkeypatch.setattr("accounts.supervisor.pid_alive",
+                        lambda pid: int(pid) == LIVE_PID)
+    return sup, account, calls
+
+
+def test_start_adopts_live_worker_on_neighbouring_port(stack, monkeypatch):
+    sup, account, calls = _neighbour_stack(stack, monkeypatch)
+
+    result = sup.start(account["account_id"])
+
+    assert calls["spawn"] == 0, "the orphan must be adopted, not duplicated"
+    assert result["adopted"] is True
+    assert result["pid"] == LIVE_PID
+    assert result["port"] == 8102
+    after = sup.runtime(account["account_id"])
+    assert after["pid"] == LIVE_PID
+    assert after["port"] == 8102
+
+
+def test_neighbour_worker_of_another_account_is_skipped(stack, monkeypatch):
+    sup, account, calls = _neighbour_stack(
+        stack, monkeypatch, neighbour_account_id="someone-else")
+
+    result = sup.start(account["account_id"])
+
+    assert result["started"] is True
+    assert calls["spawn"] == 1, (
+        "another account's worker is skipped, never adopted")
+    assert calls["pid_on_port"] == []
+
+
+def test_neighbour_foreign_login_is_refused(stack, monkeypatch):
+    sup, account, calls = _neighbour_stack(
+        stack, monkeypatch, neighbour_login="OTHER-9")
+
+    with pytest.raises(SupervisorError) as exc:
+        sup.start(account["account_id"])
+    assert "different login/server" in str(exc.value)
+    assert calls["spawn"] == 0

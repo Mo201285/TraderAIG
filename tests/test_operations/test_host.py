@@ -459,3 +459,137 @@ def test_install_console_ctrl_handler_returns_false_when_registration_fails(
         ctypes, "WINFUNCTYPE", lambda restype, *argtypes: (lambda f: f),
         raising=False)
     assert host_entry.install_console_ctrl_handler() is False
+
+
+# -- memory-pressure guard (2026-12-13/14 duplicate-spawn incident) --------
+# 50-88 MB free of 2 GB: probes timed out, live workers read as dead, and
+# every recovery cycle spawned a duplicate beside the orphan. The guard
+# defers replacement spawns below the threshold, attempts adoption first
+# (free), never blocks a first-ever start, and treats a silent probe on a
+# held pid/port as "unknown", never as death.
+
+class _RecordedSupervisor(_Supervisor):
+    """Supervisor fake with a recorded (dead) runtime and adoption seam."""
+
+    def __init__(self, log, adopted=None):
+        super().__init__(log)
+        self._adopted = adopted
+
+    def runtime(self, account_id):
+        return {"known_connection": True, "account_id": account_id,
+                "pid": 3216, "port": 8100}
+
+    def adopt_existing(self, account_id):
+        self._log.append(f"adopt:{account_id}")
+        return self._adopted
+
+
+def _guard_host(tmp_path, *, free_mb, sup_log, adopted=None,
+                probe=None, ensure=None, port_owner=None, clock=None):
+    return HostSupervisor(
+        settings=_settings(), accounts=_Accounts(),
+        probe=probe or (lambda *a, **k: None),
+        ensure=ensure or _Ensure(healthy=True), state_dir=tmp_path,
+        competitions_file=tmp_path / "competitions.json",
+        supervisor_factory=lambda: _RecordedSupervisor(
+            sup_log, adopted=adopted),
+        port_owner=port_owner or (lambda port: None),
+        free_memory=lambda: free_mb,
+        sleep=lambda s: None,
+        clock=clock or (lambda: 1000.0))
+
+
+def test_replacement_spawn_deferred_under_memory_pressure(tmp_path):
+    sup_log = []
+    host = _guard_host(tmp_path, free_mb=88.0, sup_log=sup_log)
+
+    snapshot = host.run_once()
+
+    worker = snapshot["services"][0]
+    assert worker["action"] == "memory_pressure_spawn_deferred"
+    assert worker["escalated"] is True
+    assert worker["recovery_attempts"] == 0, (
+        "a deferral is a refusal, not a failed attempt")
+    assert "start:account-id" not in sup_log, (
+        "no duplicate may spawn beside a possibly-live orphan")
+    assert "adopt:account-id" in sup_log, (
+        "adoption is free and must be attempted before deferring")
+    kinds = [e["kind"] for e in snapshot["events"]]
+    assert "memory_pressure_spawn_deferred" in kinds
+
+
+def test_replacement_spawn_proceeds_above_memory_threshold(tmp_path):
+    sup_log = []
+    host = _guard_host(tmp_path, free_mb=500.0, sup_log=sup_log)
+
+    snapshot = host.run_once()
+
+    assert "start:account-id" in sup_log
+    worker = snapshot["services"][0]
+    assert worker["action"].startswith("started pid=777")
+
+
+def test_adoption_under_memory_pressure_needs_no_spawn(tmp_path):
+    sup_log = []
+    adopted = {"pid": 8668, "port": 8102,
+               "identity": {"venue_login": "1234",
+                            "venue_server": "Broker-Challenge"}}
+    host = _guard_host(tmp_path, free_mb=88.0, sup_log=sup_log,
+                       adopted=adopted)
+
+    snapshot = host.run_once()
+
+    worker = snapshot["services"][0]
+    assert worker["healthy"] is True
+    assert "adopted live worker pid=8668 on port 8102" in worker["detail"]
+    assert "start:account-id" not in sup_log
+
+
+def test_silent_probe_on_held_port_is_not_death(tmp_path):
+    sup_log = []
+    host = _guard_host(tmp_path, free_mb=88.0, sup_log=sup_log,
+                       port_owner=lambda port: 8668)
+
+    for _ in range(3):
+        snapshot = host.run_once()
+
+    worker = snapshot["services"][0]
+    assert sup_log == [], "timeout is not death: never spawn a twin"
+    assert worker["silent_probe_cycles"] == 3
+    assert worker["escalated"] is True
+    assert "memory pressure" in worker["detail"]
+
+
+def test_backend_replacement_deferred_under_memory_pressure(tmp_path):
+    now = [1000.0]
+
+    class _DeadBackend(_Ensure):
+        def __init__(self):
+            super().__init__(healthy=False)
+            self.starts = 0
+
+        def start_backend(self):
+            self.starts += 1
+            self.calls.append("start_backend")
+            return 4321
+
+        def wait_healthy(self):
+            self.calls.append("wait_healthy")
+            return False
+
+    ensure = _DeadBackend()
+    host = _guard_host(
+        tmp_path, free_mb=88.0, sup_log=[],
+        probe=lambda *a, **k: dict(HEALTHY_PROBE), ensure=ensure,
+        clock=lambda: now[0])
+
+    host.run_once()
+    assert ensure.starts == 1, "the first attempt is never blocked"
+    now[0] += 200.0  # past the backoff step
+    snapshot = host.run_once()
+
+    backend = snapshot["services"][-1]
+    assert ensure.starts == 1, (
+        "a replacement backend must not spawn into a starved box")
+    assert backend["action"] == "memory_pressure_spawn_deferred"
+    assert backend["escalated"] is True

@@ -54,7 +54,7 @@ from .validation import ValidationLab
 # ---------------------------------------------------------------------------
 
 ALLOWED_TIMEFRAMES = ("M1", "M5", "M15", "M30", "H1", "H4", "D1")
-DEFAULT_TFS = ("H1", "M15", "M1")  # htf, setup, trigger
+DEFAULT_TFS = ("H1", "M15", "M15")  # htf, setup, trigger (aligned)
 ALLOWED_SESSIONS = ("asia", "london", "newyork", "sydney")
 
 # Bar budget assumed when a user does not state one. Deliberately above

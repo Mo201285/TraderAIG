@@ -37,7 +37,7 @@ def _passing_report(strategy_id=strategy_v0):
         TradeObservation(
             experiment_id="e", strategy_id=strategy_id,
             family=StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL, variant_hash="h",
-            asset="XAUUSD", htf_tf="H1", setup_tf="M15", trigger_tf="M1",
+            asset="XAUUSD", htf_tf="H1", setup_tf="M15", trigger_tf="M15",
             session="london", weekday=2, regime="bullish/normal",
             volatility_bucket="bucket", spread_bucket="bucket",
             entry_type="matrix_pool", sl_model="lt", tp_model="zt",
@@ -58,7 +58,7 @@ def real_registry(tmp_path):
     registry.register("s0", "h",
                       StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL, "XAUUSD",
                       initial=PromotionStage.PAPER, validation=_passing_report("s0"),
-                      instrument_type="commodity")
+                      instrument_type="commodity", timeframe="M15")
     return registry
 
 
@@ -87,7 +87,7 @@ def lab_env(tmp_path, monkeypatch):
                       StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL, "XAUUSD",
                       initial=PromotionStage.PAPER,
                       validation=_passing_report(),
-                      instrument_type="commodity")
+                      instrument_type="commodity", timeframe="M15")
     monkeypatch.setattr(api, "LAB_DATA_DIR", tmp_path)
     return tmp_path
 

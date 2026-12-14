@@ -40,7 +40,7 @@ def _passing_report(strategy_id=strategy_v0):
         TradeObservation(
             experiment_id="e", strategy_id=strategy_id,
             family=StrategyFamily.OB_MITIGATION, variant_hash="h",
-            asset="XAUUSD", htf_tf="H1", setup_tf="M15", trigger_tf="M1",
+            asset="XAUUSD", htf_tf="H1", setup_tf="M15", trigger_tf="M15",
             session="london", weekday=2, regime="bullish/normal",
             volatility_bucket=VolatilityBucket.MEDIUM,
             spread_bucket=SpreadBucket.NORMAL,
@@ -62,13 +62,14 @@ def _build_registry(tmp_path):
     registry.register(strategy_v0, "h",
                       StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL, "XAUUSD",
                       initial=PromotionStage.PAPER, validation=live,
-                      instrument_type="commodity")
+                      instrument_type="commodity", timeframe="M15")
     notyet = _passing_report(strategy_v1)
     notyet.gates["positive_ev"] = False
     notyet.passed = False
     registry.register(strategy_v1, "h",
                       StrategyFamily.ICT_LIQUIDITY_SWEEP_REVERSAL, "XAUUSD",
-                      initial=PromotionStage.CANDIDATE, validation=notyet)
+                      initial=PromotionStage.CANDIDATE, validation=notyet,
+                      timeframe="M15")
     return registry
 
 

@@ -77,7 +77,7 @@ log = get_logger("research.strategy_lab.research_bridge")
 # ---------------------------------------------------------------------------
 
 ALLOWED_TIMEFRAMES = ("M1", "M5", "M15", "M30", "H1", "H4", "D1")
-DEFAULT_TFS = ("H1", "M15", "M1")  # htf, setup, trigger
+DEFAULT_TFS = ("H1", "M15", "M15")  # htf, setup, trigger (aligned)
 ALLOWED_SESSIONS = ("asia", "london", "newyork", "sydney")
 DEFAULT_ASSET = "XAUUSD"
 

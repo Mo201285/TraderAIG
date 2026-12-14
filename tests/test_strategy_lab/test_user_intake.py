@@ -38,7 +38,7 @@ def test_vet_accepts_ict_fvg_with_defaults():
     assert res.exit_model is ExitModel.LIQUIDITY_TARGET
     assert res.htf_tf == "H1"
     assert res.setup_tf == "M15"
-    assert res.trigger_tf == "M1"
+    assert res.trigger_tf == "M15"
     assert res.params["min_rr"] == 1.5
     assert res.reasons == []
 

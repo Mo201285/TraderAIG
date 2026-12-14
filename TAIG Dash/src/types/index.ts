@@ -557,25 +557,6 @@ export interface AccountDecisionDeskView {
   trade_authority: string;
 }
 
-export interface AccountRuntimeStartView {
-  account_id: string;
-  started: boolean;
-  process_alive: boolean | null;
-  is_authorisation: false;
-  trade_authority: string;
-}
-
-export interface AccountRuntimeStopView {
-  account_id: string;
-  stopped: boolean;
-  forgot_pid: number | null;
-  port: number | null;
-  shutdown_requested: boolean;
-  process_alive_after: boolean | null;
-  is_authorisation: false;
-  trade_authority: string;
-}
-
 export interface AccountRiskPolicyLimits {
   max_risk_per_trade: number;
   max_daily_loss: number;
@@ -583,6 +564,7 @@ export interface AccountRiskPolicyLimits {
   max_open_positions: number;
   max_leverage: number;
   require_stop_loss: boolean;
+  one_position_only: boolean;
 }
 
 export interface AccountRiskProfileView {
@@ -850,6 +832,16 @@ export interface SystemHealthComponent {
   status: SystemHealthStatus;
   ok: boolean;
   detail: string;
+  // "by-design-off" marks a component that is absent BY DESIGN on this
+  // deployment (execution/ai/dspy on the cloud); the overall rollup counts
+  // only active-mode components (cloud mirror, design §3.3).
+  mode?: "active" | "by-design-off";
+}
+
+export interface MirrorHealthLine {
+  last_device_snapshot_at: number | null;
+  age_seconds: number | null;
+  state: "fresh" | "stale" | "missing";
 }
 
 export interface SystemHealthReport {
@@ -859,6 +851,74 @@ export interface SystemHealthReport {
   governance: string;
   components: Record<string, SystemHealthComponent>;
   tenancy?: TenancyReport;
+  mirror?: MirrorHealthLine;
+}
+
+// ─── Cloud mirror (device-pushed display snapshots, design §3) ────────────
+
+export type MirrorState = "fresh" | "stale" | "missing";
+
+export interface MirrorResponse<T> {
+  ok: boolean;
+  payload: T | null;
+  received_at: number | null;
+  state: MirrorState;
+  provenance: string;
+}
+
+export interface LabSummaryPaperEntry {
+  strategy_id: string;
+  asset: string;
+  family: string;
+  stage: string;
+  variant_hash: string;
+  validation: Record<string, number | string | boolean | null>;
+}
+
+export interface LabSummaryPayload {
+  schema: number;
+  kind: "lab-summary";
+  source: string;
+  published_by: string;
+  collected_at: number;
+  content_hash: string;
+  registry: {
+    entries: number;
+    bytes: number;
+    sha256: string;
+    stages: Record<string, number>;
+    assets: Record<string, number>;
+  };
+  paper: LabSummaryPaperEntry[];
+  fresh_until: number;
+}
+
+export interface VenueBar {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  tick_volume: number;
+}
+
+export interface VenueCandlesPayload {
+  schema: number;
+  kind: "venue-candles";
+  source: string;
+  published_by: string;
+  collected_at: number;
+  content_hash: string;
+  symbol: string;
+  timeframe: string;
+  venue: string;
+  served_from: string;
+  fetched_at: number;
+  bars: VenueBar[];
+  last_bar_time: number | null;
+  last_close: number | null;
+  fresh_until: number;
 }
 
 // Change Governance (audited change-request tracker, /governance/change-requests)
@@ -1083,158 +1143,6 @@ export interface ResearchPartnersSummary {
   is_authorisation?: boolean;
   trade_authority?: string;
 }
-
-// ---------------------------------------------------------------- alerts
-// Chart-alert register (design section 10, step (d)). The mirror is the
-// sole outcome source of truth; the dashboard only displays what the
-// mirror returns. The outcome block exists on settled records only.
-// Field shapes follow operations/mirror.py (build_alert_record,
-// build_alert_window, _check_outcome_block) and the chain's
-// Recommendation.reason — the record carries strategy_id (never
-// strategy_name), risk_usd (never risk_amount), and bar_window_ref
-// as an object (never a window_ref string).
-
-export type AlertStatus =
-  | "open"
-  | "entered"
-  | "won"
-  | "lost"
-  | "expired_open"
-  | "expired_untouched"
-  | "indeterminate"
-  | "revoked";
-
-export interface AlertReason {
-  strategy?: string;
-  family?: string;
-  decision?: string | null;
-  expected_value_r?: number | null;
-  profit_factor?: number | null;
-  trades?: number | null;
-  oos_ev_r?: number | null;
-  walkforward?: string | null;
-  survival?: number | null;
-  gates_passed?: number | null;
-  sensitivity_ev_r?: number | null;
-  sensitivity_pf?: number | null;
-  verdicts_file?: string | null;
-  window_utc?: string | null;
-}
-
-export interface AlertBarWindowRef {
-  venue: string;
-  symbol: string;
-  timeframe: string;
-  from: string | null;
-  to: string | null;
-  bars: number;
-}
-
-export interface AlertOutcome {
-  status: AlertStatus;
-  r: number | null;
-  realised_r: number | null;
-  unrealised_r: number | null;
-  entry_price: number | null;
-  exit_price: number | null;
-  entry_bar: number | null;
-  exit_bar: number | null;
-  path: string[];
-  gap_entry: boolean;
-  no_tp: boolean;
-  measured_from: {
-    venue: string;
-    symbol: string;
-    timeframe: string;
-    bars: number;
-  };
-  decided_at: string;
-}
-
-export interface AlertRevocation {
-  status: "revoked";
-  reason: string;
-  revoked_at: string;
-  revoked_by: string;
-}
-
-export interface AlertRecord {
-  alert_id: string;
-  strategy_id: string;
-  symbol: string;
-  venue: string;
-  account: string;
-  timeframe: string;
-  direction: "long" | "short";
-  entry: number;
-  entry_range: [number, number];
-  entry_bar_time: string;
-  issued_at: string;
-  expires_at: string;
-  stop_loss: number;
-  sl_distance: number;
-  take_profit_1: number;
-  take_profit_2: number;
-  lots: number;
-  risk_usd: number;
-  reason: AlertReason;
-  invalidation: string;
-  condition?: string | null;
-  bar_window_ref: AlertBarWindowRef;
-  status: AlertStatus;
-  outcome?: AlertOutcome | null;
-  revocation?: AlertRevocation | null;
-  schema?: number;
-  kind?: string;
-  source?: string;
-  runner?: string;
-  published_by?: string;
-  collected_at?: number;
-  content_hash?: string;
-}
-
-export interface AlertRegisterEntry {
-  alert_id: string;
-  payload: AlertRecord;
-  content_hash?: string;
-  collected_at?: number;
-  received_at?: number;
-  source?: string;
-  runner?: string;
-  published_by?: string;
-}
-
-export interface AlertWindowBar {
-  time: number;
-  open: number;
-  high: number;
-  low: number;
-  close: number;
-  volume?: number;
-  tick_volume?: number;
-}
-
-export interface AlertWindowPayload {
-  alert_id: string;
-  venue: string;
-  symbol: string;
-  timeframe: string;
-  issued_at: number;
-  bars: AlertWindowBar[];
-  window_start: number;
-  window_end: number;
-  last_bar_time: number;
-  last_close: number;
-  fresh_until: number;
-  schema?: number;
-  kind?: string;
-  source?: string;
-  published_by?: string;
-  collected_at?: number;
-  content_hash?: string;
-}
-
-export type AlertWindowState = "fresh" | "stale" | "missing";
 
 export interface ResearchQueueItem {
   item_id: string;
@@ -2580,6 +2488,13 @@ export interface CredentialStatus {
   fields: Record<string, boolean>;
   complete: boolean;
   missing: string[];
+  // Outcome of the last credential store (MT5 only; CEX has no probe
+  // concept so these stay undefined there). verified is true only when a
+  // probe accepted the credentials; false with a verification reason
+  // when they were stored unverified; undefined when never recorded.
+  verified?: boolean;
+  verification?: string | null;
+  verified_at?: string | null;
 }
 
 export interface AccountLiveAuthorizationStatus {
@@ -2596,9 +2511,76 @@ export interface AccountLiveAuthorizationStatus {
   };
 }
 
+/** One device-pushed live-trading snapshot (Phase 1 bridge, bundle §3).
+ * The device is the single source of truth; the site never derives
+ * authorization from the cloud's own row while a snapshot exists. */
+export interface LiveTradingSnapshot {
+  schema?: number;
+  account_id: string;
+  /** Venue identity the device snapshot is keyed by (MT5 login + server).
+   * Device and cloud use different account_id namespaces, so the venue
+   * identity is what links a snapshot to its account. */
+  venue?: string;
+  venue_login?: string;
+  venue_server?: string;
+  authorized: boolean;
+  account_environment?: string | null;
+  consented_at?: string | null;
+  authorization_reason?: string;
+  armed: boolean;
+  engine_running: boolean;
+  would_start: boolean;
+  promotion_cleared: string[];
+  launch_checks: {
+    id: string;
+    label?: string;
+    ok: boolean;
+    detail?: string;
+  }[];
+  refusals: string[];
+  collected_at: number;
+  source?: string;
+}
+
+export interface LiveTradingSnapshotEnvelope {
+  account_id: string;
+  state: "fresh" | "stale" | "missing";
+  fresh: boolean;
+  max_age_seconds: number;
+  snapshot: LiveTradingSnapshot | null;
+  received_at: number | null;
+  source: string | null;
+  isolation?: {
+    caller_authenticated: boolean;
+    ownership_verified: boolean;
+  };
+}
+
+/** A deferred live-authorization request (bundle §5.3): the site records
+ * it, the device carries it out and reports the outcome back. */
+export interface LiveGrantRequest {
+  request_id: string;
+  account_id: string;
+  owner_user_id: string;
+  kind: "grant" | "revoke";
+  status: "pending" | "granted" | "refused";
+  reason: string;
+  requested_at: number;
+  resolved_at: number | null;
+  resolved_by: string;
+}
+
 export interface AccountRow extends TradingAccount {
   connections?: AccountConnection[];
   credentials?: CredentialStatus;
+  liveAuthorization?: AccountLiveAuthorizationStatus;
+  liveTrading?: LiveTradingSnapshotEnvelope;
+  riskPolicy?: AccountRiskProfileView;
+  baseline?: {
+    has_baseline?: boolean;
+    start_equity?: number | null;
+    source?: string | null;
+  } | null;
 }
 
 export interface ChallengeRuleValue {
@@ -2757,136 +2739,6 @@ export interface ForTradersAffiliateTrackingView {
   share_url_error?: string;
 }
 
-export interface ReferralFunnelClicks {
-  redirect_requests: number;
-  last_redirect_at: number | null;
-  click_tracking_only: true;
-  conversion_tracking: false;
-  provider_id: string;
-  affiliate_code: string;
-  redirect_path: string;
-  note?: string;
-}
-
-export interface ReferralFunnelProviderRow {
-  provider_id: string;
-  issued: number;
-  attributed: number;
-  verified: number;
-  declined: number;
-  pending: number;
-  events_received: number;
-  rewarded: number;
-  reward_failed: number;
-  orphaned_events: number;
-}
-
-export interface ReferralFunnelCodeRow {
-  referral_code: string;
-  provider_id: string;
-  issued: number;
-  attributed: number;
-  verified: number;
-  declined: number;
-  pending: number;
-  events_received: number;
-  rewarded: number;
-  reward_failed: number;
-  orphaned_events: number;
-}
-
-export interface ReferralFunnelSeriesRow {
-  day: string;
-  issued: number;
-  attributed: number;
-  verified: number;
-  rewarded: number;
-  events_received: number;
-  orphaned: number;
-}
-
-export interface ReferralOrphanRow {
-  event_id: string;
-  provider_id: string;
-  referral_code: string;
-  referral_id: string;
-  external_registration_id: string;
-  kinds: string[];
-  created_at: string;
-}
-
-export interface ReferralFunnel {
-  issued: number;
-  attributed: number;
-  verified: number;
-  declined: number;
-  pending: number;
-  events_received: number;
-  rewarded: number;
-  reward_failed: number;
-  orphaned_events: number;
-  by_provider: Record<string, ReferralFunnelProviderRow>;
-  by_code: ReferralFunnelCodeRow[];
-  series: ReferralFunnelSeriesRow[];
-  series_basis: string;
-  orphans: ReferralOrphanRow[];
-  clicks: ReferralFunnelClicks | null;
-  scope: { programmes: string[] };
-  is_authorisation: false;
-  trade_authority: string;
-  read_only: true;
-}
-
-export interface ReferralJourneyEvent {
-  event_id: string;
-  provider_id: string;
-  referral_code: string;
-  referral_id: string;
-  external_registration_id: string;
-  channel: string;
-  referred_user_id: string;
-  account_id: string;
-  reward_product: string;
-  event_status: string;
-  reward_status: string;
-  error_detail: string;
-  note: string;
-  created_at: string;
-  updated_at: string;
-  orphaned: boolean;
-  orphan_kinds: string[];
-}
-
-export interface ReferralJourneyReward {
-  granted: boolean;
-  reward_status: string;
-  reward_product: string;
-  error_detail: string;
-}
-
-export interface ReferralJourney {
-  provider_id: string;
-  referral_code: string;
-  referral: Record<string, unknown>;
-  events: ReferralJourneyEvent[];
-  reward: ReferralJourneyReward | null;
-  gaps: string[];
-  clicks: ReferralFunnelClicks | null;
-  is_authorisation: false;
-  trade_authority: string;
-  read_only: true;
-}
-
-export interface ReferralTrackingAlerts {
-  orphans_today: number;
-  orphan_threshold: number;
-  orphan_breached: boolean;
-  webhook_failures_24h: number;
-  webhook_failure_threshold: number;
-  webhook_breached: boolean;
-  alerted: string[];
-}
-
 export interface ForTradersAccountType {
   id: string;
   group: string;
@@ -2952,6 +2804,50 @@ export interface AccountRegistrationResult {
   credential_fields: string[];
   is_authorisation: boolean;
   trade_authority: string;
+}
+
+// Orchestrated MT5 registration (POST /accounts/mt5/register): one call
+// from the browser, one report back. Never carries a password; the
+// baseline is always pending terminal capture here.
+export interface Mt5RegistrationResult {
+  ok: boolean;
+  account_id: string;
+  account: AccountRow;
+  program: string;
+  competition_type: string;
+  provider: string;
+  server: { resolved: boolean; server: string | null; status: string };
+  policy: {
+    registered?: boolean;
+    already_registered?: boolean;
+    key?: string;
+    policy_version?: string;
+    account_size?: number;
+    is_fully_specified?: boolean;
+    missing_rules?: string[];
+  };
+  verification: string;
+  credentials: {
+    complete: boolean;
+    stored?: boolean;
+    fields?: string[];
+    reason?: string;
+  };
+  binding: { bound?: boolean; program?: string; in_force?: boolean };
+  challenge_state: {
+    applied?: boolean;
+    already_active?: boolean;
+    state?: string;
+  };
+  risk_policy_override?: {
+    one_position_only: boolean;
+    effective?: boolean;
+  };
+  managed_list: { action?: string; enabled?: boolean };
+  baseline: { status: string };
+  monitoring_only: boolean;
+  ea_question?: { status: string; detail?: string };
+  is_authorisation: false;
 }
 
 // Smart Account Onboarding: one discover -> scan -> approve flow for every
@@ -3420,4 +3316,296 @@ export interface ReaJobEvidenceView {
   read_only: boolean;
   is_authorisation: boolean;
   trade_authority: string;
+}
+
+// --- merged from repo (alerts/referrals/runtime) ---
+export interface AccountRuntimeStartView {
+  account_id: string;
+  started: boolean;
+  process_alive: boolean | null;
+  is_authorisation: false;
+  trade_authority: string;
+}
+
+export interface AccountRuntimeStopView {
+  account_id: string;
+  stopped: boolean;
+  forgot_pid: number | null;
+  port: number | null;
+  shutdown_requested: boolean;
+  process_alive_after: boolean | null;
+  is_authorisation: false;
+  trade_authority: string;
+}
+
+export interface AlertBarWindowRef {
+  venue: string;
+  symbol: string;
+  timeframe: string;
+  from: string | null;
+  to: string | null;
+  bars: number;
+}
+
+export interface AlertOutcome {
+  status: AlertStatus;
+  r: number | null;
+  realised_r: number | null;
+  unrealised_r: number | null;
+  entry_price: number | null;
+  exit_price: number | null;
+  entry_bar: number | null;
+  exit_bar: number | null;
+  path: string[];
+  gap_entry: boolean;
+  no_tp: boolean;
+  measured_from: {
+    venue: string;
+    symbol: string;
+    timeframe: string;
+    bars: number;
+  };
+  decided_at: string;
+}
+
+export interface AlertReason {
+  strategy?: string;
+  family?: string;
+  decision?: string | null;
+  expected_value_r?: number | null;
+  profit_factor?: number | null;
+  trades?: number | null;
+  oos_ev_r?: number | null;
+  walkforward?: string | null;
+  survival?: number | null;
+  gates_passed?: number | null;
+  sensitivity_ev_r?: number | null;
+  sensitivity_pf?: number | null;
+  verdicts_file?: string | null;
+  window_utc?: string | null;
+}
+
+export interface AlertRecord {
+  alert_id: string;
+  strategy_id: string;
+  symbol: string;
+  venue: string;
+  account: string;
+  timeframe: string;
+  direction: "long" | "short";
+  entry: number;
+  entry_range: [number, number];
+  entry_bar_time: string;
+  issued_at: string;
+  expires_at: string;
+  stop_loss: number;
+  sl_distance: number;
+  take_profit_1: number;
+  take_profit_2: number;
+  lots: number;
+  risk_usd: number;
+  reason: AlertReason;
+  invalidation: string;
+  condition?: string | null;
+  bar_window_ref: AlertBarWindowRef;
+  status: AlertStatus;
+  outcome?: AlertOutcome | null;
+  revocation?: AlertRevocation | null;
+  schema?: number;
+  kind?: string;
+  source?: string;
+  runner?: string;
+  published_by?: string;
+  collected_at?: number;
+  content_hash?: string;
+}
+
+export interface AlertRegisterEntry {
+  alert_id: string;
+  payload: AlertRecord;
+  content_hash?: string;
+  collected_at?: number;
+  received_at?: number;
+  source?: string;
+  runner?: string;
+  published_by?: string;
+}
+
+export interface AlertRevocation {
+  status: "revoked";
+  reason: string;
+  revoked_at: string;
+  revoked_by: string;
+}
+
+export type AlertStatus =
+  | "open"
+  | "entered"
+  | "won"
+  | "lost"
+  | "expired_open"
+  | "expired_untouched"
+  | "indeterminate"
+  | "revoked";
+
+export interface AlertWindowBar {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume?: number;
+  tick_volume?: number;
+}
+
+export interface AlertWindowPayload {
+  alert_id: string;
+  venue: string;
+  symbol: string;
+  timeframe: string;
+  issued_at: number;
+  bars: AlertWindowBar[];
+  window_start: number;
+  window_end: number;
+  last_bar_time: number;
+  last_close: number;
+  fresh_until: number;
+  schema?: number;
+  kind?: string;
+  source?: string;
+  published_by?: string;
+  collected_at?: number;
+  content_hash?: string;
+}
+
+export type AlertWindowState = "fresh" | "stale" | "missing";
+
+export interface ReferralFunnel {
+  issued: number;
+  attributed: number;
+  verified: number;
+  declined: number;
+  pending: number;
+  events_received: number;
+  rewarded: number;
+  reward_failed: number;
+  orphaned_events: number;
+  by_provider: Record<string, ReferralFunnelProviderRow>;
+  by_code: ReferralFunnelCodeRow[];
+  series: ReferralFunnelSeriesRow[];
+  series_basis: string;
+  orphans: ReferralOrphanRow[];
+  clicks: ReferralFunnelClicks | null;
+  scope: { programmes: string[] };
+  is_authorisation: false;
+  trade_authority: string;
+  read_only: true;
+}
+
+export interface ReferralFunnelClicks {
+  redirect_requests: number;
+  last_redirect_at: number | null;
+  click_tracking_only: true;
+  conversion_tracking: false;
+  provider_id: string;
+  affiliate_code: string;
+  redirect_path: string;
+  note?: string;
+}
+
+export interface ReferralFunnelCodeRow {
+  referral_code: string;
+  provider_id: string;
+  issued: number;
+  attributed: number;
+  verified: number;
+  declined: number;
+  pending: number;
+  events_received: number;
+  rewarded: number;
+  reward_failed: number;
+  orphaned_events: number;
+}
+
+export interface ReferralFunnelProviderRow {
+  provider_id: string;
+  issued: number;
+  attributed: number;
+  verified: number;
+  declined: number;
+  pending: number;
+  events_received: number;
+  rewarded: number;
+  reward_failed: number;
+  orphaned_events: number;
+}
+
+export interface ReferralFunnelSeriesRow {
+  day: string;
+  issued: number;
+  attributed: number;
+  verified: number;
+  rewarded: number;
+  events_received: number;
+  orphaned: number;
+}
+
+export interface ReferralJourney {
+  provider_id: string;
+  referral_code: string;
+  referral: Record<string, unknown>;
+  events: ReferralJourneyEvent[];
+  reward: ReferralJourneyReward | null;
+  gaps: string[];
+  clicks: ReferralFunnelClicks | null;
+  is_authorisation: false;
+  trade_authority: string;
+  read_only: true;
+}
+
+export interface ReferralJourneyEvent {
+  event_id: string;
+  provider_id: string;
+  referral_code: string;
+  referral_id: string;
+  external_registration_id: string;
+  channel: string;
+  referred_user_id: string;
+  account_id: string;
+  reward_product: string;
+  event_status: string;
+  reward_status: string;
+  error_detail: string;
+  note: string;
+  created_at: string;
+  updated_at: string;
+  orphaned: boolean;
+  orphan_kinds: string[];
+}
+
+export interface ReferralJourneyReward {
+  granted: boolean;
+  reward_status: string;
+  reward_product: string;
+  error_detail: string;
+}
+
+export interface ReferralOrphanRow {
+  event_id: string;
+  provider_id: string;
+  referral_code: string;
+  referral_id: string;
+  external_registration_id: string;
+  kinds: string[];
+  created_at: string;
+}
+
+export interface ReferralTrackingAlerts {
+  orphans_today: number;
+  orphan_threshold: number;
+  orphan_breached: boolean;
+  webhook_failures_24h: number;
+  webhook_failure_threshold: number;
+  webhook_breached: boolean;
+  alerted: string[];
 }

@@ -12,6 +12,7 @@ import {
   isRtl,
 } from "../ui/shared";
 import { useData, api } from "../../lib/useData";
+import ProvenanceChip from "../ProvenanceChip";
 
 const STATUS_COLORS: Record<string, string> = {
   Healthy: "#22c55e",
@@ -120,7 +121,11 @@ export default function SystemHealthPage({ lang }: { lang: Language }) {
 
   const components = data?.components as Record<string, SystemHealthComponent> | undefined;
   const entries = components ? Object.entries(components) : [];
-  const healthyCount = entries.filter(([, c]) => c.status === "Healthy").length;
+  // The rollup counts only active-mode components: a by-design-off
+  // component is a fact about the deployment shape, not a failure.
+  const activeEntries = entries.filter(([, c]) => (c.mode ?? "active") === "active");
+  const healthyCount = activeEntries.filter(([, c]) => c.status === "Healthy").length;
+  const byDesignCount = entries.length - activeEntries.length;
 
   return (
     <div>
@@ -189,8 +194,25 @@ export default function SystemHealthPage({ lang }: { lang: Language }) {
             </div>
             <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4, fontSize: "0.72rem", fontFamily: "var(--font-mono)" }}>
               <span style={{ color: "var(--muted-foreground)" }}>
-                {healthyCount} {t.componentsOf} {entries.length} {t.healthy}
+                {healthyCount} {t.componentsOf} {activeEntries.length} {t.healthy}
+                {byDesignCount > 0 ? ` · ${byDesignCount} ${rtl ? "بالتصميم" : "by design"}` : ""}
               </span>
+              {data.mirror && (
+                <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <span style={{ color: "var(--muted-foreground)" }}>
+                    {rtl ? "المرآة:" : "mirror:"}
+                  </span>
+                  <ProvenanceChip
+                    state={data.mirror.state}
+                    provenance={
+                      data.mirror.last_device_snapshot_at
+                        ? new Date(data.mirror.last_device_snapshot_at * 1000).toISOString().replace("T", " ").slice(0, 16) + " UTC"
+                        : undefined
+                    }
+                    lang={lang}
+                  />
+                </span>
+              )}
               <span style={{ color: "var(--muted-foreground)" }}>
                 {t.source}: {source === "live" ? t.live : t.mock}
               </span>
@@ -216,10 +238,18 @@ export default function SystemHealthPage({ lang }: { lang: Language }) {
                     <SectionLabel lang={lang}>
                       {COMPONENT_LABEL[key]?.[rtl ? 1 : 0] ?? key}
                     </SectionLabel>
-                    <StateChip
-                      label={STATUS_LABEL[c.status]?.[rtl ? 1 : 0] ?? c.status}
-                      color={color}
-                    />
+                    <span style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                      {c.mode === "by-design-off" && (
+                        <StateChip
+                          label={rtl ? "بالتصميم" : "by design"}
+                          color="#3b82f6"
+                        />
+                      )}
+                      <StateChip
+                        label={STATUS_LABEL[c.status]?.[rtl ? 1 : 0] ?? c.status}
+                        color={color}
+                      />
+                    </span>
                   </div>
                   <p style={{ fontSize: "0.74rem", lineHeight: 1.5, color: "var(--muted-foreground)", fontFamily: ff(lang), margin: 0 }}>
                     {c.detail}

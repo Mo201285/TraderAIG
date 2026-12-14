@@ -28,7 +28,7 @@ the page and primitive UI subpackages.
   `useData` and `api` (`Dashboard.tsx`, `NotificationCenter.tsx`,
   `ResearchLoopStrip.tsx`).
 - `LoginPage` performs authentication and session exchange through
-  `lib/firebase.ts` and `lib/api.ts`.
+  `lib/cognito.ts` and `lib/api.ts`.
 - User-triggered dashboard operations are delegated to API methods; the
   component package does not directly write backend storage.
 

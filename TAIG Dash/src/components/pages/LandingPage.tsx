@@ -1,11 +1,7 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { motion, useInView, useReducedMotion } from "framer-motion";
-import { Canvas, useFrame, useThree } from "@react-three/fiber";
-import { Environment } from "@react-three/drei";
-import * as THREE from "three";
 import type { Language } from "../../types";
-import { toneColors } from "../../design/tokens";
-import { Btn, Card, SectionLabel, StateChip, ff, fd, isRtl } from "../ui/shared";
+import { Btn, Card, SectionLabel, StateChip, isRtl } from "../ui/shared";
 
 interface Props {
   lang: Language;
@@ -14,205 +10,30 @@ interface Props {
   onLangToggle: () => void;
 }
 
-const CANDLE_COUNT = 30;
-const CANDLE_LAYOUT = Array.from({ length: CANDLE_COUNT }, (_, index) => {
-  const progress = index / (CANDLE_COUNT - 1);
-  const angle = progress * Math.PI * 5.5;
-  const radius = 1.08 - progress * 0.72;
-  const trend = Math.sin(index * 0.48) * 0.14;
-  const open = trend + Math.sin(index * 1.17) * 0.12;
-  const close = trend + Math.sin(index * 1.17 + 1.2) * 0.12;
-  const high = Math.max(open, close) + 0.12 + (index % 3) * 0.035;
-  const low = Math.min(open, close) - 0.1 - (index % 4) * 0.025;
-  const center = (high + low) / 2;
-
-  return {
-    x: Math.sin(angle) * radius,
-    y: -1.15 + progress * 2.3 + Math.sin(angle) * 0.12 + center,
-    z: Math.cos(angle) * radius * 0.48,
-    body: Math.max(Math.abs(close - open), 0.075),
-    bodyOffset: (open + close) / 2 - center,
-    wick: high - low,
-    isBull: close >= open,
-  };
-});
-
-const VORTEX_CURVES = [0, Math.PI].map((phase) =>
-  new THREE.CatmullRomCurve3(
-    Array.from({ length: 97 }, (_, index) => {
-      const progress = index / 96;
-      const angle = progress * Math.PI * 5.5 + phase;
-      const radius = 1.2 - progress * 0.84;
-      return new THREE.Vector3(
-        Math.sin(angle) * radius,
-        -1.3 + progress * 2.6,
-        Math.cos(angle) * radius * 0.48,
-      );
-    }),
-  ),
-);
-
-function AnimatedCandles({ reducedMotion }: { reducedMotion: boolean }) {
-  const group = useRef<THREE.Group>(null);
-  const pulseLight = useRef<THREE.PointLight>(null);
-  const pulseSpark = useRef<THREE.Group>(null);
-  const { width, height } = useThree((state) => state.size);
-  const horizontalScale = Math.min(1.8, Math.max(1, width / Math.max(height, 1) / 0.94));
-
-  useFrame((state) => {
-    if (!group.current || reducedMotion) return;
-
-    const pulseProgress = (state.clock.elapsedTime * 0.18) % 1;
-    const pulseCenter = pulseProgress * (CANDLE_COUNT - 1);
-    group.current.children.forEach((child, index) => {
-      const candle = CANDLE_LAYOUT[index];
-      if (!child || !candle) return;
-
-      const pulse = Math.max(0, 1 - Math.abs(index - pulseCenter));
-      const wickMesh = child.children[0] as THREE.Mesh | undefined;
-      const bodyMesh = child.children[1] as THREE.Mesh | undefined;
-      const wickMaterial = wickMesh?.material as THREE.MeshStandardMaterial | undefined;
-      const bodyMaterial = bodyMesh?.material as THREE.MeshStandardMaterial | undefined;
-      if (wickMaterial) wickMaterial.emissiveIntensity = 0.2 + pulse * 1.2;
-      if (bodyMaterial) bodyMaterial.emissiveIntensity = 0.24 + pulse * 1.8;
-    });
-
-    if (pulseLight.current) {
-      const lowerIndex = Math.floor(pulseCenter);
-      const upperIndex = Math.min(lowerIndex + 1, CANDLE_COUNT - 1);
-      const lower = CANDLE_LAYOUT[lowerIndex];
-      const upper = CANDLE_LAYOUT[upperIndex];
-      if (lower && upper) {
-        pulseLight.current.position.set(
-          THREE.MathUtils.lerp(lower.x, upper.x, pulseCenter - lowerIndex) * horizontalScale,
-          THREE.MathUtils.lerp(lower.y, upper.y, pulseCenter - lowerIndex),
-          THREE.MathUtils.lerp(lower.z, upper.z, pulseCenter - lowerIndex) + 0.3,
-        );
-        pulseSpark.current?.position.copy(pulseLight.current.position);
-      }
-    }
-  });
-
-  return (
-    <group position={[0, 0, 0.2]}>
-      <pointLight
-        ref={pulseLight}
-        position={[0, -1.15, 0.5]}
-        color={toneColors.ok}
-        intensity={1.6}
-        distance={2.2}
-        decay={2}
-      />
-      <group ref={pulseSpark} position={[0, -1.15, 0.5]}>
-        <mesh>
-          <sphereGeometry args={[0.11, 16, 16]} />
-          <meshBasicMaterial
-            color={toneColors.ok}
-            transparent
-            opacity={0.14}
-            blending={THREE.AdditiveBlending}
-            depthWrite={false}
-          />
-        </mesh>
-        <mesh>
-          <sphereGeometry args={[0.035, 12, 12]} />
-          <meshBasicMaterial color={toneColors.ok} toneMapped={false} />
-        </mesh>
-      </group>
-      <group ref={group} scale={[horizontalScale, 1, 1]}>
-        {CANDLE_LAYOUT.map((candle, index) => (
-          <group key={index} position={[candle.x, candle.y, candle.z]}>
-            <mesh scale={[1, candle.wick, 1]}>
-              <boxGeometry args={[0.025, 1, 0.025]} />
-              <meshStandardMaterial
-                color={candle.isBull ? toneColors.ok : toneColors.danger}
-                emissive={candle.isBull ? toneColors.ok : toneColors.danger}
-                emissiveIntensity={0.2}
-                metalness={0.2}
-                roughness={0.32}
-              />
-            </mesh>
-            <mesh position={[0, candle.bodyOffset, 0]} scale={[1, candle.body, 1]}>
-              <boxGeometry args={[0.08, 1, 0.08]} />
-              <meshStandardMaterial
-                color={candle.isBull ? toneColors.ok : toneColors.danger}
-                emissive={candle.isBull ? toneColors.ok : toneColors.danger}
-                emissiveIntensity={0.24}
-                metalness={0.1}
-                roughness={0.3}
-              />
-            </mesh>
-          </group>
-        ))}
-      </group>
-    </group>
-  );
-}
-
-function AnimatedVortex({ reducedMotion }: { reducedMotion: boolean }) {
-  const group = useRef<THREE.Group>(null);
-
-  useFrame((state) => {
-    if (!group.current || reducedMotion) return;
-    group.current.rotation.y = state.clock.elapsedTime * 0.08;
-  });
-
-  return (
-    <group ref={group}>
-      {VORTEX_CURVES.map((curve, index) => (
-        <group key={index} position={[0, 0, 0.2]}>
-          <mesh>
-            <tubeGeometry args={[curve, 120, 0.065, 6, false]} />
-            <meshBasicMaterial
-              color={index === 0 ? toneColors.info : toneColors.ok}
-              transparent
-              opacity={0.1}
-              blending={THREE.AdditiveBlending}
-              depthWrite={false}
-            />
-          </mesh>
-          <mesh>
-            <tubeGeometry args={[curve, 120, 0.022, 6, false]} />
-            <meshBasicMaterial
-              color={index === 0 ? toneColors.info : toneColors.ok}
-              transparent
-              opacity={0.62}
-              blending={THREE.AdditiveBlending}
-              depthWrite={false}
-            />
-          </mesh>
-        </group>
-      ))}
-    </group>
-  );
-}
-
-function CandlestickScene({ reducedMotion }: { reducedMotion: boolean }) {
-  return (
-    <group>
-      <AnimatedVortex reducedMotion={reducedMotion} />
-      <AnimatedCandles reducedMotion={reducedMotion} />
-    </group>
-  );
-}
-
 const C = {
   en: {
     nav: ["Platform", "Research", "Governance", "Execution", "Pricing"],
     badge: "EVIDENCE-DRIVEN TRADING SYSTEM",
-    visualTitle: "Governed workflow",
-    visualCaption: "Illustrative scene; no live account data",
-    evidencePillar: "Evidence",
-    evidenceValue: "Recorded sources",
-    researchPillar: "Research",
-    researchValue: "Testable theses",
-    governancePillar: "Governance",
-    governanceValue: "Review before promotion",
-    heroTitle: "The institutional operating core for disciplined capital allocation.",
+    heroTitlePrefix: "Where a trading decision is built ",
+    heroTitleGold: "on evidence",
+    heroTitleSuffix: ", not intuition.",
     heroSub:
-      "TraderAIG fuses research intelligence, validation, governance, and execution into one auditable operating loop built for serious operators who demand process over guesswork.",
-    heroCta: "Open the operating core",
-    heroSecondary: "Request access",
+      "An institutional multi-layer investment operating system — research proposes, governance decides, disciplined execution, clear entitlements — turning decisions from intuition into documented evidence.",
+    heroCta: "Start now",
+    heroSecondary: "Explore the platform",
+    stats: [
+      { value: "6", label: "Truth Chain links", count: 6 },
+      { value: "4", label: "System layers", count: 4 },
+      { value: "22", label: "Closed round trips", count: 22 },
+      { value: "1% / 3% / 10%", label: "Risk policy", count: null },
+    ],
+    layersTitle: "The four system layers",
+    layers: [
+      { title: "Governance", desc: "alone decides", detail: "Approvals, vetoes, quarantines — no surface bypasses it", featured: true },
+      { title: "Research", desc: "proposes", detail: "Testable theses with recorded sources", featured: false },
+      { title: "Execution", desc: "disciplined, one engine per account", detail: "Live execution behind a governed gate", featured: false },
+      { title: "Entitlements", desc: "governed access", detail: "Free, Pro and Institutional plans with clear permissions", featured: false },
+    ],
     thesisSection: "The thesis",
     thesisTitle: "The highest-conviction systems are built on evidence, not intuition.",
     thesisBody:
@@ -259,18 +80,25 @@ const C = {
   ar: {
     nav: ["المنصة", "البحث", "الحوكمة", "التنفيذ", "الأسعار"],
     badge: "نظام التداول القائم على الأدلة",
-    visualTitle: "سير عمل محكوم",
-    visualCaption: "مشهد توضيحي؛ لا يعرض بيانات حساب حيّة",
-    evidencePillar: "الأدلة",
-    evidenceValue: "مصادر مسجّلة",
-    researchPillar: "البحث",
-    researchValue: "أطروحات قابلة للاختبار",
-    governancePillar: "الحوكمة",
-    governanceValue: "مراجعة قبل الترقية",
-    heroTitle: "نظام التشغيل المؤسسي للقرارات المنظمة ورأس المال المدروس.",
-    heroSub: "يجمع TraderAIG بين البحث الذكي والتحقق والحوكمة والتنفيذ في حلقة تشغيلية موثقة مصممة للمتداولين الجادين الذين يفضلون النظام على التخمين.",
-    heroCta: "افتح نظام التشغيل",
-    heroSecondary: "طلب وصول",
+    heroTitlePrefix: "حيث يُبنى قرار التداول ",
+    heroTitleGold: "على دليل",
+    heroTitleSuffix: "، لا على حدس.",
+    heroSub: "نظام تشغيل استثماري مؤسسي متعدد الطبقات — بحث يقترح، حوكمة تقرّر، تنفيذ منضبط، واستحقاقات واضحة — يحوّل القرار من حدس إلى دليل موثّق.",
+    heroCta: "ابدأ الآن",
+    heroSecondary: "استكشف المنصة",
+    stats: [
+      { value: "6", label: "حلقات سلسلة الحقيقة", count: 6 },
+      { value: "4", label: "طبقات النظام", count: 4 },
+      { value: "22", label: "صفقة مكتملة", count: 22 },
+      { value: "1٪/3٪/10٪", label: "سياسة المخاطر", count: null },
+    ],
+    layersTitle: "طبقات النظام الأربع",
+    layers: [
+      { title: "الحوكمة", desc: "وحدها تقرّر", detail: "موافقات ورفض وحجر — لا سطح يتجاوزها", featured: true },
+      { title: "البحث", desc: "يقترح", detail: "أطروحات قابلة للاختبار بمصادر مسجّلة", featured: false },
+      { title: "التنفيذ", desc: "منضبط بمحرك لكل حساب", detail: "تنفيذ حيّ خلف بوابة محكومة", featured: false },
+      { title: "الاستحقاقات", desc: "وصول محكوم", detail: "خطط مجانية وPro ومؤسسية بصلاحيات واضحة", featured: false },
+    ],
     thesisSection: "الأطروحة",
     thesisTitle: "أقوى الأنظمة تتشكل من أدلة لا من أحاسيس.",
     thesisBody:
@@ -316,14 +144,134 @@ const C = {
   },
 } as const;
 
+function CandleSeparator() {
+  const candles = [
+    { cx: 22, bodyY: 30, bodyH: 10, wickTop: 24, wickBottom: 44 },
+    { cx: 57, bodyY: 26, bodyH: 12, wickTop: 20, wickBottom: 42 },
+    { cx: 92, bodyY: 22, bodyH: 14, wickTop: 16, wickBottom: 40 },
+    { cx: 127, bodyY: 18, bodyH: 16, wickTop: 12, wickBottom: 38 },
+    { cx: 162, bodyY: 14, bodyH: 18, wickTop: 8, wickBottom: 36 },
+    { cx: 197, bodyY: 10, bodyH: 20, wickTop: 4, wickBottom: 34 },
+  ];
+  return (
+    <div className="candle-separator" aria-hidden="true">
+      <span className="candle-line" />
+      <svg className="candle-sep-svg" viewBox="0 0 220 48" width="220" height="48" fill="none">
+        {candles.map((c) => (
+          <g key={c.cx}>
+            <line x1={c.cx} y1={c.wickTop} x2={c.cx} y2={c.wickBottom} stroke="#c9a227" strokeWidth="2" strokeLinecap="round" />
+            <rect x={c.cx - 5} y={c.bodyY} width="10" height={c.bodyH} rx="2" fill="#c9a227" />
+          </g>
+        ))}
+      </svg>
+      <span className="candle-line" />
+    </div>
+  );
+}
+
+/* Six ascending golden candlesticks — the six Execution Truth Chain links —
+   over one algorithmic wave. Code-built hero figure, no image. */
+const HERO_CANDLES = [
+  { cx: 44, bodyY: 224, bodyH: 36, wickTop: 206, wickBottom: 272 },
+  { cx: 132, bodyY: 192, bodyH: 52, wickTop: 174, wickBottom: 256 },
+  { cx: 220, bodyY: 160, bodyH: 68, wickTop: 142, wickBottom: 240 },
+  { cx: 308, bodyY: 128, bodyH: 84, wickTop: 110, wickBottom: 224 },
+  { cx: 396, bodyY: 96, bodyH: 100, wickTop: 78, wickBottom: 208 },
+  { cx: 484, bodyY: 64, bodyH: 116, wickTop: 46, wickBottom: 192 },
+];
+const HERO_WAVE =
+  "M 0 292 C 47 274, 93 310, 140 292 C 187 274, 233 310, 280 292 C 327 274, 373 310, 420 292 C 467 274, 513 310, 560 292";
+
+function HeroFigure({ reducedMotion }: { reducedMotion: boolean }) {
+  return (
+    <div className={`hero-figure${reducedMotion ? "" : " hero-anim"}`} aria-hidden="true">
+      <svg className="hero-figure-svg" viewBox="0 0 560 340" fill="none" role="presentation">
+        <g className="hero-wave">
+          <path d={HERO_WAVE} stroke="#c9a227" strokeWidth="7" strokeLinecap="round" opacity="0.16" />
+          <path d={HERO_WAVE} stroke="#c9a227" strokeWidth="2" strokeLinecap="round" opacity="0.55" />
+        </g>
+        {HERO_CANDLES.map((c, i) => (
+          <g key={c.cx} className="hero-candle" style={{ animationDelay: `${i * 120}ms` }}>
+            <g className="hero-candle-glow" style={{ animationDelay: `${i * 0.5}s` }}>
+              <line x1={c.cx} y1={c.wickTop} x2={c.cx} y2={c.wickBottom} stroke="#c9a227" strokeWidth="2.5" strokeLinecap="round" />
+              <rect x={c.cx - 14} y={c.bodyY} width="28" height={c.bodyH} rx="3" fill="#c9a227" />
+            </g>
+          </g>
+        ))}
+      </svg>
+    </div>
+  );
+}
+
+/* Subtle floating gold sparkles over the hero band (positions in % of the band). */
+const HERO_PARTICLES = [
+  { left: 10, top: 68, size: 5, delay: 0, duration: 9 },
+  { left: 22, top: 78, size: 4, delay: 1.6, duration: 10.5 },
+  { left: 34, top: 62, size: 6, delay: 3.1, duration: 8 },
+  { left: 47, top: 74, size: 4, delay: 0.9, duration: 11 },
+  { left: 60, top: 66, size: 5, delay: 2.4, duration: 9.5 },
+  { left: 72, top: 80, size: 4, delay: 4.2, duration: 10 },
+  { left: 84, top: 70, size: 5, delay: 1.2, duration: 8.5 },
+];
+
+function CountUp({ target, active, reducedMotion }: { target: number; active: boolean; reducedMotion: boolean }) {
+  const [value, setValue] = useState(reducedMotion ? target : 0);
+
+  useEffect(() => {
+    if (!active || reducedMotion) return;
+    let raf = 0;
+    const start = performance.now();
+    const duration = 1200;
+    const tick = (now: number) => {
+      const progress = Math.min(1, (now - start) / duration);
+      const eased = 1 - Math.pow(1 - progress, 3);
+      setValue(Math.round(eased * target));
+      if (progress < 1) raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [active, reducedMotion, target]);
+
+  return <>{value}</>;
+}
+
+function StatItem({
+  stat,
+  active,
+  reducedMotion,
+}: {
+  stat: { value: string; label: string; count: number | null };
+  active: boolean;
+  reducedMotion: boolean;
+}) {
+  return (
+    <div className="stat-item">
+      <div className="stat-value">
+        {stat.count !== null ? (
+          <CountUp target={stat.count} active={active} reducedMotion={reducedMotion} />
+        ) : (
+          <motion.span
+            initial={reducedMotion ? false : { opacity: 0 }}
+            animate={{ opacity: active || reducedMotion ? 1 : 0 }}
+            transition={{ duration: 0.6 }}
+          >
+            {stat.value}
+          </motion.span>
+        )}
+      </div>
+      <div className="stat-caption">{stat.label}</div>
+    </div>
+  );
+}
+
 export default function LandingPage({ lang, onOpenApp, onRequestAccess, onLangToggle }: Props) {
   const t = C[lang];
   const rtl = isRtl(lang);
   const reducedMotion = useReducedMotion() ?? false;
-  const sceneRef = useRef<HTMLDivElement>(null);
-  const sceneInView = useInView(sceneRef, { amount: 0.1 });
   const [openFaq, setOpenFaq] = useState<number | null>(0);
   const [activeStep, setActiveStep] = useState(0);
+  const statsRef = useRef<HTMLElement | null>(null);
+  const statsInView = useInView(statsRef, { once: true, margin: "-40px" });
 
   return (
     <div className="landing-shell" dir={rtl ? "rtl" : "ltr"}>
@@ -339,9 +287,7 @@ export default function LandingPage({ lang, onOpenApp, onRequestAccess, onLangTo
       >
         <div className="landing-topbar-inner">
           <div className="brand-block">
-            <svg className="brand-mark" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-              <path d="M3 14L7 8L11 11L15 5L17 7" stroke="var(--primary)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
+            <img src="/brand/traderaig-logo.png" alt="TraderAIG" className="brand-mark" />
             <span className="brand-name">TraderAIG</span>
           </div>
           <span className="brand-badge">{t.badge}</span>
@@ -362,6 +308,28 @@ export default function LandingPage({ lang, onOpenApp, onRequestAccess, onLangTo
 
       <main className="landing-content">
         <section className="hero-section">
+          <div className="hero-image-band" role="img" aria-label="TraderAIG">
+            <HeroFigure reducedMotion={reducedMotion} />
+            <div className="hero-sun-glow" aria-hidden="true" />
+            {!reducedMotion && (
+              <div className="hero-particles" aria-hidden="true">
+                {HERO_PARTICLES.map((p, i) => (
+                  <span
+                    key={i}
+                    className="hero-particle"
+                    style={{
+                      left: `${p.left}%`,
+                      top: `${p.top}%`,
+                      width: p.size,
+                      height: p.size,
+                      animationDelay: `${p.delay}s`,
+                      animationDuration: `${p.duration}s`,
+                    }}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
           <motion.div
             className="hero-copy"
             initial={reducedMotion ? false : { opacity: 0, y: 16 }}
@@ -369,79 +337,44 @@ export default function LandingPage({ lang, onOpenApp, onRequestAccess, onLangTo
             transition={{ duration: reducedMotion ? 0 : 0.6, ease: "easeOut" }}
           >
             <span className="eyebrow">{t.badge}</span>
-            <h1>{t.heroTitle}</h1>
+            <h1>
+              {t.heroTitlePrefix}
+              <span className="hero-gold">{t.heroTitleGold}</span>
+              {t.heroTitleSuffix}
+            </h1>
             <p>{t.heroSub}</p>
             <div className="cta-row">
               <Btn variant="primary" onClick={onOpenApp}>{t.heroCta}</Btn>
-              <Btn variant="ghost" onClick={onRequestAccess}>{t.heroSecondary}</Btn>
-            </div>
-            <div className="hero-pills" aria-label="Feature keywords">
-              <StateChip label="EVIDENCE" color="#7dd3fc" />
-              <StateChip label="PAPER" color="#f59e0b" />
-              <StateChip label="RISK" color="#22c55e" />
-              <StateChip label="AUDIT" color="#a78bfa" />
-            </div>
-          </motion.div>
-
-          <motion.div
-            className="hero-visual glass-panel"
-            initial={reducedMotion ? false : { opacity: 0, scale: 0.96 }}
-            animate={{ opacity: 1, scale: 1 }}
-            transition={{ duration: reducedMotion ? 0 : 0.7, ease: "easeOut" }}
-          >
-            <div className="visual-pill-row">
-              <span
-                style={{
-                  fontFamily: rtl ? ff(lang) : "var(--font-mono)",
-                  letterSpacing: rtl ? 0 : undefined,
-                }}
-              >
-                {t.visualTitle}
-              </span>
-              <span
-                className="visual-illustration-label"
-                style={{ fontFamily: ff(lang), letterSpacing: rtl ? 0 : undefined }}
-              >
-                {t.visualCaption}
-              </span>
-            </div>
-            <div ref={sceneRef} className="scene-frame" aria-hidden="true">
-              <Canvas
-                camera={{ position: [0, 0, 4.4], fov: 48 }}
-                frameloop={reducedMotion || !sceneInView ? "demand" : "always"}
-                dpr={[1, 1.5]}
-                gl={{ alpha: true }}
-                style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }}
-              >
-                <ambientLight intensity={1.2} />
-                <directionalLight position={[2, 2, 2]} intensity={1.6} color={toneColors.info} />
-                <directionalLight position={[-2, -1, 2]} intensity={0.8} color={toneColors.ok} />
-                <Environment preset="city" />
-                <CandlestickScene reducedMotion={reducedMotion} />
-              </Canvas>
-            </div>
-            <div className="visual-pillars" aria-label={t.visualTitle}>
-              <div>
-                <span className="pillar-label" style={{ fontFamily: ff(lang), letterSpacing: rtl ? 0 : undefined }}>
-                  {t.evidencePillar}
-                </span>
-                <strong style={{ fontFamily: ff(lang) }}>{t.evidenceValue}</strong>
-              </div>
-              <div>
-                <span className="pillar-label" style={{ fontFamily: ff(lang), letterSpacing: rtl ? 0 : undefined }}>
-                  {t.researchPillar}
-                </span>
-                <strong style={{ fontFamily: ff(lang) }}>{t.researchValue}</strong>
-              </div>
-              <div>
-                <span className="pillar-label" style={{ fontFamily: ff(lang), letterSpacing: rtl ? 0 : undefined }}>
-                  {t.governancePillar}
-                </span>
-                <strong style={{ fontFamily: ff(lang) }}>{t.governanceValue}</strong>
-              </div>
+              <button type="button" className="hero-secondary-link" onClick={onRequestAccess}>
+                {t.heroSecondary} {rtl ? "\u2190" : "\u2192"}
+              </button>
             </div>
           </motion.div>
         </section>
+
+        <section className="stats-strip" aria-label="TraderAIG" ref={statsRef}>
+          {t.stats.map((s) => (
+            <StatItem key={s.label} stat={s} active={statsInView} reducedMotion={reducedMotion} />
+          ))}
+        </section>
+
+        <section className="layers-section">
+          <h2>{t.layersTitle}</h2>
+          <div className="layers-bento">
+            {t.layers.map((layer, index) => (
+              <Card
+                key={layer.title}
+                className={`glass-panel layer-card ${layer.featured ? "layer-featured" : ""} ${index === t.layers.length - 1 ? "layer-wide" : ""}`}
+              >
+                <h3>{layer.title}</h3>
+                <p>{layer.desc}</p>
+                <p className="layer-detail">{layer.detail}</p>
+              </Card>
+            ))}
+          </div>
+        </section>
+
+        <CandleSeparator />
 
         <section className="thesis-section">
           <Card className="glass-panel thesis-card">

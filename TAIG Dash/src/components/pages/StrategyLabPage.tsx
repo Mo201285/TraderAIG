@@ -23,6 +23,7 @@ import {
   isRtl,
 } from "../ui/shared";
 import { useData, api } from "../../lib/useData";
+import ProvenanceChip from "../ProvenanceChip";
 import OKXEquityResearchPanel from "./OKXEquityResearchPanel";
 
 // --- stage + family labelling (EN / AR) --------------------------------------
@@ -240,6 +241,7 @@ export default function StrategyLabPage({ lang }: { lang: Language }) {
   };
 
   const strategies = useData(() => api.getStrategies(), refresh);
+  const labSummary = useData(() => api.getLabSummary(), refresh);
   const observations = useData(() => api.getObservations(), refresh);
   const validation = useData(() => api.getValidation(), refresh);
   const audit = useData(() => api.getAudit(), refresh);
@@ -436,6 +438,63 @@ export default function StrategyLabPage({ lang }: { lang: Language }) {
           </Card>
         )}
       </div>
+
+      {/* lab mirror — device-pushed summary (cloud mirror §3.1). The full
+          245-entry registry is never carried: counts + paper list + hash. */}
+      {labSummary.source === "live" && labSummary.data && (
+        <Card style={{ marginBottom: "1rem" }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+            <span style={{ fontSize: "0.72rem", fontFamily: ff(lang), fontWeight: 600 }}>
+              {en ? "Lab mirror — device snapshot" : "مرآة المختبر — لقطة الجهاز"}
+            </span>
+            <ProvenanceChip state={labSummary.data.state} provenance={labSummary.data.provenance} lang={lang} />
+          </div>
+          {labSummary.data.payload ? (
+            <>
+              <div style={{ display: "flex", gap: 16, flexWrap: "wrap", fontFamily: "var(--font-mono)", fontSize: "0.72rem", marginTop: 8 }}>
+                <span>
+                  <span style={{ color: "var(--muted-foreground)" }}>{en ? "entries: " : "الإدخالات: "}</span>
+                  {labSummary.data.payload.registry.entries}
+                </span>
+                {Object.entries(labSummary.data.payload.registry.stages).map(([stage, count]) => (
+                  <span key={stage}>
+                    <span style={{ color: "var(--muted-foreground)" }}>{stage}: </span>
+                    {count}
+                  </span>
+                ))}
+                <span style={{ color: "var(--muted-foreground)" }}>
+                  sha256 {labSummary.data.payload.registry.sha256.slice(0, 12)}…
+                </span>
+              </div>
+              {labSummary.data.payload.paper.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", marginTop: 8 }}>
+                  {labSummary.data.payload.paper.map((p) => (
+                    <div key={p.strategy_id} style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", padding: "6px 0", borderTop: "1px solid var(--border)", fontSize: "0.72rem", fontFamily: "var(--font-mono)" }}>
+                      <span style={{ fontWeight: 600 }}>{p.strategy_id}</span>
+                      <span style={{ color: "var(--muted-foreground)" }}>
+                        PF {typeof p.validation.profit_factor === "number" ? p.validation.profit_factor.toFixed(2) : "—"}
+                      </span>
+                      <span style={{ color: "var(--muted-foreground)" }}>
+                        EV {typeof p.validation.expected_value === "number" ? p.validation.expected_value.toFixed(2) : "—"}
+                      </span>
+                      <span style={{ color: "var(--muted-foreground)" }}>
+                        OOS {typeof p.validation.oos_ev === "number" ? p.validation.oos_ev.toFixed(2) : "—"}
+                      </span>
+                      <span style={{ color: "var(--muted-foreground)" }}>
+                        n={typeof p.validation.samples === "number" ? p.validation.samples : "—"}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
+          ) : (
+            <p style={{ fontSize: "0.76rem", color: "var(--muted-foreground)", fontFamily: ff(lang), margin: "8px 0 0" }}>
+              {en ? "No lab summary published yet — the device pushes one every 5 minutes." : "لم تُنشر أي لقطة مختبر بعد — يدفع الجهاز لقطة كل 5 دقائق."}
+            </p>
+          )}
+        </Card>
+      )}
 
       <Tab tabs={tabs} active={tab} onChange={setTab} lang={lang} />
 

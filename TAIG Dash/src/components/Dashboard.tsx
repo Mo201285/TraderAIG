@@ -3,6 +3,7 @@ import type { Language, User } from "../types";
 import { useData, api } from "../lib/useData";
 import { EmptyState, LoadingState } from "../design";
 import { Card, SourceBadge, type ProvenanceState } from "./ui/shared";
+import ProvenanceChip from "./ProvenanceChip";
 import InvestmentIntelligence from "./InvestmentIntelligence";
 import ResearchLoopStrip from "./ResearchLoopStrip";
 
@@ -643,12 +644,35 @@ export default function Dashboard({ lang, user }: Props) {
                     <span style={{ fontFamily: "var(--font-mono)", fontSize: "0.72rem", color: "var(--foreground)" }}>
                       {key.replace(/_/g, " ")}
                     </span>
-                    <StateChip
-                      label={comp.status}
-                      color={HEALTH_COLORS[comp.status] ?? "var(--muted-foreground)"}
-                    />
+                    {comp.mode === "by-design-off" ? (
+                      <StateChip
+                        label={isRtl ? "بالتصميم" : "by design"}
+                        color="#3b82f6"
+                      />
+                    ) : (
+                      <StateChip
+                        label={comp.status}
+                        color={HEALTH_COLORS[comp.status] ?? "var(--muted-foreground)"}
+                      />
+                    )}
                   </div>
                 ))}
+                {health.data.mirror && (
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 8 }}>
+                    <span style={{ fontFamily: "var(--font-mono)", fontSize: "0.72rem", color: "var(--foreground)" }}>
+                      {isRtl ? "المرآة" : "mirror"}
+                    </span>
+                    <ProvenanceChip
+                      state={health.data.mirror.state}
+                      provenance={
+                        health.data.mirror.last_device_snapshot_at
+                          ? `${isRtl ? "آخر لقطة" : "last snapshot"} ${new Date(health.data.mirror.last_device_snapshot_at * 1000).toISOString().replace("T", " ").slice(0, 16)} UTC`
+                          : undefined
+                      }
+                      lang={lang}
+                    />
+                  </div>
+                )}
                 {health.data.tenancy && (
                   <p style={{ fontSize: "0.68rem", fontFamily: ff, color: "var(--muted-foreground)", marginTop: 8, lineHeight: 1.5 }}>
                     {isRtl ? "العقد:" : "Tenancy:"} {health.data.tenancy.model} ·{" "}

@@ -1,8 +1,75 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import type { DeviceOrders, DevicePositions, DeviceResult, DeviceRoundTrips, DeviceTruth } from "../../lib/api";
 import type { Language } from "../../types";
 import { Card, PageHeader, SectionLabel, StateChip, Btn, Tab, ff, isRtl } from "../ui/shared";
 import { EmptyState, ErrorState, LoadingState } from "../../design";
 import { api, useData } from "../../lib/useData";
+
+/*
+ * TRUTH CHAIN VIEW — Phase 3, Item 4 (READ-ONLY / DRILL-DOWN / COMPARE ONLY).
+ *
+ * Two data sources, kept visually distinct and each labelled with source +
+ * timestamp; never mixed, never presented as one feed:
+ *  (A) LIVE CLOUD — GET /execution/truth, /execution/reconciliation,
+ *      /execution/venue-score on the cloud backend. Verified 2026-11-27:
+ *      /execution/truth reads the cloud backend's IN-PROCESS caller state
+ *      (operations/api.py line 12491), not the device DB, so on the cloud it
+ *      returns LIVE-but-EMPTY (0 orders, 0 positions, 0 trips). It is also
+ *      NOT scoped per account: one global caller state for every account.
+ *  (B) DEVICE — live per-account device-DB figures from the §3.3 read proxy
+ *      (GET /device/accounts/{account_id}/truth|round-trips|orders|positions),
+ *      source "device-db", each call labelled with as_of. When the device
+ *      cannot be reached the proxy answers 503 with the last-known payload
+ *      and a STALE flag; an empty cache answers with no data, never as zero trips.
+ *
+ * KNOWN GAPS (labelled in the view, never hidden):
+ *  (a) SWAP GAP — trip #12 is flagged live (net_mismatch: stored swap 0.0,
+ *      net_db 20.11) though its exit deal carries swap -5.1; the builder
+ *      formula `net = gross - fees - swap` subtracts a SIGNED swap, so a
+ *      rebuild would give 25.21, not the true 15.01 (ledger path adds signed
+ *      swap: profit + commission + swap). True total approx -88.29, not the
+ *      DB -83.19 (live totals from the proxy).
+ *  (b) stop_price is NEVER persisted — every order read so far has null:
+ *      persist_order() hard-codes "stop_price": None though normalize_order()
+ *      reads it. SL/TP are sent to the venue but the DB can never prove them
+ *      per order. The live null/total count is shown in the gaps card.
+ *
+ * READ-PROXY CONTRACT — LIVE since 2026-11-27 ~17:30 EET on the cloud API:
+ * the cloud backend reads the device DB read-only via the §3.3 proxy;
+ * device-unreachable is 503 (unified), and the view calls the proxy live
+ * per selected account (see the device state in the component below).
+ *  GET /device/accounts/{account_id}/round-trips
+ *      -> { ok, source: "device", account_id, account_login, venue, as_of,
+ *          round_trips: [{ trip_number, symbol, side, strategy_id, quantity,
+ *          entry_price, exit_price, opened_at, closed_at, gross_pnl, fees,
+ *          swap, net_db, net_true, net_mismatch, exit_deal_id, exit_deal_ref }],
+ *          totals: { round_trips, total_realized_db, total_realized_true },
+ *          abstentions }
+ *      The proxy returns the SIGNED swap per trip as stored on the exit deal,
+ *      and BOTH net figures (net_db as stored, net_true = profit + commission
+ *      + swap) until the builder sign fix lands; it flags trips whose stored
+ *      net disagrees with the deal-level recomputation (trip #12 today).
+ *  GET /device/accounts/{account_id}/orders
+ *      -> { ok, source: "device", account_id, as_of, orders: [{ order_id,
+ *          symbol, side, order_type, status, requested_qty, filled_qty,
+ *          limit_price, stop_price (null today — see gap (b)), avg_fill_price,
+ *          fee_amount, strategy_id, candidate_id, risk_decision_id,
+ *          venue_order_ref, submitted_at, filled_at, created_at }], count }
+ *  GET /device/accounts/{account_id}/positions
+ *      -> { ok, source: "device", account_id, as_of, positions: [{ position_id,
+ *          symbol, side, volume, entry_price, current_price, sl, tp, status,
+ *          strategy_id, unrealized_pnl, realized_pnl, swap, opened_at }], open_count }
+ *  GET /device/accounts/{account_id}/truth
+ *      -> the six-link chain in one call: { links: { intention, order, fill,
+ *          position, close, real_pnl } } each { count, source: "device-db", as_of }
+ *          + totals, so the view never has to join calls to prove one trip.
+ *      All four routes: GET only, no writes, no engine control, no consent,
+ *      paginated (limit, default 50), and they answer 503 with
+ *      device_unreachable when the device cannot be reached, so the view
+ *      calls the proxy live per selected account and falls back to the
+ *      last-known payload with STALE. An empty cache answers with no data,
+ *      never as zero trips — nothing is copied by hand into a live feed.
+ */
 
 const UI: Record<string, Record<string, string>> = {
   en: {
@@ -170,6 +237,53 @@ const UI: Record<string, Record<string, string>> = {
     partnersEmptyHint: "Reads /partner-network; nothing is registered yet.",
     partnersError: "Partner network unreachable",
     partnersErrorHint: "The surface reads /partner-network and it could not be reached.",
+    truthTab: "Truth Chain",
+    truthTitle: "Execution Truth Chain",
+    truthSubtitle: "One account, one model: intention → order → fill → position → close → real PnL. The live cloud state and the live device feed (read proxy) are shown side by side — never mixed; when the device cannot be reached the last-known payload is shown with STALE.",
+    accountSwitcherLabel: "Trading account",
+    liveCloudTitle: "Live cloud — /execution/truth",
+    liveCloudHint: "Reads the cloud backend's in-process caller state (api.py:12491), not the device DB.",
+    notScopedLabel: "Not scoped per account — the same global caller state is shown for whichever account is selected.",
+    lastKnownTitle: "Device — read proxy",
+    lastKnownHint: "Live per-account device DB via the §3.3 read proxy. LIVE when the device answers; STALE with the last-known payload when it does not.",
+    staleTag: "STALE",
+    liveTag: "LIVE",
+    chainLinkIntention: "Intention",
+    chainLinkOrder: "Order",
+    chainLinkFill: "Fill",
+    chainLinkPosition: "Position",
+    chainLinkClose: "Close",
+    chainLinkPnl: "Real P/L",
+    liveValueLabel: "Live cloud",
+    knownValueLabel: "Last-known",
+    tripsLabel: "Closed trips",
+    totalDbLabel: "Total realized (DB)",
+    totalTrueLabel: "Total realized (true)",
+    abstentionsLabel: "Abstentions",
+    lastTripLabel: "Last closed trip",
+    compareTitle: "Cross-account comparison",
+    compareHint: "Same fields for every account. Live cloud trips are the one global caller state, shown for every account; device trips and realised PnL come from the read proxy per account — a failed read shows —, never 0.",
+    drillTitle: "Trip drill-down — verified trips",
+    drillHint: "Live trips from the device read proxy, newest first — every returned trip, with net mismatches flagged STALE.",
+    gapsTitle: "Known gaps — labelled, not hidden",
+    swapGapTitle: "Swap gap",
+    swapGapBody: "The builder formula net = gross − fees − swap subtracts a signed swap, so a rebuild of a stale trip gives the wrong net; the ledger path adds signed swap correctly (profit + commission + swap = true net). The flagged live trip is shown below with its stored net, true net and exit deal.",
+    stopGapTitle: "stop_price never persisted",
+    stopGapBody: "persist_order() hard-codes stop_price as None even though normalize_order() reads it. SL/TP are sent to the venue with the order, but the DB can never prove them per order. Any SL distance shown from the DB is inferred, not proven.",
+    proxyTitle: "Device read proxy — LIVE",
+    proxyBody: "The cloud backend reads the device DB read-only via the §3.3 read proxy (contract in the file header). Device-unreachable answers 503 with the last-known payload and a stale flag; an empty cache answers with no data, never as zero trips — nothing is copied by hand into a live feed.",
+    exitPathsLabel: "Exit paths (verified lifecycle)",
+    exitPathsBody: "Venue SL · venue TP · time-stop · TP2 partial (50%) · manual terminal close · worker close route · tournament-window end (new positions only). No strategy-exit-signal close exists. Reconciliation is detection-only; the governor has no force-close authority over an open position.",
+    noVerifiedTrips: "No verified trips for this account — monitoring only.",
+    notRecorded: "Not recorded",
+    asOfLabel: "As of",
+    dealLabel: "Exit deal",
+    dbNetLabel: "DB net",
+    trueNetLabel: "True net",
+    rebuildLabel: "A rebuild would give",
+    reconKnownLabel: "Reconciliation (cloud)",
+    ordersSeenLabel: "Orders seen",
+    dealsSeenLabel: "Deals seen",
   },
   ar: {
     pipelineLabel: "مسار التنفيذ",
@@ -336,6 +450,53 @@ const UI: Record<string, Record<string, string>> = {
     partnersEmptyHint: "يقرأ /partner-network؛ لا شيء مسجّل بعد.",
     partnersError: "شبكة المزوّدين غير متاحة",
     partnersErrorHint: "السطح يقرأ /partner-network ويتعذر الوصول إليه.",
+    truthTab: "سلسلة الحقيقة",
+    truthTitle: "سلسلة حقيقة التنفيذ",
+    truthSubtitle: "حساب واحد بنموذج واحد: نية ← أمر ← تعبئة ← مركز ← إغلاق ← ربح/خسارة حقيقي. الحالة الحية السحابية والتغذية الحية من الجهاز (وكيل القراءة) تُعرضان جنباً إلى جنب — ولا تُخلطان أبداً؛ وعند تعذّر الوصول إلى الجهاز تُعرض آخر حمولة معروفة بوسم STALE.",
+    accountSwitcherLabel: "حساب التداول",
+    liveCloudTitle: "السحابة الحية — /execution/truth",
+    liveCloudHint: "يقرأ حالة المتصل داخل عملية الخلفية السحابية (api.py:12491)، لا قاعدة الجهاز.",
+    notScopedLabel: "ليس مخصصاً لكل حساب — حالة المتصل العامة نفسها تُعرض لأي حساب يُختار.",
+    lastKnownTitle: "الجهاز — وكيل القراءة",
+    lastKnownHint: "قاعدة الجهاز الحية لكل حساب عبر وكيل القراءة §3.3. مباشرة عند استجابة الجهاز؛ وقديمة مع آخر حمولة معروفة عند تعذّر الوصول إليه.",
+    staleTag: "STALE — قديمة",
+    liveTag: "مباشر",
+    chainLinkIntention: "نية",
+    chainLinkOrder: "أمر",
+    chainLinkFill: "تعبئة",
+    chainLinkPosition: "مركز",
+    chainLinkClose: "إغلاق",
+    chainLinkPnl: "ربح حقيقي",
+    liveValueLabel: "السحابة الحية",
+    knownValueLabel: "آخر معروف",
+    tripsLabel: "الرحلات المغلقة",
+    totalDbLabel: "الإجمالي المحقق (قاعدة البيانات)",
+    totalTrueLabel: "الإجمالي المحقق (الحقيقي)",
+    abstentionsLabel: "الامتناعات",
+    lastTripLabel: "آخر رحلة مغلقة",
+    compareTitle: "مقارنة بين الحسابات",
+    compareHint: "الحقول نفسها لكل حساب. رحلات السحابة الحية هي حالة المتصل العامة الواحدة وتُعرض لكل حساب؛ ورحلات الجهاز والربح المحقق تأتيان من وكيل القراءة لكل حساب — والقراءة الفاشلة تُعرض — وليس 0 أبداً.",
+    drillTitle: "تفصيل الرحلات — الرحلات الموثقة",
+    drillHint: "رحلات حية من وكيل قراءة الجهاز، الأحدث أولاً — كل رحلة مُرجَعة، مع وسم عدم تطابق الصافي بـ STALE.",
+    gapsTitle: "فجوات معروفة — معلنة لا مخفية",
+    swapGapTitle: "فجوة المقايضة",
+    swapGapBody: "وصيغة الباني «الصافي = الإجمالي − الرسوم − المقايضة» تطرح مقايضة موقَّعة، فإعادة بناء رحلة قديمة تعطي صافياً خاطئاً؛ ومسار الدفتر يجمع المقايضة بإشارتها صحيحاً (الربح + العمولة + المقايضة = الصافي الحقيقي). والرحلة الحية المُعلَّمة أدناه تعرض صافيها المخزَّن وصافيها الحقيقي وصفقة خروجها.",
+    stopGapTitle: "stop_price لا يُحفَظ أبداً",
+    stopGapBody: "دالة persist_order() تكتب stop_price قيمة None مكتوباً في الكود رغم أن normalize_order() تقرأه. وقف الخسارة وجني الربح يُرسَلان إلى الجهة مع الأمر، لكن قاعدة البيانات لا تستطيع إثباتهما لكل أمر. وأي مسافة وقف تُعرض من قاعدة البيانات مستنتَجة لا مثبتة.",
+    proxyTitle: "وكيل قراءة الجهاز — مباشر",
+    proxyBody: "تقرأ الخلفية السحابية قاعدة الجهاز قراءةً فقط عبر وكيل القراءة §3.3 (العقد في ترويسة الملف). وعند تعذّر الوصول إلى الجهاز يرد 503 مع آخر حمولة معروفة ووسم قديم؛ والذاكرة الفارغة ترد بلا بيانات، وليس بصفر رحلات أبداً — ولا شيء يُنسَخ يدوياً إلى تغذية حية.",
+    exitPathsLabel: "مسارات الخروج (دورة الحياة الموثقة)",
+    exitPathsBody: "وقف خسارة في الجهة · جني ربح في الجهة · وقف زمني · جزئي TP2 (50%) · إغلاق يدوي في الطرفية · مسار إغلاق العامل · انتهاء نافذة البطولة (للمراكز الجديدة فقط). لا يوجد إغلاق بإشارة خروج استراتيجية. والمصالحة كشف فقط؛ والحاكم بلا سلطة إغلاق قسري لمركز مفتوح.",
+    noVerifiedTrips: "لا رحلات موثقة لهذا الحساب — مراقبة فقط.",
+    notRecorded: "غير مسجَّل",
+    asOfLabel: "حتى",
+    dealLabel: "صفقة الخروج",
+    dbNetLabel: "صافي قاعدة البيانات",
+    trueNetLabel: "الصافي الحقيقي",
+    rebuildLabel: "إعادة البناء ستعطي",
+    reconKnownLabel: "المصالحة (السحابة)",
+    ordersSeenLabel: "أوامر وردت",
+    dealsSeenLabel: "صفقات",
   },
 };
 
@@ -350,9 +511,31 @@ const statusColor = (status: string): string =>
   : status === "rejected" || status === "cancelled" || status === "expired" ? "#ef4444"
   : "#3b82f6";
 
+// Device figures used to live here as a hardcoded snapshot constant; they now
+// come from the §3.3 read proxy per selected account (device state in the
+// component below). Nothing in this file hardcodes a trip, total or count.
+
+// Fallback account registry (logins only) used ONLY when /accounts is not live.
+// Live rows from GET /accounts always win when source === "live".
+const KNOWN_ACCOUNTS = [
+  { login: "1556265", venue: "For Traders · FTTrading-Server", program: "December Clash" },
+  { login: "1848210", venue: "For Traders · FTTrading-Server", program: "December Clash" },
+];
+
 export default function ExecutionCenterPage({ lang }: { lang: Language }) {
   const [tab, setTab] = useState("overview");
   const [version, setVersion] = useState(0);
+  const [selectedLogin, setSelectedLogin] = useState("1556265");
+  const [expandedTrip, setExpandedTrip] = useState<number | null>(null);
+  // Device read-proxy state — one DeviceResult per call, per selected account.
+  // Null = not fetched (account list not live); data null = device unreachable
+  // with an empty cache (never rendered as zero trips).
+  const [deviceTruth, setDeviceTruth] = useState<DeviceResult<DeviceTruth> | null>(null);
+  const [deviceTrips, setDeviceTrips] = useState<DeviceResult<DeviceRoundTrips> | null>(null);
+  const [deviceOrders, setDeviceOrders] = useState<DeviceResult<DeviceOrders> | null>(null);
+  const [devicePositions, setDevicePositions] = useState<DeviceResult<DevicePositions> | null>(null);
+  const [deviceLoading, setDeviceLoading] = useState(false);
+  const [deviceTripsByAccount, setDeviceTripsByAccount] = useState<Record<string, DeviceResult<DeviceRoundTrips>> | null>(null);
   const rtl = isRtl(lang);
   const t = UI[lang];
   const { data, source } = useData(() => api.getExecutionTruth(), version);
@@ -361,12 +544,63 @@ export default function ExecutionCenterPage({ lang }: { lang: Language }) {
   const partnerNet = useData(() => api.getPartnerNetwork(), version);
   const partnerAtt = useData(() => api.getPartnerAttestations(), version);
   const partnerPolicy = useData(() => api.getPartnerPolicy(), version);
+  const accounts = useData(() => api.getAccounts(), version);
   const live = source === "live";
   const lc = live ? data?.lifecycle : undefined;
   const mt = live ? data?.metrics : undefined;
   const orders = live ? (data?.orders ?? []) : [];
   const positions = live ? (data?.positions ?? []) : [];
   const learning = live ? data?.learning : null;
+  const accountRows = accounts.source === "live" ? (accounts.data ?? []) : [];
+  const switcherAccounts = accountRows.length > 0
+    ? accountRows.map((a) => ({ login: a.venue_login, venue: `${a.provider || a.venue} · ${a.venue_server}`, program: a.program || "—" }))
+    : KNOWN_ACCOUNTS;
+  const selected = switcherAccounts.find((a) => a.login === selectedLogin) ?? switcherAccounts[0];
+  // Device read proxy, per selected account (and per switcher account for the
+  // comparison table). Skipped while the account list is not live; a 503 from
+  // the proxy arrives as a stale last-known payload, an empty cache as data null.
+  useEffect(() => {
+    const row = accountRows.find((a) => a.venue_login === selectedLogin);
+    if (!row || accounts.source !== "live") {
+      setDeviceTruth(null);
+      setDeviceTrips(null);
+      setDeviceOrders(null);
+      setDevicePositions(null);
+      setDeviceTripsByAccount(null);
+      setDeviceLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setDeviceLoading(true);
+    void Promise.all([
+      api.getDeviceTruth(row.account_id),
+      api.getDeviceRoundTrips(row.account_id, 50),
+      api.getDeviceOrders(row.account_id, 50),
+      api.getDevicePositions(row.account_id),
+    ]).then(([truth, trips, orders, positions]) => {
+      if (cancelled) return;
+      setDeviceTruth(truth);
+      setDeviceTrips(trips);
+      setDeviceOrders(orders);
+      setDevicePositions(positions);
+      setDeviceLoading(false);
+    });
+    void Promise.all(
+      accountRows.map(async (a) => [a.account_id, await api.getDeviceRoundTrips(a.account_id, 50)] as const),
+    ).then((entries) => {
+      if (cancelled) return;
+      setDeviceTripsByAccount(Object.fromEntries(entries));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedLogin, version, accounts.source]);
+  // No device data although the account list is live (so the proxy was really
+  // attempted): render "device unreachable — no last-known data", never zeros.
+  // While signed out the account list is not live, so these stay false and the
+  // tab shows the empty pattern ("—") with no device claim at all.
+  const deviceTruthMissing = !deviceLoading && accounts.source === "live" && deviceTruth?.data == null;
+  const deviceTripsMissing = !deviceLoading && accounts.source === "live" && deviceTrips?.data == null;
 
   const num1 = (x: unknown): string => Number(x ?? 0).toFixed(1);
   const num2 = (x: unknown): string => Number(x ?? 0).toFixed(2);
@@ -382,6 +616,7 @@ export default function ExecutionCenterPage({ lang }: { lang: Language }) {
   const tabs = lang === "en"
     ? [
         { id: "overview", label: t.overviewLabel },
+        { id: "truth", label: t.truthTab },
         { id: "orders", label: t.ordersTab },
         { id: "positions", label: t.positionsTab },
         { id: "learning", label: t.learningTab },
@@ -391,6 +626,7 @@ export default function ExecutionCenterPage({ lang }: { lang: Language }) {
       ]
     : [
         { id: "overview", label: t.overviewLabel },
+        { id: "truth", label: t.truthTab },
         { id: "orders", label: t.ordersTab },
         { id: "positions", label: t.positionsTab },
         { id: "learning", label: t.learningTab },
@@ -435,6 +671,30 @@ export default function ExecutionCenterPage({ lang }: { lang: Language }) {
         }
         lang={lang}
       />
+
+      {/* Unified account model — one switcher for the whole view */}
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", marginBottom: "0.75rem" }}>
+        <span style={{ fontSize: "0.72rem", fontFamily: ff(lang), color: "var(--muted-foreground)" }}>{t.accountSwitcherLabel}:</span>
+        {switcherAccounts.map((a) => (
+          <button
+            key={a.login}
+            type="button"
+            onClick={() => setSelectedLogin(a.login)}
+            style={{
+              fontFamily: "var(--font-mono)", fontSize: "0.72rem", padding: "0.35rem 0.7rem",
+              borderRadius: 999, cursor: "pointer",
+              border: selectedLogin === a.login ? "1px solid #c9a227" : "1px solid var(--border)",
+              background: selectedLogin === a.login ? "rgba(201,162,39,0.12)" : "transparent",
+              color: "var(--foreground)", fontWeight: selectedLogin === a.login ? 700 : 400,
+            }}
+          >
+            {a.login} · {a.program}
+          </button>
+        ))}
+        <span style={{ fontSize: "0.66rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+          {accounts.source === "live" ? `/accounts · ${t.liveTag}` : `${t.staleTag} · ${rtl ? "حسابات معروفة" : "known accounts"}`}
+        </span>
+      </div>
 
       <Tab tabs={tabs} active={tab} onChange={setTab} lang={lang} />
 
@@ -581,6 +841,243 @@ export default function ExecutionCenterPage({ lang }: { lang: Language }) {
           </Card>
         </div>
       )}
+
+      {tab === "truth" && (() => {
+        const device = deviceTruth?.data ?? null;
+        const liveLinks = [
+          { label: t.chainLinkIntention, live: lc ? String(lc.intents) : "—", known: device ? String(device.links.intention.count) : "—", meta: device ? device.links.intention.as_of : "" },
+          { label: t.chainLinkOrder, live: lc ? String(lc.submitted ?? lc.pending) : "—", known: device ? String(device.links.order.count) : "—", meta: device ? device.links.order.as_of : "" },
+          { label: t.chainLinkFill, live: lc ? String(lc.filled) : "—", known: device ? String(device.links.fill.count) : "—", meta: device ? device.links.fill.as_of : "" },
+          { label: t.chainLinkPosition, live: lc ? String(lc.positions_open) : "—", known: device ? `${device.links.position.count} · ${device.links.position.open ?? 0} open` : "—", meta: device ? device.links.position.as_of : "" },
+          { label: t.chainLinkClose, live: lc && lc.positions_closed != null ? String(lc.positions_closed) : "—", known: device ? String(device.links.close.count) : "—", meta: device ? device.links.close.as_of : "" },
+          { label: t.chainLinkPnl, live: mt && mt.realized_pnl != null ? fmtPlanet(mt.realized_pnl) : "—", known: device ? `${device.totals.total_realized_db ?? "—"} DB / ≈${device.totals.total_realized_true ?? "—"}` : "—", meta: device ? device.links.real_pnl.as_of : "" },
+        ];
+        // Live trips from the device read proxy, newest first; every returned trip.
+        const drillTrips = (deviceTrips?.data?.round_trips ?? [])
+          .slice()
+          .sort((a, b) => b.trip_number - a.trip_number)
+          .map((tr) => ({
+            id: tr.trip_number,
+            symbol: tr.symbol,
+            strategy: tr.strategy_id ?? "—",
+            direction: tr.side,
+            entry: tr.entry_price,
+            exit: tr.exit_price,
+            dbNet: tr.net_db,
+            trueNet: tr.net_true,
+            swap: tr.swap,
+            exitDeal: tr.exit_deal_ref,
+            mismatch: tr.net_mismatch,
+          }));
+        const liveTripList = deviceTrips?.data?.round_trips ?? [];
+        const latestTrip = liveTripList[0];
+        const swapGapTrip = liveTripList.find((tr) => tr.net_mismatch);
+        const deviceOrderList = deviceOrders?.data?.orders ?? [];
+        const stopNullCount = deviceOrderList.filter((o) => o.stop_price === null).length;
+        const deviceOrderCount = deviceOrders?.data?.count ?? deviceOrderList.length;
+        return (
+          <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
+            <div style={{ fontSize: "0.78rem", fontFamily: ff(lang), color: "var(--muted-foreground)" }}>{t.truthSubtitle}</div>
+
+            {/* Six links — live cloud value vs device value, per selected account */}
+            <Card>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 8 }}>
+                <SectionLabel lang={lang}>{t.truthTitle} — {selected?.login ?? "—"}</SectionLabel>
+                <StateChip label={live ? t.liveTag : source === "loading" ? (rtl ? "جارٍ" : "LOADING") : (rtl ? "متوقف" : "DOWN")} color={live ? "#22c55e" : "#f59e0b"} />
+                <StateChip label={device ? (deviceTruth?.stale ? t.staleTag : t.liveTag) : rtl ? "الجهاز غير متاح" : "DEVICE DOWN"} color={device ? (deviceTruth?.stale ? "#c9a227" : "#22c55e") : "#f59e0b"} />
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: "0.6rem", marginTop: 10 }}>
+                {liveLinks.map((l) => (
+                  <div key={l.label} style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "0.7rem", display: "flex", flexDirection: "column", gap: 6 }}>
+                    <div style={{ fontSize: "0.6rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)", textTransform: "uppercase", letterSpacing: "0.06em" }}>{l.label}</div>
+                    <div style={{ fontSize: "0.66rem", fontFamily: ff(lang), color: "var(--muted-foreground)" }}>
+                      {t.liveValueLabel}: <span style={{ fontFamily: "var(--font-mono)", fontSize: "0.95rem", fontWeight: 600, color: "#3b82f6" }}>{l.live}</span>
+                    </div>
+                    <div style={{ fontSize: "0.66rem", fontFamily: ff(lang), color: "var(--muted-foreground)" }}>
+                      {lang === "ar" ? "الجهاز" : "Device"}: <span style={{ fontFamily: "var(--font-mono)", fontSize: "0.95rem", fontWeight: 600, color: "#c9a227" }}>{l.known}</span>{device ? <span style={{ fontFamily: "var(--font-mono)", fontSize: "0.62rem", color: deviceTruth?.stale ? "#c9a227" : "#22c55e" }}> {deviceTruth?.stale ? t.staleTag : t.liveTag}{l.meta ? ` · ${l.meta}` : ""}</span> : null}
+                    </div>
+                  </div>
+                ))}
+              </div>
+              {deviceTruthMissing && (
+                <div style={{ marginTop: 10, fontSize: "0.76rem", fontFamily: ff(lang), color: "#f59e0b" }}>{lang === "ar" ? "تعذّر الوصول إلى الجهاز — لا توجد بيانات أخيرة معروفة" : "Device unreachable — no last-known data"}</div>
+              )}
+              <div style={{ marginTop: 8, fontSize: "0.68rem", fontFamily: ff(lang), color: "var(--muted-foreground)" }}>{t.notScopedLabel}</div>
+            </Card>
+
+            {/* (A) Live cloud — live-but-empty, labelled as such */}
+            <Card style={{ border: "1px solid rgba(34,197,94,0.35)" }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 8 }}>
+                <SectionLabel lang={lang}>{t.liveCloudTitle}</SectionLabel>
+                <StateChip label={live ? t.liveTag : source === "loading" ? (rtl ? "جارٍ" : "LOADING") : (rtl ? "متوقف" : "DOWN")} color={live ? "#22c55e" : "#f59e0b"} />
+              </div>
+              <div style={{ fontSize: "0.72rem", fontFamily: ff(lang), color: "var(--muted-foreground)" }}>{t.liveCloudHint}</div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))", gap: "0.6rem", marginTop: 10 }}>
+                {[
+                  { label: t.ordersTitle, value: live ? String(orders.length) : "—", color: "#3b82f6" },
+                  { label: t.positionsTitle, value: live ? String(positions.length) : "—", color: "#3b82f6" },
+                  { label: t.tripsLabel, value: live && lc && lc.positions_closed != null ? String(lc.positions_closed) : live ? "0" : "—", color: "#3b82f6" },
+                  { label: t.reconAttempted, value: recon.source === "live" ? String(recon.data?.attempted ?? 0) : "—", color: "#6b7280" },
+                  { label: t.asOfLabel, value: live ? fmtAt(data?.generated_at) : "—", color: "#6b7280" },
+                ].map((m) => (
+                  <div key={m.label} style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "0.7rem", display: "flex", flexDirection: "column", gap: 6 }}>
+                    <div style={{ fontSize: "0.6rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)", textTransform: "uppercase", letterSpacing: "0.06em" }}>{m.label}</div>
+                    <div style={{ fontFamily: "var(--font-mono)", fontSize: "1.05rem", fontWeight: 600, color: m.color }}>{m.value}</div>
+                  </div>
+                ))}
+              </div>
+              <div style={{ marginTop: 8, fontSize: "0.68rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                {t.sourceLabelLive}: /execution/truth · /execution/reconciliation · /execution/venue-score
+              </div>
+            </Card>
+
+            {/* (B) Last-known snapshot — device DB, STALE flag, never a live feed */}
+            <Card style={{ border: "1px solid rgba(201,162,39,0.55)", background: "rgba(201,162,39,0.05)" }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 8 }}>
+                <SectionLabel lang={lang}>{t.lastKnownTitle}</SectionLabel>
+                <StateChip
+                  label={deviceTrips?.data == null ? (rtl ? "الجهاز غير متاح" : "DEVICE DOWN") : deviceTrips.stale ? t.staleTag : t.liveTag}
+                  color={deviceTrips?.data == null ? "#f59e0b" : deviceTrips.stale ? "#c9a227" : "#22c55e"}
+                />
+              </div>
+              <div style={{ fontSize: "0.72rem", fontFamily: ff(lang), color: "var(--muted-foreground)" }}>{t.lastKnownHint}</div>
+              {deviceTripsMissing && (
+                <div style={{ marginTop: 6, fontSize: "0.76rem", fontFamily: ff(lang), color: "#f59e0b" }}>{lang === "ar" ? "تعذّر الوصول إلى الجهاز — لا توجد بيانات أخيرة معروفة" : "Device unreachable — no last-known data"}</div>
+              )}
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))", gap: "0.6rem", marginTop: 10 }}>
+                {[
+                  { label: t.tripsLabel, value: deviceTrips?.data ? String(deviceTrips.data.totals.round_trips) : "—", color: "#0c2d4d" },
+                  { label: t.totalDbLabel, value: deviceTrips?.data ? String(deviceTrips.data.totals.total_realized_db ?? "—") : "—", color: "#ef4444" },
+                  { label: t.totalTrueLabel, value: deviceTrips?.data ? `≈${deviceTrips.data.totals.total_realized_true ?? "—"}` : "—", color: "#ef4444" },
+                  { label: t.abstentionsLabel, value: deviceTrips?.data ? String(deviceTrips.data.abstentions) : "—", color: "#3b82f6" },
+                  { label: t.lastTripLabel, value: latestTrip ? `#${latestTrip.trip_number} · ${latestTrip.net_true ?? "—"}` : "—", color: "#6b7280" },
+                  { label: t.reconKnownLabel, value: recon.source === "live" ? `${recon.data?.attempted ?? 0} · ${(recon.data?.last_ok ?? false) ? "OK" : "DRIFT"}` : "—", color: "#22c55e" },
+                ].map((m) => (
+                  <div key={m.label} style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "0.7rem", display: "flex", flexDirection: "column", gap: 6 }}>
+                    <div style={{ fontSize: "0.6rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)", textTransform: "uppercase", letterSpacing: "0.06em" }}>{m.label}</div>
+                    <div style={{ fontFamily: "var(--font-mono)", fontSize: "1.05rem", fontWeight: 600, color: m.color }}>{m.value}</div>
+                  </div>
+                ))}
+              </div>
+              <div style={{ marginTop: 8, fontSize: "0.72rem", fontFamily: ff(lang), color: "var(--muted-foreground)" }}>
+                {latestTrip ? `${t.lastTripLabel}: #${latestTrip.trip_number} · ${latestTrip.symbol} ${latestTrip.strategy_id ?? "—"} ${latestTrip.side.toUpperCase()} ${latestTrip.entry_price ?? "—"} → ${latestTrip.exit_price ?? "—"} · ${t.trueNetLabel} ${latestTrip.net_true ?? "—"}` : `${t.lastTripLabel}: —`}
+              </div>
+              <div style={{ marginTop: 6, fontSize: "0.68rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                {t.sourceLabel}: device-db via §3.3 read proxy · {t.asOfLabel} {deviceTrips?.asOf ?? deviceTrips?.data?.as_of ?? "—"} · {t.positionsTitle} {rtl ? "مفتوحة" : "open"}: {devicePositions?.data != null ? String(devicePositions.data.open_count) : "—"} · {t.reconKnownLabel}: {recon.source === "live" ? String(recon.data?.attempted ?? 0) : "—"}
+              </div>
+            </Card>
+
+            {/* Trip drill-down — live trips from the device read proxy */}
+            <Card>
+              <SectionLabel lang={lang}>{t.drillTitle}</SectionLabel>
+              <div style={{ marginTop: 6, fontSize: "0.72rem", fontFamily: ff(lang), color: "var(--muted-foreground)" }}>{t.drillHint}</div>
+              {deviceTripsMissing && (
+                <div style={{ marginTop: 6, fontSize: "0.76rem", fontFamily: ff(lang), color: "#f59e0b" }}>{lang === "ar" ? "تعذّر الوصول إلى الجهاز — لا توجد بيانات أخيرة معروفة" : "Device unreachable — no last-known data"}</div>
+              )}
+              {deviceTrips?.data != null && drillTrips.length === 0 && (
+                <div style={{ marginTop: 6, fontSize: "0.76rem", fontFamily: ff(lang), color: "var(--muted-foreground)" }}>{t.noVerifiedTrips}</div>
+              )}
+              <div style={{ display: "flex", flexDirection: "column", gap: "0.6rem", marginTop: 10 }}>
+                {drillTrips.map((tr) => (
+                  <div key={tr.id} style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "0.7rem", display: "flex", flexDirection: "column", gap: 6 }}>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
+                      <span style={{ fontFamily: "var(--font-mono)", fontSize: "0.82rem", fontWeight: 600 }}>#{tr.id} · {tr.symbol}</span>
+                      <StateChip label={tr.strategy} color="#3b82f6" />
+                      <StateChip label={dirUp(tr.direction)} color="#3b82f6" />
+                      <span style={{ fontFamily: "var(--font-mono)", fontSize: "0.8rem", fontWeight: 600, color: (tr.dbNet ?? 0) < 0 ? "#ef4444" : "#22c55e" }}>{t.dbNetLabel}: {tr.dbNet}</span>
+                      {tr.mismatch && <StateChip label={t.staleTag} color="#c9a227" />}
+                      <span style={{ marginInlineStart: "auto" }}>
+                        <Btn variant="ghost" onClick={() => setExpandedTrip(expandedTrip === tr.id ? null : tr.id)}>
+                          {expandedTrip === tr.id ? "−" : "+"} {rtl ? "تفصيل" : "Detail"}
+                        </Btn>
+                      </span>
+                    </div>
+                    {expandedTrip === tr.id && (
+                      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 6, fontSize: "0.72rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                        <span>{t.entryLabel}: {tr.entry}</span>
+                        <span>{t.currentLabel}: {tr.exit}</span>
+                        <span>{t.dbNetLabel}: {tr.dbNet}</span>
+                        <span>{t.trueNetLabel}: {tr.trueNet}</span>
+                        {tr.swap != null && tr.swap !== 0 && <span>swap: {tr.swap}</span>}
+                        {tr.exitDeal && <span>{t.dealLabel}: {tr.exitDeal}</span>}
+                        {tr.mismatch && <span>{t.rebuildLabel}: {num2((tr.dbNet ?? 0) - ((tr.trueNet ?? 0) - (tr.dbNet ?? 0)))}</span>}
+                        <span>{t.sourceLabel}: device-db · {deviceTrips?.asOf ?? deviceTrips?.data?.as_of ?? "—"}</span>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </Card>
+
+            {/* Known gaps — labelled, never hidden */}
+            <Card>
+              <SectionLabel lang={lang}>{t.gapsTitle}</SectionLabel>
+              <div style={{ display: "flex", flexDirection: "column", gap: "0.6rem", marginTop: 10 }}>
+                <div style={{ border: "1px solid rgba(201,162,39,0.55)", background: "rgba(201,162,39,0.05)", borderRadius: 8, padding: "0.7rem" }}>
+                  <div style={{ fontSize: "0.78rem", fontWeight: 700, fontFamily: ff(lang), color: "#c9a227" }}>{t.swapGapTitle}{swapGapTrip ? (lang === "ar" ? ` — الرحلة #${swapGapTrip.trip_number}` : ` — trip #${swapGapTrip.trip_number}`) : ""}</div>
+                  <div style={{ marginTop: 4, fontSize: "0.76rem", fontFamily: ff(lang), color: "var(--foreground)" }}>{t.swapGapBody}</div>
+                  {swapGapTrip ? (
+                    <div style={{ marginTop: 4, fontSize: "0.76rem", fontFamily: "var(--font-mono)" }}>{t.dealLabel}: {swapGapTrip.exit_deal_ref} · {t.dbNetLabel}: {swapGapTrip.net_db} · {t.trueNetLabel}: {swapGapTrip.net_true} · swap (exit deal): {num2((swapGapTrip.net_true ?? 0) - (swapGapTrip.net_db ?? 0))}</div>
+                  ) : deviceTrips?.data != null ? (
+                    <div style={{ marginTop: 4, fontSize: "0.76rem", fontFamily: ff(lang) }}>{lang === "ar" ? "لا يوجد عدم تطابق في الصافي بين الرحلات الحية." : "No net mismatch in the live trips."}</div>
+                  ) : null}
+                </div>
+                <div style={{ border: "1px solid rgba(239,68,68,0.4)", background: "rgba(239,68,68,0.05)", borderRadius: 8, padding: "0.7rem" }}>
+                  <div style={{ fontSize: "0.78rem", fontWeight: 700, fontFamily: ff(lang), color: "#ef4444" }}>{t.stopGapTitle} — {deviceOrders?.data != null ? `${stopNullCount}/${deviceOrderCount}` : "—"}</div>
+                  <div style={{ marginTop: 4, fontSize: "0.76rem", fontFamily: ff(lang), color: "var(--foreground)" }}>{t.stopGapBody}</div>
+                </div>
+              </div>
+            </Card>
+
+            {/* Cross-account comparison — unified model, same fields per account */}
+            <Card>
+              <SectionLabel lang={lang}>{t.compareTitle}</SectionLabel>
+              <div style={{ marginTop: 6, fontSize: "0.72rem", fontFamily: ff(lang), color: "var(--muted-foreground)" }}>{t.compareHint}</div>
+              <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: "0.5rem", overflowX: "auto" }}>
+                <table style={{ width: "100%", borderCollapse: "collapse", fontFamily: "var(--font-mono)", fontSize: "0.68rem" }}>
+                  <thead>
+                    <tr style={{ color: "var(--muted-foreground)", borderBottom: "1px solid var(--border)" }}>
+                      <th style={{ padding: "4px 8px", textAlign: rtl ? "right" : "left", whiteSpace: "nowrap" }}>{t.loginLabel}</th>
+                      <th style={{ padding: "4px 8px", textAlign: rtl ? "right" : "left", whiteSpace: "nowrap" }}>{t.venueLabel}</th>
+                      <th style={{ padding: "4px 8px", textAlign: rtl ? "right" : "left", whiteSpace: "nowrap" }}>{rtl ? "البرنامج" : "Program"}</th>
+                      <th style={{ padding: "4px 8px", textAlign: rtl ? "right" : "left", whiteSpace: "nowrap" }}>{rtl ? "رحلات حية" : "Live trips"}</th>
+                      <th style={{ padding: "4px 8px", textAlign: rtl ? "right" : "left", whiteSpace: "nowrap" }}>{t.tripsLabel} ({lang === "ar" ? "الجهاز" : "Device"})</th>
+                      <th style={{ padding: "4px 8px", textAlign: rtl ? "right" : "left", whiteSpace: "nowrap" }}>{t.realizedPnlLabel}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {switcherAccounts.map((a) => {
+                      const cloudRow = accountRows.find((r) => r.venue_login === a.login);
+                      const dev = cloudRow ? deviceTripsByAccount?.[cloudRow.account_id] : undefined;
+                      const devTrips = dev?.data ?? null;
+                      return (
+                        <tr key={a.login} style={{ borderBottom: "1px solid var(--border)", background: a.login === selectedLogin ? "rgba(201,162,39,0.06)" : "transparent" }}>
+                          <td style={{ padding: "4px 8px", fontWeight: 600 }}>{a.login}</td>
+                          <td style={{ padding: "4px 8px" }}>{a.venue}</td>
+                          <td style={{ padding: "4px 8px" }}>{a.program}</td>
+                          <td style={{ padding: "4px 8px" }}>{live ? String(lc?.positions_closed ?? 0) : "—"}</td>
+                          <td style={{ padding: "4px 8px" }}>{devTrips ? String(devTrips.totals.round_trips) : "—"}</td>
+                          <td style={{ padding: "4px 8px" }}>{devTrips ? `${devTrips.totals.total_realized_db ?? "—"} DB / ≈${devTrips.totals.total_realized_true ?? "—"}` : "—"}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </Card>
+
+            {/* Read proxy + verified exit paths */}
+            <Card>
+              <SectionLabel lang={lang}>{t.proxyTitle}</SectionLabel>
+              <div style={{ marginTop: 6, fontSize: "0.76rem", fontFamily: ff(lang), color: "var(--muted-foreground)" }}>{t.proxyBody}</div>
+              <div style={{ marginTop: 10, fontSize: "0.76rem", fontFamily: ff(lang) }}>
+                <span style={{ fontWeight: 700, color: "#0c2d4d" }}>{t.exitPathsLabel}: </span>
+                <span style={{ color: "var(--muted-foreground)" }}>{t.exitPathsBody}</span>
+              </div>
+            </Card>
+          </div>
+        );
+      })()}
 
       {tab === "orders" && (
         <div style={{ display: "flex", flexDirection: "column", gap: "0.65rem" }}>

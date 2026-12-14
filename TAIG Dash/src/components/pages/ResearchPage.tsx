@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { EvidenceRow, Language, Thesis } from "../../types";
 import { Card, PageHeader, SectionLabel, StateChip, Tab, EmptyState, LoadingState, UnreachableState, ff, fd, isRtl } from "../ui/shared";
 import { useData, api } from "../../lib/useData";
+import ProvenanceChip from "../ProvenanceChip";
 import ResearchLoopStrip from "../ResearchLoopStrip";
 
 const LADDER_COLORS = ["#64748b", "#3b82f6", "#22c55e", "#22c55e", "#22c55e",
@@ -63,6 +64,7 @@ export default function ResearchPage({ lang }: { lang: Language }) {
   const rtl = isRtl(lang);
 
   const theses = useData(() => api.getTheses());
+  const labSummary = useData(() => api.getLabSummary());
   const evidence = useData(() => api.getEvidence());
   const thesisList: Thesis[] = theses.data ?? [];
   const evidenceList: EvidenceRow[] = evidence.data ?? [];
@@ -73,6 +75,21 @@ export default function ResearchPage({ lang }: { lang: Language }) {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 0 }}>
       <PageHeader title={d.title} subtitle={d.subtitle} lang={lang} />
+
+      {/* mirror freshness — the lab summary the device published (design §3.1) */}
+      {labSummary.source === "live" && labSummary.data && (
+        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: "0.75rem", flexWrap: "wrap" }}>
+          <span style={{ fontSize: "0.72rem", fontFamily: ff(lang), color: "var(--muted-foreground)" }}>
+            {rtl ? "مرآة المختبر:" : "Lab mirror:"}
+          </span>
+          <ProvenanceChip state={labSummary.data.state} provenance={labSummary.data.provenance} lang={lang} />
+          {labSummary.data.payload && (
+            <span style={{ fontSize: "0.72rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+              {labSummary.data.payload.registry.entries} {rtl ? "إدخالاً" : "entries"}
+            </span>
+          )}
+        </div>
+      )}
 
       <ResearchLoopStrip lang={lang} />
 

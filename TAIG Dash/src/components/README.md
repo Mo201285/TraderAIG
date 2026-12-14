@@ -20,10 +20,10 @@ Top-level React components that frame the TraderAIG paper-trading dashboard. `Ap
 - `NotificationCenter.tsx:NotificationCenter` — default export; bell popover accepting `lang` and `onNavigate(page: string)`.
 - `NotificationCenter.tsx:Alert` — internal shape `{ id, page, severity, title, detail }` used for the merged alert feed.
 - `NotificationCenter.tsx:UI`, `NotificationCenter.tsx:SEV_COLOR`, `NotificationCenter.tsx:SEV_ORDER` — bilingual copy, severity colors, and sort precedence.
-- `LoginPage.tsx:LoginPage` — default export; accepts `onLogin(user)`, `lang`, `onLangToggle`; hosts Firebase and deployment-password flows.
-- `LoginPage.tsx:DeploymentIdentity`, `LoginPage.tsx:FirebasePolicy`, `LoginPage.tsx:AuthResponse` — interfaces describing the health, policy, and auth response payloads read from the API.
+- `LoginPage.tsx:LoginPage` — default export; accepts `onLogin(user)`, `lang`, `onLangToggle`; hosts Cognito and deployment-password flows.
+- `LoginPage.tsx:DeploymentIdentity`, `LoginPage.tsx:CognitoPolicy`, `LoginPage.tsx:AuthResponse` — interfaces describing the health, policy, and auth response payloads read from the API.
 - `LoginPage.tsx:UNREACHABLE` — sentinel identity used when `/system/health` cannot be read.
-- `LoginPage.tsx:finishLogin`, `LoginPage.tsx:exchangeIdToken`, `LoginPage.tsx:handleFirebaseSubmit`, `LoginPage.tsx:handleGoogle`, `LoginPage.tsx:handleContinueAfterVerification`, `LoginPage.tsx:handleResendVerification`, `LoginPage.tsx:handleSignIn`, `LoginPage.tsx:handlePasswordReset` — authentication handlers inside `LoginPage`.
+- `LoginPage.tsx:finishLogin`, `LoginPage.tsx:exchangeIdToken`, `LoginPage.tsx:handleCognitoSubmit`, `LoginPage.tsx:handleGoogle`, `LoginPage.tsx:handleConfirmCode`, `LoginPage.tsx:handleResendCode`, `LoginPage.tsx:handleSignIn`, `LoginPage.tsx:handlePasswordReset` — authentication handlers inside `LoginPage`.
 - `OpportunityDossier.tsx:OpportunityDossier` — default export; read-only evidence panel accepting `row: OpportunityRow` and `lang`.
 - `OpportunityDossier.tsx:Sect` / `OpportunityDossier.tsx:Gate` — internal section wrapper and tri-state pass/fail indicator.
 - `OpportunityDossier.tsx:fmt` / `OpportunityDossier.tsx:when` — numeric and timestamp formatters that render `—` for missing values.
@@ -44,7 +44,7 @@ Top-level React components that frame the TraderAIG paper-trading dashboard. `Ap
 
 ## Side Effects
 
-- `LoginPage.tsx` performs direct `fetch` calls to `/system/health`, `/auth/firebase/policy`, `/auth/firebase`, `/auth/login`, and `/entitlements/status` under `LoginPage.tsx:API_BASE` (derived from `VITE_API_URL`).
+- `LoginPage.tsx` performs direct `fetch` calls to `/system/health`, `/auth/cognito/policy`, `/auth/cognito`, `/auth/login`, and `/entitlements/status` under `LoginPage.tsx:API_BASE` (derived from `VITE_API_URL`).
 - `LoginPage.tsx:finishLogin` calls `setSession` from `../lib/api` and then invokes the `onLogin` callback with a server-derived `User`.
 - `AppShell.tsx:AppShell` invokes `onLangToggle` and `onLogout` from header buttons and navigates via `setPage` on sidebar clicks and `NotificationCenter` callbacks.
 - `Dashboard.tsx:runExercise` calls `api.runExercise(15)`, then schedules a refetch by incrementing `exVer` after 1800 ms.

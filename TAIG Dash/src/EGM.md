@@ -28,7 +28,7 @@ plus the UI, design, localization, service, and type packages.
 
 - `App` probes and restores through the API client, and starts a best-effort
   `POST /auth/logout` on logout before clearing the stored session.
-- Logout also calls `signOutFirebase()` (`App.tsx`).
+- Logout also calls `signOutCognito()` (`App.tsx`).
 - `main.tsx` creates the React root and renders `App`.
 
 ## Verification

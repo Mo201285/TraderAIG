@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import type {
   AccountRow,
+  Mt5RegistrationResult,
   AccountDecisionDeskView,
-  AccountRuntimeStartView,
   AccountRiskPolicyLimits,
   AccountLearningRecord,
   AccountRegistrationResult,
@@ -28,11 +28,31 @@ import {
   UnreachableState,
   ff,
   fd,
+  serverText,
 } from "../ui/shared";
 import { ErrorState } from "../../design";
 import { toneColors } from "../../design/tokens";
 import { useData, api } from "../../lib/useData";
-import ChallengeManager from "./ChallengeManager";
+import {
+  latestGrantRequest,
+  liveStartControlVisible,
+} from "../../lib/liveTrading";
+import {
+  classifyWednesdayCycle,
+  currentWednesdayCycleWindowFor,
+} from "../../lib/wednesdayCycle";
+import { currentMonthlyCycleWindowFor } from "../../lib/monthlyCycle";
+import {
+  effectiveProgram,
+  isMonthlyClashProgram,
+  isWednesdayProgram,
+  selectWindowPolicy,
+  timelineStatusForPolicies,
+} from "../../lib/accountProgram";
+import {
+  diffRiskPolicyLimits,
+  riskPolicyResetDropsOnePosition,
+} from "../../lib/riskPolicy";
 
 // Venue identity is not uniform -- an MT5 account is addressed by (login,
 // server) because the same login on another server is a different account,
@@ -70,21 +90,90 @@ const VENUE_LABEL: Record<string, string> = {
   bybit: "Bybit",
 };
 
-const STATUS_COLOR: Record<string, string> = {
-  active: "#22c55e",
-  connected: "#22c55e",
-  pending: "#f59e0b",
-  error: "#ef4444",
+// Venue values arrive from the API in mixed case ("MT5" from a direct DB
+// insert, "mt5" from the onboarding flow); normalise before any comparison
+// or lookup so one venue never splits into two.
+const venueKey = (venue: string | undefined | null): string =>
+  (venue ?? "").trim().toLowerCase();
+
+// The monthly competition is the user's explicit default: it is named for
+// its month and runs to ~21:00 UTC on the month's last day, so after that
+// the next month's Clash is the default.
+const MONTH_NAMES = [
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December",
+];
+const monthlyClashNameFor = (now: Date): string => {
+  const closes = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0, 21));
+  const afterClose = now.getTime() > closes.getTime();
+  const month = afterClose ? (now.getUTCMonth() + 1) % 12 : now.getUTCMonth();
+  return `${MONTH_NAMES[month]} Clash`;
 };
 
 type Source = "mt5" | "cex";
 type AccountKind = "real" | "demo" | "challenge";
-type ForTradersWorkerLaunch = "launched" | "not_alive" | "unknown";
 
 const isForTradersProvider = (value: string) =>
   ["fortraders", "fortradersltd", "fttrading", "fttradingltd"].includes(
     value.replace(/[^a-z]/gi, "").toLowerCase(),
   );
+
+// Instruments are derived from the competition type, never typed: a monthly
+// Clash activates the provider's Forex + indices + crypto + metal (the live
+// policy's allow-list count is shown when known); Wednesday Clash is
+// Forex-only with an empty allow-list (fail-closed).
+const derivedInstrumentsFor = (
+  programName: string,
+  english: boolean,
+  symbolCount?: number,
+): string => {
+  if (/wednesday/i.test(programName)) {
+    return english
+      ? "Forex only · no symbols allow-listed (fail-closed)"
+      : "فوركس فقط · بلا رموز مسموحة (رفض مغلق)";
+  }
+  if (/clash/i.test(programName)) {
+    return symbolCount
+      ? english
+        ? `${symbolCount} symbols · Forex + indices + crypto + metal`
+        : `${symbolCount} رمزاً · فوركس + مؤشرات + كريبتو + معدن`
+      : english
+        ? "Forex + indices + crypto + metal"
+        : "فوركس + مؤشرات + كريبتو + معدن";
+  }
+  return "—";
+};
+
+// The competition window the form submits, derived from the type -- never
+// typed. Monthly: the 1st 12:00 UTC to the last day 21:00 UTC of the
+// default month. Wednesday: the cycle in progress (Wed 14:00 for 24 hours) when
+// one is in progress, else the coming Wednesday 14:00.
+const pad2 = (n: number) => String(n).padStart(2, "0");
+const isoLocal = (d: Date) =>
+  `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+type CompetitionType = "monthly" | "wednesday";
+const competitionWindowFor = (
+  type: CompetitionType,
+  now: Date,
+): { from: string; until: string | null } => {
+  // Wednesday: the cycle in progress when one is in progress, else the
+  // coming Wednesday — the window rule lives in lib/wednesdayCycle
+  // (single source of truth with the list grouping below), not here.
+  // The coming window alone would send Dec 9 during the Dec 2 cycle,
+  // and the server refuses an unpublished event size instead of
+  // guessing one (HTTP 400), so the form must use the current cycle.
+  if (type === "wednesday") return currentWednesdayCycleWindowFor(now);
+  // Monthly: the cycle in progress, or the coming month once this one
+  // has closed -- the window rule lives in lib/monthlyCycle (single
+  // source of truth), not here. The window is UTC with its zone stated
+  // explicitly (Dec 1 12:00+00:00 to Dec 31 21:00+00:00); a naive
+  // "10:00" start is how December was recorded 2h early.
+  return currentMonthlyCycleWindowFor(now);
+};
+const competitionProgramFor = (type: CompetitionType, now: Date): string => {
+  if (type === "wednesday") return "Wednesday Clash";
+  return monthlyClashNameFor(now);
+};
 
 const isVerifiedForTradersScan = (report: OnboardingReport) =>
   report.identity.provider_basis === "probe" &&
@@ -205,7 +294,6 @@ export default function AccountsPage({ lang }: { lang: Language }) {
   // Re-read the list after a successful mutation by bumping `version`; the
   // page never keeps a second copy of server state it might drift from.
   const [version, setVersion] = useState(0);
-  const [competitionView, setCompetitionView] = useState(false);
   const accounts = useData(async () => {
     const res = await api.getAccounts();
     if (!res.ok || res.source !== "live") return res;
@@ -213,11 +301,44 @@ export default function AccountsPage({ lang }: { lang: Language }) {
     // credentials live in the vault, addressed per account, not in the row. So
     // each row's set-flags come from its own read, in parallel, and are merged
     // onto the row. Without this every account would render "missing" and the
-    // one field an operator must trust would be a lie.
+    // one field an operator must trust would be a lie. The same parallel
+    // reads attach the derived list state: live authorization (the trading
+    // badge), the baseline (the balance column) and the risk-policy
+    // override (the one-position guard badge) -- each optional, so a
+    // failed read leaves the field absent instead of inventing a value.
     const withStatus = await Promise.all(
       res.data.map(async (row) => {
-        const status = await api.getAccountCredentialStatus(row.account_id);
-        return status.ok ? { ...row, credentials: status.data } : row;
+        const [status, authorization, liveTrading] = await Promise.all([
+          api.getAccountCredentialStatus(row.account_id),
+          api.getAccountLiveAuthorization(row.account_id),
+          api.getLiveTradingSnapshot(row.account_id),
+        ]);
+        let next: AccountRow = {
+          ...row,
+          ...(status.ok ? { credentials: status.data } : {}),
+          ...(authorization.ok
+            ? { liveAuthorization: authorization.data }
+            : {}),
+          ...(liveTrading.ok ? { liveTrading: liveTrading.data } : {}),
+        };
+        if (venueKey(row.venue) === "mt5") {
+          const [baseline, risk] = await Promise.all([
+            api.getChallengeBaseline(row.account_id),
+            api.getAccountRiskPolicy(row.account_id),
+          ]);
+          if (baseline.ok) {
+            const raw = baseline.data as unknown as {
+              baseline?: {
+                has_baseline?: boolean;
+                start_equity?: number | null;
+                source?: string | null;
+              };
+            };
+            if (raw.baseline) next = { ...next, baseline: raw.baseline };
+          }
+          if (risk.ok) next = { ...next, riskPolicy: risk.data };
+        }
+        return next;
       }),
     );
     return { ...res, data: withStatus };
@@ -243,8 +364,8 @@ export default function AccountsPage({ lang }: { lang: Language }) {
   const [source, setSource] = useState<Source>("mt5");
   const [accountKind, setAccountKind] = useState<AccountKind>("real");
   const [cexVenue, setCexVenue] = useState<Venue>("binance");
-  const [hint, setHint] = useState("");
-  const [server, setServer] = useState("");
+  const [hint, setHint] = useState("For Traders");
+  const [server, setServer] = useState("FTTrading-Server");
   const [login, setLogin] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [secrets, setSecrets] = useState<Record<string, string>>({});
@@ -262,7 +383,9 @@ export default function AccountsPage({ lang }: { lang: Language }) {
   const [wizardError, setWizardError] = useState<string | null>(null);
   const [wizardNotice, setWizardNotice] = useState<string | null>(null);
   const [mt5ProbeEnabled, setMt5ProbeEnabled] = useState<boolean | null>(null);
-  const [challengeProgram, setChallengeProgram] = useState("");
+  const [challengeProgram, setChallengeProgram] = useState(() =>
+    monthlyClashNameFor(new Date()),
+  );
   const [challengePolicyOptionKey, setChallengePolicyOptionKey] = useState("");
   const [challengeEnrollmentSource, setChallengeEnrollmentSource] = useState("");
   const [challengeSetupConfirmed, setChallengeSetupConfirmed] = useState(false);
@@ -271,10 +394,14 @@ export default function AccountsPage({ lang }: { lang: Language }) {
   const [tournamentTemplates, setTournamentTemplates] = useState<
     OnboardingTournamentTemplate[]
   >([]);
-  const [forTradersCredentialsSaved, setForTradersCredentialsSaved] =
-    useState(false);
-  const [forTradersWorkerLaunch, setForTradersWorkerLaunch] =
-    useState<ForTradersWorkerLaunch | null>(null);
+  // The form's competition-type choice (monthly default). It decides the
+  // program, policy and size server-side; the browser never types them.
+  const [competitionType, setCompetitionType] =
+    useState<CompetitionType>("monthly");
+  const [mt5Registration, setMt5Registration] =
+    useState<Mt5RegistrationResult | null>(null);
+  const [actorId, setActorId] = useState<string | null>(null);
+  const [actorEmail, setActorEmail] = useState<string | null>(null);
 
   useEffect(() => {
     let mounted = true;
@@ -295,6 +422,8 @@ export default function AccountsPage({ lang }: { lang: Language }) {
     api.getEntitlementsStatus().then((res) => {
       if (mounted && res.ok && res.source === "live") {
         const owner = res.data?.owner_override === true;
+        setActorId(res.data?.actor ?? null);
+        setActorEmail(res.data?.actor_email ?? null);
         setOwnerOverride(owner);
         setCanRegister(
           (owner || res.data?.subscription_status === "active") &&
@@ -319,19 +448,331 @@ export default function AccountsPage({ lang }: { lang: Language }) {
 
   const sourceLabel = accounts.source;
   const rows = accounts.data ?? [];
+
+  // -- Provider classification (Provider → Server → Account) --------------
+  // The binding recorded for one MT5 account (login + server), if any.
+  // Falls back to a login-only match when the row records no server, so a
+  // binding is still found for a row whose server was never stored.
+  const bindingFor = (row: AccountRow) => {
+    if (venueKey(row.venue) !== "mt5" || challengePrograms.source !== "live") return undefined;
+    const server = (row.venue_server ?? "").trim().toLowerCase();
+    const bindings = challengePrograms.data?.bindings ?? [];
+    const exact = bindings.find(
+      (item) =>
+        item.account_login === row.venue_login &&
+        item.server.trim().toLowerCase() === server,
+    );
+    if (exact || server) return exact;
+    return bindings.find((item) => item.account_login === row.venue_login);
+  };
+
+  // The program a row belongs to. The cloud stores `program` empty on
+  // every account row (verified from the 2026-12-01 02:00 UTC cloud
+  // backup), so the grouping below cannot read it off the row alone: when
+  // the row's own program is empty, derive it from the recorded binding —
+  // the same binding the card already shows as BOUND. A stored program is
+  // never overridden: the binding is a fallback only.
+  const programFor = (row: AccountRow): string =>
+    effectiveProgram(row.program, bindingFor(row)?.program);
+
+  // The policy window for one row (the policy covering its registration
+  // date), from its latest registered version's window — never
+  // hardcoded. Defined here, before the grouping below, because the
+  // Wednesday grouping classifies rows by their cycle window.
+  const programWindowFor = (row: AccountRow) => {
+    if (venueKey(row.venue) !== "mt5") return null;
+    const binding = bindingFor(row);
+    // The program comes from the binding first, then the row itself.
+    if (!(binding?.program ?? row.program ?? "").trim()) return null;
+    if (
+      challengePolicies.source === "loading" ||
+      challengePrograms.source === "loading"
+    ) {
+      return { state: "loading" as const };
+    }
+    if (challengePolicies.source !== "live" || !challengePolicies.data) {
+      return { state: "unavailable" as const };
+    }
+
+    const registrationDate = row.created_at.slice(0, 10);
+    const server = (row.venue_server ?? "").trim().toLowerCase();
+    const provider = binding?.provider ?? row.provider;
+    const program = binding?.program ?? row.program;
+    const candidates = challengePolicies.data.detail.filter((policy) => {
+      if (policy.provider !== provider || policy.program !== program) {
+        return false;
+      }
+      const policyServer = serverText(policy.server).toLowerCase();
+      return !policyServer || policyServer === server;
+    });
+    const exactServer = candidates.filter(
+      (policy) =>
+        Boolean(server) && serverText(policy.server).toLowerCase() === server,
+    );
+    const serverCandidates = exactServer.length
+      ? exactServer
+      : candidates.filter((policy) => !serverText(policy.server));
+    const covering = serverCandidates.filter((policy) => {
+      const starts = policy.effective_from?.slice(0, 10);
+      const ends = policy.effective_until?.slice(0, 10);
+      return (
+        (!registrationDate || !starts || starts <= registrationDate) &&
+        (!registrationDate || !ends || ends >= registrationDate)
+      );
+    });
+    const versionCandidates = covering.length ? covering : serverCandidates;
+    // A closed window is the row's cycle window; an open-ended version is
+    // the program's terms in force, not a cycle. Without this preference
+    // the open-ended Wednesday v3 wins by version and the classification
+    // falls back to the creation date — which misclassifies 1163774 (its
+    // cloud created_at is Nov 26, a re-registration date).
+    const selected = selectWindowPolicy(versionCandidates);
+    if (!selected) return { state: "unmatched" as const };
+
+    const today = new Date();
+    const todayDate = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+    const starts = selected.effective_from?.slice(0, 10) ?? "";
+    const ends = selected.effective_until?.slice(0, 10) ?? "";
+    const state = ends && ends < todayDate
+      ? "expired"
+      : starts && starts > todayDate
+        ? "upcoming"
+        : !starts && !ends
+          ? "undated"
+          : "current";
+    return { state, starts, ends };
+  };
+
+  // -- Accounts list, grouped by program/cycle, then owner (bundle S3) --
+  // The program is the account's real identity (policy, symbols, size,
+  // window and sequencing all derive from it); `accounts.status` is
+  // "active" on every row and useless as a grouping key. Within a group
+  // the viewer-operator sorts first, then other owners, then the login
+  // ascending. The grouping lives here in the UI: GET /accounts sorts by
+  // account_id and knows nothing of the project structure.
+  const isWednesdayRow = (row: AccountRow): boolean =>
+    isWednesdayProgram(programFor(row));
+  const isMonthlyClashRow = (row: AccountRow): boolean =>
+    isMonthlyClashProgram(programFor(row));
+  const sortWithinGroup = (left: AccountRow, right: AccountRow): number => {
+    const leftOwn = actorId !== null && left.owner_user_id === actorId ? 0 : 1;
+    const rightOwn = actorId !== null && right.owner_user_id === actorId ? 0 : 1;
+    return (
+      leftOwn - rightOwn ||
+      (left.owner_user_id ?? "").localeCompare(right.owner_user_id ?? "") ||
+      (left.venue_login ?? "").localeCompare(right.venue_login ?? "")
+    );
+  };
+  type ProgramGroup = {
+    key: string;
+    title: string;
+    subtitle: string;
+    accounts: AccountRow[];
+    emptyNote?: string;
+  };
+  const programGroups = useMemo((): ProgramGroup[] => {
+    // The current monthly cycle is always the current month's program:
+    // until December registers, group 1 is the empty "December Clash —
+    // awaiting registration" slot and November's rows sit in the
+    // archive. Falling back to November as "current" would swallow
+    // the empty slot (a group with rows never renders its emptyNote).
+    const monthlyNow = monthlyClashNameFor(new Date());
+    const currentMonthlyRows = rows
+      .filter((row) => programFor(row) === monthlyNow)
+      .sort(sortWithinGroup);
+    // Wednesday: one 24-hour cycle per account (Wed 14:00 → Thu 14:00
+    // EET). A Wednesday row is current only when its own cycle covers
+    // the cycle in progress or coming; a row whose cycle already ended
+    // (1163774, round 261125, Nov 25 → Nov 26) belongs in the archive.
+    // The program name alone cannot tell cycles apart — every Wednesday
+    // account is "Wednesday Clash" — so the cycle comes from the policy
+    // window covering the row's registration date, falling back to the
+    // creation date when no policy window is recorded. Showing the
+    // latest Wednesday row as "current" would swallow the empty
+    // "awaiting registration" slot for the coming Wednesday — the same
+    // class of bug as the November/December monthly fallback.
+    const wednesdayCycle = currentWednesdayCycleWindowFor(new Date());
+    const wednesdayStartDate = wednesdayCycle.from.slice(0, 10);
+    const wednesdayParts = wednesdayStartDate.split("-").map(Number);
+    const wednesdayLabel = `${MONTH_NAMES[wednesdayParts[1] - 1]} ${wednesdayParts[2]}`;
+    const wednesdayRows = rows
+      .filter(isWednesdayRow)
+      .map((row) => {
+        const window = programWindowFor(row);
+        return {
+          row,
+          cycle: classifyWednesdayCycle(
+            window && "starts" in window
+              ? { starts: window.starts, ends: window.ends }
+              : null,
+            row.created_at,
+            wednesdayStartDate,
+          ),
+        };
+      });
+    const wednesdayCurrentRows = wednesdayRows
+      .filter((item) => item.cycle !== "past")
+      .map((item) => item.row)
+      .sort(sortWithinGroup);
+    const wednesdayPastRows = wednesdayRows
+      .filter((item) => item.cycle === "past")
+      .map((item) => item.row)
+      .sort(sortWithinGroup);
+    const wednesdayHasCurrent = wednesdayRows.some(
+      (item) => item.cycle === "current",
+    );
+    const groups: ProgramGroup[] = [
+      {
+        key: `monthly:${monthlyNow}`,
+        title: monthlyNow,
+        subtitle: "Monthly Clash — current cycle",
+        accounts: currentMonthlyRows,
+        emptyNote: currentMonthlyRows.length === 0
+          ? `${monthlyNow} — awaiting registration`
+          : undefined,
+      },
+      {
+        key: "wednesday",
+        title: "Wednesday Clash",
+        subtitle: `Weekly cycle — Forex only, 24 hours · ${wednesdayLabel} 14:00`,
+        accounts: wednesdayCurrentRows,
+        emptyNote: wednesdayHasCurrent
+          ? undefined
+          : `Wednesday Clash — awaiting registration (${wednesdayLabel})`,
+      },
+      {
+        key: "archive-wednesday",
+        title: "Past Wednesday cycles",
+        subtitle: "Archive — expired 24-hour cycles",
+        accounts: wednesdayPastRows,
+      },
+      {
+        key: "archive",
+        title: "Past monthly cycles",
+        subtitle: "Archive — closed cycles",
+        accounts: rows
+          .filter((row) => isMonthlyClashRow(row) && programFor(row) !== monthlyNow)
+          .sort(sortWithinGroup),
+      },
+      {
+        key: "other",
+        title: "Other venues",
+        subtitle: "Monitoring only",
+        accounts: rows
+          .filter((row) => !isMonthlyClashRow(row) && !isWednesdayRow(row))
+          .sort((a, b) =>
+            (a.venue_login ?? "").localeCompare(b.venue_login ?? "")),
+      },
+    ];
+    return groups.filter((group) => group.accounts.length > 0 || group.emptyNote);
+  }, [rows, actorId, challengePolicies.data, challengePolicies.source, challengePrograms.data, challengePrograms.source]);
+
+  // The latest registered policy for one row's program (for the balance,
+  // symbols and window the row shows). Broker-neutral policies match any
+  // server; a server-specific one matches its own server.
+  const latestPolicyForRow = (row: AccountRow) => {
+    const program = bindingFor(row)?.program ?? row.program ?? "";
+    if (!program || challengePolicies.source !== "live" || !challengePolicies.data) return null;
+    const server = (row.venue_server ?? "").trim().toLowerCase();
+    const candidates = challengePolicies.data.detail.filter(
+      (policy) => policy.program === program,
+    );
+    const exact = candidates.filter(
+      (policy) => server && serverText(policy.server).toLowerCase() === server,
+    );
+    const pool = exact.length
+      ? exact
+      : candidates.filter((policy) => !serverText(policy.server));
+    return [...pool].sort(
+      (a, b) =>
+        (b.effective_from ?? "").localeCompare(a.effective_from ?? "") ||
+        b.policy_version.localeCompare(a.policy_version),
+    )[0] ?? null;
+  };
+
+  // Balance, from data that exists: an observed baseline first; else the
+  // program's policy size, labelled as a policy size and not an observed
+  // balance; else nothing -- never an invented balance.
+  const balanceLabelFor = (row: AccountRow): string => {
+    if (venueKey(row.venue) !== "mt5") return "—";
+    const start = row.baseline?.start_equity;
+    if (row.baseline?.has_baseline && typeof start === "number") {
+      return `$${start.toLocaleString("en-US")} starting balance`;
+    }
+    const policy = latestPolicyForRow(row);
+    if (policy && typeof policy.account_size === "number" && policy.account_size > 0) {
+      return `$${policy.account_size.toLocaleString("en-US")} policy size (not an observed balance)`;
+    }
+    return "—";
+  };
+
+  // Symbols, from the program's live policy: the monthly allow-list count
+  // with the four classes; Wednesday is Forex-only with an empty
+  // allow-list (fail-closed).
+  const symbolsLabelFor = (row: AccountRow): string => {
+    if (venueKey(row.venue) !== "mt5") return "—";
+    const program = bindingFor(row)?.program ?? row.program ?? "";
+    const policy = latestPolicyForRow(row);
+    return derivedInstrumentsFor(
+      program, en, policy?.instruments?.allowed_symbols?.length,
+    );
+  };
+
+  // Strategies: how many bindings this login holds; the rest hold none.
+  const strategiesLabelFor = (row: AccountRow): string => {
+    if (venueKey(row.venue) !== "mt5" || challengePrograms.source !== "live") return "—";
+    const count = (challengePrograms.data?.bindings ?? []).filter(
+      (item) => item.account_login === row.venue_login,
+    ).length;
+    return count === 0 ? "No bindings" : `${count} bound`;
+  };
+
+  // Verification, from the binding source: a terminal-sourced binding is
+  // verified (with its date when the source carries one); a tournament
+  // card is a card; anything unverified says so.
+  const verificationLabelFor = (row: AccountRow): string => {
+    const source = row.binding_source ?? "";
+    const date = source.match(/\d{4}-\d{2}-\d{2}/)?.[0];
+    if (/terminal/i.test(source)) {
+      return date ? `Verified (terminal ${date})` : "Verified (terminal)";
+    }
+    if (/card/i.test(source)) return "Tournament card";
+    if (/unverified/i.test(source)) return "Unverified confirmation";
+    return bindingFor(row) ? "Bound" : "—";
+  };
+
+  // Owner: "You" for the acting principal, the recorded id otherwise.
+  // No email is invented: the row carries an owner id, not an address.
+  const ownerLabelFor = (row: AccountRow): string => {
+    if (actorId !== null && row.owner_user_id === actorId) {
+      return actorEmail ? `You (${actorEmail})` : "You";
+    }
+    return row.owner_user_id || "—";
+  };
+
+  // Timeline status for one grouped competition policy, from the
+  // closed-window selection (lib/timelineStatusForPolicies) — never
+  // hardcoded, and never from the newest version alone: the Wednesday
+  // policy's open-ended v3 would otherwise make a closed cycle look live
+  // while the account card already shows ENDED.
+  const todayDate = (() => {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  })();
   const effectiveVenue: Venue = source === "mt5" ? "mt5" : cexVenue;
+  // Which provider the quick-add panel shows as selected. An empty MT5
+  // hint means the default: For Traders.
+  const quickProviderKey =
+    source === "mt5"
+      ? isForTradersProvider(hint) || !hint.trim()
+        ? "fortraders"
+        : "other"
+      : cexVenue;
   const selectedForTradersProduct = forTradersCatalog.data?.account_types.find(
     (item) => item.id === forTradersProductType,
   );
   const selectedTournamentTemplate = tournamentTemplates.find(
     (item) => item.id === tournamentTemplateId,
-  );
-  const canAutoConnectForTraders = Boolean(
-    approved &&
-      scan &&
-      selectedForTradersProduct?.selection_enabled &&
-      scan.report.identity.provider_product_type === forTradersProductType &&
-      isVerifiedForTradersScan(scan.report),
   );
   const challengePolicyOptions = useMemo(() => {
     if (challengePolicies.source !== "live" || !challengePolicies.data) return [];
@@ -340,7 +781,7 @@ export default function AccountsPage({ lang }: { lang: Language }) {
     for (const policy of challengePolicies.data.detail) {
       const provider = policy.provider.trim();
       const program = policy.program.trim();
-      const policyServer = policy.server?.trim() ?? "";
+      const policyServer = serverText(policy.server);
       const serverKey = policyServer.toLowerCase();
       if (!provider || !program || (enteredServer && serverKey
         && serverKey !== enteredServer)) continue;
@@ -374,6 +815,35 @@ export default function AccountsPage({ lang }: { lang: Language }) {
     && option.provider.toLowerCase() === hint.trim().toLowerCase()
     && option.program.toLowerCase() === challengeProgram.trim().toLowerCase());
   const mt5ProbeDisabled = mt5ProbeEnabled === false;
+
+  // The quick-add panel always asks for the MT5 login and password: the
+  // single submit needs both in every mode (when the probe is disabled the
+  // endpoint stores the credentials unverified and says so, instead of
+  // hiding the field). Its heading says so honestly.
+  const quickAddShowsPassword = source === "mt5";
+  // True while the derived program is still the monthly default (no
+  // registered policy selected yet) — the derived box marks it as such.
+  const isDefaultMonthlyProgram =
+    challengeProgram.trim() === monthlyClashNameFor(new Date());
+
+  // Default the competition to the monthly Clash (the user's explicit
+  // default). When a registered policy exists for that program, select its
+  // option so the default is a real policy; otherwise the monthly name
+  // itself stays as the default and the user can still pick another
+  // competition (e.g. Wednesday Clash → Forex only) in the details step.
+  useEffect(() => {
+    if (challengePolicyOptionKey || !challengePolicyOptions.length) return;
+    const monthly = monthlyClashNameFor(new Date());
+    if (challengeProgram.trim() !== monthly) return;
+    const option = challengePolicyOptions.find(
+      (item) =>
+        item.program.toLowerCase() === monthly.toLowerCase() &&
+        isForTradersProvider(item.provider),
+    );
+    if (!option) return;
+    setChallengePolicyOptionKey(option.key);
+    setHint(option.provider);
+  }, [challengePolicyOptions, challengeProgram, challengePolicyOptionKey]);
   const registrationGateMessage = ownerOverride
     ? en
       ? "Permanent owner access removes the subscription requirement. CAN_TRADE is still required."
@@ -382,81 +852,13 @@ export default function AccountsPage({ lang }: { lang: Language }) {
       ? "Account registration requires an active subscription and CAN_TRADE."
       : "يتطلب تسجيل الحساب اشتراكاً نشطاً واستحقاق CAN_TRADE.";
 
-  const programWindowFor = (row: AccountRow) => {
-    if (row.venue !== "mt5" || !row.program.trim()) return null;
-    if (
-      challengePolicies.source === "loading" ||
-      challengePrograms.source === "loading"
-    ) {
-      return { state: "loading" as const };
-    }
-    if (challengePolicies.source !== "live" || !challengePolicies.data) {
-      return { state: "unavailable" as const };
-    }
-
-    const registrationDate = row.created_at.slice(0, 10);
-    const server = row.venue_server.trim().toLowerCase();
-    const binding =
-      challengePrograms.source === "live"
-        ? challengePrograms.data?.bindings.find(
-            (item) =>
-              item.account_login === row.venue_login &&
-              item.server.trim().toLowerCase() === server,
-          )
-        : undefined;
-    const provider = binding?.provider ?? row.provider;
-    const program = binding?.program ?? row.program;
-    const candidates = challengePolicies.data.detail.filter((policy) => {
-      if (policy.provider !== provider || policy.program !== program) {
-        return false;
-      }
-      const policyServer = policy.server?.trim().toLowerCase() ?? "";
-      return !policyServer || policyServer === server;
-    });
-    const exactServer = candidates.filter(
-      (policy) =>
-        Boolean(server) && policy.server?.trim().toLowerCase() === server,
-    );
-    const serverCandidates = exactServer.length
-      ? exactServer
-      : candidates.filter((policy) => !policy.server?.trim());
-    const covering = serverCandidates.filter((policy) => {
-      const starts = policy.effective_from?.slice(0, 10);
-      const ends = policy.effective_until?.slice(0, 10);
-      return (
-        (!registrationDate || !starts || starts <= registrationDate) &&
-        (!registrationDate || !ends || ends >= registrationDate)
-      );
-    });
-    const versionCandidates = covering.length ? covering : serverCandidates;
-    const selected = versionCandidates.sort(
-      (left, right) =>
-        (right.effective_from ?? "").localeCompare(left.effective_from ?? "") ||
-        right.policy_version.localeCompare(left.policy_version),
-    )[0];
-    if (!selected) return { state: "unmatched" as const };
-
-    const today = new Date();
-    const todayDate = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
-    const starts = selected.effective_from?.slice(0, 10) ?? "";
-    const ends = selected.effective_until?.slice(0, 10) ?? "";
-    const state = ends && ends < todayDate
-      ? "expired"
-      : starts && starts > todayDate
-        ? "upcoming"
-        : !starts && !ends
-          ? "undated"
-          : "current";
-    return { state, starts, ends };
-  };
-
   const resetWizard = () => {
     setStep(1);
     setSource("mt5");
     setAccountKind("real");
     setCexVenue("binance");
-    setHint("");
-    setServer("");
+    setHint("For Traders");
+    setServer("FTTrading-Server");
     setLogin("");
     setDisplayName("");
     setSecrets({});
@@ -468,14 +870,14 @@ export default function AccountsPage({ lang }: { lang: Language }) {
     setRegistrationMode(ownerOverride ? "direct" : "verify");
     setWizardError(null);
     setWizardNotice(null);
-    setChallengeProgram("");
+    setChallengeProgram(monthlyClashNameFor(new Date()));
+    setCompetitionType("monthly");
+    setMt5Registration(null);
     setChallengePolicyOptionKey("");
     setChallengeEnrollmentSource("");
     setChallengeSetupConfirmed(false);
     setForTradersProductType("");
     setTournamentTemplateId("");
-    setForTradersCredentialsSaved(false);
-    setForTradersWorkerLaunch(null);
   };
 
   const applyCandidate = (candidate: OnboardingCandidate) => {
@@ -854,6 +1256,70 @@ export default function AccountsPage({ lang }: { lang: Language }) {
     setStep(4);
   };
 
+  // The form's single submit: one call to the orchestrated endpoint with
+  // login + password + competition type + derived window. The server derives
+  // the server, provider, program, policy and size, and performs the whole
+  // registration. Never grants live consent, binds a strategy, or starts an
+  // engine: the account stays monitoring-only until those separate,
+  // governed steps happen.
+  const submitMt5Registration = async () => {
+    setWizardError(null);
+    setWizardNotice(null);
+    if (!canRegister) {
+      setWizardError(registrationGateMessage);
+      return;
+    }
+    const submittedLogin = login.trim();
+    const submittedPassword = secrets.password ?? "";
+    if (!submittedLogin || !submittedPassword.trim()) {
+      setWizardError(
+        en
+          ? "Enter the MT5 login and password."
+          : "أدخل رقم حساب MT5 وكلمة المرور.",
+      );
+      return;
+    }
+    const window = competitionWindowFor(competitionType, new Date());
+    setWizardBusy(true);
+    const res = await api.registerMt5Account({
+      login: submittedLogin,
+      password: submittedPassword,
+      competition_type: competitionType,
+      effective_from: window.from,
+      effective_until: window.until,
+    });
+    setWizardBusy(false);
+    if (!res.ok || res.source !== "live") {
+      setWizardError(res.error ?? (en ? "Registration refused" : "رُفض التسجيل"));
+      return;
+    }
+    setMt5Registration(res.data);
+    setLogin("");
+    setSecrets({});
+    setVersion((v) => v + 1);
+    const flags: string[] = [];
+    if (res.data.server?.status === "pending_hub_credentials") {
+      flags.push(
+        en ? "server pending Hub credentials" : "الخادم بانتظار بيانات الـ Hub",
+      );
+    }
+    if (res.data.verification === "stored_unverified_probe_disabled") {
+      flags.push(
+        en
+          ? "credentials stored unverified (probe disabled)"
+          : "البيانات محفوظة غير متحقق منها (الفحص معطّل)",
+      );
+    }
+    if (res.data.ea_question) {
+      flags.push(en ? "EA question pending in writing" : "سؤال الـ EA معلّق كتابياً");
+    }
+    setWizardNotice(
+      en
+        ? `Registered ${res.data.program} ${submittedLogin} — monitoring only.${flags.length ? ` ${flags.join("; ")}.` : ""}`
+        : `تم تسجيل ${res.data.program} ${submittedLogin} — مراقبة فقط.${flags.length ? ` ${flags.join("؛ ")}.` : ""}`,
+    );
+  };
+
   const vaultPayload = (): Record<string, string> => {
     if (source === "mt5") {
       return { login: login.trim(), password: secrets.password ?? "", server: server.trim() };
@@ -897,90 +1363,6 @@ export default function AccountsPage({ lang }: { lang: Language }) {
     setVersion((v) => v + 1);
   };
 
-  const saveAndStartForTradersWorker = async () => {
-    if (mt5ProbeDisabled) {
-      setWizardError(
-        en
-          ? "MT5 credential verification is disabled on this deployment."
-          : "التحقق من بيانات MT5 معطّل في هذا النشر.",
-      );
-      return;
-    }
-    if (
-      !approved?.account.account_id ||
-      !scan ||
-      !isVerifiedForTradersScan(scan.report) ||
-      !forTradersProductType ||
-      scan.report.identity.provider_product_type !== forTradersProductType
-    ) {
-      setWizardError(en
-        ? "A verified For Traders MT5 scan is required."
-        : "يلزم فحص MT5 موثّق لحساب For Traders.");
-      return;
-    }
-    setWizardBusy(true);
-    setWizardError(null);
-    setWizardNotice(null);
-    if (!forTradersCredentialsSaved) {
-      const saved = await api.setAccountCredentials(
-        approved.account.account_id,
-        vaultPayload(),
-      );
-      if (!saved.ok) {
-        setWizardBusy(false);
-        setWizardError(
-          saved.error ??
-            (en ? "The account is registered, but credentials were not saved." : "سُجل الحساب لكن لم تُحفظ بيانات الاعتماد."),
-        );
-        return;
-      }
-      setForTradersCredentialsSaved(true);
-      setSecrets({});
-    }
-
-    const runtime = await api.startAccountRuntime(approved.account.account_id);
-    setWizardBusy(false);
-    if (!runtime.ok) {
-      setWizardNotice(
-        en
-          ? "Credentials are saved. The worker did not start; retry or use Manage to inspect the account."
-          : "حُفظت بيانات الاعتماد. لم يبدأ العامل؛ أعد المحاولة أو استخدم إدارة لفحص الحساب.",
-      );
-      setWizardError(runtime.error ?? (en ? "Worker start refused" : "رُفض تشغيل العامل"));
-      return;
-    }
-    if (!runtime.data.started) {
-      setWizardNotice(
-        en
-          ? "Credentials are saved, but the worker start was not confirmed."
-          : "حُفظت بيانات الاعتماد، لكن لم يتأكد بدء العامل.",
-      );
-      setWizardError(en ? "Worker start was not confirmed." : "لم يتأكد بدء العامل.");
-      return;
-    }
-
-    const launchState: ForTradersWorkerLaunch =
-      runtime.data.process_alive === true
-        ? "launched"
-        : runtime.data.process_alive === false
-          ? "not_alive"
-          : "unknown";
-    setForTradersWorkerLaunch(launchState);
-    setVersion((v) => v + 1);
-    setWizardNotice(
-      launchState === "launched"
-        ? en
-          ? "Worker process is alive. Confirm it connects to the intended account before starting any decision desk; trading remains off."
-          : "عملية العامل حية. تحقق من اتصالها بالحساب المقصود قبل تشغيل أي مكتب قرارات؛ يظل التداول متوقفاً."
-        : launchState === "not_alive"
-          ? en
-            ? "The worker process is not alive. Inspect its runtime status before any retry; the decision desk and trading remain off."
-            : "عملية العامل ليست حية. افحص حالة التشغيل قبل أي إعادة محاولة؛ يظل مكتب القرارات والتداول متوقفين."
-          : en
-            ? "The worker launch was accepted, but process liveness is unknown. Verify runtime status before starting a decision desk; trading remains off."
-            : "قُبل تشغيل العامل لكن حالة العملية غير معروفة. تحقق من حالة التشغيل قبل تشغيل مكتب قرارات؛ يظل التداول متوقفاً.",
-    );
-  };
 
   // -- existing account management ---------------------------------------
   const openEditor = (row: AccountRow) => {
@@ -997,7 +1379,7 @@ export default function AccountsPage({ lang }: { lang: Language }) {
   const saveCredentials = async (row: AccountRow) => {
     setRowError(null);
     setRowNote(null);
-    if (row.venue === "mt5" && mt5ProbeDisabled) {
+    if (venueKey(row.venue) === "mt5" && mt5ProbeDisabled) {
       setRowError(
         en
           ? "MT5 credential verification is disabled on this deployment; credentials were not sent."
@@ -1005,7 +1387,7 @@ export default function AccountsPage({ lang }: { lang: Language }) {
       );
       return;
     }
-    const fields = VENUE_FIELDS[(row.venue as Venue)] ?? [];
+    const fields = VENUE_FIELDS[(venueKey(row.venue) as Venue)] ?? [];
     const payload: Record<string, string> = {};
     for (const f of fields) {
       const val = draft[f.key];
@@ -1053,8 +1435,8 @@ export default function AccountsPage({ lang }: { lang: Language }) {
         title={en ? "Accounts" : "الحسابات"}
         subtitle={
           en
-            ? "Register an account directly as unverified, or use a read-only probe first. Registration never stores credentials, creates a baseline, or arms live trading."
-            : "سجّل الحساب مباشرةً كغير متحقق، أو استخدم فحصاً للقراءة فقط أولاً. التسجيل لا يحفظ بيانات الاعتماد ولا ينشئ خط أساس ولا يفعّل التداول الحي."
+            ? "One entry point: MT5 login + password, and the server, program, policy and size are derived. Registration never creates a baseline or arms live trading."
+            : "مدخل واحد: رقم MT5 وكلمة المرور، والخادم والبرنامج والسياسة والحجم مشتقة. التسجيل لا ينشئ خط أساس ولا يفعّل التداول الحي."
         }
         lang={lang}
         actions={
@@ -1065,33 +1447,9 @@ export default function AccountsPage({ lang }: { lang: Language }) {
         }
       />
 
-      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: "1rem" }}>
-        <Btn
-          variant={!competitionView ? "primary" : "ghost"}
-          onClick={() => setCompetitionView(false)}
-        >
-          {en ? "Accounts" : "الحسابات"}
-        </Btn>
-        <Btn
-          variant={competitionView ? "primary" : "ghost"}
-          onClick={() => setCompetitionView(true)}
-        >
-          {en ? "Competition Management" : "إدارة المسابقات"}
-        </Btn>
-      </div>
-
-      {competitionView ? (
-        <ChallengeManager
-          lang={lang}
-          accounts={rows}
-          accountsSource={accounts.source}
-          accountsError={accounts.error}
-          onChanged={() => setVersion((current) => current + 1)}
-        />
-      ) : (
-      <>
+      {/* Unified registry — accounts and competitions on one page; no toggle. */}
       {/* Smart Account Onboarding wizard */}
-      <Card style={{ marginBottom: "1.25rem" }}>
+      <Card className="glass-panel" style={{ marginBottom: "1.25rem" }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
           <SectionLabel lang={lang}>{en ? "SMART ACCOUNT ONBOARDING" : "إضافة حساب ذكية"}</SectionLabel>
           {step !== 1 && (
@@ -1115,8 +1473,219 @@ export default function AccountsPage({ lang }: { lang: Language }) {
           </div>
         )}
 
+        {/* Quick add — the first thing shown: provider, login + password,
+            everything else derived. The step machine behind it is unchanged. */}
+        {step === 1 && (
+          <div className="glass-panel registry-glass-card" style={{ marginTop: 14 }}>
+            <SectionLabel lang={lang}>
+              {source === "mt5"
+                ? quickAddShowsPassword
+                  ? en ? "QUICK ADD — LOGIN & PASSWORD" : "إضافة سريعة — رقم الحساب وكلمة المرور"
+                  : en ? "QUICK ADD — ACCOUNT NUMBER" : "إضافة سريعة — رقم الحساب"
+                : en ? "QUICK ADD — UID & API KEYS" : "إضافة سريعة — المعرّف ومفاتيح API"}
+            </SectionLabel>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+              <Btn
+                variant={quickProviderKey === "fortraders" ? "primary" : "ghost"}
+                onClick={() => {
+                  setSource("mt5");
+                  setCompetitionType("monthly");
+                  setChallengeProgram(monthlyClashNameFor(new Date()));
+                  setHint("For Traders");
+                  setServer("FTTrading-Server");
+                  setDiscovery(null);
+                  setScan(null);
+                  setChallengeSetupConfirmed(false);
+                  setWizardNotice(null);
+                }}
+              >
+                For Traders
+              </Btn>
+              {(["okx", "binance", "bybit"] as Venue[]).map((v) => (
+                <Btn
+                  key={v}
+                  variant={quickProviderKey === v ? "primary" : "ghost"}
+                  onClick={() => {
+                    setSource("cex");
+                    setCexVenue(v);
+                    setHint(VENUE_LABEL[v]);
+                    setServer("");
+                    setDiscovery(null);
+                    setScan(null);
+                    setChallengeSetupConfirmed(false);
+                    setWizardNotice(null);
+                  }}
+                >
+                  {VENUE_LABEL[v]}
+                </Btn>
+              ))}
+            </div>
+            {source === "mt5" && quickProviderKey === "fortraders" && (
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+                {(["monthly", "wednesday"] as CompetitionType[]).map((type) => (
+                  <Btn
+                    key={type}
+                    variant={competitionType === type ? "primary" : "ghost"}
+                    onClick={() => {
+                      setCompetitionType(type);
+                      setChallengeProgram(competitionProgramFor(type, new Date()));
+                      setHint("For Traders");
+                      setServer("FTTrading-Server");
+                    }}
+                  >
+                    {type === "monthly"
+                      ? en ? "Monthly Clash" : "المسابقة الشهرية"
+                      : en ? "Wednesday Clash" : "مسابقة الأربعاء"}
+                  </Btn>
+                ))}
+              </div>
+            )}
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "end" }}>
+              {source === "mt5" ? (
+                <>
+                  <Field
+                    lang={lang}
+                    label={en ? "MT5 login" : "رقم حساب MT5"}
+                    value={login}
+                    onChange={(value) => {
+                      setLogin(value);
+                      setChallengeEnrollmentSource("");
+                      setChallengeSetupConfirmed(false);
+                    }}
+                  />
+                  <Field
+                    lang={lang}
+                    label="password"
+                    secret
+                    value={secrets.password ?? ""}
+                    onChange={(v) => setSecrets((s) => ({ ...s, password: v }))}
+                  />
+                  <div style={{ fontSize: "0.72rem", color: "var(--muted-foreground)", fontFamily: ff(lang), paddingBottom: 6 }}>
+                    {en ? "Server (auto-derived): " : "الخادم (مشتق تلقائياً): "}
+                    {server || "FTTrading-Server"}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <Field
+                    lang={lang}
+                    label={en ? "account UID" : "معرّف الحساب"}
+                    value={login}
+                    onChange={(value) => {
+                      setLogin(value);
+                      setChallengeEnrollmentSource("");
+                      setChallengeSetupConfirmed(false);
+                    }}
+                  />
+                  <Field
+                    lang={lang}
+                    label="api_key"
+                    value={secrets.api_key ?? ""}
+                    onChange={(v) => setSecrets((s) => ({ ...s, api_key: v }))}
+                  />
+                  <Field
+                    lang={lang}
+                    label="api_secret"
+                    secret
+                    value={secrets.api_secret ?? ""}
+                    onChange={(v) => setSecrets((s) => ({ ...s, api_secret: v }))}
+                  />
+                  {cexVenue === "okx" && (
+                    <Field
+                      lang={lang}
+                      label="passphrase"
+                      secret
+                      value={secrets.passphrase ?? ""}
+                      onChange={(v) => setSecrets((s) => ({ ...s, passphrase: v }))}
+                    />
+                  )}
+                </>
+              )}
+            </div>
+            <div style={{ display: "grid", gap: 4, marginTop: 12, padding: 10, border: "1px solid var(--border)", borderRadius: 8, fontSize: "0.72rem", fontFamily: ff(lang) }}>
+              <div>
+                <span style={{ color: "var(--muted-foreground)" }}>{en ? "Program (derived): " : "البرنامج (مشتق): "}</span>
+                {(selectedChallengePolicyOption?.program || challengeProgram.trim()) ||
+                  (en ? "choose a competition in the details step below" : "اختر مسابقة في خطوة التفاصيل أدناه")}
+                {!selectedChallengePolicyOption && isDefaultMonthlyProgram && (
+                  <span style={{ color: "var(--muted-foreground)" }}>
+                    {en ? " (default)" : " (افتراضي)"}
+                  </span>
+                )}
+              </div>
+              <div>
+                <span style={{ color: "var(--muted-foreground)" }}>{en ? "Instruments (derived): " : "الأدوات (مشتقة): "}</span>
+                {(selectedChallengePolicyOption?.program || challengeProgram.trim())
+                  ? derivedInstrumentsFor(
+                      selectedChallengePolicyOption?.program || challengeProgram.trim(),
+                      en,
+                      selectedChallengePolicyOption?.policies[0]?.instruments?.allowed_symbols?.length,
+                    )
+                  : derivedInstrumentsFor(competitionProgramFor(competitionType, new Date()), en)}
+              </div>
+              <div>
+                <span style={{ color: "var(--muted-foreground)" }}>{en ? "Position sizing (derived): " : "حجم المركز (مشتق): "}</span>
+                {en ? "6% of equity — pilot cap" : "٦٪ من رأس المال — سقف تجريبي"}
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
+              {source === "mt5" && (
+                <Btn variant="primary" onClick={submitMt5Registration} disabled={wizardBusy || !canRegister}>
+                  {wizardBusy
+                    ? en ? "Registering…" : "جارٍ التسجيل…"
+                    : en ? "Register account" : "تسجيل الحساب"}
+                </Btn>
+              )}
+              <Btn variant="primary" onClick={runDiscover} disabled={wizardBusy}>
+                {wizardBusy
+                  ? en ? "Searching…" : "جارٍ البحث…"
+                  : en ? "Continue to details & scan" : "متابعة إلى التفاصيل والفحص"}
+              </Btn>
+            </div>
+            {mt5Registration && (
+              <div role="status" style={{ display: "grid", gap: 4, marginTop: 12, padding: 10, border: "1px solid var(--border)", borderRadius: 8, fontSize: "0.72rem", fontFamily: ff(lang) }}>
+                <div>
+                  <span style={{ color: "var(--muted-foreground)" }}>{en ? "Registered: " : "تم التسجيل: "}</span>
+                  {mt5Registration.program} {mt5Registration.account?.venue_login ?? ""}
+                </div>
+                <div>
+                  <span style={{ color: "var(--muted-foreground)" }}>{en ? "Verification: " : "التحقق: "}</span>
+                  {mt5Registration.verification}
+                </div>
+                <div>
+                  <span style={{ color: "var(--muted-foreground)" }}>{en ? "Server: " : "الخادم: "}</span>
+                  {mt5Registration.server?.resolved
+                    ? mt5Registration.server.server
+                    : en ? "pending Hub credentials" : "بانتظار بيانات الـ Hub"}
+                </div>
+                <div>
+                  <span style={{ color: "var(--muted-foreground)" }}>{en ? "Baseline: " : "خط الأساس: "}</span>
+                  {en ? "pending terminal capture" : "بانتظار التقاط الطرفية"}
+                </div>
+                <div>
+                  <span style={{ color: "var(--muted-foreground)" }}>{en ? "Trading: " : "التداول: "}</span>
+                  {en ? "monitoring only — no live consent granted" : "مراقبة فقط — بلا موافقة حية"}
+                </div>
+                {mt5Registration.ea_question && (
+                  <div style={{ color: "#f59e0b" }}>
+                    {en ? "EA question pending in writing." : "سؤال الـ EA معلّق كتابياً."}
+                  </div>
+                )}
+              </div>
+            )}
+            <div style={hintStyle(en, lang)}>
+              {en
+                ? "Discovery is read-only. Program, instruments and sizing are derived from the competition — they are shown, not typed."
+                : "الاكتشاف للقراءة فقط. البرنامج والأدوات والحجم مشتقة من المسابقة — تُعرض ولا تُكتب."}
+            </div>
+          </div>
+        )}
+
         {step === 1 && (
           <div style={{ marginTop: 12 }}>
+            <div style={{ fontSize: "0.68rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)", letterSpacing: "0.07em", marginBottom: 8 }}>
+              {en ? "SETUP DETAILS — SOURCE, TYPE & DISCOVERY" : "تفاصيل الإعداد — المصدر والنوع والاكتشاف"}
+            </div>
             <div style={labelStyle}>{en ? "1 · SOURCE" : "١ · المصدر"}</div>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
               {(["mt5", "cex"] as Source[]).map((s) => (
@@ -1552,6 +2121,7 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                 </label>
                 {selectedChallengePolicyOption?.policies.map((policy) => {
                   const drawdown = policy.max_drawdown;
+                  const windowOffsetText = serverText(policy.window_utc_offset_hours);
                   const drawdownLabel = drawdown?.status === "known"
                     && typeof drawdown.value === "number"
                     ? `${drawdown.value * 100}%`
@@ -1572,9 +2142,9 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                       <div>
                         {en ? "Window" : "الفترة"}: {policy.effective_from || "—"}
                         {" → "}{policy.effective_until || "—"}
-                        {" · "}{policy.window_utc_offset_hours == null
-                          ? (en ? "UTC offset unknown" : "إزاحة UTC مجهولة")
-                          : `UTC${policy.window_utc_offset_hours >= 0 ? "+" : ""}${policy.window_utc_offset_hours}`}
+                        {" · "}{windowOffsetText
+                          ? `UTC${Number(windowOffsetText) >= 0 ? "+" : ""}${windowOffsetText}`
+                          : (en ? "UTC offset unknown" : "إزاحة UTC مجهولة")}
                       </div>
                       <div style={{ overflowWrap: "anywhere", color: "var(--muted-foreground)" }}>
                         {en ? "Size source" : "مصدر الرصيد"}: {policy.account_size_source || (en ? "not recorded" : "غير مسجل")}
@@ -1794,7 +2364,7 @@ export default function AccountsPage({ lang }: { lang: Language }) {
             </div>
             <div style={{ fontFamily: fd(lang), fontSize: "0.9rem", marginBottom: 4 }}>
               {directRegistration.account.display_name ||
-                `${VENUE_LABEL[directRegistration.account.venue] ?? directRegistration.account.venue} ${directRegistration.account.venue_login}`}
+                `${VENUE_LABEL[venueKey(directRegistration.account.venue)] ?? directRegistration.account.venue} ${directRegistration.account.venue_login}`}
             </div>
             <div style={{ fontFamily: "var(--font-mono)", fontSize: "0.68rem", color: "var(--muted-foreground)", marginBottom: 8 }}>
               {directRegistration.account.venue}
@@ -1853,7 +2423,7 @@ export default function AccountsPage({ lang }: { lang: Language }) {
             </div>
             <div style={{ fontFamily: fd(lang), fontSize: "0.9rem", marginBottom: 4 }}>
               {approved.account.display_name ||
-                `${VENUE_LABEL[approved.account.venue] ?? approved.account.venue} ${approved.account.venue_login}`}
+                `${VENUE_LABEL[venueKey(approved.account.venue)] ?? approved.account.venue} ${approved.account.venue_login}`}
             </div>
             <div style={{ fontFamily: "var(--font-mono)", fontSize: "0.68rem", color: "var(--muted-foreground)", marginBottom: 8 }}>
               {approved.account.venue}
@@ -1888,8 +2458,8 @@ export default function AccountsPage({ lang }: { lang: Language }) {
             )}
             <div style={hintStyle(en, lang)}>
               {en
-                ? "The account is added. Live trading stays off until its provider/program binding, sourced policy, baseline, and all Risk Governor gates are satisfied. For verified For Traders MT5 accounts, you can explicitly save credentials and start a monitoring worker below; this does not start the decision desk or place trades."
-                : "أُضيف الحساب. يبقى التداول الحي متوقفاً حتى استيفاء ربط المزوّد/البرنامج والسياسة الموثقة وخط الأساس وكل بوابات حاكم المخاطر. لحسابات For Traders MT5 الموثقة، يمكنك صراحةً حفظ بيانات الاعتماد وبدء عامل مراقبة أدناه؛ ولا يشغّل ذلك مكتب القرارات أو يرسل أوامر."}
+                ? "The account is added. Live trading stays off until its provider/program binding, sourced policy, baseline, and all Risk Governor gates are satisfied. Store the MT5 credentials below to finish registration; the Host starts the account worker once the account is enrolled. This does not start the decision desk or place trades."
+                : "أُضيف الحساب. يبقى التداول الحي متوقفاً حتى استيفاء ربط المزوّد/البرنامج والسياسة الموثقة وخط الأساس وكل بوابات حاكم المخاطر. احفظ بيانات MT5 أدناه لإنهاء التسجيل؛ ويبدأ الـ Host عامل الحساب متى سُجّل الحساب. ولا يشغّل ذلك مكتب القرارات أو يرسل أوامر."}
             </div>
             {source === "mt5" && mt5ProbeDisabled && (
               <div style={{ ...hintStyle(en, lang), color: "#f59e0b", marginTop: 8 }}>
@@ -1899,59 +2469,19 @@ export default function AccountsPage({ lang }: { lang: Language }) {
               </div>
             )}
             <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
-              {canAutoConnectForTraders ? (
-                <>
-                  <Btn
-                    variant="primary"
-                    onClick={saveAndStartForTradersWorker}
-                    disabled={wizardBusy || forTradersWorkerLaunch !== null}
-                  >
-                    {wizardBusy
-                      ? en ? "Saving & starting…" : "جارٍ الحفظ والتشغيل…"
-                      : forTradersWorkerLaunch
-                        ? en ? "Worker start submitted" : "أُرسل طلب بدء العامل"
-                        : forTradersCredentialsSaved
-                          ? en ? "Retry worker start" : "إعادة محاولة بدء العامل"
-                          : en ? "Save credentials & start monitor" : "حفظ البيانات وبدء المراقبة"}
-                  </Btn>
-                  <Btn
-                    variant="ghost"
-                    onClick={() => finishWizard(true)}
-                    disabled={wizardBusy}
-                  >
-                    {en ? "Store credentials only" : "حفظ بيانات الاعتماد فقط"}
-                  </Btn>
-                </>
-              ) : (
-                <Btn
-                  variant="primary"
-                  onClick={() => finishWizard(true)}
-                  disabled={wizardBusy || (source === "mt5" && mt5ProbeDisabled)}
-                >
-                  {wizardBusy
-                    ? en ? "Storing…" : "جارٍ الحفظ…"
-                    : en ? "Store credentials & finish" : "حفظ البيانات والانتهاء"}
-                </Btn>
-              )}
+              <Btn
+                variant="primary"
+                onClick={() => finishWizard(true)}
+                disabled={wizardBusy || (source === "mt5" && mt5ProbeDisabled)}
+              >
+                {wizardBusy
+                  ? en ? "Storing…" : "جارٍ الحفظ…"
+                  : en ? "Store credentials & finish" : "حفظ البيانات والانتهاء"}
+              </Btn>
               <Btn variant="ghost" onClick={() => finishWizard(false)} disabled={wizardBusy}>
                 {en ? "Finish without storing" : "الانتهاء دون حفظ"}
               </Btn>
             </div>
-            {forTradersWorkerLaunch && (
-              <div style={{ ...hintStyle(en, lang), marginTop: 10 }}>
-                {forTradersWorkerLaunch === "launched"
-                  ? en
-                    ? "The worker process is alive; verify its account connection in Manage before starting a decision desk."
-                    : "عملية العامل حية؛ تحقق من اتصال الحساب في إدارة قبل تشغيل مكتب القرارات."
-                  : forTradersWorkerLaunch === "not_alive"
-                    ? en
-                      ? "The worker process is not alive. Inspect runtime status in Manage before retrying."
-                      : "عملية العامل ليست حية. افحص حالة التشغيل في إدارة قبل إعادة المحاولة."
-                    : en
-                      ? "The worker start was accepted, but process liveness is unknown. Verify runtime status in Manage."
-                      : "قُبل بدء العامل لكن حالة العملية غير معروفة. تحقق من حالة التشغيل في إدارة."}
-              </div>
-            )}
           </div>
         )}
 
@@ -1966,6 +2496,17 @@ export default function AccountsPage({ lang }: { lang: Language }) {
           </div>
         )}
       </Card>
+
+      {/* Registry — grouped by program/cycle, then owner (bundle S3) */}
+      <div style={{ marginTop: "0.5rem" }}>
+        <SectionLabel lang={lang}>{en ? "ACCOUNTS REGISTRY" : "سجل الحسابات"}</SectionLabel>
+        <div className="registry-gold-rule" />
+        <div style={{ fontSize: "0.72rem", color: "var(--muted-foreground)", marginBottom: "1rem", fontFamily: ff(lang) }}>
+          {en
+            ? "Grouped by program and cycle, then owner. The login is the account's identity; the trading badge is derived from live authorization, never from the record status."
+            : "مجمّعة حسب البرنامج والدورة ثم المالك. الرقم هو هوية الحساب؛ وشارة التداول مشتقة من الموافقة الحية لا من حالة السجل."}
+        </div>
+      </div>
 
       {/* List */}
       {sourceLabel !== "live" && (
@@ -1989,36 +2530,120 @@ export default function AccountsPage({ lang }: { lang: Language }) {
         <EmptyState
           lang={lang}
           title={en ? "No accounts yet" : "لا حسابات بعد"}
-          hint={en ? "Use the onboarding flow above to add your first account." : "استخدم تدفّق الإضافة أعلاه لإضافة أول حساب."}
+          hint={
+            en ? "Use the form above to add your first account." : "استخدم النموذج أعلاه لإضافة أول حساب."
+          }
         />
       )}
 
       {sourceLabel === "live" &&
-        rows.map((row) => {
+        programGroups.map((group) => (
+          <div key={group.key} style={{ marginBottom: "1.5rem" }}>
+            <div style={{ display: "flex", alignItems: "baseline", gap: 10, flexWrap: "wrap" }}>
+              <h2 style={{ fontFamily: fd(lang), fontSize: "1.05rem", fontWeight: 600, margin: 0 }}>
+                {group.title}
+              </h2>
+              <span style={{ fontFamily: "var(--font-mono)", fontSize: "0.7rem", color: "var(--muted-foreground)" }}>
+                {group.subtitle}
+              </span>
+              <span style={{ fontFamily: "var(--font-mono)", fontSize: "0.66rem", color: "var(--muted-foreground)" }}>
+                {group.accounts.length}{" "}
+                {group.accounts.length === 1
+                  ? en ? "account" : "حساب"
+                  : en ? "accounts" : "حسابات"}
+              </span>
+            </div>
+            <div className="registry-gold-rule" />
+            {group.accounts.length === 0 && group.emptyNote && (
+              <div className="glass-panel registry-glass-card" style={{ borderStyle: "dashed", opacity: 0.7 }}>
+                <div style={{ fontFamily: fd(lang), fontWeight: 600, fontSize: "0.9rem" }}>
+                  {group.emptyNote}
+                </div>
+              </div>
+            )}
+            {group.accounts.map((row) => {
           const creds = row.credentials;
           const complete = creds?.complete ?? false;
-          const fields = VENUE_FIELDS[row.venue as Venue] ?? [];
+          const fields = VENUE_FIELDS[venueKey(row.venue) as Venue] ?? [];
           const open = openId === row.account_id;
           const programWindow = programWindowFor(row);
+          const binding = bindingFor(row);
           return (
-            <Card key={row.account_id} style={{ marginBottom: "0.85rem" }}>
+            <Card key={row.account_id} className="glass-panel" style={{ marginBottom: "0.85rem" }}>
               <div style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
                 <div>
                   <div style={{ fontFamily: fd(lang), fontWeight: 600, fontSize: "0.95rem" }}>
-                    {row.display_name || `${VENUE_LABEL[row.venue] ?? row.venue} ${row.venue_login}`}
+                    {row.display_name ||
+                      ((binding?.program ?? row.program)
+                        ? `${binding?.program ?? row.program} ${row.venue_login}`
+                        : `${VENUE_LABEL[venueKey(row.venue)] ?? row.venue} ${row.venue_login}`)}
                   </div>
                   <div style={{ fontFamily: "var(--font-mono)", fontSize: "0.7rem", color: "var(--muted-foreground)", marginTop: 3 }}>
-                    {VENUE_LABEL[row.venue] ?? row.venue}
+                    {VENUE_LABEL[venueKey(row.venue)] ?? row.venue}
                     {row.venue_login ? ` · ${row.venue_login}` : ""}
                     {row.venue_server ? ` · ${row.venue_server}` : ""}
                     {row.venue_currency ? ` · ${row.venue_currency}` : ""}
                   </div>
-                  {(row.provider || row.program) && (
-                    <div style={{ fontFamily: "var(--font-mono)", fontSize: "0.64rem", color: "var(--muted-foreground)", marginTop: 2 }}>
-                      {row.provider}
-                      {row.program ? ` · ${row.program}` : ""}
+                  <div style={{ fontFamily: "var(--font-mono)", fontSize: "0.64rem", color: "var(--muted-foreground)", marginTop: 2 }}>
+                    {en ? "Owner: " : "المالك: "}{ownerLabelFor(row)}
+                    {row.provider ? ` · ${row.provider}` : ""}
+                  </div>
+                  {venueKey(row.venue) === "mt5" && (binding || row.program) ? (
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", marginTop: 6 }}>
+                      <span style={{ fontSize: "0.68rem", color: "var(--muted-foreground)", fontFamily: ff(lang) }}>
+                        {en ? "Competition:" : "المسابقة:"}
+                      </span>
+                      <strong style={{ fontSize: "0.72rem", fontFamily: fd(lang) }}>
+                        {binding?.program ?? row.program}
+                      </strong>
+                      {programWindow && programWindow.state !== "loading" && programWindow.state !== "unavailable" && programWindow.state !== "unmatched" && (
+                        <StateChip
+                          label={
+                            programWindow.state === "current"
+                              ? en ? "LIVE" : "حية"
+                              : programWindow.state === "upcoming"
+                                ? en ? "UPCOMING" : "قادمة"
+                                : programWindow.state === "expired"
+                                  ? en ? "ENDED" : "منتهية"
+                                  : en ? "UNDATED" : "بلا تواريخ"
+                          }
+                          color={
+                            programWindow.state === "current"
+                              ? "#22c55e"
+                              : programWindow.state === "upcoming"
+                                ? "#38bdf8"
+                                : "#f59e0b"
+                          }
+                        />
+                      )}
+                      <StateChip
+                        label={binding ? (en ? "BOUND" : "مرتبط") : (en ? "UNBOUND" : "غير مرتبط")}
+                        color={binding ? "#22c55e" : "#f59e0b"}
+                      />
                     </div>
-                  )}
+                  ) : venueKey(row.venue) !== "mt5" ? (
+                    <div style={{ fontSize: "0.68rem", color: "var(--muted-foreground)", marginTop: 6, fontFamily: ff(lang) }}>
+                      {en ? "CEX — no competition" : "منصة عملات — بلا مسابقة"}
+                    </div>
+                  ) : null}
+                  <div style={{ display: "grid", gap: 2, marginTop: 6, fontSize: "0.68rem", fontFamily: ff(lang) }}>
+                    <div>
+                      <span style={{ color: "var(--muted-foreground)" }}>{en ? "Balance: " : "الرصيد: "}</span>
+                      {balanceLabelFor(row)}
+                    </div>
+                    <div>
+                      <span style={{ color: "var(--muted-foreground)" }}>{en ? "Symbols: " : "الرموز: "}</span>
+                      {symbolsLabelFor(row)}
+                    </div>
+                    <div>
+                      <span style={{ color: "var(--muted-foreground)" }}>{en ? "Strategies: " : "الاستراتيجيات: "}</span>
+                      {strategiesLabelFor(row)}
+                    </div>
+                    <div>
+                      <span style={{ color: "var(--muted-foreground)" }}>{en ? "Verification: " : "التحقق: "}</span>
+                      {verificationLabelFor(row)}
+                    </div>
+                  </div>
                   {row.provider_product_type && (
                     <div style={{ fontSize: "0.66rem", color: "var(--muted-foreground)", marginTop: 3 }}>
                       {en ? "ForTraders type · unverified: " : "نوع ForTraders · غير متحقق: "}
@@ -2037,15 +2662,42 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                         ?? row.tournament_template_id}
                     </div>
                   )}
-                  <div style={{ fontFamily: "var(--font-mono)", fontSize: "0.62rem", color: "var(--muted-foreground)", marginTop: 2 }}>
-                    {row.account_id}
-                  </div>
                 </div>
                 <div style={{ display: "flex", gap: 6, alignItems: "flex-start", flexWrap: "wrap" }}>
-                  <StateChip
-                    label={`${en ? "RECORD" : "السجل"} · ${(row.status || "—").toUpperCase()}`}
-                    color={STATUS_COLOR[row.status] ?? "var(--muted-foreground)"}
-                  />
+                  {venueKey(row.venue) === "mt5" && row.liveTrading ? (
+                    row.liveTrading.state === "fresh" ? (
+                      <StateChip
+                        label={
+                          row.liveTrading.snapshot?.authorized
+                            ? en ? "LIVE-AUTHORIZED" : "مخوّل حياً"
+                            : en ? "MONITORING ONLY" : "مراقبة فقط"
+                        }
+                        color={row.liveTrading.snapshot?.authorized ? "#22c55e" : "#f59e0b"}
+                      />
+                    ) : (
+                      <StateChip
+                        label={en ? "UNKNOWN" : "غير معروف"}
+                        color="#94a3b8"
+                      />
+                    )
+                  ) : (
+                    <StateChip
+                      label={
+                        row.liveAuthorization?.authorized
+                          ? en ? "LIVE-AUTHORIZED" : "مخوّل حياً"
+                          : en ? "MONITORING ONLY" : "مراقبة فقط"
+                      }
+                      color={row.liveAuthorization?.authorized ? "#22c55e" : "#f59e0b"}
+                    />
+                  )}
+                  {venueKey(row.venue) !== "mt5" &&
+                    /live/i.test(row.venue_login ?? "") &&
+                    !row.liveAuthorization?.authorized && (
+                      <StateChip
+                        label={en ? "NO LIVE CONSENT" : "بلا موافقة حية"}
+                        color="#ef4444"
+                      />
+                    )}
                   {row.binding_source?.includes("unverified") && (
                     <StateChip
                       label={en ? "UNVERIFIED" : "غير متحقق"}
@@ -2060,6 +2712,12 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                     }
                     color={complete ? "#22c55e" : "#f59e0b"}
                   />
+                  {complete && creds?.verified === false && (
+                    <StateChip
+                      label={en ? "UNVERIFIED" : "غير متحقق"}
+                      color="#f59e0b"
+                    />
+                  )}
                   <Btn onClick={() => openEditor(row)}>
                     {open ? (en ? "Close" : "إغلاق") : en ? "Manage" : "إدارة"}
                   </Btn>
@@ -2075,7 +2733,7 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                       ? en ? "Hide learning" : "إخفاء التعلم"
                       : en ? "Learning history" : "سجل التعلم"}
                   </Btn>
-                  {row.venue === "mt5" && (
+                  {venueKey(row.venue) === "mt5" && (
                     <Btn
                       variant="ghost"
                       onClick={() =>
@@ -2148,7 +2806,7 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                 />
               )}
 
-              {deskOpenId === row.account_id && row.venue === "mt5" && (
+              {deskOpenId === row.account_id && venueKey(row.venue) === "mt5" && (
                 <AccountDecisionDeskPanel
                   accountId={row.account_id}
                   lang={lang}
@@ -2172,7 +2830,7 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                       ? "Enter the full set; a partial submission is refused whole. Values you leave blank keep their current secret."
                       : "أدخل المجموعة كاملةً؛ يُرفض الإدخال الجزئي بالكامل. الحقول الفارغة تُبقي السر الحالي."}
                   </div>
-                  {row.venue === "mt5" && mt5ProbeDisabled && (
+                  {venueKey(row.venue) === "mt5" && mt5ProbeDisabled && (
                     <div style={{ ...hintStyle(en, lang), color: "#f59e0b", marginBottom: 10 }}>
                       {en
                         ? "The deployment's read-only MT5 verifier is disabled. Save is blocked here; ask the operator to enable it before entering credentials."
@@ -2194,7 +2852,7 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                     <Btn
                       variant="primary"
                       onClick={() => saveCredentials(row)}
-                      disabled={busy || (row.venue === "mt5" && mt5ProbeDisabled)}
+                      disabled={busy || (venueKey(row.venue) === "mt5" && mt5ProbeDisabled)}
                     >
                       {en ? "Save credentials" : "حفظ البيانات"}
                     </Btn>
@@ -2213,8 +2871,92 @@ export default function AccountsPage({ lang }: { lang: Language }) {
             </Card>
           );
         })}
-      </>
-      )}
+          </div>
+        ))}
+
+      {/* Competitions timeline — statuses and windows come from the
+          registered policies, never hardcoded. */}
+      <div style={{ marginTop: "0.5rem" }}>
+        <SectionLabel lang={lang}>{en ? "COMPETITIONS TIMELINE" : "الخط الزمني للمسابقات"}</SectionLabel>
+        <div className="registry-gold-rule" />
+        {challengePolicies.source === "live" && challengePolicyOptions.length > 0 ? (
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: 12, marginBottom: "1rem" }}>
+            {challengePolicyOptions.map((option) => {
+              const latest = option.policies[0];
+              // Window, status and unresolved rules come from the
+              // closed-window selection; the starting balance stays on the
+              // newest version (the program's size, identical across
+              // versions in practice).
+              const windowPolicy =
+                selectWindowPolicy(option.policies) ?? latest;
+              const status = timelineStatusForPolicies(
+                option.policies,
+                todayDate,
+              );
+              const boundCount =
+                challengePrograms.source === "live"
+                  ? (challengePrograms.data?.bindings.filter(
+                      (b) => b.provider === option.provider && b.program === option.program,
+                    ).length ?? 0)
+                  : 0;
+              return (
+                <div key={option.key} className="glass-panel registry-glass-card">
+                  <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap", alignItems: "flex-start" }}>
+                    <div style={{ fontFamily: fd(lang), fontWeight: 600, fontSize: "0.95rem" }}>
+                      {option.program}
+                    </div>
+                    <StateChip
+                      label={
+                        status === "live"
+                          ? en ? "LIVE" : "حية"
+                          : status === "restricting"
+                            ? en ? "RESTRICTING" : "مقيّدة"
+                            : status === "ended"
+                              ? en ? "ENDED" : "منتهية"
+                              : en ? "UPCOMING" : "قادمة"
+                      }
+                      color={
+                        status === "live"
+                          ? "#22c55e"
+                          : status === "restricting"
+                            ? "#f59e0b"
+                            : status === "ended"
+                              ? "#f59e0b"
+                              : "#38bdf8"
+                      }
+                    />
+                  </div>
+                  <div style={{ fontFamily: "var(--font-mono)", fontSize: "0.68rem", color: "var(--muted-foreground)", marginTop: 4 }}>
+                    {option.provider} · {option.server || (en ? "all MT5 servers" : "كل خوادم MT5")}
+                  </div>
+                  <div style={{ fontSize: "0.72rem", marginTop: 8, fontFamily: ff(lang) }}>
+                    {en ? "Window" : "الفترة"}: {windowPolicy?.effective_from?.slice(0, 10) || "—"}
+                    {" → "}{windowPolicy?.effective_until?.slice(0, 10) || "—"}
+                  </div>
+                  <div style={{ fontSize: "0.72rem", marginTop: 4, fontFamily: ff(lang) }}>
+                    {en ? "Starting balance" : "رصيد البداية"}: {latest?.account_size ?? "—"}
+                  </div>
+                  {(windowPolicy?.missing_rules?.length ?? 0) > 0 && (
+                    <div style={{ fontSize: "0.7rem", color: "#f59e0b", marginTop: 6, fontFamily: ff(lang) }}>
+                      {en ? "Unresolved" : "غير محسوم"}: {windowPolicy?.missing_rules?.join(", ")}
+                    </div>
+                  )}
+                  <div style={{ fontSize: "0.7rem", color: "var(--muted-foreground)", marginTop: 6, fontFamily: ff(lang) }}>
+                    {en ? `Bound accounts: ${boundCount}` : `الحسابات المرتبطة: ${boundCount}`}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div style={{ fontSize: "0.72rem", color: "var(--muted-foreground)", marginBottom: "1rem", fontFamily: ff(lang) }}>
+            {challengePolicies.source === "loading"
+              ? en ? "Loading competition policies…" : "جارٍ تحميل سياسات المسابقات…"
+              : en ? "Competition policies are unavailable — the timeline shows only registered policies." : "سياسات المسابقات غير متاحة — يعرض الخط الزمني السياسات المسجلة فقط."}
+          </div>
+        )}
+      </div>
+
     </div>
   );
 }
@@ -2266,12 +3008,6 @@ function AccountDecisionDeskPanel({
   );
   const worker = desk.data?.worker;
   const workerReady = worker?.connected === true;
-  const workerStartable =
-    worker?.known_connection === false ||
-    worker?.process_alive === false ||
-    (worker?.known_connection === true &&
-      worker.pid == null &&
-      worker.status === "disconnected");
   const hasEnabledBinding =
     strategyState.source === "live" &&
     bindings.some((binding) => {
@@ -2340,71 +3076,6 @@ function AccountDecisionDeskPanel({
       () => api.bindAccountStrategy(accountId, selected.id),
       en ? "Current registry version bound to this account." : "رُبط إصدار السجل الحالي بهذا الحساب.",
     );
-  }
-
-  async function startWorker() {
-    if (!desk.data || desk.data.running || !workerStartable) return;
-    const confirmed = window.confirm(
-      en
-        ? "Start a separate worker for this account using its stored MT5 credentials? This attaches to the account terminal but does not start the decision desk or submit an order. The worker may serve later governed decisions; the Risk Governor remains authoritative."
-        : "هل تريد تشغيل عامل منفصل لهذا الحساب باستخدام بيانات MT5 المحفوظة؟ سيتصل العامل بطرفية الحساب، لكنه لن يشغّل مكتب القرارات أو يرسل أمراً. قد يخدم العامل قرارات محكومة لاحقاً، ويظل حاكم المخاطر صاحب القرار.",
-    );
-    if (!confirmed) return;
-    const result = await mutate(
-      "worker-start",
-      () => api.startAccountRuntime(accountId),
-      en
-        ? "Worker process launched. Verify that it connects before starting the decision desk."
-        : "بدأت عملية العامل. تحقّق من اتصاله قبل تشغيل مكتب القرارات.",
-    );
-    if (
-      result &&
-      (result.account_id !== accountId ||
-        result.started !== true ||
-        result.process_alive !== true ||
-        result.is_authorisation !== false ||
-        result.trade_authority !== "risk/governor.py")
-    ) {
-      setActionError(
-        en
-          ? "The API response did not confirm this account's live worker and authority. Check the worker status and logs before proceeding."
-          : "لم تؤكد استجابة الواجهة العامل الحي لهذا الحساب وحدود الصلاحية. تحقّق من حالة العامل وسجلاته قبل المتابعة.",
-      );
-      setActionNote(null);
-    }
-  }
-
-  async function stopWorker() {
-    if (!worker || desk.data?.running) return;
-    const confirmed = window.confirm(
-      en
-        ? "Stop this account's worker process? Open broker positions are not closed by this action. The decision desk must already be stopped."
-        : "إيقاف عملية عامل هذا الحساب؟ لن تُغلق مراكز الوسيط المفتوحة بهذا الإجراء. يجب إيقاف مكتب القرارات أولاً.",
-    );
-    if (!confirmed) return;
-    const result = await mutate(
-      "worker-stop",
-      () => api.stopAccountRuntime(accountId),
-      en
-        ? "Account worker stopped. Open positions were not closed."
-        : "أُوقف عامل الحساب. لم تُغلق المراكز المفتوحة.",
-    );
-    if (
-      result &&
-      (result.account_id !== accountId ||
-        result.stopped !== true ||
-        (result.forgot_pid !== null &&
-          result.process_alive_after !== false) ||
-        result.is_authorisation !== false ||
-        result.trade_authority !== "risk/governor.py")
-    ) {
-      setActionError(
-        en
-          ? "The API did not confirm that this account worker exited. Check runtime status before proceeding."
-          : "لم تؤكد الواجهة خروج عامل هذا الحساب. تحقّق من حالة التشغيل قبل المتابعة.",
-      );
-      setActionNote(null);
-    }
   }
 
   async function removeBinding(binding: (typeof bindings)[number]) {
@@ -2850,46 +3521,19 @@ function AccountDecisionDeskPanel({
               {en ? "DECISION DESK" : "مكتب القرارات"}
             </SectionLabel>
             {!workerReady && !desk.data.running && (
-              <>
-                <div
-                  role="status"
-                  style={{
-                    color: "#f59e0b",
-                    fontSize: "0.72rem",
-                    fontFamily: ff(lang),
-                  }}
-                >
-                  {workerStartable
-                    ? en
-                      ? "The account worker is separate from the decision desk. Start it with stored MT5 credentials, then verify its connection before starting the desk."
-                      : "عامل الحساب منفصل عن مكتب القرارات. شغّله ببيانات MT5 المحفوظة، ثم تحقّق من اتصاله قبل تشغيل المكتب."
-                    : en
-                      ? "Worker status is unavailable or ambiguous. The start control stays disabled until the runtime status is clear."
-                      : "حالة العامل غير متاحة أو ملتبسة. سيظل التشغيل معطلاً حتى تتضح حالة التشغيل."}
-                </div>
-                <Btn
-                  variant="primary"
-                  disabled={busy !== null || !workerStartable}
-                  onClick={startWorker}
-                >
-                  {busy === "worker-start"
-                    ? en ? "Starting worker…" : "جارٍ تشغيل العامل…"
-                    : en ? "Start account worker" : "تشغيل عامل الحساب"}
-                </Btn>
-              </>
+              <div
+                role="status"
+                style={{
+                  color: "#f59e0b",
+                  fontSize: "0.72rem",
+                  fontFamily: ff(lang),
+                }}
+              >
+                {en
+                  ? "The account worker is started by the Host once the account is enrolled; worker lifecycle is not controlled from here. Runtime status is read-only."
+                  : "يبدأ الـ Host عامل الحساب متى سُجّل الحساب؛ ولا تُدار دورة حياة العامل من هنا. حالة التشغيل للقراءة فقط."}
+              </div>
             )}
-            {worker?.known_connection === true &&
-              (worker.pid != null || worker.port != null) && (
-                <Btn
-                  variant="danger"
-                  disabled={busy !== null || desk.data.running}
-                  onClick={stopWorker}
-                >
-                  {busy === "worker-stop"
-                    ? en ? "Stopping worker…" : "جارٍ إيقاف العامل…"
-                    : en ? "Stop account worker" : "إيقاف عامل الحساب"}
-                </Btn>
-              )}
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
               <label
                 style={{
@@ -3067,8 +3711,15 @@ function AccountGovernancePanel({
     () => api.getAccountRiskPolicy(accountId),
     version + refreshVersion,
   );
-  const authorization = useData(
-    () => api.getAccountLiveAuthorization(accountId),
+  // Live-trading state comes from the DEVICE snapshot (bundle §3),
+  // never from the cloud's own authorization row: the cloud row does
+  // not carry the device's live consent.
+  const liveSnapshot = useData(
+    () => api.getLiveTradingSnapshot(accountId),
+    version + refreshVersion,
+  );
+  const grantRequests = useData(
+    () => api.getLiveAuthorizationRequests(accountId),
     version + refreshVersion,
   );
 
@@ -3079,7 +3730,10 @@ function AccountGovernancePanel({
   }, [risk.data, risk.source]);
 
   const numericFields: {
-    key: Exclude<keyof AccountRiskPolicyLimits, "require_stop_loss">;
+    key: Exclude<
+      keyof AccountRiskPolicyLimits,
+      "require_stop_loss" | "one_position_only"
+    >;
     label: { en: string; ar: string };
   }[] = [
     { key: "max_risk_per_trade", label: { en: "Max risk per trade", ar: "أقصى مخاطر للصفقة" } },
@@ -3123,20 +3777,7 @@ function AccountGovernancePanel({
 
   function changedRiskPolicy(): Partial<AccountRiskPolicyLimits> {
     if (!risk.data || !riskDraft) return {};
-    const changed: Partial<AccountRiskPolicyLimits> = {};
-    if (riskDraft.max_risk_per_trade !== risk.data.policy.max_risk_per_trade)
-      changed.max_risk_per_trade = riskDraft.max_risk_per_trade;
-    if (riskDraft.max_daily_loss !== risk.data.policy.max_daily_loss)
-      changed.max_daily_loss = riskDraft.max_daily_loss;
-    if (riskDraft.max_drawdown !== risk.data.policy.max_drawdown)
-      changed.max_drawdown = riskDraft.max_drawdown;
-    if (riskDraft.max_open_positions !== risk.data.policy.max_open_positions)
-      changed.max_open_positions = riskDraft.max_open_positions;
-    if (riskDraft.max_leverage !== risk.data.policy.max_leverage)
-      changed.max_leverage = riskDraft.max_leverage;
-    if (riskDraft.require_stop_loss !== risk.data.policy.require_stop_loss)
-      changed.require_stop_loss = riskDraft.require_stop_loss;
-    return changed;
+    return diffRiskPolicyLimits(riskDraft, risk.data.policy);
   }
 
   async function saveRiskPolicy() {
@@ -3171,67 +3812,70 @@ function AccountGovernancePanel({
         : "إزالة جميع تجاوزات المخاطر الخاصة بالحساب والعودة إلى حدود المالك؟",
     );
     if (!confirmed) return;
+    // The one-position guard survives a reset unless
+    // the operator confirms dropping it explicitly (decided 2026-12-03).
+    // Declining the second prompt still resets the other overrides
+    // and keeps the guard on.
+    const dropsGuard = riskPolicyResetDropsOnePosition(risk.data.override);
+    const confirmDrop = dropsGuard
+      ? window.confirm(
+          en
+            ? "The one-position guard is ON for this account. Drop the guard as well? Cancel keeps the guard on; the other overrides are still removed."
+            : "حارس الموضع الواحد مفعّل لهذا الحساب. هل تسقط الحارس أيضاً؟ الإلغاء يُبقي الحارس مفعّلاً؛ وتُزال التجاوزات الأخرى.",
+        )
+      : false;
+    const keptGuard = dropsGuard && !confirmDrop;
     await mutate(
-      () => api.resetAccountRiskPolicy(accountId),
+      () => api.resetAccountRiskPolicy(accountId, confirmDrop),
       en
-        ? "Account overrides removed; owner risk limits are inherited."
-        : "أُزيلت تجاوزات الحساب؛ يجري توريث حدود مخاطر المالك.",
+        ? keptGuard
+          ? "Account overrides removed; owner risk limits are inherited. The one-position guard stays on."
+          : "Account overrides removed; owner risk limits are inherited."
+        : keptGuard
+          ? "أُزيلت تجاوزات الحساب؛ يجري توريث حدود مخاطر المالك. حارس الموضع الواحد يبقى مفعّلاً."
+          : "أُزيلت تجاوزات الحساب؛ يجري توريث حدود مخاطر المالك.",
     );
   }
 
-  async function grantLiveAuthorization() {
+  // Deferred grant/revoke (bundle §5.3): the site only RECORDS the
+  // request. The device verifies MT5 identity through its probe + grant
+  // path and reports the outcome back; a grant never completes without
+  // the device probe, and a revoke stops the engine first (§5.7).
+  async function requestLiveAuthorization(kind: "grant" | "revoke") {
     const confirmed = window.confirm(
-      en
-        ? "Grant this account's explicit live-trading authorization after the server rechecks its MT5 identity? This does not start a worker or decision desk and does not place an order."
-        : "منح هذا الحساب تفويض التداول الحي الصريح بعد أن يعيد الخادم التحقق من هوية MT5؟ لن يشغّل ذلك عاملاً أو مكتب قرارات ولن يرسل أمراً.",
+      kind === "grant"
+        ? en
+          ? "Record a request for this account's explicit live-trading authorization? The device verifies MT5 identity and grants or refuses with a reason; nothing is granted here."
+          : "تسجيل طلب لتفويض التداول الحي الصريح لهذا الحساب؟ يتحقق الجهاز من هوية MT5 ويمنح أو يرفض مع سبب؛ لا يُمنح شيء هنا."
+        : en
+          ? "Record a request to revoke this account's live-trading authorization? The device stops the engine first, then clears the record. Existing broker positions are not closed by revocation."
+          : "تسجيل طلب لإلغاء تفويض التداول الحي لهذا الحساب؟ يوقف الجهاز المحرك أولاً ثم يمسح السجل. لا يؤدي الإلغاء إلى إغلاق مراكز الوسيط المفتوحة.",
     );
     if (!confirmed) return;
     const result = await mutate(
-      () => api.grantAccountLiveAuthorization(accountId),
+      () => api.requestLiveAuthorization(accountId, kind),
       en
-        ? "Live authorization updated. No worker, desk, or order was started."
-        : "حُدّث تفويض التداول الحي. لم يبدأ عامل أو مكتب ولم يُرسل أمر.",
+        ? kind === "grant"
+          ? "Live-authorization request recorded. The device verifies MT5 identity and reports the outcome here."
+          : "Live-authorization revoke request recorded. The device stops the engine first and reports the outcome here."
+        : kind === "grant"
+          ? "سُجّل طلب التفويض الحي. يتحقق الجهاز من هوية MT5 ويبلّغ بالنتيجة هنا."
+          : "سُجّل طلب إلغاء التفويض الحي. يوقف الجهاز المحرك أولاً ويبلّغ بالنتيجة هنا.",
     );
-    if (
-      result &&
-      (result.account_id !== accountId ||
-        result.authorized !== true ||
-        result.is_authorisation !== false ||
-        result.trade_authority !== "risk/governor.py")
-    ) {
+    if (result && result.account_id !== accountId) {
       setActionError(
         en
-          ? "The API did not confirm this account's live authorization."
-          : "لم تؤكد الواجهة تفويض التداول الحي لهذا الحساب.",
-      );
-      setActionNote(null);
-    }
-  }
-
-  async function revokeLiveAuthorization() {
-    const confirmed = window.confirm(
-      en
-        ? "Revoke this account's live-trading authorization? Existing broker positions are not closed by revocation."
-        : "إلغاء تفويض التداول الحي لهذا الحساب؟ لا يؤدي الإلغاء إلى إغلاق مراكز الوسيط المفتوحة.",
-    );
-    if (!confirmed) return;
-    const result = await mutate(
-      () => api.revokeAccountLiveAuthorization(accountId),
-      en
-        ? "Live authorization revoked. Existing broker positions were not closed."
-        : "أُلغي تفويض التداول الحي. لم تُغلق مراكز الوسيط المفتوحة.",
-    );
-    if (result && (result.account_id !== accountId || result.authorized !== false)) {
-      setActionError(
-        en
-          ? "The API did not confirm that live authorization was revoked."
-          : "لم تؤكد الواجهة إلغاء تفويض التداول الحي.",
+          ? "The API did not confirm the request."
+          : "لم تؤكد الواجهة الطلب.",
       );
       setActionNote(null);
     }
   }
 
   const riskChanges = changedRiskPolicy();
+  const latestRequest = latestGrantRequest(
+    grantRequests.data?.requests ?? [],
+  );
 
   return (
     <div style={{ marginBottom: 12, padding: 10, border: "1px solid var(--border)", borderRadius: 6 }}>
@@ -3304,6 +3948,20 @@ function AccountGovernancePanel({
               />
               {en ? "Require stop loss" : "اشتراط وقف الخسارة"}
             </label>
+            <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: "0.7rem", color: "var(--muted-foreground)" }}>
+              <input
+                type="checkbox"
+                checked={riskDraft?.one_position_only ?? risk.data.policy.one_position_only}
+                onChange={(event) =>
+                  setRiskDraft((current) =>
+                    current
+                      ? { ...current, one_position_only: event.target.checked }
+                      : current,
+                  )
+                }
+              />
+              {en ? "One position only" : "موضع واحد فقط"}
+            </label>
             <Btn
               variant="primary"
               disabled={busy !== null || Object.keys(riskChanges).length === 0}
@@ -3330,55 +3988,157 @@ function AccountGovernancePanel({
       <div style={{ borderTop: "1px solid var(--border)", marginTop: 12, paddingTop: 10 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>
           <strong style={{ fontSize: "0.72rem", fontFamily: ff(lang) }}>
-            {en ? "MT5 live authorization" : "تفويض MT5 الحي"}
+            {en ? "MT5 live authorization — device" : "تفويض MT5 الحي — الجهاز"}
           </strong>
           <StateChip
             label={
-              authorization.source === "live" && authorization.data
-                ? authorization.data.authorized
-                  ? en ? "AUTHORIZED" : "مفوّض"
-                  : en ? "NOT AUTHORIZED" : "غير مفوّض"
-                : authorization.source === "loading"
+              liveSnapshot.source === "live" && liveSnapshot.data
+                ? liveSnapshot.data.state === "fresh"
+                  ? liveSnapshot.data.snapshot?.authorized
+                    ? en ? "AUTHORIZED" : "مفوّض"
+                    : en ? "NOT AUTHORIZED" : "غير مفوّض"
+                  : en ? "UNAVAILABLE" : "غير متاح"
+                : liveSnapshot.source === "loading"
                   ? en ? "LOADING" : "جارٍ التحميل"
                   : en ? "UNAVAILABLE" : "غير متاح"
             }
             color={
-              authorization.source === "live" && authorization.data?.authorized
+              liveSnapshot.source === "live" &&
+              liveSnapshot.data?.state === "fresh" &&
+              liveSnapshot.data.snapshot?.authorized
                 ? "#22c55e"
-                : "#f59e0b"
+                : liveSnapshot.source === "live" &&
+                    liveSnapshot.data?.state === "fresh"
+                  ? "#f59e0b"
+                  : "#94a3b8"
             }
           />
-          {authorization.source === "live" && authorization.data?.account_environment && (
-            <span style={{ fontSize: "0.68rem", color: "var(--muted-foreground)" }}>
-              {en ? "Environment" : "البيئة"}: {authorization.data.account_environment}
-            </span>
-          )}
-          {authorization.source === "live" && authorization.data?.consented_at && (
-            <span style={{ fontSize: "0.68rem", color: "var(--muted-foreground)" }}>
-              {en ? "Consented" : "الموافقة"}: {authorization.data.consented_at}
-            </span>
-          )}
+          {liveSnapshot.source === "live" &&
+            liveSnapshot.data?.state === "fresh" &&
+            liveSnapshot.data.snapshot?.account_environment && (
+              <span style={{ fontSize: "0.68rem", color: "var(--muted-foreground)" }}>
+                {en ? "Environment" : "البيئة"}: {liveSnapshot.data.snapshot.account_environment}
+              </span>
+            )}
+          {liveSnapshot.source === "live" &&
+            liveSnapshot.data?.state === "fresh" &&
+            liveSnapshot.data.snapshot?.consented_at && (
+              <span style={{ fontSize: "0.68rem", color: "var(--muted-foreground)" }}>
+                {en ? "Consented" : "الموافقة"}: {liveSnapshot.data.snapshot.consented_at}
+              </span>
+            )}
+          {liveSnapshot.source === "live" &&
+            liveSnapshot.data?.state === "fresh" &&
+            liveSnapshot.data.snapshot?.venue_login && (
+              <span style={{ fontSize: "0.68rem", color: "var(--muted-foreground)" }}>
+                {en ? "Venue" : "المنصة"}: MT5 {liveSnapshot.data.snapshot.venue_login}
+                {liveSnapshot.data.snapshot.venue_server
+                  ? ` · ${liveSnapshot.data.snapshot.venue_server}`
+                  : ""}
+              </span>
+            )}
         </div>
-        {authorization.source === "loading" ? (
-          <LoadingState label={en ? "Reading live authorization…" : "جارٍ قراءة التفويض الحي…"} lang={lang} />
-        ) : authorization.source !== "live" || !authorization.data ? (
+        <div style={{ ...hintStyle(en, lang), marginBottom: 10 }}>
+          {en
+            ? "Live-trading state comes from the device, not this site's database. A stale or missing device report shows as unavailable, never as unauthorized. Grant and revoke are requests: the device verifies MT5 identity and reports the outcome here."
+            : "تأتي حالة التداول الحي من الجهاز، لا من قاعدة بيانات هذا الموقع. التقرير القديم أو الغائب من الجهاز يظهر كغير متاح، وليس كغير مفوّض أبداً. المنح والإلغاء طلبات: يتحقق الجهاز من هوية MT5 ويبلّغ بالنتيجة هنا."}
+        </div>
+        {liveSnapshot.source === "loading" ? (
+          <LoadingState label={en ? "Reading device live-trading state…" : "جارٍ قراءة حالة التداول الحي من الجهاز…"} lang={lang} />
+        ) : liveSnapshot.source !== "live" || !liveSnapshot.data ? (
           <ErrorState
-            title={en ? "Live authorization unavailable" : "التفويض الحي غير متاح"}
-            hint={authorization.error ?? (en ? "Authorization status could not be verified." : "تعذّر التحقق من حالة التفويض.")}
+            title={en ? "Device live-trading state unavailable" : "حالة التداول الحي من الجهاز غير متاحة"}
+            hint={liveSnapshot.error ?? (en ? "The device snapshot could not be read." : "تعذّرت قراءة لقطة الجهاز.")}
+            lang={lang}
+          />
+        ) : liveSnapshot.data.state !== "fresh" ? (
+          <ErrorState
+            title={en ? "Device live-trading state unavailable" : "حالة التداول الحي من الجهاز غير متاحة"}
+            hint={
+              liveSnapshot.data.state === "stale"
+                ? en
+                  ? "The device has not reported recently — its last report is stale, so nothing is shown as authorized."
+                  : "لم يبلّغ الجهاز مؤخراً — تقريره الأخير قديم، لذا لا يُعرض شيء كمفوّض."
+                : en
+                  ? "The device has not reported live-trading state for this account yet."
+                  : "لم يبلّغ الجهاز بعد عن حالة التداول الحي لهذا الحساب."
+            }
             lang={lang}
           />
         ) : (
-          <Btn
-            variant={authorization.data.authorized ? "danger" : "primary"}
-            disabled={busy !== null}
-            onClick={authorization.data.authorized ? revokeLiveAuthorization : grantLiveAuthorization}
+          <>
+            {liveSnapshot.data.snapshot && liveSnapshot.data.snapshot.refusals.length > 0 && (
+              <div style={{ fontSize: "0.68rem", color: "var(--muted-foreground)", marginBottom: 8 }}>
+                {liveSnapshot.data.snapshot.refusals.map((refusal) => (
+                  <div key={refusal}>· {refusal}</div>
+                ))}
+              </div>
+            )}
+            {liveStartControlVisible({
+              snapshot: liveSnapshot.data,
+              isOwner: liveSnapshot.data.isolation?.ownership_verified === true,
+            }) ? (
+              <div style={{ fontSize: "0.68rem", color: "#22c55e", marginBottom: 8 }}>
+                {en
+                  ? "Ready — live trading can be started from the device. Engine start stays on the device; this site never starts it."
+                  : "جاهز — يمكن بدء التداول الحي من الجهاز. يبقى بدء المحرك على الجهاز؛ هذا الموقع لا يبدؤه أبداً."}
+              </div>
+            ) : (
+              <div style={{ fontSize: "0.68rem", color: "var(--muted-foreground)", marginBottom: 8 }}>
+                {en
+                  ? "Not ready to start from the device — see the refusals above."
+                  : "غير جاهز للبدء من الجهاز — انظر أسباب الرفض أعلاه."}
+              </div>
+            )}
+            <div style={{ fontSize: "0.68rem", color: "var(--muted-foreground)", marginBottom: 8 }}>
+              {en ? "Engine running on the device: " : "المحرك يعمل على الجهاز: "}
+              {liveSnapshot.data.snapshot?.engine_running ? (en ? "yes" : "نعم") : (en ? "no" : "لا")}
+              {liveSnapshot.data.snapshot?.promotion_cleared?.length
+                ? ` · ${en ? "Cleared strategies" : "الاستراتيجيات المسموحة"}: ${liveSnapshot.data.snapshot.promotion_cleared.join(", ")}`
+                : ""}
+            </div>
+          </>
+        )}
+        <Btn
+          variant={
+            liveSnapshot.data?.state === "fresh" &&
+            liveSnapshot.data.snapshot?.authorized
+              ? "danger"
+              : "primary"
+          }
+          disabled={busy !== null}
+          onClick={() =>
+            requestLiveAuthorization(
+              liveSnapshot.data?.state === "fresh" &&
+                liveSnapshot.data.snapshot?.authorized
+                ? "revoke"
+                : "grant",
+            )
+          }
+        >
+          {busy === "action"
+            ? en ? "Updating…" : "جارٍ التحديث…"
+            : liveSnapshot.data?.state === "fresh" &&
+                liveSnapshot.data.snapshot?.authorized
+              ? en ? "Request revoke of live authorization" : "طلب إلغاء التفويض الحي"
+              : en ? "Request live authorization" : "طلب التفويض الحي"}
+        </Btn>
+        {latestRequest && (
+          <div
+            style={{
+              fontSize: "0.68rem",
+              marginTop: 8,
+              color:
+                latestRequest.status === "refused"
+                  ? "#f87171"
+                  : latestRequest.status === "granted"
+                    ? "#22c55e"
+                    : "var(--muted-foreground)",
+            }}
           >
-            {busy === "action"
-              ? en ? "Updating…" : "جارٍ التحديث…"
-              : authorization.data.authorized
-                ? en ? "Revoke live authorization" : "إلغاء التفويض الحي"
-                : en ? "Grant live authorization" : "منح التفويض الحي"}
-          </Btn>
+            {en ? "Latest request" : "أحدث طلب"}: {latestRequest.kind} · {latestRequest.status}
+            {latestRequest.reason ? ` — ${latestRequest.reason}` : ""}
+          </div>
         )}
       </div>
       {actionError && (

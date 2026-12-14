@@ -57,6 +57,11 @@ export function useBackendStatus(pollMs = 30000): BackendStatus {
 export function useData<T>(
   loader: () => Promise<{ ok: boolean; data: T; source: "live" | "mock"; error?: string }>,
   version: number = 0,
+  /* Values the loader closes over (e.g. a selected account id). The loader
+   * re-runs when any of them changes — keying on `version` alone silently
+   * strands a loader on its first answer when its input changes without a
+   * version bump (GovernancePage's auto-select did exactly that). */
+  extraDeps: unknown[] = [],
 ): AsyncData<T> {
   const [state, setState] = useState<AsyncData<T>>({ data: null, source: "loading" });
 
@@ -70,7 +75,7 @@ export function useData<T>(
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [version]);
+  }, [version, ...extraDeps]);
 
   return state;
 }

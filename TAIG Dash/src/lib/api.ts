@@ -2,20 +2,28 @@
 // directly. Swap `live` on for a real FastAPI backend (operations/api.py):
 //   api.setBaseUrl("http://127.0.0.1:8000"); api.live = true;
 import type {
-  AlertRecord,
+  AccountRuntimeStartView,
+  AccountRuntimeStopView,
   AlertRegisterEntry,
   AlertWindowPayload,
   AlertWindowState,
+  ReferralFunnel,
+  ReferralJourney,
+  ReferralTrackingAlerts,
   AuditEntry,
   AuthSessionView,
   AccountRow,
   AccountRegistrationResult,
+  Mt5RegistrationResult,
   AccountLiveAuthorizationStatus,
+  LiveGrantRequest,
+  LiveTradingSnapshotEnvelope,
+  LabSummaryPayload,
+  MirrorResponse,
+  VenueCandlesPayload,
   AccountLearningRecord,
   AccountLearningView,
   AccountDecisionDeskView,
-  AccountRuntimeStartView,
-  AccountRuntimeStopView,
   AccountRiskPolicyLimits,
   AccountRiskProfileView,
   AccountStrategyBindingsView,
@@ -26,9 +34,6 @@ import type {
   ChallengePolicyRegistration,
   ForTradersPublicReference,
   ForTradersAffiliateTrackingView,
-  ReferralFunnel,
-  ReferralJourney,
-  ReferralTrackingAlerts,
   ForTradersAccountCatalog,
   ChangeRequest,
   ChangeStatus,
@@ -207,10 +212,201 @@ export interface DrawdownPolicyState {
   gov_override: boolean;
 }
 
-let baseUrl =
+// -- §3.3 device read proxy (§3.3 of the Phase 3 plan) -----------------------
+// Read-only shapes returned by the cloud backend's device read proxy
+// (GET /device/accounts/:id/round-trips|orders|positions|truth|health).
+// Field names match the live probe exactly; numeric fields are `number | null`
+// where the probe can return null. `stop_price` is null today — never invented.
+export interface DeviceRoundTripTotals {
+  round_trips: number;
+  total_realized_db: number | null;
+  total_realized_true: number | null;
+  swap_total: number | null;
+  fees_total: number | null;
+}
+
+export interface DeviceRoundTrip {
+  trip_number: number;
+  round_trip_id: string;
+  symbol: string;
+  side: string;
+  strategy_id: string | null;
+  quantity: number | null;
+  entry_price: number | null;
+  exit_price: number | null;
+  gross_pnl: number | null;
+  fees: number | null;
+  swap: number | null;
+  net_db: number | null;
+  net_true: number | null;
+  net_mismatch: boolean;
+  deals_matched: number | null;
+  exit_deal_id: number | null;
+  exit_deal_ref: string | null;
+  opened_at: string | null;
+  closed_at: string | null;
+  duration_seconds: number | null;
+  outcome: string;
+  status: string;
+}
+
+export interface DeviceRoundTrips {
+  ok: boolean;
+  source: string;
+  account_id: string;
+  account_login: string;
+  venue: string;
+  as_of: string;
+  round_trips: DeviceRoundTrip[];
+  totals: DeviceRoundTripTotals;
+  abstentions: number;
+  abstentions_note?: string;
+  note?: string;
+}
+
+export interface DeviceOrder {
+  order_id: string;
+  symbol: string;
+  side: string;
+  order_type: string;
+  status: string;
+  requested_qty: number | null;
+  filled_qty: number | null;
+  limit_price: number | null;
+  stop_price: number | null;
+  avg_fill_price: number | null;
+  fee_amount: number | null;
+  strategy_id: string | null;
+  candidate_id: string | null;
+  risk_decision_id: string | null;
+  venue_order_ref: string | null;
+  submitted_at: string | null;
+  filled_at: string | null;
+  created_at: string | null;
+}
+
+export interface DeviceOrders {
+  ok: boolean;
+  source: string;
+  account_id: string;
+  account_login: string;
+  venue: string;
+  as_of: string;
+  orders: DeviceOrder[];
+  count: number;
+  note?: string;
+}
+
+export interface DevicePosition {
+  position_id: string;
+  symbol: string;
+  side: string;
+  volume: number | null;
+  entry_price: number | null;
+  current_price: number | null;
+  sl: number | null;
+  tp: number | null;
+  status: string;
+  strategy_id: string | null;
+  unrealized_pnl: number | null;
+  realized_pnl: number | null;
+  swap: number | null;
+  opened_at: string | null;
+}
+
+export interface DevicePositions {
+  ok: boolean;
+  source: string;
+  account_id: string;
+  account_login: string;
+  venue: string;
+  as_of: string;
+  positions: DevicePosition[];
+  open_count: number;
+  note?: string;
+}
+
+export interface DeviceTruthLink {
+  count: number;
+  source: string;
+  as_of: string;
+  by_status?: Record<string, number>;
+  filled_qty?: number | null;
+  open?: number | null;
+  unit?: string;
+  total_realized_db?: number | null;
+  total_realized_true?: number | null;
+}
+
+export interface DeviceTruth {
+  ok: boolean;
+  source: string;
+  account_id: string;
+  account_login: string;
+  venue: string;
+  as_of: string;
+  links: {
+    intention: DeviceTruthLink;
+    order: DeviceTruthLink;
+    fill: DeviceTruthLink;
+    position: DeviceTruthLink;
+    close: DeviceTruthLink;
+    real_pnl: DeviceTruthLink;
+  };
+  totals: DeviceRoundTripTotals;
+  note?: string;
+}
+
+export interface DeviceHealthSection {
+  running?: boolean | null;
+  cycles?: number | null;
+  would_start?: boolean | null;
+  attempted?: number | null;
+  last_ok?: boolean | null;
+  connected?: boolean | null;
+  account_matches?: boolean | null;
+  trade_allowed?: boolean | null;
+  source: string;
+  as_of: string;
+  error?: string | null;
+}
+
+export interface DeviceHealth {
+  ok: boolean;
+  source: string;
+  account_id: string;
+  account_login: string;
+  venue: string;
+  as_of: string;
+  health: {
+    engine: DeviceHealthSection | null;
+    reconciliation: DeviceHealthSection | null;
+    worker: DeviceHealthSection | null;
+  };
+  note?: string;
+}
+
+export type DeviceResult<T> = {
+  data: T | null;
+  stale: boolean;
+  source: "live" | "stale" | "mock" | "not-found";
+  error?: string;
+  asOf?: string;
+};
+
+const envApiUrl =
   (import.meta.env.VITE_API_URL as string | undefined) ||
   (import.meta.env.VITE_API_BASE_URL as string | undefined) ||
-  "http://127.0.0.1:8000";
+  "";
+// Production builds must never silently bake the loopback fallback: a
+// local-env bundle published to the cloud breaks sign-in for every
+// visitor (2026-12-14 incident). Fail loud instead.
+if (import.meta.env.PROD && (!envApiUrl || /127\.0\.0\.1|localhost/.test(envApiUrl))) {
+  throw new Error(
+    "VITE_API_URL must be set to the public cloud API for production builds; refusing loopback fallback.",
+  );
+}
+let baseUrl = envApiUrl || (import.meta.env.PROD ? "" : "http://127.0.0.1:8000");
 
 export function getApiBaseUrl(): string {
   const envUrl = (import.meta.env.VITE_API_URL as string | undefined) ||
@@ -332,6 +528,67 @@ export async function restoreSession(): Promise<StoredSession | null> {
 function dropSession() {
   setSession(null);
 }
+/**
+ * Exchange a Cognito ID token for a TraderAIG session (POST /auth/cognito).
+ *
+ * Verification happens on the server; this only demands the same shape the
+ * login page demands before it believes a response -- a real token, a user id
+ * and email, a plan, and a session whose user matches and whose expiry is
+ * still live. An incomplete or invalid response throws and no session is
+ * stored, so a half-answer can never look like a login.
+ */
+export async function exchangeCognitoIdToken(
+  idToken: string,
+): Promise<StoredSession> {
+  // Long timeout on purpose: the free-tier backend takes ~51s to verify a
+  // token (measured 2026-11-25 for the old provider), so the 20s default
+  // aborted every exchange with "Failed to fetch". 120s leaves room for a
+  // cold container.
+  const res = await fetch(`${getApiBaseUrl()}/auth/cognito`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id_token: idToken }),
+    signal: AbortSignal.timeout(120000),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({} as Record<string, unknown>));
+    throw new Error(String(body?.detail ?? `HTTP ${res.status}`));
+  }
+  const data: unknown = await res.json().catch(() => {
+    throw new Error("invalid-auth-response");
+  });
+  if (typeof data !== "object" || data === null) {
+    throw new Error("invalid-auth-response");
+  }
+  const d = data as Record<string, unknown>;
+  const session = d.session as Record<string, unknown> | undefined;
+  const valid =
+    typeof d.token === "string" &&
+    Boolean((d.token as string).trim()) &&
+    typeof d.user_id === "string" &&
+    Boolean((d.user_id as string).trim()) &&
+    typeof d.email === "string" &&
+    Boolean((d.email as string).trim()) &&
+    typeof d.plan === "string" &&
+    session !== undefined &&
+    typeof session === "object" &&
+    session !== null &&
+    session.user_id === d.user_id &&
+    typeof session.expires_at === "number" &&
+    Number.isFinite(session.expires_at as number) &&
+    (session.expires_at as number) > Date.now() / 1000;
+  if (!valid) throw new Error("invalid-auth-response");
+  const stored: StoredSession = {
+    token: d.token as string,
+    expires_at: session.expires_at as number,
+    user_id: d.user_id as string,
+    email: d.email as string,
+    plan: d.plan as string,
+  };
+  setSession(stored);
+  return stored;
+}
+
 
 function bearerHeaders(): Record<string, string> {
   return session?.token ? { Authorization: `Bearer ${session.token}` } : {};
@@ -497,6 +754,69 @@ export function probeBackend(timeoutMs = 2500): Promise<boolean> {
     })
     .catch(() => false)
     .finally(() => clearTimeout(timer));
+}
+
+// -- §3.3 device read proxy: in-memory last-known cache --------------------
+// Keyed by account + endpoint. In-memory only, never localStorage: it is
+// per-tab session state, and a stale cache must never survive as if it were
+// fresh data. A failed read is never rendered as zero trips — with an empty
+// cache a 503 returns data null, not an empty payload.
+const deviceLastKnown = new Map<string, unknown>();
+
+function deviceCacheKey(accountId: string, endpoint: string): string {
+  return `${accountId}:${endpoint}`;
+}
+
+function deviceStaleFromCache<T>(
+  accountId: string,
+  endpoint: string,
+  error: string,
+): DeviceResult<T> {
+  const cached = deviceLastKnown.get(deviceCacheKey(accountId, endpoint)) as
+    | (T & { as_of?: string })
+    | undefined;
+  if (cached) {
+    return { data: cached, stale: true, source: "stale", asOf: cached.as_of, error };
+  }
+  return { data: null, stale: true, source: "stale", error };
+}
+
+// Shared fetch for the five §3.3 device read-proxy endpoints. Never throws:
+// 200 caches the payload and returns it live; 503 (device unreachable) and
+// any other HTTP/network failure serve the last-known payload as stale, or
+// data null when the cache is empty; 404 is a distinct "not-found"; 401 / no
+// session falls back to "mock" (never demo-as-live). A non-MT5 200 (payload
+// carries `note` and empty lists) is live data — the caller renders the note.
+async function fetchDevice<T>(
+  accountId: string,
+  endpoint: string,
+  path: string,
+): Promise<DeviceResult<T>> {
+  if (!health.live) {
+    return { data: null, stale: false, source: "mock", error: "API is not live" };
+  }
+  if (!session?.token) {
+    return { data: null, stale: false, source: "mock", error: "not signed in" };
+  }
+  try {
+    const res = await authorizedFetch(path);
+    if (res.status === 401) {
+      // authorizedFetch already dropped the session.
+      return { data: null, stale: false, source: "mock", error: "not signed in" };
+    }
+    if (res.status === 404) {
+      return { data: null, stale: false, source: "not-found", error: "device_account_not_found" };
+    }
+    if (res.ok) {
+      const payload = (await res.json()) as T & { as_of?: string };
+      deviceLastKnown.set(deviceCacheKey(accountId, endpoint), payload);
+      return { data: payload, stale: false, source: "live", asOf: payload.as_of };
+    }
+    const error = res.status === 503 ? "device_unreachable" : `HTTP ${res.status}`;
+    return deviceStaleFromCache<T>(accountId, endpoint, error);
+  } catch (e) {
+    return deviceStaleFromCache<T>(accountId, endpoint, String(e));
+  }
 }
 
 // Domain loaders — resolved through the live path when available, mock otherwise.
@@ -1210,14 +1530,6 @@ export const api = {
       {},
     );
   },
-  async startAccountRuntime(
-    accountId: string,
-  ): Promise<Envelope<AccountRuntimeStartView>> {
-    return postJson<AccountRuntimeStartView>(
-      `/accounts/${encodeURIComponent(accountId)}/runtime/start`,
-      {},
-    );
-  },
   async getAccountRuntime(
     accountId: string,
   ): Promise<Envelope<Record<string, unknown>>> {
@@ -1238,14 +1550,6 @@ export const api = {
     } catch (e) {
       return { ok: false, data: {}, source: "mock", error: String(e) };
     }
-  },
-  async stopAccountRuntime(
-    accountId: string,
-  ): Promise<Envelope<AccountRuntimeStopView>> {
-    return postJson<AccountRuntimeStopView>(
-      `/accounts/${encodeURIComponent(accountId)}/runtime/stop`,
-      {},
-    );
   },
   async getAccountPositions(
     accountId: string,
@@ -1421,122 +1725,6 @@ export const api = {
       return { ok: false, data: [], source: "mock", error: String(e) };
     }
   },
-  // ---------------------------------------------------------------- alerts
-  // Chart-alert register (design section 10, step (d)). The mirror is
-  // the sole outcome source of truth; the dashboard only displays what
-  // the mirror returns, never orders and never recomputes an outcome.
-  // A failed read is an error, never a silent empty register and never
-  // mock data: when the backend is unreachable these methods return
-  // ok:false, and the register page shows the error instead of cards.
-  async getAlerts(params: {
-    status?: string;
-    venue?: string;
-    symbol?: string;
-    limit?: number;
-  } = {}): Promise<Envelope<{ alerts: AlertRegisterEntry[]; count: number }>> {
-    const empty = { alerts: [], count: 0 };
-    if (!health.live) {
-      return { ok: false, data: empty, source: "mock", error: "backend not reachable" };
-    }
-    try {
-      const query = new URLSearchParams();
-      if (params.status) query.set("status", params.status);
-      if (params.venue) query.set("venue", params.venue);
-      if (params.symbol) query.set("symbol", params.symbol);
-      if (params.limit !== undefined) query.set("limit", String(params.limit));
-      const qs = query.toString();
-      const res = await authorizedFetch(`/mirror/alerts${qs ? `?${qs}` : ""}`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const body = (await res.json()) as Record<string, any>;
-      if (body.ok !== true || !Array.isArray(body.alerts)) {
-        throw new Error("invalid mirror alerts response");
-      }
-      const alerts: AlertRegisterEntry[] = [];
-      for (const row of body.alerts) {
-        if (
-          !row ||
-          typeof row !== "object" ||
-          !row.payload ||
-          typeof row.payload !== "object" ||
-          typeof row.payload.alert_id !== "string" ||
-          !row.payload.alert_id.trim()
-        ) {
-          throw new Error("invalid mirror alert entry");
-        }
-        alerts.push(row as AlertRegisterEntry);
-      }
-      return {
-        ok: true,
-        data: {
-          alerts,
-          count: typeof body.count === "number" ? body.count : alerts.length,
-        },
-        source: "live",
-      };
-    } catch (e) {
-      return { ok: false, data: empty, source: "mock", error: String(e) };
-    }
-  },
-  async getAlert(alertId: string): Promise<
-    Envelope<{ payload: AlertRecord | null; state: string }>
-  > {
-    const empty = { payload: null, state: "missing" };
-    if (!health.live) {
-      return { ok: false, data: empty, source: "mock", error: "backend not reachable" };
-    }
-    try {
-      const res = await authorizedFetch(
-        `/mirror/alert?alert_id=${encodeURIComponent(alertId)}`,
-      );
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const body = (await res.json()) as Record<string, any>;
-      if (body.ok !== true || !("payload" in body)) {
-        throw new Error("invalid mirror alert response");
-      }
-      return {
-        ok: true,
-        data: {
-          payload: (body.payload ?? null) as AlertRecord | null,
-          state: typeof body.state === "string" ? body.state : "missing",
-        },
-        source: "live",
-      };
-    } catch (e) {
-      return { ok: false, data: empty, source: "mock", error: String(e) };
-    }
-  },
-  async getAlertWindow(alertId: string): Promise<
-    Envelope<{ payload: AlertWindowPayload | null; state: AlertWindowState }>
-  > {
-    const empty = { payload: null, state: "missing" as AlertWindowState };
-    if (!health.live) {
-      return { ok: false, data: empty, source: "mock", error: "backend not reachable" };
-    }
-    try {
-      const res = await authorizedFetch(
-        `/mirror/alert-window?alert_id=${encodeURIComponent(alertId)}`,
-      );
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const body = (await res.json()) as Record<string, any>;
-      if (body.ok !== true || !("payload" in body)) {
-        throw new Error("invalid mirror alert-window response");
-      }
-      const state =
-        body.state === "fresh" || body.state === "stale" || body.state === "missing"
-          ? body.state
-          : "missing";
-      return {
-        ok: true,
-        data: {
-          payload: (body.payload ?? null) as AlertWindowPayload | null,
-          state,
-        },
-        source: "live",
-      };
-    } catch (e) {
-      return { ok: false, data: empty, source: "mock", error: String(e) };
-    }
-  },
   async getHealth(): Promise<Envelope<HealthView>> {
     const empty: HealthView = { status: "unknown", version: "" };
     if (!health.live) return { ok: false, data: empty, source: "mock" };
@@ -1577,6 +1765,40 @@ export const api = {
       return await request;
     } finally {
       if (systemHealthRequest === request) systemHealthRequest = null;
+    }
+  },
+  // -- Cloud mirror (design §3): device-pushed display snapshots --------------
+  // Read-only. The cloud never governs from these snapshots and there is no
+  // write path back to the device. A missing payload reads as "no snapshot
+  // yet", never as a silent zero.
+  async getLabSummary(): Promise<Envelope<MirrorResponse<LabSummaryPayload>>> {
+    const missing: MirrorResponse<LabSummaryPayload> = {
+      ok: false, payload: null, received_at: null, state: "missing",
+      provenance: "no lab summary published yet",
+    };
+    if (!health.live) return { ok: false, data: missing, source: "mock", error: "offline" };
+    try {
+      const res = await authorizedFetch("/mirror/lab-summary");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: (await res.json()) as MirrorResponse<LabSummaryPayload>, source: "live" };
+    } catch (e) {
+      return { ok: false, data: missing, source: "mock", error: String(e) };
+    }
+  },
+  async getVenueCandles(symbol: string, timeframe = "M15"): Promise<Envelope<MirrorResponse<VenueCandlesPayload>>> {
+    const missing: MirrorResponse<VenueCandlesPayload> = {
+      ok: false, payload: null, received_at: null, state: "missing",
+      provenance: "no venue candles published yet",
+    };
+    if (!health.live) return { ok: false, data: missing, source: "mock", error: "offline" };
+    try {
+      const res = await authorizedFetch(
+        `/mirror/venue-candles?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}`,
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: (await res.json()) as MirrorResponse<VenueCandlesPayload>, source: "live" };
+    } catch (e) {
+      return { ok: false, data: missing, source: "mock", error: String(e) };
     }
   },
   // -- Go-live readiness (S12 controlled launch): evidence-only gate ---------
@@ -2471,6 +2693,31 @@ export const api = {
       ...input,
     });
   },
+  // Orchestrated MT5 registration (POST /accounts/mt5/register): the
+  // website form's single entry point. The browser sends login +
+  // password + competition type + window only; the server derives the
+  // server, provider, program, policy and size, and performs the whole
+  // registration (policy, registry, credentials with probe, binding,
+  // challenge state, managed list). Never grants live consent, binds a
+  // strategy, or starts an engine; a registered account stays
+  // monitoring-only until those separate, governed steps happen.
+  async registerMt5Account(input: {
+    login: string;
+    password: string;
+    competition_type: "monthly" | "wednesday";
+    effective_from: string;
+    effective_until?: string | null;
+  }): Promise<Envelope<Mt5RegistrationResult>> {
+    return postJson<Mt5RegistrationResult>("/accounts/mt5/register", {
+      login: input.login,
+      password: input.password,
+      competition_type: input.competition_type,
+      effective_from: input.effective_from,
+      ...(input.effective_until
+        ? { effective_until: input.effective_until }
+        : {}),
+    });
+  },
   async setAccountCredentials(
     accountId: string,
     credentials: Record<string, string>,
@@ -2601,9 +2848,15 @@ export const api = {
   },
   async resetAccountRiskPolicy(
     accountId: string,
+    confirmDropOnePositionOnly = false,
   ): Promise<Envelope<AccountRiskProfileView>> {
+    // The one-position guard survives a reset unless the caller
+    // confirms dropping it explicitly (decided 2026-12-03).
+    const query = confirmDropOnePositionOnly
+      ? "?confirm_drop_one_position_only=true"
+      : "";
     return deleteJson<AccountRiskProfileView>(
-      `/accounts/${encodeURIComponent(accountId)}/risk-policy`,
+      `/accounts/${encodeURIComponent(accountId)}/risk-policy${query}`,
     );
   },
   async grantAccountLiveAuthorization(
@@ -2620,6 +2873,90 @@ export const api = {
     return deleteJson<AccountLiveAuthorizationStatus>(
       `/accounts/${encodeURIComponent(accountId)}/live-authorization`,
     );
+  },
+  // -- Phase 1 live-trading bridge (bundle §3) ---------------------------
+  // The device is the source of truth: the site reads the device-pushed
+  // snapshot here, never the cloud's own authorization row. Grant/revoke
+  // are deferred requests: the site records, the device verifies MT5
+  // identity and reports the outcome back.
+  async getLiveTradingSnapshot(
+    accountId: string,
+  ): Promise<Envelope<LiveTradingSnapshotEnvelope>> {
+    if (!health.live) {
+      return {
+        ok: false,
+        data: {
+          account_id: accountId, state: "missing", fresh: false,
+          max_age_seconds: 300, snapshot: null, received_at: null,
+          source: null,
+        },
+        source: "mock",
+        error: "API is not live — device live-trading state is unknown",
+      };
+    }
+    try {
+      const res = await authorizedFetch(
+        `/live-state/snapshots/${encodeURIComponent(accountId)}`,
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return {
+        ok: true,
+        data: (await res.json()) as LiveTradingSnapshotEnvelope,
+        source: "live",
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        data: {
+          account_id: accountId, state: "missing", fresh: false,
+          max_age_seconds: 300, snapshot: null, received_at: null,
+          source: null,
+        },
+        source: "mock",
+        error: String(e),
+      };
+    }
+  },
+  async requestLiveAuthorization(
+    accountId: string,
+    kind: "grant" | "revoke",
+  ): Promise<Envelope<LiveGrantRequest>> {
+    return postJson<LiveGrantRequest>(
+      `/accounts/${encodeURIComponent(accountId)}/live-authorization/requests`,
+      { kind, consent: true },
+    );
+  },
+  async getLiveAuthorizationRequests(
+    accountId: string,
+  ): Promise<Envelope<{ account_id: string; requests: LiveGrantRequest[] }>> {
+    if (!health.live) {
+      return {
+        ok: false,
+        data: { account_id: accountId, requests: [] },
+        source: "mock",
+        error: "API is not live — live-authorization requests are unknown",
+      };
+    }
+    try {
+      const res = await authorizedFetch(
+        `/accounts/${encodeURIComponent(accountId)}/live-authorization/requests`,
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return {
+        ok: true,
+        data: (await res.json()) as {
+          account_id: string; requests: LiveGrantRequest[];
+        },
+        source: "live",
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        data: { account_id: accountId, requests: [] },
+        source: "mock",
+        error: String(e),
+      };
+    }
   },
   async deleteAccount(accountId: string): Promise<Envelope<Record<string, unknown>>> {
     return deleteJson<Record<string, unknown>>(
@@ -3234,87 +3571,6 @@ export const api = {
     }
   },
 
-
-  // -- Referral tracking (referral-tracking bundle, §6 Phase 3) ------------
-  // Read-only funnel + per-code journey + the operator alert check. Clicks
-  // come back in a separate column and are never folded into signups; a
-  // missing click aggregate is null, never zero. Offline the funnel is
-  // EMPTY -- a mock never fabricates referral numbers.
-  async getReferralTracking(params?: {
-    provider_id?: string;
-    since?: string;
-    until?: string;
-  }): Promise<Envelope<{ ok: boolean; tracking: ReferralFunnel }>> {
-    if (!health.live) {
-      return {
-        ok: false,
-        data: null as unknown as { ok: boolean; tracking: ReferralFunnel },
-        source: "mock",
-        error: "API is offline",
-      };
-    }
-    try {
-      const query = new URLSearchParams();
-      if (params?.provider_id) query.set("provider_id", params.provider_id);
-      if (params?.since) query.set("since", params.since);
-      if (params?.until) query.set("until", params.until);
-      const suffix = query.toString() ? `?${query.toString()}` : "";
-      const res = await authorizedFetch(`/referrals/tracking${suffix}`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return {
-        ok: true,
-        data: (await res.json()) as { ok: boolean; tracking: ReferralFunnel },
-        source: "live",
-      };
-    } catch (e) {
-      return {
-        ok: false,
-        data: null as unknown as { ok: boolean; tracking: ReferralFunnel },
-        source: "mock",
-        error: String(e),
-      };
-    }
-  },
-  async getReferralJourney(
-    providerId: string,
-    code: string,
-  ): Promise<Envelope<{ ok: boolean; journey: ReferralJourney }>> {
-    if (!health.live) {
-      return {
-        ok: false,
-        data: null as unknown as { ok: boolean; journey: ReferralJourney },
-        source: "mock",
-        error: "API is offline",
-      };
-    }
-    try {
-      const res = await authorizedFetch(
-        `/referrals/${encodeURIComponent(code)}/journey?provider_id=${encodeURIComponent(providerId)}`,
-      );
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return {
-        ok: true,
-        data: (await res.json()) as { ok: boolean; journey: ReferralJourney },
-        source: "live",
-      };
-    } catch (e) {
-      return {
-        ok: false,
-        data: null as unknown as { ok: boolean; journey: ReferralJourney },
-        source: "mock",
-        error: String(e),
-      };
-    }
-  },
-  async checkReferralTrackingAlerts(): Promise<
-    Envelope<{ ok: boolean; alerts: ReferralTrackingAlerts }>
-  > {
-    return postJson<{ ok: boolean; alerts: ReferralTrackingAlerts }>(
-      "/referrals/tracking/check-alerts",
-      {},
-    );
-  },
-
   // -- Reverse Engineering Agent (research/rea) ----------------------------
   // REA is an investigation seat. These reads/writes only ever touch the
   // registered /rea/* routes; investigations open jobs and observation reviews
@@ -3473,6 +3729,237 @@ export const api = {
       ...input,
     });
   },
+  // -- §3.3 device read proxy (read-only; device-unreachable is 503) --------
+  // Each method returns a DeviceResult: live data on 200, the last-known
+  // payload marked stale on 503 / other failures, "not-found" on 404, and
+  // "mock" when not signed in or the API is not live. Never throws.
+  async getDeviceRoundTrips(
+    accountId: string,
+    limit?: number,
+    before?: string,
+  ): Promise<DeviceResult<DeviceRoundTrips>> {
+    const params = new URLSearchParams();
+    if (limit != null) params.set("limit", String(limit));
+    if (before) params.set("before", before);
+    const qs = params.toString();
+    return fetchDevice<DeviceRoundTrips>(
+      accountId,
+      "round-trips",
+      `/device/accounts/${encodeURIComponent(accountId)}/round-trips${qs ? `?${qs}` : ""}`,
+    );
+  },
+  async getDeviceOrders(
+    accountId: string,
+    limit?: number,
+  ): Promise<DeviceResult<DeviceOrders>> {
+    const qs = limit != null ? `?limit=${encodeURIComponent(String(limit))}` : "";
+    return fetchDevice<DeviceOrders>(
+      accountId,
+      "orders",
+      `/device/accounts/${encodeURIComponent(accountId)}/orders${qs}`,
+    );
+  },
+  async getDevicePositions(accountId: string): Promise<DeviceResult<DevicePositions>> {
+    return fetchDevice<DevicePositions>(
+      accountId,
+      "positions",
+      `/device/accounts/${encodeURIComponent(accountId)}/positions`,
+    );
+  },
+  async getDeviceTruth(accountId: string): Promise<DeviceResult<DeviceTruth>> {
+    return fetchDevice<DeviceTruth>(
+      accountId,
+      "truth",
+      `/device/accounts/${encodeURIComponent(accountId)}/truth`,
+    );
+  },
+  async getDeviceHealth(accountId: string): Promise<DeviceResult<DeviceHealth>> {
+    return fetchDevice<DeviceHealth>(
+      accountId,
+      "health",
+      `/device/accounts/${encodeURIComponent(accountId)}/health`,
+    );
+  },
+  // --- merged from repo (alerts/referrals/runtime) ---
+  async startAccountRuntime(
+    accountId: string,
+  ): Promise<Envelope<AccountRuntimeStartView>> {
+    return postJson<AccountRuntimeStartView>(
+      `/accounts/${encodeURIComponent(accountId)}/runtime/start`,
+      {},
+    );
+  },
+  async stopAccountRuntime(
+    accountId: string,
+  ): Promise<Envelope<AccountRuntimeStopView>> {
+    return postJson<AccountRuntimeStopView>(
+      `/accounts/${encodeURIComponent(accountId)}/runtime/stop`,
+      {},
+    );
+  },
+  async getAlerts(params: {
+    status?: string;
+    venue?: string;
+    symbol?: string;
+    limit?: number;
+  } = {}): Promise<Envelope<{ alerts: AlertRegisterEntry[]; count: number }>> {
+    const empty = { alerts: [], count: 0 };
+    if (!health.live) {
+      return { ok: false, data: empty, source: "mock", error: "backend not reachable" };
+    }
+    try {
+      const query = new URLSearchParams();
+      if (params.status) query.set("status", params.status);
+      if (params.venue) query.set("venue", params.venue);
+      if (params.symbol) query.set("symbol", params.symbol);
+      if (params.limit !== undefined) query.set("limit", String(params.limit));
+      const qs = query.toString();
+      const res = await authorizedFetch(`/mirror/alerts${qs ? `?${qs}` : ""}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const body = (await res.json()) as Record<string, any>;
+      if (body.ok !== true || !Array.isArray(body.alerts)) {
+        throw new Error("invalid mirror alerts response");
+      }
+      const alerts: AlertRegisterEntry[] = [];
+      for (const row of body.alerts) {
+        if (
+          !row ||
+          typeof row !== "object" ||
+          !row.payload ||
+          typeof row.payload !== "object" ||
+          typeof row.payload.alert_id !== "string" ||
+          !row.payload.alert_id.trim()
+        ) {
+          throw new Error("invalid mirror alert entry");
+        }
+        alerts.push(row as AlertRegisterEntry);
+      }
+      return {
+        ok: true,
+        data: {
+          alerts,
+          count: typeof body.count === "number" ? body.count : alerts.length,
+        },
+        source: "live",
+      };
+    } catch (e) {
+      return { ok: false, data: empty, source: "mock", error: String(e) };
+    }
+  },
+  async getAlertWindow(alertId: string): Promise<
+    Envelope<{ payload: AlertWindowPayload | null; state: AlertWindowState }>
+  > {
+    const empty = { payload: null, state: "missing" as AlertWindowState };
+    if (!health.live) {
+      return { ok: false, data: empty, source: "mock", error: "backend not reachable" };
+    }
+    try {
+      const res = await authorizedFetch(
+        `/mirror/alert-window?alert_id=${encodeURIComponent(alertId)}`,
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const body = (await res.json()) as Record<string, any>;
+      if (body.ok !== true || !("payload" in body)) {
+        throw new Error("invalid mirror alert-window response");
+      }
+      const state =
+        body.state === "fresh" || body.state === "stale" || body.state === "missing"
+          ? body.state
+          : "missing";
+      return {
+        ok: true,
+        data: {
+          payload: (body.payload ?? null) as AlertWindowPayload | null,
+          state,
+        },
+        source: "live",
+      };
+    } catch (e) {
+      return { ok: false, data: empty, source: "mock", error: String(e) };
+    }
+  },
+  async getReferralTracking(params?: {
+    provider_id?: string;
+    since?: string;
+    until?: string;
+  }): Promise<Envelope<{ ok: boolean; tracking: ReferralFunnel }>> {
+    if (!health.live) {
+      return {
+        ok: false,
+        data: null as unknown as { ok: boolean; tracking: ReferralFunnel },
+        source: "mock",
+        error: "API is offline",
+      };
+    }
+    try {
+      const query = new URLSearchParams();
+      if (params?.provider_id) query.set("provider_id", params.provider_id);
+      if (params?.since) query.set("since", params.since);
+      if (params?.until) query.set("until", params.until);
+      const suffix = query.toString() ? `?${query.toString()}` : "";
+      const res = await authorizedFetch(`/referrals/tracking${suffix}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return {
+        ok: true,
+        data: (await res.json()) as { ok: boolean; tracking: ReferralFunnel },
+        source: "live",
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        data: null as unknown as { ok: boolean; tracking: ReferralFunnel },
+        source: "mock",
+        error: String(e),
+      };
+    }
+  },
+  async getReferralJourney(
+    providerId: string,
+    code: string,
+  ): Promise<Envelope<{ ok: boolean; journey: ReferralJourney }>> {
+    if (!health.live) {
+      return {
+        ok: false,
+        data: null as unknown as { ok: boolean; journey: ReferralJourney },
+        source: "mock",
+        error: "API is offline",
+      };
+    }
+    try {
+      const res = await authorizedFetch(
+        `/referrals/${encodeURIComponent(code)}/journey?provider_id=${encodeURIComponent(providerId)}`,
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return {
+        ok: true,
+        data: (await res.json()) as { ok: boolean; journey: ReferralJourney },
+        source: "live",
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        data: null as unknown as { ok: boolean; journey: ReferralJourney },
+        source: "mock",
+        error: String(e),
+      };
+    }
+  },
+  async checkReferralTrackingAlerts(): Promise<
+    Envelope<{ ok: boolean; alerts: ReferralTrackingAlerts }>
+  > {
+    return postJson<{ ok: boolean; alerts: ReferralTrackingAlerts }>(
+      "/referrals/tracking/check-alerts",
+      {},
+    );
+  },
+
+  // -- Reverse Engineering Agent (research/rea) ----------------------------
+  // REA is an investigation seat. These reads/writes only ever touch the
+  // registered /rea/* routes; investigations open jobs and observation reviews
+  // record operator dispositions. Every payload says `is_authorisation: false`.
+  // Offline the ledger is EMPTY -- a mock never fabricates a completed
+  // investigation.,
+
 };
 
 async function resolve<T>(key: string, mock: T, livePath: string, empty: T): Promise<Envelope<T>> {

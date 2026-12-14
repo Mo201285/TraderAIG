@@ -6,6 +6,40 @@ export const fd = (lang: Language) =>
   lang === "ar" ? "var(--font-arabic)" : "var(--font-display)";
 export const isRtl = (lang: Language) => lang === "ar";
 
+// Unwrap a policy field the backend may return in any of three shapes: a bare
+// string/number ("FTTrading-Server"), a provenance object
+// ({value: "FTTrading-Server", source: "..."}), or a stringified Python dict
+// repr ("{'value': 'FTTrading-Server', 'source': '...'}"). The November Clash
+// v4 policy was registered with server, drawdown_type, margin_level_stop_out
+// and window_utc_offset_hours as provenance objects, and the detail endpoint
+// serves them back stringified — so rendering or comparing the raw value
+// shows (or leaks) the dict text and every server match misses. Returns ""
+// for null/undefined/anything unusable. A bare string is returned as-is; a
+// stringified repr is only unwrapped when it literally starts with a 'value'
+// key, so ordinary text is never rewritten.
+export function serverText(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? String(value) : "";
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    const match = trimmed.match(
+      /^\{?\s*["']value["']\s*:\s*(?:"([^"]+)"|'([^']+)'|(-?[0-9]+(?:\.[0-9]+)?))/,
+    );
+    if (match) return (match[1] ?? match[2] ?? match[3] ?? "").trim();
+    return trimmed;
+  }
+  if (typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    if (typeof record.value === "string") return record.value.trim();
+    if (typeof record.value === "number" && Number.isFinite(record.value)) {
+      return String(record.value);
+    }
+  }
+  return "";
+}
+
 export function Card({
   children,
   style,

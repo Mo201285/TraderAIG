@@ -27,8 +27,8 @@ const EconomyPage = lazy(() => import("./pages/EconomyPage"));
 const AccountsPage = lazy(() => import("./pages/AccountsPage"));
 const ServicesCenterPage = lazy(() => import("./pages/ServicesCenterPage"));
 const OffersPage = lazy(() => import("./pages/OffersPage"));
-const ReferralsPage = lazy(() => import("./pages/ReferralsPage"));
 const ReaPage = lazy(() => import("./pages/ReaPage"));
+const ReferralsPage = lazy(() => import("./pages/ReferralsPage"));
 
 interface Props {
   user: User;
@@ -113,6 +113,9 @@ const NAV_GROUPS = [
     items: ["rea", "economy", "developer"] },
 ] as const;
 
+function BellIcon() {
+  return <svg width="15" height="15" viewBox="0 0 15 15" fill="none"><path d="M7.5 2a4.5 4.5 0 00-4.5 4.5c0 3-1 4-1 4h11s-1-1-1-4A4.5 4.5 0 007.5 2Z" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round"/><path d="M6 12.5a1.5 1.5 0 003 0" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round"/></svg>;
+}
 function GridIcon() {
   return <svg width="15" height="15" viewBox="0 0 15 15" fill="none"><rect x="1" y="1" width="5.5" height="5.5" rx="1" stroke="currentColor" strokeWidth="1.2"/><rect x="8.5" y="1" width="5.5" height="5.5" rx="1" stroke="currentColor" strokeWidth="1.2"/><rect x="1" y="8.5" width="5.5" height="5.5" rx="1" stroke="currentColor" strokeWidth="1.2"/><rect x="8.5" y="8.5" width="5.5" height="5.5" rx="1" stroke="currentColor" strokeWidth="1.2"/></svg>;
 }
@@ -145,9 +148,6 @@ function StarIcon() {
 }
 function ChartIcon() {
   return <svg width="15" height="15" viewBox="0 0 15 15" fill="none"><path d="M1 13H14" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round"/><path d="M3 10V7M6.5 10V4.5M10 10V6M13 10V2.5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round"/></svg>;
-}
-function BellIcon() {
-  return <svg width="15" height="15" viewBox="0 0 15 15" fill="none"><path d="M7.5 2a4.5 4.5 0 00-4.5 4.5c0 3-1 4-1 4h11s-1-1-1-4A4.5 4.5 0 007.5 2Z" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round"/><path d="M6 12.5a1.5 1.5 0 003 0" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round"/></svg>;
 }
 function ActivityIcon() {
   return <svg width="15" height="15" viewBox="0 0 15 15" fill="none"><path d="M1 7.5H3.5L5.5 2.5L8.5 12.5L11 6L12.5 7.5H14" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round"/></svg>;
@@ -535,7 +535,7 @@ export default function AppShell({ user, lang, onLangToggle, onLogout }: Props) 
             }
           >
             {page === "dashboard" && <Dashboard lang={lang} user={user} />}
-            {page === "chart" && <ChartPage lang={lang} onOpenAlerts={() => setPage("alerts")} />}
+            {page === "chart" && <ChartPage lang={lang} />}
             {page === "alerts" && <AlertsPage lang={lang} />}
             {page === "register" && <RegisterPage lang={lang} />}
             {page === "research" && <ResearchPage lang={lang} />}

@@ -2,7 +2,7 @@
 
 ## Overview
 
-This package contains the HTTP client, session handling, Firebase
+This package contains the HTTP client, session handling, Cognito
 Authentication adapter, API-to-view adapters, data hooks, development mock
 fixtures, and static dashboard registries.
 
@@ -18,9 +18,9 @@ fixtures, and static dashboard registries.
   `adaptChangeRequest`, `adaptOpsEvent`, and `adaptCopyFollower`.
 - `useData.ts`: `AsyncData`, `BackendStatus`, `useData`, and
   `useBackendStatus`; it also re-exports `api`.
-- `firebase.ts`: Firebase configuration/readiness exports and sign-in,
-  registration, verification, reset, token, sign-out, and error-message
-  functions.
+- `cognito.ts`: Cognito configuration/readiness exports and sign-in,
+  registration, confirmation-code verification, reset, token, sign-out, and
+  error-message functions.
 - Static data modules: `mocks.ts` exports typed mock records;
   `architecture.ts`, `researchFactory.ts`, and `workforce.ts` export the
   architecture, research-factory, and AI-workforce registries.
@@ -43,7 +43,7 @@ fixtures, and static dashboard registries.
 
 - `api.ts` uses `fetch` for backend requests and browser `localStorage` for the
   session key `traderaig.session.v1`.
-- `firebase.ts` calls Firebase Authentication APIs.
+- `cognito.ts` calls Amazon Cognito APIs (Amplify v6).
 - `useBackendStatus` polls the system-health read on an interval and clears it
   on unmount.
 - The exported mock and registry modules have no network or persistence

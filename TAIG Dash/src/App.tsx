@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import AppShell from "./components/AppShell";
 import LandingPage from "./components/pages/LandingPage";
-import { getApiBaseUrl, getSession, probeBackend, restoreSession, setSession } from "./lib/api";
+import { exchangeCognitoIdToken, getApiBaseUrl, getSession, probeBackend, restoreSession, setSession } from "./lib/api";
 import { LoadingState } from "./design";
 import type { Language, User, UserMode } from "./types";
 
@@ -68,6 +68,44 @@ export default function App() {
       .finally(() => {
         if (mounted) setRestoring(false);
       });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  /**
+   * If Cognito already holds a signed-in user when the app starts (a previous
+   * sign-in persisted across a reload) and there is no TraderAIG session yet,
+   * exchange their ID token for one here, on any screen. Google sign-in itself
+   * uses a redirect, so no redirect result needs picking up: the returning
+   * redirect lands on the landing page, and `waitForCognitoUser` resolves the
+   * persisted session there. A failure leaves the user on the front door; the
+   * login page will surface the error if they sign in again there.
+   */
+  useEffect(() => {
+    let mounted = true;
+    (async () => {
+      if (getSession()) return;
+      const { waitForCognitoUser, currentIdToken } =
+        await import("./lib/cognito");
+      let cognitoUser: Awaited<ReturnType<typeof waitForCognitoUser>> = null;
+      try {
+        cognitoUser = await waitForCognitoUser();
+      } catch {
+        return;
+      }
+      if (!cognitoUser || !mounted || getSession()) return;
+      try {
+        const idToken = await currentIdToken();
+        const session = await exchangeCognitoIdToken(idToken);
+        if (!mounted) return;
+        setUser(userFromSession(session.email, session.plan, session.user_id));
+        setScreen("onboarding");
+      } catch {
+        // Silent: the front door stays open and the login page reports the
+        // problem if the user signs in again there.
+      }
+    })();
     return () => {
       mounted = false;
     };
@@ -185,6 +223,11 @@ export default function App() {
           }
           setSession(null);
           setUser(null);
+          // Cognito keeps its own persistent auth. Sign out of it as well so the
+          // next sign-in cannot silently reuse the account that just left.
+          void import("./lib/cognito").then(({ signOutCognito }) =>
+            signOutCognito(),
+          );
           setScreen("landing");
         }}
         />

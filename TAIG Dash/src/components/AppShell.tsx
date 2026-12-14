@@ -9,6 +9,7 @@ import { LoadingState } from "../design";
 
 const ChartPage = lazy(() => import("./pages/ChartPage"));
 const AlertsPage = lazy(() => import("./pages/AlertsPage"));
+const RegisterPage = lazy(() => import("./pages/RegisterPage"));
 const ResearchPage = lazy(() => import("./pages/ResearchPage"));
 const IntelligencePage = lazy(() => import("./pages/IntelligencePage"));
 const StrategyLabPage = lazy(() => import("./pages/StrategyLabPage"));
@@ -36,12 +37,13 @@ interface Props {
   onLogout: () => void;
 }
 
-type Page = "dashboard" | "chart" | "alerts" | "research" | "intelligence" | "strategy-lab" | "builder" | "paper" | "risk" | "execution" | "learning" | "subscriber" | "governance" | "ops" | "system" | "developer" | "economy" | "accounts" | "services" | "offers" | "referrals" | "rea";
+type Page = "dashboard" | "chart" | "alerts" | "register" | "research" | "intelligence" | "strategy-lab" | "builder" | "paper" | "risk" | "execution" | "learning" | "subscriber" | "governance" | "ops" | "system" | "developer" | "economy" | "accounts" | "services" | "offers" | "referrals" | "rea";
 
 const NAV_EN = [
   { id: "dashboard", label: "Command Center", icon: GridIcon },
   { id: "chart", label: "Chart", icon: ChartIcon },
   { id: "alerts", label: "Recommendations", icon: BellIcon },
+  { id: "register", label: "Recommendations Register", icon: FileIcon },
   { id: "research", label: "Research", icon: SearchIcon },
   { id: "intelligence", label: "Intelligence", icon: RadarIcon },
   { id: "strategy-lab", label: "Strategy Lab", icon: FlaskIcon },
@@ -67,6 +69,7 @@ const NAV_AR = [
   { id: "dashboard", label: "مركز القيادة" },
   { id: "chart", label: "الشارت" },
   { id: "alerts", label: "التوصيات" },
+  { id: "register", label: "سجل التوصيات" },
   { id: "research", label: "البحث" },
   { id: "intelligence", label: "الذكاء" },
   { id: "strategy-lab", label: "مختبر الاستراتيجيات" },
@@ -95,7 +98,7 @@ const NAV_AR = [
 // stay reachable but visually quiet at the bottom.
 const NAV_GROUPS = [
   { id: "command", labelEn: "Command", labelAr: "القيادة", muted: false,
-    items: ["dashboard", "chart", "alerts"] },
+    items: ["dashboard", "chart", "alerts", "register"] },
   { id: "trading", labelEn: "Trading", labelAr: "التداول", muted: false,
     items: ["accounts", "execution", "paper", "ops"] },
   { id: "strategies", labelEn: "Strategies", labelAr: "الاستراتيجيات", muted: false,
@@ -534,6 +537,7 @@ export default function AppShell({ user, lang, onLangToggle, onLogout }: Props) 
             {page === "dashboard" && <Dashboard lang={lang} user={user} />}
             {page === "chart" && <ChartPage lang={lang} onOpenAlerts={() => setPage("alerts")} />}
             {page === "alerts" && <AlertsPage lang={lang} />}
+            {page === "register" && <RegisterPage lang={lang} />}
             {page === "research" && <ResearchPage lang={lang} />}
             {page === "intelligence" && <IntelligencePage lang={lang} />}
             {page === "strategy-lab" && <StrategyLabPage lang={lang} />}

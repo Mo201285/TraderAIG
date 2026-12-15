@@ -113,9 +113,11 @@ WARMING_RETRY_DELAY_S = 10.0
 LAB_TIMEOUT_S = 600
 ARCHIVE_KEEP_CYCLES = 8
 REGISTRY_WARN_ENTRIES = 800
-# Structural bound: the grid is 40 variants/asset-frame, so
-# (22 MT5 + 2 CEX) assets x 2 frames (M15/H1, both legs since the
-# 2026-12-14 lab-live ICT alignment) can hold at most 1920
+# Structural bound: the grid is 40 variants/asset-frame on MT5
+# and 35 on CEX (fee-aware target floor drops the sub-1.5R spec
+# per family, wider-stop design 1.4), so (22 MT5 + 2 CEX) assets
+# x 2 frames (M15/H1, both legs since the 2026-12-14 lab-live
+# ICT alignment) can hold at most 1920
 # distinct tagged strategy_ids, plus the frozen legacy entries.
 # The loop warns at 800 and never deletes a registry entry;
 # retention past the bound is a governance call.

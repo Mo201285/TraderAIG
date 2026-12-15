@@ -247,8 +247,14 @@ def test_run_all_cex_m15_geometry_rejection_and_cost_tag(tmp_path):
     rejections = summary["geometry_rejections"]
     assert rejections
     assert all(r["reason"] == STOP_TOO_NARROW_REASON for r in rejections)
-    assert all(r["median_stop_pct"] < MIN_MEDIAN_STOP_PCT
+    # Per-signal geometry (wider-stop 1.4) now kills these
+    # signals before any observation exists, so the median is
+    # honestly unknown (None) and the named signal rejections
+    # carry the evidence; a median, when present, is narrow.
+    assert all(r["median_stop_pct"] is None
+               or r["median_stop_pct"] < MIN_MEDIAN_STOP_PCT
                for r in rejections)
+    assert any(r.get("signal_rejections") for r in rejections)
     reg = StrategyRegistry(str(tmp_path / "registry.json"))
     reg.load()
     entries = reg.list()

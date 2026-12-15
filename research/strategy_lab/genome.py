@@ -12,12 +12,15 @@ from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .contracts import (
+    VENUE_CEX,
     ExitModel,
     StrategyDefinition,
     StrategyFamily,
     StrategyVariant,
     TriggerModel,
+    classify_venue,
 )
+from .cost_model import MIN_TARGET_RR
 from .models import build_variant, family_for
 
 
@@ -174,6 +177,16 @@ def generate_variants(
         trigger_tf = frame
     grid = grid or default_grid(family)
     specs = list(grid.specs) + list(extra_specs)
+    if frame is not None and classify_venue(asset) == VENUE_CEX:
+        # Fee-aware geometry (wider-stop design 1.4): CEX
+        # generation never spends evaluation budget on a variant
+        # whose target floor is below 1.5R -- the runner would
+        # floor it to 1.5 anyway, duplicating the flagship
+        # variant's evidence under a second identity. Tagged
+        # frames only: the untagged legacy form must keep
+        # reconstructing historical definitions exactly.
+        specs = [spec for spec in specs
+                 if spec.min_rr >= MIN_TARGET_RR]
     out: List[StrategyVariant] = []
     seen: set = set()
     for i, spec in enumerate(specs):

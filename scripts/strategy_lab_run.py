@@ -45,6 +45,8 @@ from research.strategy_lab.contracts import (  # noqa: E402
 )
 from research.strategy_lab.cost_model import (  # noqa: E402
     DEFAULT_FEE_MODE,
+    MIN_SIGNAL_STOP_PCT,
+    MIN_TARGET_RR,
     TAGGED_TIMEFRAMES,
     cost_tag,
     fee_rate_for,
@@ -455,16 +457,24 @@ def run_asset(asset: str, candles: List[Candle], windows, minute_of_day,
     runner = StrategyRunner(
         cost_r=cost_r,
         fee_rate=fee_rate_for(fee_mode) if is_cex else 0.0,
-        spread=spread)
+        spread=spread,
+        # Fee-aware per-signal geometry on the CEX leg only
+        # (wider-stop design 1.4); MT5 keeps its spread model.
+        min_stop_pct=MIN_SIGNAL_STOP_PCT if is_cex else 0.0,
+        min_target_rr=MIN_TARGET_RR if is_cex else 0.0)
     recorder = ObservationRecorder()
     all_obs: List[TradeObservation] = []
     family_stats: Dict[str, Dict] = {}
+    signal_geometry_rejections: Dict[str, Dict[str, int]] = {}
 
     for vi, var in enumerate(variants):
         if progress_cb:
             progress_cb(f"  [{asset}] variant {vi+1}/{len(variants)} "
                         f"{var.definition.strategy_id}")
         result = runner.run(candles, rows, var, run_id=var.variant_hash)
+        if result.geometry_rejections:
+            signal_geometry_rejections[var.definition.strategy_id] = (
+                dict(result.geometry_rejections))
         folded = _assign_folds(result.observations, candles)
         recorder.extend(folded)
         all_obs.extend(folded)
@@ -488,6 +498,7 @@ def run_asset(asset: str, candles: List[Candle], windows, minute_of_day,
         "regime": rows[-1].regime,           # last bar's regime label
         "total_trades": sum(s["trades"] for s in family_stats.values()),
         "family_stats": family_stats,
+        "signal_geometry_rejections": signal_geometry_rejections,
         "observations": all_obs,
         "recorder": recorder,
         "timeframe": frame,
@@ -631,6 +642,40 @@ def run_all(source: str, count: int, csv_path: Optional[Path] = None,
                                      generation_guard=generation_guard,
                                      venue=venue, cost_model=asset_tag,
                                      timeframe=frame)
+            # A CEX variant whose every signal died at the
+            # per-signal geometry gate has no observations, but
+            # its named refusal still belongs in the registry at
+            # research -- otherwise the generation budget it
+            # consumed leaves no trace governance can read.
+            for sid, reasons in out.get(
+                    "signal_geometry_rejections", {}).items():
+                if sid in obs_by_strat:
+                    continue
+                variant = next(
+                    (v for v in matrix_variants(
+                        MATRIX_FAMILIES.keys(), sym, timeframe=frame)
+                     if v.definition.strategy_id == sid), None)
+                if variant is None:
+                    continue
+                primary = sorted(reasons)[0]
+                geometry_rejections.append({
+                    "strategy_id": sid, "passed": False,
+                    "reason": primary, "median_stop_pct": None,
+                    "min_median_stop_pct": MIN_SIGNAL_STOP_PCT,
+                    "samples": 0,
+                    "signal_rejections": dict(reasons)})
+                report = ValidationReport(
+                    strategy_id=sid, asset=sym, samples=0,
+                    passed=False,
+                    gates={reason: False for reason in reasons},
+                    timeframe=frame)
+                all_reports.append(report)
+                _sync_registry_entry(
+                    registry, sid, variant.variant_hash,
+                    variant.family, sym, report,
+                    generation_guard=generation_guard,
+                    venue=venue, cost_model=asset_tag,
+                    timeframe=frame)
 
         # Export observations to jsonl (fresh per run; append is a crash hazard)
         obs_path = out_dir / f"observations_{asset}.jsonl"

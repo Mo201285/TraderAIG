@@ -51,6 +51,20 @@ STOP_TOO_NARROW_REASON = "stop_too_narrow_for_fees"
 #: CEX frame below M15 is generated after 2026-12-13.
 CEX_TIMEFRAMES = ("M15", "H1")
 
+#: Per-signal geometry floor (design section 1.4): a signal whose
+#: structural stop is below 0.75% of price is rejected by name
+#: before any evaluation -- at taker rates its fee alone exceeds
+#: ~0.27R, so no measured gross edge in this system can carry it.
+#: Same value as the median gate, applied per signal at birth
+#: rather than to the variant median after the fact.
+MIN_SIGNAL_STOP_PCT = MIN_MEDIAN_STOP_PCT
+
+#: Target floor (design section 1.4): a near target with a wide
+#: stop destroys EV whatever the hit rate, so CEX generation
+#: never accepts a target below 1.5R.
+MIN_TARGET_RR = 1.5
+TARGET_RR_TOO_LOW_REASON = "target_rr_too_low_for_fees"
+
 
 def fee_rate_for(mode: str = DEFAULT_FEE_MODE) -> float:
     """Per-side fee rate for ``mode``; unknown modes refuse."""
@@ -124,6 +138,64 @@ def geometry_gate(observations: Sequence,
     }
 
 
+def required_stop_pct(max_fee_r: float,
+                      fee_rate: float = CEX_TAKER_FEE_RATE) -> float:
+    """Stop distance (fraction of price) capping fee cost.
+
+    Inverse of ``fee_r`` (design section 1.2): a 0.20R fee ceiling
+    at taker rates needs a stop of at least 1.00% of price; a
+    0.10R ceiling needs 2.00%. Fail-closed on a non-positive
+    ceiling or a negative rate.
+    """
+    ceiling = float(max_fee_r)
+    rate = float(fee_rate)
+    if ceiling <= 0:
+        raise ValueError(
+            "max_fee_r must be positive, got %r" % (max_fee_r,))
+    if rate < 0:
+        raise ValueError("fee_rate must be non-negative, got %r"
+                         % (fee_rate,))
+    return (2.0 * rate) / ceiling
+
+
+def signal_geometry_gate(entry_price: float, sl_dist: float,
+                         tp_dist: Optional[float] = None,
+                         min_stop_pct: float = MIN_SIGNAL_STOP_PCT,
+                         min_target_rr: float = MIN_TARGET_RR) -> Dict:
+    """Named per-signal geometry verdict (design section 1.4).
+
+    Passes only when the stop is at least ``min_stop_pct`` of the
+    entry price and, when a target distance is given, the target
+    is at least ``min_target_rr`` times the stop. Unpriceable
+    geometry fails closed under the stop reason: a signal whose
+    stop cannot be measured is not a wide-stop signal.
+    """
+    entry = float(entry_price or 0.0)
+    dist = float(sl_dist or 0.0)
+    stop_pct = (dist / entry) if entry > 0 and dist > 0 else None
+    target_rr = None
+    if tp_dist is not None and dist > 0:
+        target_rr = float(tp_dist) / dist
+    if stop_pct is None or stop_pct < min_stop_pct:
+        reason = STOP_TOO_NARROW_REASON
+    elif target_rr is not None and target_rr < min_target_rr:
+        reason = TARGET_RR_TOO_LOW_REASON
+    else:
+        reason = None
+    return {
+        "passed": reason is None,
+        "reason": reason,
+        "stop_pct": (None if stop_pct is None
+                     else round(stop_pct, 6)),
+        "min_stop_pct": min_stop_pct,
+        "target_rr": (None if target_rr is None
+                      else round(target_rr, 4)),
+        "min_target_rr": min_target_rr,
+        "fee_r_taker": (None if stop_pct is None else round(
+            fee_r(entry, dist, CEX_TAKER_FEE_RATE), 6)),
+    }
+
+
 def cost_tag(mode: str = DEFAULT_FEE_MODE) -> Dict:
     """The fee assumption a CEX entry was evaluated under.
 
@@ -139,6 +211,8 @@ def cost_tag(mode: str = DEFAULT_FEE_MODE) -> Dict:
         "round_trip_fee_rate": round(2.0 * rate, 6),
         "measured_on": FEE_MEASURED_ON,
         "min_median_stop_pct": MIN_MEDIAN_STOP_PCT,
+        "min_signal_stop_pct": MIN_SIGNAL_STOP_PCT,
+        "min_target_rr": MIN_TARGET_RR,
     }
 
 

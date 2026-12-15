@@ -17,6 +17,13 @@ Rules that keep it honest:
   cost_model.spread_r(spread, sl_dist) from the symbol's dated
   reference spread -- per trade, so a narrow-stop variant pays for
   its geometry on every trade, exactly as the CEX leg pays fees.
+- fee-aware geometry (CEX generation, wider-stop design 1.4):
+  with ``min_stop_pct`` set, a signal whose stop is below that
+  fraction of entry is rejected by name before it can open, and
+  with ``min_target_rr`` set no target below that multiple of
+  the stop is accepted. Rejections are counted by reason on the
+  result, never silently dropped. Both default off, so the MT5
+  leg and legacy reconstruction stay byte-identical.
 """
 
 from __future__ import annotations
@@ -32,6 +39,10 @@ from .contracts import (
     StrategyVariant,
     TradeObservation,
     TriggerModel,
+)
+from .cost_model import (
+    STOP_TOO_NARROW_REASON,
+    TARGET_RR_TOO_LOW_REASON,
 )
 from .cost_model import fee_r as _fee_r
 from .cost_model import spread_r as _spread_r
@@ -126,6 +137,9 @@ class RunResult:
     observations: List[TradeObservation] = field(default_factory=list)
     equity: List[float] = field(default_factory=list)
     realized_rs: List[float] = field(default_factory=list)
+    #: Fee-aware geometry rejections by named reason (CEX
+    #: generation); empty when the geometry floors are off.
+    geometry_rejections: Dict[str, int] = field(default_factory=dict)
 
 
 class StrategyRunner:
@@ -133,7 +147,19 @@ class StrategyRunner:
 
     def __init__(self, cost_r: float = 0.0,
                  fee_rate: float = 0.0,
-                 spread: float = 0.0) -> None:
+                 spread: float = 0.0,
+                 min_stop_pct: float = 0.0,
+                 min_target_rr: float = 0.0) -> None:
+        if min_stop_pct < 0 or min_target_rr < 0:
+            raise ValueError(
+                "geometry floors must be non-negative, got "
+                "min_stop_pct=%r min_target_rr=%r"
+                % (min_stop_pct, min_target_rr))
+        # Fee-aware geometry floors (CEX generation only; the
+        # generation path passes cost_model.MIN_SIGNAL_STOP_PCT /
+        # MIN_TARGET_RR). 0.0 = off, legacy behaviour.
+        self.min_stop_pct = float(min_stop_pct)
+        self.min_target_rr = float(min_target_rr)
         self.cost_r = cost_r
         # Per-side fee rate (CEX leg); 0.0 = no fee model.
         self.fee_rate = fee_rate
@@ -167,6 +193,41 @@ class StrategyRunner:
         target_family = variant.family
 
         obs: List[TradeObservation] = []
+        geometry_rejections: Dict[str, int] = {}
+
+        def _reject(reason: str) -> None:
+            geometry_rejections[reason] = (
+                geometry_rejections.get(reason, 0) + 1)
+
+        def _actual_stop_dist(direction: str, actual_entry: float,
+                              sl: float,
+                              tp: Optional[float]) -> Optional[float]:
+            """Stop distance at the ACTUAL entry, or None+reason.
+
+            Confirm/retest entries fill away from the signal bar,
+            so the geometry that must carry the fee is the filled
+            geometry: stop on the wrong side, below the floor, or
+            a target compressed under the RR floor all reject by
+            name instead of opening a trade the signal gate never
+            approved.
+            """
+            signed = 1.0 if direction == "long" else -1.0
+            dist = (actual_entry - sl) * signed
+            if (actual_entry <= 0 or dist <= 0
+                    or dist / actual_entry < self.min_stop_pct):
+                _reject(STOP_TOO_NARROW_REASON)
+                return None
+            if tp is not None:
+                # The design floor (1.5R), not the variant's
+                # requested RR: a confirm fill toward the target
+                # always compresses the requested multiple, and
+                # the fee question is only whether 1.5R survives.
+                tp_dist = (tp - actual_entry) * signed
+                if tp_dist < self.min_target_rr * dist:
+                    _reject(TARGET_RR_TOO_LOW_REASON)
+                    return None
+            return dist
+
         equity = [0.0]
         pos: Optional[_Position] = None
         pending_retest: Optional[dict] = None
@@ -185,9 +246,16 @@ class StrategyRunner:
                 short_hit = (pr["direction"] == "short" and bar_i.high >= pr["entry"]
                              and bar_i.close <= pr["entry"])
                 if long_hit or short_hit:
-                    pos = _Position(fr, pr["direction"], bar_i.close, bar_i.time, i,
-                                    pr["sl"], pr["tp"], pr["sl_dist"],
-                                    pr["time_stop"])
+                    sl_dist = pr["sl_dist"]
+                    if self.min_stop_pct > 0:
+                        sl_dist = _actual_stop_dist(
+                            pr["direction"], bar_i.close, pr["sl"],
+                            pr["tp"])
+                    if sl_dist is not None:
+                        pos = _Position(
+                            fr, pr["direction"], bar_i.close,
+                            bar_i.time, i, pr["sl"], pr["tp"],
+                            sl_dist, pr["time_stop"])
                     pending_retest = None
                 elif i - pr["bar"] > RETEST_BARS:
                     pending_retest = None
@@ -268,20 +336,47 @@ class StrategyRunner:
                 sl_dist = max(fr.atr * spec.sl_atr, 1e-9)
                 entry = fr.close
                 sl = entry - sign * sl_dist
+                rr_floor = max(spec.min_rr, self.min_target_rr)
+                # Per-signal geometry gate (design 1.4): reject
+                # before any target/trigger work, by name.
+                geometry_ok = True
+                if self.min_stop_pct > 0 and (
+                        entry <= 0
+                        or sl_dist / entry < self.min_stop_pct):
+                    _reject(STOP_TOO_NARROW_REASON)
+                    geometry_ok = False
                 tp: Optional[float] = None
                 if spec.exit_model is ExitModel.LIQUIDITY_TARGET:
+                    # Legacy accepts the nearest pool beyond 0.2R;
+                    # fee-aware geometry accepts only the nearest
+                    # pool at or beyond the RR floor, else falls
+                    # back to the floor multiple -- never a near
+                    # target against a wide stop.
+                    min_tp = (rr_floor if self.min_target_rr > 0
+                              else 0.2) * sl_dist
                     if direction == "long" and fr.buy_above:
-                        candidate = min(fr.buy_above)
-                        tp = candidate if (candidate - entry) > 0.2 * sl_dist else None
+                        tp = next(
+                            (c for c in sorted(fr.buy_above)
+                             if (c - entry) > min_tp
+                             or (self.min_target_rr > 0
+                                 and (c - entry) >= min_tp)),
+                            None)
                     elif direction == "short" and fr.sell_below:
-                        candidate = max(fr.sell_below)
-                        tp = candidate if (entry - candidate) > 0.2 * sl_dist else None
+                        tp = next(
+                            (c for c in sorted(fr.sell_below,
+                                               reverse=True)
+                             if (entry - c) > min_tp
+                             or (self.min_target_rr > 0
+                                 and (entry - c) >= min_tp)),
+                            None)
                     if tp is None:
-                        tp = entry + sign * spec.min_rr * sl_dist
+                        tp = entry + sign * rr_floor * sl_dist
                 elif spec.exit_model is ExitModel.FIXED_R:
-                    tp = entry + sign * spec.min_rr * sl_dist
+                    tp = entry + sign * rr_floor * sl_dist
 
-                if spec.trigger_model is TriggerModel.RETEST_CONFIRM:
+                if not geometry_ok:
+                    pass
+                elif spec.trigger_model is TriggerModel.RETEST_CONFIRM:
                     pending_retest = {
                         "direction": direction, "entry": entry, "bar": i,
                         "sl": sl, "tp": tp, "sl_dist": sl_dist,
@@ -293,8 +388,15 @@ class StrategyRunner:
                         confirmed = (direction == "long" and nxt.close > fr.close) or (
                             direction == "short" and nxt.close < fr.close)
                         if confirmed:
-                            pos = _Position(fr, direction, nxt.close, nxt.time, i + 1,
-                                            sl, tp, sl_dist, spec.time_stop_bars)
+                            actual_dist = sl_dist
+                            if self.min_stop_pct > 0:
+                                actual_dist = _actual_stop_dist(
+                                    direction, nxt.close, sl, tp)
+                            if actual_dist is not None:
+                                pos = _Position(
+                                    fr, direction, nxt.close,
+                                    nxt.time, i + 1, sl, tp,
+                                    actual_dist, spec.time_stop_bars)
                 else:  # ZONE_TOUCH / M1_REFINEMENT
                     pos = _Position(fr, direction, entry, fr.time, i, sl, tp,
                                     sl_dist, spec.time_stop_bars)
@@ -317,6 +419,7 @@ class StrategyRunner:
             observations=obs,
             equity=equity[1:],
             realized_rs=[o.r_multiple for o in obs],
+            geometry_rejections=geometry_rejections,
         )
 
 
@@ -330,6 +433,8 @@ def run_variant(
     run_id: str = "manual",
     fee_rate: float = 0.0,
     spread: float = 0.0,
+    min_stop_pct: float = 0.0,
+    min_target_rr: float = 0.0,
 ) -> RunResult:
     """Convenience: extract features and sweep one variant across the series.
 
@@ -343,7 +448,8 @@ def run_variant(
     _, _, split = engine.split_series(oos_ratio)
     rows = extract_features(candles, variant.asset, windows, None, minute_of_day)
     return StrategyRunner(cost_r=cost_r, fee_rate=fee_rate,
-                          spread=spread).run(
+                          spread=spread, min_stop_pct=min_stop_pct,
+                          min_target_rr=min_target_rr).run(
         candles, rows, variant,
                                              run_id=run_id, split_index=split,
                                              walkforward_window=0)

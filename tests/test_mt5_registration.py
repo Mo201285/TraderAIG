@@ -253,7 +253,8 @@ def fakes(monkeypatch, tmp_path):
     monkeypatch.setattr("accounts.registry.AccountRegistry", FakeRegistry)
     return {"challenge": challenge, "repo": repo, "creds": creds,
             "audit": audit,
-            "competitions": tmp_path / "competitions.json"}
+            "competitions": tmp_path / "competitions.json",
+            "profiles": tmp_path / "config" / "account_profiles.json"}
 
 
 def _register(fakes, monkeypatch, **overrides):
@@ -266,6 +267,7 @@ def _register(fakes, monkeypatch, **overrides):
               "registry": fakes["repo"],
               "creds": fakes["creds"],
               "competitions_file": fakes["competitions"],
+              "profiles_path": fakes["profiles"],
               "audit": lambda *a: fakes["audit"].append(a)}
     kwargs.update(overrides)
     return register_mt5_account(**kwargs)
@@ -758,6 +760,7 @@ def _register_ordinary(fakes, monkeypatch, **overrides):
               "registry": fakes["repo"],
               "creds": fakes["creds"],
               "competitions_file": fakes["competitions"],
+              "profiles_path": fakes["profiles"],
               "audit": lambda *a: fakes["audit"].append(a)}
     kwargs.update(overrides)
     return register_mt5_account(**kwargs)
@@ -793,7 +796,8 @@ def test_ordinary_known_server_happy_path(fakes, monkeypatch):
     assert not fakes["competitions"].exists()
     _assert_password_absent(report, fakes["audit"])
     actions = [row[0] for row in fakes["audit"]]
-    assert actions == ["account.register", "account.credentials.set"]
+    assert actions == ["account.register", "account.credentials.set",
+                       "account.profile.provisioned"]
 
 
 def test_ordinary_known_server_canonicalises_case(fakes, monkeypatch):

@@ -16,7 +16,8 @@ routes use, in the same order:
     (`competitions.json`) -> audit of every step.
 
     ordinary: registry upsert -> vault credential enrolment with the
-    MT5 identity probe -> audit. No competition policy, no program
+    MT5 identity probe -> profile + empty clearance provisioning
+    (step 3, both types) -> audit. No competition policy, no program
     binding, no challenge state, and no Host managed-list entry: the
     account is monitoring-only and no worker is started for it (the
     Host alone starts workers, from its managed list).
@@ -290,11 +291,58 @@ def _enroll_credentials(*, account: Dict[str, Any], login: str,
            **extra_audit})
 
 
+def _provision_profile_and_clearance(
+    *, login: str, server: str, account_type: str, plan: str,
+    session_start: Optional[str], session_end: Optional[str],
+    limits_provider: Optional[Dict[str, Any]],
+    profiles_path: Optional[Path], clearance_dir: Optional[Path],
+    report: Dict[str, Any], audit: Callable[..., None],
+    account_id: str) -> None:
+    """Step 3: profile from the plan template + empty clearance file.
+
+    Idempotent (a re-POST completes a missing half, never overwrites
+    operator profile edits or adopted clearance entries) and
+    monitoring-only: it grants no consent and binds no strategy.
+    """
+    from accounts.provisioning import ensure_profile_and_clearance
+
+    provisioning = ensure_profile_and_clearance(
+        login=login, server=server, account_type=account_type,
+        plan=plan, session_start=session_start,
+        session_end=session_end, limits_provider=limits_provider,
+        profiles_path=profiles_path, clearance_dir=clearance_dir)
+    report["provisioning"] = provisioning
+    audit("account.profile.provisioned", "Account", account_id,
+          {"profile_name": provisioning["profile_name"],
+           "profile_action": provisioning["profile"]["action"],
+           "clearance_action": provisioning["clearance"]["action"],
+           "plan": provisioning["plan"],
+           "plan_template": provisioning["plan_template"]})
+
+
+def _provider_limits_from_policy(policy: Any) -> Optional[Dict[str, Any]]:
+    """Provider limits for the profile, only from KNOWN policy rules.
+
+    Unknown rules stay unknown (null limits_provider, recorded as an
+    unknown by the profile validator) -- never invented numbers.
+    """
+    limits: Dict[str, Any] = {}
+    daily = getattr(policy, "daily_loss_limit", None)
+    if daily is not None and getattr(daily, "value", None) is not None:
+        limits["daily_pct"] = float(daily.value) * 100.0
+    overall = getattr(policy, "max_drawdown", None)
+    if overall is not None and getattr(overall, "value", None) is not None:
+        limits["overall_pct"] = float(overall.value) * 100.0
+    return limits or None
+
+
 def _register_ordinary_mt5_account(
     *, login: str, password: str, server: Any, owner_user_id: str,
     registry: Any, creds: Any,
     audit: Optional[Callable[..., None]],
-    dry_run: bool) -> Dict[str, Any]:
+    dry_run: bool, plan: str = "",
+    profiles_path: Optional[Path] = None,
+    clearance_dir: Optional[Path] = None) -> Dict[str, Any]:
     """Register a general MT5 account: registry row + credentials.
 
     Monitoring-only by construction: no competition policy, no
@@ -337,6 +385,7 @@ def _register_ordinary_mt5_account(
             "bind_program": None,
             "challenge_state": None,
             "managed_list": None,
+            "provision_profile_and_clearance": True,
         }
         return report
 
@@ -370,6 +419,14 @@ def _register_ordinary_mt5_account(
                      "server_status": server_outcome["status"]},
         registry=registry)
 
+    # 3. Profile (plan template) + empty clearance file (step 3).
+    _provision_profile_and_clearance(
+        login=login, server=server_name,
+        account_type=ORDINARY_ACCOUNT_TYPE, plan=plan,
+        session_start=None, session_end=None, limits_provider=None,
+        profiles_path=profiles_path, clearance_dir=clearance_dir,
+        report=report, audit=_audit, account_id=account_id)
+
     report["ok"] = True
     return report
 
@@ -383,7 +440,9 @@ def register_mt5_account(
     owner_user_id: str, challenge: Any = None, registry: Any = None,
     creds: Any = None, competitions_file: Optional[Path] = None,
     audit: Optional[Callable[..., None]] = None,
-    dry_run: bool = False) -> Dict[str, Any]:
+    dry_run: bool = False, plan: str = "",
+    profiles_path: Optional[Path] = None,
+    clearance_dir: Optional[Path] = None) -> Dict[str, Any]:
     """Perform one orchestrated MT5 registration. Returns the report.
 
     ``account_type`` is the unified form's type (``monthly`` /
@@ -437,7 +496,8 @@ def register_mt5_account(
         return _register_ordinary_mt5_account(
             login=login, password=password, server=server,
             owner_user_id=owner_user_id, registry=repo, creds=creds,
-            audit=audit, dry_run=dry_run)
+            audit=audit, dry_run=dry_run, plan=plan,
+            profiles_path=profiles_path, clearance_dir=clearance_dir)
     if str(server or "").strip():
         raise ValueError(
             "the competition server is derived server-side and is "
@@ -500,6 +560,7 @@ def register_mt5_account(
             "bind_program": f"{login} -> {program}",
             "challenge_state": "active",
             "managed_list": "append to competitions.json",
+            "provision_profile_and_clearance": True,
         }
         return report
 
@@ -551,6 +612,16 @@ def register_mt5_account(
         server=server, creds=creds, report=report, audit=_audit,
         account_id=account_id,
         extra_audit={"account_type": key}, registry=repo)
+
+    # 3b. Profile (plan template, provider limits from the policy's
+    #     known rules only) + empty clearance file (step 3).
+    _provision_profile_and_clearance(
+        login=login, server=server, account_type=key, plan=plan,
+        session_start=str(effective_from),
+        session_end=str(effective_until),
+        limits_provider=_provider_limits_from_policy(policy),
+        profiles_path=profiles_path, clearance_dir=clearance_dir,
+        report=report, audit=_audit, account_id=account_id)
 
     # 4. Program binding (source is required: a binding is a claim).
     binding = challenge.bind_program(

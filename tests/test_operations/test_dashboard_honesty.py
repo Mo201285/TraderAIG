@@ -2951,8 +2951,7 @@ def test_fortraders_account_type_channel_is_curated_unverified_and_mt5_only():
     assert "forTradersTypes={forTradersCatalog.data?.account_types ?? []}" in page
     assert 'report.identity.provider_basis === "probe"' in page
     assert 'report.verification.status === "verified"' in page
-    assert "const autoRegisterForTraders = Boolean(" in page
-    assert "provider_product_type === forTradersProductType" in page
+    assert "autoRegisterForTraders" not in page  # step 4: MT5 scan never registers
     assert "await api.onboardingApprove({" in page
     assert "api.setAccountCredentials(" in page
     assert "api.startAccountRuntime(" not in page, (
@@ -3176,18 +3175,15 @@ def test_fortraders_public_reference_never_becomes_account_policy():
 
 
 def test_mt5_contest_probe_auto_selects_challenge_without_claiming_enrollment():
+    """Step 4: the wizard scan no longer classifies MT5 at all --
+    contest-mode handling lives in the unified entry, and the page
+    refuses MT5 wizard scans with the unified-entry message."""
     page = _strip_comments(
         _read(DASH / "components" / "pages" / "AccountsPage.tsx"))
-    assert 'res.data.report.kind_basis === "probe:trade_mode=1"' in page
-    assert 'setAccountKind("challenge")' in page
-    assert "setChallengeSetupConfirmed(false)" in page
-    assert "setStep(2)" in page
-    assert "does not identify a provider or competition" in page
-    assert "policy and enrollment" in page
+    assert 'res.data.report.kind_basis === "probe:trade_mode=1"' not in page
+    assert "MT5 accounts link only through the unified entry above." in page
     assert "ForTraders says challenges can be customized" in _strip_comments(
         _read(DASH / "components" / "pages" / "ChallengeManager.tsx"))
-
-
 def test_mt5_challenge_registration_options_come_from_live_policy_registry():
     page = _strip_comments(
         _read(DASH / "components" / "pages" / "AccountsPage.tsx"))
@@ -3412,3 +3408,35 @@ def test_mt5_unified_form_ordinary_type_and_plan_gate_are_honest():
     # the form starts nothing and grants nothing.
     assert "monitoring only" in page
     assert "api.startAccountRuntime(" not in page
+
+
+def test_mt5_side_paths_are_closed_and_unified_entry_is_sole():
+    """Step 4: one registry, one path, one entry for MT5.
+
+    The page offers no MT5 wizard/direct/bind side path (the details
+    and scan steps are CEX-only, the wizard functions refuse MT5),
+    the service layer carries no independent program-bind call, and
+    the backend refuses each retired path with a named code.
+    """
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "AccountsPage.tsx"))
+    service = _strip_comments(_read(DASH / "lib" / "api.ts"))
+    server = _read(REPO / "operations" / "api.py")
+    onboarding = _read(REPO / "accounts" / "onboarding.py")
+
+    assert 'step === 1 && !planInactive && source === "cex"' in page
+    assert "MT5 accounts link only through the unified entry above." in page
+    assert "حسابات MT5 تُربط فقط عبر المدخل الموحّد أعلاه." in page
+    assert "bindChallengeProgram" not in page
+    assert "bindChallengeProgram" not in service
+    assert "/challenge/programs/bind" not in service
+    # Competition Management governance binding remains.
+    assert "bindAccountChallenge" in service
+    assert "/challenge-binding" in service
+    for code in ("mt5_direct_registration_closed",
+                 "mt5_onboarding_device_operator_only",
+                 "mt5_credentials_rotation_only",
+                 "challenge_program_bind_closed"):
+        assert code in server, f"backend closure {code} missing"
+    assert "mt5_onboarding_approve_closed" in onboarding
+    assert "mt5_direct_registration_closed" in onboarding

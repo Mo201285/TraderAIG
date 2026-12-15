@@ -1,10 +1,10 @@
-"""HTTP surface of Smart Account Onboarding.
+"""HTTP surface of Smart Account Onboarding (step 4 closures).
 
-These tests exercise the real routes and the real repositories against the
-suite's temporary database. Only the external probe is faked: network access is
-not part of a unit test, and the point here is the API contract -- discovery,
-refusal codes, acknowledgement, and the fact that approval adds an account
-without arming it.
+MT5 onboarding is a device-operator discovery tool only: discover/scan
+refuse where the identity probe is off (the cloud), approval creates
+no MT5 account (410 -- the unified entry is the sole MT5 path), and
+direct MT5 registration is closed. CEX keeps discover/scan/approve and
+direct registration. Only the external probe is faked.
 """
 
 from __future__ import annotations
@@ -77,6 +77,7 @@ def verified_mt5(monkeypatch):
             evidence=["probe:mt5:trade_mode=2"],
         )
 
+    monkeypatch.setenv("TRADERAIG_MT5_PROBE", "1")
     monkeypatch.setattr("accounts.onboarding.MT5Probe.verify", fake_verify)
 
 
@@ -89,9 +90,13 @@ def test_policy_names_the_guarantees(client):
     assert body["guarantees"]["challenge_requires_binding_and_policy"] is True
     assert body["guarantees"]["approval_arms_trading"] is False
     assert body["guarantees"]["report_contains_credentials"] is False
+    assert body["guarantees"]["mt5_account_creation"] == "unified_entry_only"
+    assert body["guarantees"]["mt5_onboarding_discovery"] == \
+        "device_operator_only"
 
 
-def test_discovery_returns_memory_candidates(client, acting_user):
+def test_discovery_returns_memory_candidates(client, acting_user, monkeypatch):
+    monkeypatch.setenv("TRADERAIG_MT5_PROBE", "1")
     OnboardingRepository().remember_server(
         source="mt5", venue="mt5", provider="ForTraders",
         server="Route-Memory-Server", account_kind="challenge",
@@ -110,8 +115,10 @@ def test_discovery_returns_memory_candidates(client, acting_user):
     assert body["is_authorisation"] is False
 
 
-def test_verified_scan_then_approve_adds_an_account(client, acting_user,
-                                                   verified_mt5):
+def test_verified_mt5_scan_then_approve_is_closed(client, acting_user,
+                                                  verified_mt5):
+    """Device-operator discovery still scans, but approval creates no
+    MT5 account: the unified entry is the sole path (410)."""
     scan = client.post("/accounts/onboarding/scan", json={
         "source": "mt5", "account_kind": "real", "venue": "mt5",
         "login": "910001", "password": "not-a-real-password",
@@ -121,66 +128,33 @@ def test_verified_scan_then_approve_adds_an_account(client, acting_user,
     report = body["report"]
     assert report["verification"]["status"] == "verified"
     assert report["account_kind"] == "real"
-    assert report["kind_confirmed"] is True
-    assert report["approval"]["allowed"] is True
-    assert report["approval"]["arms_trading"] is False
     assert "not-a-real-password" not in json.dumps(body, default=str)
-    scan_id = body["scan_id"]
-
-    approved = client.post("/accounts/onboarding/approve",
-                           json={"scan_id": scan_id})
-    assert approved.status_code == 200
-    result = approved.json()
-    assert result["approved"] is True
-    assert result["credentials_stored"] is False
-    assert result["arms_trading"] is False
-    assert result["is_authorisation"] is False
-    assert result["account"]["venue_login"] == "910001"
-    assert result["account"]["binding_source"] == "onboarding:verified_scan"
-
-    accounts = client.get("/accounts").json()
-    rows = accounts if isinstance(accounts, list) else accounts.get("accounts", [])
-    assert any(a["account_id"] == result["account"]["account_id"] for a in rows)
-
-
-def test_challenge_without_binding_is_refused_end_to_end(
-        client, acting_user, monkeypatch):
-    monkeypatch.setenv("TRADERAIG_MT5_PROBE", "0")
-    scan = client.post("/accounts/onboarding/scan", json={
-        "source": "mt5", "account_kind": "challenge", "venue": "mt5",
-        "login": "910002", "server": "FTTrading-Server"})
-    assert scan.status_code == 200
-    body = scan.json()
-    # No MT5 probe is enabled in this test, so the kind is unknown either way;
-    # what matters is that a prop-looking server name produced no challenge.
-    assert body["report"]["verification"]["status"] == "unverified"
-    assert body["report"]["approval"]["requires_acknowledgement"] is True
-    assert body["report"]["account_kind"] == "unknown"
-    assert "challenge_requires_binding" in body["report"]["approval"]["refusals"]
 
     approved = client.post("/accounts/onboarding/approve",
                            json={"scan_id": body["scan_id"]})
-    assert approved.status_code == 409
-    assert approved.json()["reason"] == "challenge_requires_binding"
+    assert approved.status_code == 410
+    assert approved.json()["reason"] == "mt5_onboarding_approve_closed"
+    assert approved.json()["unified_entry"] == \
+        "POST /accounts/mt5/register"
+    accounts = client.get("/accounts").json()
+    rows = accounts if isinstance(accounts, list) else accounts.get("accounts", [])
+    assert not any(a.get("venue_login") == "910001" for a in rows)
 
 
-def test_unverified_scan_needs_acknowledgement(client, acting_user):
-    scan = client.post("/accounts/onboarding/scan", json={
-        "source": "mt5", "account_kind": "real", "venue": "mt5",
-        "login": "910003", "password": "x", "server": "Route-Server-3"})
-    body = scan.json()
-    assert body["report"]["verification"]["status"] == "unverified"
-
-    refused = client.post("/accounts/onboarding/approve",
-                          json={"scan_id": body["scan_id"]})
-    assert refused.status_code == 409
-    assert refused.json()["reason"] == "acknowledgement_required"
-
-    approved = client.post("/accounts/onboarding/approve", json={
-        "scan_id": body["scan_id"], "acknowledge_unverified": True})
-    assert approved.status_code == 200
-    assert approved.json()["account"]["binding_source"] == \
-        "onboarding:unverified_acknowledged"
+def test_mt5_onboarding_discovery_is_closed_without_the_probe(
+        client, acting_user, monkeypatch):
+    """Cloud posture (probe off): MT5 discover/scan refuse outright."""
+    monkeypatch.setenv("TRADERAIG_MT5_PROBE", "0")
+    for path, payload in (
+            ("/accounts/onboarding/discover",
+             {"source": "mt5", "account_kind": "real", "hint": "ForTraders"}),
+            ("/accounts/onboarding/scan",
+             {"source": "mt5", "account_kind": "challenge", "venue": "mt5",
+              "login": "910002", "server": "FTTrading-Server"})):
+        r = client.post(path, json=payload)
+        assert r.status_code == 403, path
+        assert r.json()["detail"]["code"] == \
+            "mt5_onboarding_device_operator_only"
 
 
 def test_missing_credentials_are_a_400(client, acting_user, monkeypatch):
@@ -216,8 +190,7 @@ def test_recent_scans_are_scoped_and_carry_no_secret(client, acting_user,
     assert all(row["owner_user_id"] == acting_user for row in body["scans"])
 
 
-def test_direct_registration_is_unverified_and_uses_the_session_owner(
-        client, acting_user):
+def test_direct_mt5_registration_is_closed(client, acting_user):
     response = client.post("/accounts", json={
         "venue": "mt5",
         "venue_login": "DIRECT-ROUTE-910011",
@@ -226,88 +199,36 @@ def test_direct_registration_is_unverified_and_uses_the_session_owner(
         "account_kind": "real",
         "owner_user_id": "attacker-controlled-owner",
     })
+    assert response.status_code == 410
+    detail = response.json()["detail"]
+    assert detail["code"] == "mt5_direct_registration_closed"
+    assert detail["unified_entry"] == "POST /accounts/mt5/register"
 
+
+def test_direct_cex_registration_still_uses_the_session_owner(
+        client, acting_user):
+    """CEX keeps direct registration: the unified entry is MT5-only,
+    so closing this would leave CEX with no entry at all."""
+    response = client.post("/accounts", json={
+        "venue": "binance",
+        "venue_login": "DIRECT-CEX-910011",
+        "display_name": "Direct CEX account",
+        "account_kind": "real",
+        "owner_user_id": "attacker-controlled-owner",
+    })
     assert response.status_code == 200
     body = response.json()
     assert body["account"]["owner_user_id"] == acting_user
     assert body["account"]["binding_source"] == "direct:unverified_assertion"
     assert body["verification"] == "unverified"
     assert body["credentials_stored"] is False
-    assert body["baseline_created"] is False
     assert body["arms_trading"] is False
-
-
-def test_direct_registration_persists_fortraders_product_type(
-        client, acting_user):
-    response = client.post("/accounts", json={
-        "venue": "mt5",
-        "venue_login": "DIRECT-ROUTE-FORTRADERS-1",
-        "venue_server": "ForTraders-Direct-Server",
-        "account_kind": "real",
-        "provider": "ForTraders",
-        "provider_product_type": "forex_fast_1_step",
-    })
-
-    assert response.status_code == 200
-    body = response.json()
-    assert body["account_kind"] == "real"
-    assert body["account"]["provider_product_type"] == "forex_fast_1_step"
-    assert body["arms_trading"] is False
-
-
-def test_direct_registration_persists_monthly_tournament_template(
-        client, acting_user):
-    response = client.post("/accounts", json={
-        "venue": "mt5",
-        "venue_login": "DIRECT-ROUTE-MONTHLY-TEMPLATE",
-        "venue_server": "FTTrading-Direct-Server",
-        "account_kind": "demo",
-        "provider": "For Traders",
-        "tournament_template_id": "fortraders.monthly-tournament.v1",
-    })
-
-    assert response.status_code == 200
-    body = response.json()
-    assert body["account"]["tournament_template_id"] == \
-        "fortraders.monthly-tournament.v1"
-    assert body["account"]["program"] == ""
-    assert body["baseline_created"] is False
-    assert body["arms_trading"] is False
-
-
-def test_scan_approval_persists_fortraders_product_type(
-        client, acting_user, verified_mt5):
-    scan = client.post("/accounts/onboarding/scan", json={
-        "source": "mt5",
-        "account_kind": "real",
-        "venue": "mt5",
-        "login": "910021",
-        "password": "not-a-real-password",
-        "server": "ForTraders-Scan-Server",
-        "provider_product_type": "tournament_paid_entry",
-    })
-
-    assert scan.status_code == 200
-    body = scan.json()
-    assert body["report"]["account_kind"] == "real"
-    assert (body["report"]["identity"]["provider_product_type"]
-            == "tournament_paid_entry")
-    approved = client.post("/accounts/onboarding/approve", json={
-        "scan_id": body["scan_id"],
-    })
-
-    assert approved.status_code == 200
-    result = approved.json()
-    assert result["account"]["provider_product_type"] == "tournament_paid_entry"
-    assert result["account_kind"] == "real"
-    assert result["arms_trading"] is False
 
 
 def test_direct_registration_rejects_credentials(client, acting_user):
     response = client.post("/accounts", json={
-        "venue": "mt5",
+        "venue": "binance",
         "venue_login": "DIRECT-ROUTE-910012",
-        "venue_server": "Direct-Route-Server",
         "password": "must-not-be-accepted",
     })
 
@@ -321,9 +242,8 @@ def test_direct_registration_requires_an_unexpired_subscription(
 
     gov.identity._subscriptions[acting_user].expires_at = time.time() - 1
     response = client.post("/accounts", json={
-        "venue": "mt5",
+        "venue": "binance",
         "venue_login": "DIRECT-ROUTE-910013",
-        "venue_server": "Direct-Route-Server",
     })
 
     assert response.status_code == 403
@@ -342,9 +262,8 @@ def test_primary_owner_is_refused_registration_without_an_active_subscription(
     gov.identity._subscriptions.pop(acting_user)
     monkeypatch.setenv("IDENTITY_PRIMARY_EMAIL", user.email)
     response = client.post("/accounts", json={
-        "venue": "mt5",
+        "venue": "binance",
         "venue_login": "DIRECT-ROUTE-910016",
-        "venue_server": "Direct-Route-Server",
     })
 
     assert response.status_code == 403
@@ -360,16 +279,15 @@ def test_direct_registration_requires_can_trade(client, acting_user):
     subscription = gov.identity.get_subscription(acting_user)
     subscription.plan = SubscriptionPlan.FREE
     response = client.post("/accounts", json={
-        "venue": "mt5",
+        "venue": "binance",
         "venue_login": "DIRECT-ROUTE-910014",
-        "venue_server": "Direct-Route-Server",
     })
 
     assert response.status_code == 403
     assert "can_trade" in response.json()["detail"]
 
 
-def test_direct_challenge_registration_requires_binding_and_policy(
+def test_direct_challenge_registration_is_closed_with_the_mt5_path(
         client, acting_user):
     response = client.post("/accounts", json={
         "venue": "mt5",
@@ -377,9 +295,9 @@ def test_direct_challenge_registration_requires_binding_and_policy(
         "venue_server": "Direct-Route-Server",
         "account_kind": "challenge",
     })
-
-    assert response.status_code == 409
-    assert response.json()["reason"] == "challenge_requires_binding"
+    assert response.status_code == 410
+    assert response.json()["detail"]["code"] == \
+        "mt5_direct_registration_closed"
 
 
 def test_onboarding_approval_also_requires_an_active_subscription(

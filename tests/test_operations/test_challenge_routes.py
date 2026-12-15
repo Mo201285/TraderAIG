@@ -713,98 +713,32 @@ def test_a_completed_baseline_against_a_real_policy_is_allowed(client, monkeypat
         == pytest.approx(4_000.0)
 
 
-def test_program_binding_requires_an_owned_registered_account(client, monkeypatch):
-    """The MT5 login is no longer caller-supplied text."""
-    uid = _operator(client, monkeypatch)
-    headers = _session(uid)
-    payload = {
-        "account_login": "caller-supplied-login",
-        "server": "caller-supplied-server",
-        "provider": "For Traders",
-        "program": "November Clash",
-        "source": SOURCE,
-    }
-
-    missing = client.post("/challenge/programs/bind", json=payload,
-                          headers=headers)
-    assert missing.status_code == 400
-    assert "account_id is required" in missing.json()["detail"]
-
-    other_email = f"foreign{time.time_ns()}@x.co"
-    other_uid = client.post("/users", json={"email": other_email}).json()["user_id"]
-    foreign_id = _owned_mt5_account(other_uid)
-    refused = client.post("/challenge/programs/bind",
-                          json={**payload, "account_id": foreign_id},
-                          headers=headers)
-    assert refused.status_code == 403
-
-
-def test_program_binding_derives_login_and_server_from_the_owned_record(
-        client, monkeypatch):
-    """A binding cannot be aimed at a login the operator does not own."""
+def test_independent_program_bind_route_is_closed(client, monkeypatch):
+    """Step 4: /challenge/programs/bind writes nothing. Binding is
+    written by the unified MT5 entry at linking, or governed in
+    Competition Management via /accounts/{id}/challenge-binding."""
     from challenge.service import challenge_service as svc
-    from governance.identity import identity
-    from persistence.repositories_accounts import AccountRegistryRepository
 
     uid = _operator(client, monkeypatch)
     aid = _owned_mt5_account(uid)
-    account = AccountRegistryRepository().get(aid)
-
-    response = client.post("/challenge/programs/bind", json={
-        "account_id": aid,
-        "account_login": "spoofed-login",
-        "server": "spoofed-server",
-        "provider": "For Traders",
-        "program": "November Clash",
-        "source": SOURCE,
-    })
-    assert response.status_code == 200
-    assert response.json()["account_id"] == aid
-
-    login = str(account["venue_login"])
-    bindings = svc.program_bindings()
-    matching = [row for row in bindings
-                if str(row.get("account_login") or "").strip() == login]
-    assert matching, "no binding was stored for the registered login"
-    assert matching[-1]["server"] == str(account["venue_server"])
-    assert matching[-1]["program"] == "November Clash"
-    assert not any(str(row.get("account_login") or "").strip()
-                   == "spoofed-login" for row in bindings)
-    assert "challenge.program.bound" in [
-        entry.action for entry in identity.audit_log(limit=50)]
-
-
-def test_program_unbind_uses_the_owned_record_and_needs_no_source(
-        client, monkeypatch):
-    from challenge.service import challenge_service as svc
-    from governance.identity import identity
-    from persistence.repositories_accounts import AccountRegistryRepository
-
-    uid = _operator(client, monkeypatch)
-    aid = _owned_mt5_account(uid)
-    account = AccountRegistryRepository().get(aid)
-    login = str(account["venue_login"])
-    assert client.post("/challenge/programs/bind", json={
-        "account_id": aid,
-        "provider": "For Traders",
-        "program": "November Clash",
-        "source": SOURCE,
-    }).status_code == 200
-
-    response = client.post("/challenge/programs/bind", json={
-        "account_id": aid,
-        "account_login": "spoofed-login",
-        "server": "spoofed-server",
-        "provider": "For Traders",
-        "program": "November Clash",
-        "unbind": True,
-    })
-    assert response.status_code == 200
-    assert response.json()["unbound"] is True
-    assert not any(str(row.get("account_login") or "").strip() == login
-                   for row in svc.program_bindings())
-    assert "challenge.program.unbound" in [
-        entry.action for entry in identity.audit_log(limit=50)]
+    before = list(svc.program_bindings())
+    for payload in (
+            {"account_login": "caller-supplied-login",
+             "server": "caller-supplied-server",
+             "provider": "For Traders", "program": "November Clash",
+             "source": SOURCE},
+            {"account_id": aid, "provider": "For Traders",
+             "program": "November Clash", "source": SOURCE},
+            {"account_id": aid, "provider": "For Traders",
+             "program": "November Clash", "unbind": True}):
+        response = client.post("/challenge/programs/bind", json=payload,
+                               headers=_session(uid))
+        assert response.status_code == 410
+        detail = response.json()["detail"]
+        assert detail["code"] == "challenge_program_bind_closed"
+        assert detail["governance_route"] == \
+            "POST /accounts/{account_id}/challenge-binding"
+    assert svc.program_bindings() == before
 
 
 # ---------------------------------------------------------------------------

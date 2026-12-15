@@ -960,6 +960,14 @@ export default function AccountsPage({
   };
 
   const runDiscover = async () => {
+    if (source === "mt5") {
+      setWizardError(
+        en
+          ? "MT5 accounts link only through the unified entry above."
+          : "حسابات MT5 تُربط فقط عبر المدخل الموحّد أعلاه.",
+      );
+      return;
+    }
     setWizardBusy(true);
     setWizardError(null);
     setWizardNotice(null);
@@ -1084,28 +1092,15 @@ export default function AccountsPage({
     return true;
   };
 
-  const bindChallengeForAccount = async (accountId: string): Promise<boolean> => {
-    if (accountKind !== "challenge") return true;
-    if (source !== "mt5") return false;
-    const provider = hint.trim();
-    const program = challengeProgram.trim();
-    if (!provider || !program || !challengeEnrollmentSource.trim()) return false;
-    const binding = await api.bindChallengeProgram({
-      account_id: accountId,
-      provider,
-      program,
-      source: challengeEnrollmentSource.trim(),
-    });
-    if (!binding.ok || binding.source !== "live") {
-      setWizardError(
-        binding.error ?? (en ? "Program binding refused." : "رُفض ربط البرنامج."),
-      );
-      return false;
-    }
-    return true;
-  };
-
   const runScan = async () => {
+    if (source === "mt5") {
+      setWizardError(
+        en
+          ? "MT5 accounts link only through the unified entry above."
+          : "حسابات MT5 تُربط فقط عبر المدخل الموحّد أعلاه.",
+      );
+      return;
+    }
     if (!canRegister) {
       setWizardError(registrationGateMessage);
       return;
@@ -1133,7 +1128,7 @@ export default function AccountsPage({
       venue: effectiveVenue,
       provider: hint.trim(),
       login: login.trim(),
-      server: source === "mt5" ? server.trim() : "",
+      server: "",
       display_name: displayName.trim(),
       credentials: scanCredentials(),
       provider_product_type: forTradersProductType,
@@ -1144,82 +1139,21 @@ export default function AccountsPage({
       setWizardError(res.error ?? (en ? "Scan refused" : "رُفض الفحص"));
       return;
     }
-    if (source === "mt5"
-      && res.data.report.kind_basis === "probe:trade_mode=1"
-      && accountKind !== "challenge") {
-      setWizardBusy(false);
-      setAccountKind("challenge");
-      setChallengeSetupConfirmed(false);
-      setScan(null);
-      setStep(2);
-      setWizardNotice(
-        en
-          ? "MT5 reports Contest mode; Challenge was selected. This does not identify a provider or competition, prove enrollment, or supply customized rules. Add the exact sourced policy and enrollment before scanning again."
-          : "أبلغ MT5 عن وضع Contest؛ تم اختيار «تحدٍّ». هذا لا يحدد المزوّد أو المسابقة، ولا يثبت التسجيل أو يوفّر الشروط المخصصة. أضف السياسة ومصدر التسجيل المحددين قبل إعادة الفحص.",
-      );
-      return;
-    }
     setScan(res.data);
     setAcknowledge(false);
-    const autoRegisterForTraders = Boolean(
-      source === "mt5" &&
-        isVerifiedForTradersScan(res.data.report) &&
-        (
-          (
-            selectedForTradersProduct?.selection_enabled &&
-            res.data.report.identity.provider_product_type === forTradersProductType
-          ) ||
-          (
-            selectedTournamentTemplate?.auto_register_after_verified_scan &&
-            res.data.report.identity.tournament_template_id === tournamentTemplateId &&
-            res.data.report.account_kind === "demo"
-          )
-        ),
-    );
-    if (autoRegisterForTraders) {
-      setWizardNotice(
-        en
-          ? "MT5 verified the For Traders identity and account kind. Registering the account now; this does not save credentials, start a worker, bind an event, create a baseline, or arm trading."
-          : "تحقّق MT5 من هوية For Traders ونوع الحساب. يجري تسجيل الحساب الآن؛ لا يحفظ ذلك بيانات الاعتماد أو يشغّل عاملاً أو يربط فعالية أو ينشئ خط أساس أو يفعّل التداول.",
-      );
-      const approval = await api.onboardingApprove({
-        scan_id: res.data.scan_id,
-        acknowledge_unverified: false,
-        display_name: displayName.trim(),
-      });
-      if (!approval.ok) {
-        setWizardBusy(false);
-        setStep(3);
-        setWizardError(
-          approval.error ??
-            (en ? "Automatic registration refused; review the scan." : "رُفض التسجيل التلقائي؛ راجع نتيجة الفحص."),
-        );
-        return;
-      }
-      if (!(await bindChallengeForAccount(approval.data.account.account_id))) {
-        // Account is registered but binding was refused: show both truths.
-        setApproved(approval.data);
-        setStep(4);
-        setVersion((v) => v + 1);
-        setWizardNotice(
-          en
-            ? "Account registered, but the program binding was refused. Review the binding state before proceeding."
-            : "تم تسجيل الحساب، لكن رُفض ربط البرنامج. راجع حالة الربط قبل المتابعة.",
-        );
-        // bindChallengeForAccount set the refusal as wizardError.
-        setWizardBusy(false);
-        return;
-      }
-      setApproved(approval.data);
-      setStep(4);
-      setVersion((v) => v + 1);
-    } else {
-      setStep(3);
-    }
+    setStep(3);
     setWizardBusy(false);
   };
 
   const runApprove = async () => {
+    if (source === "mt5") {
+      setWizardError(
+        en
+          ? "MT5 accounts link only through the unified entry above."
+          : "حسابات MT5 تُربط فقط عبر المدخل الموحّد أعلاه.",
+      );
+      return;
+    }
     if (!scan) return;
     if (!canRegister) {
       setWizardError(registrationGateMessage);
@@ -1237,18 +1171,6 @@ export default function AccountsPage({
       setWizardError(res.error ?? (en ? "Approval refused" : "رُفض الاعتماد"));
       return;
     }
-    if (!(await bindChallengeForAccount(res.data.account.account_id))) {
-      setApproved(res.data);
-      setStep(4);
-      setVersion((v) => v + 1);
-      setWizardNotice(
-        en
-          ? "Account registered, but the program binding was refused. Review the binding state before proceeding."
-          : "تم تسجيل الحساب، لكن رُفض ربط البرنامج. راجع حالة الربط قبل المتابعة.",
-      );
-      setWizardBusy(false);
-      return;
-    }
     setWizardBusy(false);
     setApproved(res.data);
     setStep(4);
@@ -1256,6 +1178,14 @@ export default function AccountsPage({
   };
 
   const runDirectRegister = async () => {
+    if (source === "mt5") {
+      setWizardError(
+        en
+          ? "MT5 accounts link only through the unified entry above."
+          : "حسابات MT5 تُربط فقط عبر المدخل الموحّد أعلاه.",
+      );
+      return;
+    }
     if (!canRegister) {
       setWizardError(registrationGateMessage);
       return;
@@ -1268,7 +1198,7 @@ export default function AccountsPage({
       );
       return;
     }
-    if (!login.trim() || (source === "mt5" && !server.trim())) {
+    if (!login.trim()) {
       setWizardError(
         en
           ? "Enter the account login and, for MT5, its server."
@@ -1282,7 +1212,7 @@ export default function AccountsPage({
     const res = await api.registerAccount({
       venue: effectiveVenue,
       venue_login: login.trim(),
-      venue_server: source === "mt5" ? server.trim() : "",
+      venue_server: "",
       account_kind: accountKind,
       provider: hint.trim(),
       provider_product_type: forTradersProductType,
@@ -1292,19 +1222,6 @@ export default function AccountsPage({
     if (!res.ok || res.source !== "live") {
       setWizardBusy(false);
       setWizardError(res.error ?? (en ? "Registration refused" : "رُفض التسجيل"));
-      return;
-    }
-    if (!(await bindChallengeForAccount(res.data.account.account_id))) {
-      setDirectRegistration(res.data);
-      setSecrets({});
-      setVersion((v) => v + 1);
-      setStep(4);
-      setWizardNotice(
-        en
-          ? "Account registered, but the program binding was refused. Review the binding state before proceeding."
-          : "تم تسجيل الحساب، لكن رُفض ربط البرنامج. راجع حالة الربط قبل المتابعة.",
-      );
-      setWizardBusy(false);
       return;
     }
     setWizardBusy(false);
@@ -1573,8 +1490,8 @@ export default function AccountsPage({
         {ownerOverride && (
           <div style={{ ...hintStyle(en, lang), color: "#22c55e", marginTop: 10 }}>
             {en
-              ? "Permanent owner service access: no subscription renewal is required to add an account. Direct registration leaves it unverified and does not enable trading; CAN_TRADE is still required."
-              : "وصول المالك للخدمات دائم: لا يلزم تجديد اشتراك لإضافة حساب. يترك التسجيل المباشر الحساب غير متحقق ولا يفعّل التداول؛ ويظل استحقاق CAN_TRADE مطلوباً."}
+              ? "Permanent owner service access: no subscription renewal is required to add an account. MT5 accounts link only through the unified entry above; CAN_TRADE is still required."
+              : "وصول المالك للخدمات دائم: لا يلزم تجديد اشتراك لإضافة حساب. حسابات MT5 تُربط فقط عبر المدخل الموحّد أعلاه؛ ويظل استحقاق CAN_TRADE مطلوباً."}
           </div>
         )}
         {planInactive ? (
@@ -1845,11 +1762,13 @@ export default function AccountsPage({
                     : en ? "Register account" : "تسجيل الحساب"}
                 </Btn>
               )}
-              <Btn variant="primary" onClick={runDiscover} disabled={wizardBusy}>
-                {wizardBusy
-                  ? en ? "Searching…" : "جارٍ البحث…"
-                  : en ? "Continue to details & scan" : "متابعة إلى التفاصيل والفحص"}
-              </Btn>
+              {source === "cex" && (
+                <Btn variant="primary" onClick={runDiscover} disabled={wizardBusy}>
+                  {wizardBusy
+                    ? en ? "Searching…" : "جارٍ البحث…"
+                    : en ? "Continue to details & scan" : "متابعة إلى التفاصيل والفحص"}
+                </Btn>
+              )}
             </div>
             {mt5Registration && (
               <div role="status" style={{ display: "grid", gap: 4, marginTop: 12, padding: 10, border: "1px solid var(--border)", borderRadius: 8, fontSize: "0.72rem", fontFamily: ff(lang) }}>
@@ -1892,7 +1811,7 @@ export default function AccountsPage({
           </div>
         )}
 
-        {step === 1 && !planInactive && (
+        {step === 1 && !planInactive && source === "cex" && (
           <div style={{ marginTop: 12 }}>
             <div style={{ fontSize: "0.68rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)", letterSpacing: "0.07em", marginBottom: 8 }}>
               {en ? "SETUP DETAILS — SOURCE, TYPE & DISCOVERY" : "تفاصيل الإعداد — المصدر والنوع والاكتشاف"}

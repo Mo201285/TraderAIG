@@ -900,6 +900,18 @@ class SmartAccountOnboarding:
         """
         owner_user_id = self._owner(owner_user_id)
         source = self._source(source)
+        if source == "mt5":
+            # Step 4: direct unverified MT5 registration is closed.
+            # The unified entry (POST /accounts/mt5/register) is the
+            # sole MT5 path; CEX keeps this route because the unified
+            # entry registers MT5 only.
+            raise OnboardingError(
+                "mt5_direct_registration_closed",
+                "mt5_direct_registration_closed",
+                "direct MT5 registration is closed; link the account "
+                "through the unified MT5 entry",
+                status=410,
+                payload={"unified_entry": "POST /accounts/mt5/register"})
         venue = str(venue or "").strip().lower()
         if venue not in SOURCES[source]["venues"]:
             raise OnboardingError(
@@ -1088,6 +1100,24 @@ class SmartAccountOnboarding:
                 "explicitly acknowledging that, or scan again", status=409,
                 payload={"uncertainties": report.get("uncertainties") or []})
 
+        # Step 4: onboarding approval creates no MT5 account. Discovery
+        # and scan remain a device-operator tool; the account itself is
+        # created only through the unified entry, so it passes the
+        # same gates (probe, declared verification state, profile and
+        # clearance provisioning). CEX approval is unchanged.
+        scan_source = str(report.get("source")
+                          or stored.get("source") or "").strip().lower()
+        scan_venue = str((report.get("identity") or {}).get("venue")
+                         or stored.get("venue") or "").strip().lower()
+        if scan_source == "mt5" or scan_venue == "mt5":
+            raise OnboardingError(
+                "mt5_onboarding_approve_closed",
+                "mt5_onboarding_approve_closed",
+                "onboarding approval no longer creates an MT5 account; "
+                "link it through the unified MT5 entry",
+                status=410,
+                payload={"unified_entry": "POST /accounts/mt5/register"})
+
         identity = report.get("identity") or {}
         account_kind = str(report.get("account_kind") or "unknown")
         program = str(identity.get("program") or "")
@@ -1185,6 +1215,8 @@ class SmartAccountOnboarding:
                 "report_contains_credentials": False,
                 "memory_stores_credentials": False,
                 "unverified_approval_requires_acknowledgement": True,
+                "mt5_account_creation": "unified_entry_only",
+                "mt5_onboarding_discovery": "device_operator_only",
                 "tournament_template_creates_event_binding": False,
                 "tournament_template_creates_baseline": False,
             },

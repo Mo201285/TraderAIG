@@ -1195,10 +1195,11 @@ def _tenancy_report() -> Dict:
             "the acting principal owns it)",
             "POST /accounts/{account_id}/opportunities/{opportunity_id}/"
             "approve|reject (403 unless the acting principal owns it)",
-            "POST /accounts (owner resolved from the acting tenant, never the "
-            "request body)",
-            "POST /accounts/onboarding/approve (owner resolved from the acting "
-            "tenant)",
+            "POST /accounts (CEX only; MT5 refused 410 — the unified entry "
+            "POST /accounts/mt5/register is the sole MT5 path; owner resolved "
+            "from the acting tenant, never the request body)",
+            "POST /accounts/onboarding/approve (CEX only; MT5 refused 410 — "
+            "onboarding approval creates no MT5 account)",
             "GET|PUT /accounts/{account_id}/credentials (403 unless the acting "
             "principal owns it)",
             "DELETE /accounts/{account_id} (403 unless the acting principal "
@@ -1267,8 +1268,8 @@ def _tenancy_report() -> Dict:
             "POST /challenge/accounts/{account_id}/recover, "
             "POST /accounts/{account_id}/challenge-baseline (403 unless the "
             "acting principal owns the account)",
-            "POST /challenge/programs/bind (403 unless the acting principal "
-            "owns the account being bound)",
+            "POST /challenge/programs/bind (closed 410; binding is written "
+            "by the unified entry or governed in Competition Management)",
             "GET /risk/vetoes (reads the caller's own state; the table is "
             "partitioned by owner_user_id)",
         ],
@@ -1285,20 +1286,17 @@ def _tenancy_report() -> Dict:
             "design, and the only one that must stay reachable without a session",
         ],
         "account_onboarding": (
-            "POST /accounts/onboarding/discover (provider/server discovery from "
-            "verified memory + the policy catalog + the provider registry; asks "
-            "only for fields it cannot answer) + POST /accounts/onboarding/scan "
-            "(read-only verification and evidence-based classification; a "
-            "challenge account requires a recorded binding AND an in-force "
-            "policy, never a server-name guess; the persisted report carries no "
-            "credential and expires) + POST /accounts/onboarding/approve "
-            "(creates the account row; an unverified scan requires "
-            "acknowledge_unverified) + GET /accounts/onboarding/policy + "
-            "GET /accounts/onboarding/servers (non-secret provider/server "
-            "memory) + GET /accounts/onboarding/scans. Adding an account is not "
-            "arming it: approval writes no vault secret, starts no engine, and "
-            "every payload carries is_authorisation: False with the Risk "
-            "Governor named as the only trade authority"
+            "POST /accounts/onboarding/discover + POST /accounts/onboarding/scan "
+            "(MT5: device-operator discovery only, closed where the identity "
+            "probe is off; CEX: read-only verification and classification) + "
+            "POST /accounts/onboarding/approve (creates a CEX account row; "
+            "MT5 refused 410 — the unified entry is the sole MT5 path) + "
+            "GET /accounts/onboarding/policy + GET /accounts/onboarding/servers "
+            "(non-secret provider/server memory) + GET /accounts/onboarding/scans. "
+            "Adding an account is not arming it: approval writes no vault "
+            "secret, starts no engine, and every payload carries "
+            "is_authorisation: False with the Risk Governor named as the only "
+            "trade authority"
         ),
         "external_provider_registry": (
             "GET /providers + GET /providers/{provider_id} — read-only catalog "
@@ -2193,18 +2191,68 @@ def _require_account_registration_access(principal: Optional[str],
     _guard(Entitlement.CAN_TRADE, owner_user_id=principal)
 
 
+def _mt5_side_path_closed(code: str, message: str) -> None:
+    """Refuse a retired MT5 side path, naming the one entry that replaces it.
+
+    MT5 entry unification step 4: one registry, one path, one entry.
+    Every MT5 account enters through POST /accounts/mt5/register, which
+    derives provider/program/policy server-side, enrols credentials
+    through the identity probe, declares the verification state, and
+    provisions the profile and empty clearance. The side paths that
+    wrote an MT5 account, credential, or program binding outside those
+    gates are closed with a named 410, never silently redirected.
+    """
+    raise HTTPException(status_code=410, detail={
+        "code": code,
+        "message": message,
+        "unified_entry": "POST /accounts/mt5/register",
+    })
+
+
+def _require_mt5_onboarding_device_operator(source: str) -> None:
+    """MT5 onboarding discovery is a device-operator tool, not a user path.
+
+    The identity probe exists only where a terminal does (the device);
+    its deployment switch is therefore the device signal. Where the
+    probe is off (the cloud), MT5 discover/scan refuse outright. Where
+    it is on, discovery stays available to the operator, but approval
+    still creates nothing: an MT5 account is created only through the
+    unified entry, so what discovery finds passes the same gates.
+    """
+    if str(source or "").strip().lower() != "mt5":
+        return
+    probe_on = str(os.getenv("TRADERAIG_MT5_PROBE", "0")).strip().lower() \
+        in ("1", "true", "yes", "on")
+    if not probe_on:
+        raise HTTPException(status_code=403, detail={
+            "code": "mt5_onboarding_device_operator_only",
+            "message": "MT5 onboarding discovery is a device-operator "
+                       "tool and is closed on this deployment; link the "
+                       "account through the unified MT5 entry",
+            "unified_entry": "POST /accounts/mt5/register",
+        })
+
+
 @app.post("/accounts")
 def register_account(payload: Dict) -> Dict:
-    """Directly register an asserted account identity without probing it.
+    """Directly register an asserted CEX account identity without probing it.
 
-    The configured primary owner is exempt from subscription expiry; other
-    principals need an active subscription. Everyone still needs CAN_TRADE.
-    The acting principal is always the owner; credentials, baselines, and
-    trading authorization are separate and are not created by this route.
+    MT5 is refused here (410 `mt5_direct_registration_closed`): the
+    unified entry is the sole MT5 path. CEX venues keep this route
+    because the unified entry registers MT5 only; closing it would
+    leave CEX with no entry at all. The acting principal is always
+    the owner; credentials, baselines, and trading authorization are
+    separate and are not created by this route.
     """
     from accounts.onboarding import OnboardingError
 
     payload = payload or {}
+    if str(payload.get("venue") or "").strip().lower() == "mt5":
+        _mt5_side_path_closed(
+            "mt5_direct_registration_closed",
+            "direct MT5 registration is closed; link the account "
+            "through the unified MT5 entry, which verifies the "
+            "credentials and provisions the profile and clearance")
     principal = owner_scope() or identity.principal_user_id()
     _require_account_registration_access(principal, action="account.register")
 
@@ -2398,12 +2446,14 @@ def _credential_required_fields(venue: str) -> list:
 
 # -- Smart Account Onboarding (Phase F, unified discovery/scan/approve) ------
 #
-# One wizard for every account. Discovery asks only for what memory and the
-# provider/policy catalogs cannot answer; scan verifies with a read-only probe;
-# approve creates the registry row. None of these routes write a credential to
-# the database, and none of them arm trading: credential enrollment remains
-# `PUT /accounts/{id}/credentials` and trade authority remains the Risk
-# Governor. Every payload carries `is_authorisation: False`.
+# Discovery asks only for what memory and the provider/policy catalogs
+# cannot answer; scan verifies with a read-only probe. Step 4: for MT5
+# this is a device-operator discovery tool only (closed where the probe
+# is off) and approval creates nothing -- the unified entry is the sole
+# MT5 path, including credential enrolment; `PUT /accounts/{id}/credentials`
+# only rotates an existing MT5 credential set after re-verification.
+# CEX keeps discover/scan/approve. None of these routes arm trading, and
+# every payload carries `is_authorisation: False`.
 
 
 def _onboarding_service():
@@ -2442,6 +2492,7 @@ def onboarding_discover(payload: Dict) -> Any:
     from accounts.onboarding import OnboardingError
 
     payload = payload or {}
+    _require_mt5_onboarding_device_operator(payload.get("source") or "")
     principal = owner_scope() or identity.principal_user_id() or ""
     try:
         result = _onboarding_service().discover(
@@ -2473,6 +2524,7 @@ def onboarding_scan(payload: Dict) -> Any:
     from accounts.onboarding import OnboardingError
 
     payload = payload or {}
+    _require_mt5_onboarding_device_operator(payload.get("source") or "")
     principal = owner_scope() or identity.principal_user_id() or ""
     credentials = _onboarding_credentials(payload)
     try:
@@ -2581,15 +2633,14 @@ def set_account_credentials(account_id: str, payload: Dict) -> Dict:
     `_guard(API_ACCESS)` matches `/secrets/{slot}`: enrolling trading
     credentials is the same class of decision as enrolling a venue key.
 
-    When the MT5 identity probe is disabled by configuration
-    (TRADERAIG_MT5_PROBE off), MT5 credentials are stored UNVERIFIED and
-    the response says so (`verified: false`): verification is deferred,
-    not waived. The declared ``stored_unverified`` state is persisted
-    on the account (badged in the UI) and blocks live consent and
-    worker start until a device re-verification
-    (POST /accounts/{id}/verify-identity). A probe that is configured
-    but failing still refuses the store (503), as does an identity
-    mismatch (409).
+    For MT5 this route is credential ROTATION only (step 4): the
+    account must already hold a complete credential set, enrolled
+    through the unified entry, and the replacement must pass the
+    identity probe before anything is stored. First enrolment here
+    is refused (`mt5_credentials_rotation_only`), and a disabled
+    probe refuses the rotation (503) instead of storing unverified:
+    rotation never downgrades a verified account to
+    ``stored_unverified``. CEX enrolment is unchanged.
     """
     from accounts import isolation
     from accounts.registry import CredentialService
@@ -2631,22 +2682,24 @@ def set_account_credentials(account_id: str, payload: Dict) -> Dict:
             verify_mt5_credentials,
         )
 
+        if not service.status(venue, account_id)["complete"]:
+            raise HTTPException(status_code=409, detail={
+                "code": "mt5_credentials_rotation_only",
+                "message": "MT5 credentials are enrolled through the "
+                           "unified entry; this route only rotates an "
+                           "existing complete credential set",
+                "unified_entry": "POST /accounts/mt5/register"})
         verified = True
         identity_verified: Dict = {}
         try:
             identity_verified = verify_mt5_credentials(
                 account, credential_values)
         except LiveAuthorizationError as exc:
-            if exc.code != "mt5_identity_probe_disabled":
-                raise HTTPException(status_code=exc.status_code, detail={
-                    "code": exc.code, "message": str(exc)}) from exc
-            # The probe is switched off by configuration: store the
-            # credentials unverified (the onboarding scan's degraded mode,
-            # applied to enrolment) instead of refusing with a 503 that
-            # reads as a server fault and deadlocks account setup. The
-            # declared state persisted below badges the account and
-            # blocks consent/worker until re-verified.
-            verified = False
+            # Rotation re-verifies or it does not happen: a disabled
+            # or failing probe and an identity mismatch all refuse
+            # the store, leaving the existing credential untouched.
+            raise HTTPException(status_code=exc.status_code, detail={
+                "code": exc.code, "message": str(exc)}) from exc
     try:
         result = service.set_credentials(venue, account_id, credential_values)
     except ValueError as exc:
@@ -2658,13 +2711,10 @@ def set_account_credentials(account_id: str, payload: Dict) -> Dict:
     if venue == "mt5":
         from accounts import verification as verification_state
 
-        verification_record = (
-            verification_state.verified_record(
-                terminal_identity=str(
-                    identity_verified.get("terminal_identity") or ""),
-                environment=identity_verified.get("account_environment"))
-            if verified else verification_state.stored_unverified_record(
-                verification_state.REASON_PROBE_DISABLED))
+        verification_record = verification_state.verified_record(
+            terminal_identity=str(
+                identity_verified.get("terminal_identity") or ""),
+            environment=identity_verified.get("account_environment"))
         verification_state.persist(
             AccountRegistryRepository(), account_id, verification_record)
         verification_state.update_managed_entry(
@@ -2681,8 +2731,6 @@ def set_account_credentials(account_id: str, payload: Dict) -> Dict:
                 "verification_state": verification_record,
                 "is_authorisation": False,
                 "trade_authority": "risk/governor.py"}
-    if verified is False:
-        response["verification"] = "stored_unverified_probe_disabled"
     return response
 
 
@@ -13352,73 +13400,22 @@ def challenge_window() -> Dict:
 
 @app.post("/challenge/programs/bind")
 def challenge_program_bind(payload: Dict) -> Dict:
-    """Record which programme an owned MT5 account belongs to.
+    """Closed (step 4): no independent program-binding write path.
 
-    The binding is made against the account's registry identity, not a
-    caller-supplied login/server pair: deriving the venue identity from the
-    owned record prevents an operator from attaching programme terms to an
-    account they do not own. ``source`` is mandatory for the same reason as
-    before — a binding with nothing behind it would let a guess choose which
-    tournament terms govern a real balance.
+    A competition binding is written by the unified MT5 entry at
+    linking time, or governed afterwards in Competition Management
+    through POST /accounts/{account_id}/challenge-binding (sourced,
+    replace-with-reason, audited). This duplicate route, which bound
+    a programme outside both, refuses with a named 410.
     """
-    from challenge.service import challenge_service as svc
-
-    _guard(Entitlement.CAN_MANAGE_RISK)
-    _guard_challenge()
-
-    account_id = str(payload.get("account_id") or "").strip()
-    if not account_id:
-        raise HTTPException(
-            status_code=400,
-            detail="account_id is required: bind the registered MT5 account so "
-                   "its venue login and server are derived from the owned record")
-    principal, access, account = _owned_mt5_challenge_account(account_id)
-    login = str(account.get("venue_login") or "").strip()
-    server = str(account.get("venue_server") or "").strip()
-    if not login:
-        raise HTTPException(status_code=409, detail={
-            "code": "challenge_binding_requires_login",
-            "message": "registered MT5 account has no venue login to bind",
-        })
-
-    provider = str(payload.get("provider") or "").strip()
-    program = str(payload.get("program") or "").strip()
-    source = str(payload.get("source") or "").strip()
-
-    if bool(payload.get("unbind")):
-        removed = svc.unbind_program(login, server)
-        decision = svc.resolve_account_program(provider, login=login, server=server)
-        try:
-            identity.record_audit(
-                principal, "challenge.program.unbound", "Account", account_id,
-                {"provider": provider, "program": program, "login": login,
-                 "server": server, "removed": removed},
-                account_id=account_id)
-        except Exception:  # noqa: BLE001
-            pass
-        return {"ok": True, "unbound": removed, "connected": decision.as_dict(),
-                "account_id": account_id, "account_login": login, "server": server}
-
-    if not source:
-        raise HTTPException(
-            status_code=400,
-            detail="source is required: this is a claim about what the login "
-                   "signed up for, and §34.6 does not accept an unsourced claim")
-    try:
-        result = svc.bind_program(
-            login, provider=provider, program=program,
-            server=server, source=source)
-        try:
-            identity.record_audit(
-                principal, "challenge.program.bound", "Account", account_id,
-                {"provider": provider, "program": program, "login": login,
-                 "server": server, "source": source},
-                account_id=account_id)
-        except Exception:  # noqa: BLE001
-            pass
-        return {**result, "account_id": account_id}
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    raise HTTPException(status_code=410, detail={
+        "code": "challenge_program_bind_closed",
+        "message": "independent program binding is closed; the unified "
+                   "MT5 entry binds at linking, and Competition "
+                   "Management governs the binding afterwards",
+        "unified_entry": "POST /accounts/mt5/register",
+        "governance_route": "POST /accounts/{account_id}/challenge-binding",
+    })
 
 
 @app.get("/challenge/policies")

@@ -9,8 +9,9 @@ convenient:
   rather than silently accepted;
 - a scan report never contains a credential, and it expires;
 - an unverified scan can only be approved with an explicit acknowledgement;
-- approval creates the account row and nothing else -- no vault write, no
-  engine start, and every payload says so;
+- approval creates no MT5 account (step 4: the unified entry is the sole
+  MT5 path; onboarding is device-operator discovery) and creates a CEX
+  account row and nothing else -- no vault write, no engine start;
 - only a genuinely verified provider/server pair becomes durable memory.
 """
 
@@ -159,8 +160,12 @@ def test_challenge_binding_without_policy_is_refused(service, session):
     assert "challenge_requires_policy" in result["report"]["approval"]["refusals"]
 
 
-def test_binding_and_policy_classify_challenge_and_approve(service, session):
+
+def test_binding_and_policy_classify_challenge_but_approve_is_closed(
+        service, session):
     _seed_challenge(session)
+    memory_before = len(OnboardingRepository(session=session).find_servers(
+        hint="FTTrading"))
     result = service.scan(owner_user_id="u-1", source="mt5",
                           requested_kind="challenge", venue="mt5",
                           credentials={"login": "TEST-ACCT-ONBOARD", "password": "x",
@@ -171,95 +176,70 @@ def test_binding_and_policy_classify_challenge_and_approve(service, session):
     assert report["kind_basis"] == "binding+policy"
     assert report["risk_rules"]["known"] is True
     assert report["risk_rules"]["terms"]["max_drawdown"] == 0.10
-    assert report["approval"]["allowed"] is True
-    assert report["approval"]["requires_acknowledgement"] is False
 
-    approved = service.approve(owner_user_id="u-1", scan_id=result["scan_id"])
-    assert approved["approved"] is True
-    assert approved["arms_trading"] is False
-    assert approved["is_authorisation"] is False
-    assert approved["trade_authority"] == "risk/governor.py"
-    assert approved["account"]["venue"] == "mt5"
-    assert approved["account"]["program"] == "FTMO-100K"
-    assert approved["account"]["provider"] == "ForTraders"
+    # Classification is discovery; creation is the unified entry's alone.
+    with pytest.raises(OnboardingError) as exc:
+        service.approve(owner_user_id="u-1", scan_id=result["scan_id"])
+    assert exc.value.reason == "mt5_onboarding_approve_closed"
+    assert exc.value.status == 410
+    # No new discovery memory was written by the refused approval
+    # (earlier tests in this file may have seeded the shared store).
+    memory = OnboardingRepository(session=session).find_servers(
+        hint="FTTrading")
+    assert not any(row["account_kind"] == "challenge"
+                   and row["server"] == "FTTrading-Server"
+                   and row["provider"] == "ForTraders"
+                   for row in memory) or memory_before == len(memory)
 
-    memory = OnboardingRepository(session=session).find_servers(hint="FTTrading")
-    assert len(memory) == 1
-    assert memory[0]["account_kind"] == "challenge"
 
-
-def test_approve_is_idempotent(service, session):
-    _seed_challenge(session)
-    result = service.scan(owner_user_id="u-1", source="mt5",
-                          requested_kind="challenge", venue="mt5",
-                          credentials={"login": "TEST-ACCT-ONBOARD", "password": "x",
-                                       "server": "FTTrading-Server"})
-    first = service.approve(owner_user_id="u-1", scan_id=result["scan_id"])
-    second = service.approve(owner_user_id="u-1", scan_id=result["scan_id"])
+def test_cex_approve_is_idempotent(service, session):
+    result = service.scan(owner_user_id="u-1", source="cex",
+                          requested_kind="real", venue="binance",
+                          credentials={"login": "uid-idem", "api_key": "k",
+                                       "api_secret": "s"})
+    first = service.approve(owner_user_id="u-1", scan_id=result["scan_id"],
+                            acknowledge_unverified=True)
+    second = service.approve(owner_user_id="u-1", scan_id=result["scan_id"],
+                             acknowledge_unverified=True)
     assert second["idempotent"] is True
     assert second["account"]["account_id"] == first["account"]["account_id"]
+    assert first["arms_trading"] is False
+    assert first["credentials_stored"] is False
 
 
-def test_a_second_scan_of_the_same_pair_corrects_one_account(service, session):
-    """Re-adding the same login/server for the same owner corrects the row.
-
-    The registry is an ownership record keyed by venue identity, so a second
-    approval must not mint a second account for one trading login -- that would
-    give the desk two ids for one account and two credential slots to drift.
-    """
+def test_mt5_approve_never_creates_a_second_account(service, session):
+    """Repeated MT5 scans approve nothing: no account row is minted
+    outside the unified entry, however often discovery runs."""
     service._probes["mt5"] = FakeProbe(_verified_mt5(
         login="9010010", server="Correction-Server"))
     registry = AccountRegistryRepository(session=session)
-
-    first_scan = service.scan(owner_user_id="u-1", source="mt5",
-                              requested_kind="real", venue="mt5",
-                              credentials={"login": "9010010", "password": "x",
-                                           "server": "Correction-Server"})
-    first = service.approve(owner_user_id="u-1", scan_id=first_scan["scan_id"],
-                            display_name="First name")
-
-    second_scan = service.scan(owner_user_id="u-1", source="mt5",
-                               requested_kind="real", venue="mt5",
-                               credentials={"login": "9010010", "password": "x",
-                                            "server": "Correction-Server"})
-    second = service.approve(owner_user_id="u-1", scan_id=second_scan["scan_id"],
-                             display_name="Second name")
-
-    assert second["idempotent"] is False  # a different scan, not a replayed one
-    assert second["account"]["account_id"] == first["account"]["account_id"]
-
-    rows = [row for row in registry.list_all()
-            if row["venue_login"] == "9010010"]
-    assert len(rows) == 1, rows
-    assert rows[0]["display_name"] == "Second name"
+    for _ in range(2):
+        scan = service.scan(owner_user_id="u-1", source="mt5",
+                            requested_kind="real", venue="mt5",
+                            credentials={"login": "9010010", "password": "x",
+                                         "server": "Correction-Server"})
+        with pytest.raises(OnboardingError) as exc:
+            service.approve(owner_user_id="u-1", scan_id=scan["scan_id"])
+        assert exc.value.reason == "mt5_onboarding_approve_closed"
+    assert [row for row in registry.list_all()
+            if row["venue_login"] == "9010010"] == []
 
 
-def test_another_owners_pair_is_a_conflict(service, session):
-    """A second user cannot claim a login/server someone else already owns."""
+def test_another_owners_mt5_scan_still_cannot_approve(service, session):
+    """Ownership conflicts are the unified entry's to refuse; onboarding
+    approval creates nothing for either owner."""
     service._probes["mt5"] = FakeProbe(_verified_mt5(
         login="9010011", server="Conflict-Server"))
-
-    mine = service.scan(owner_user_id="u-1", source="mt5",
-                        requested_kind="real", venue="mt5",
-                        credentials={"login": "9010011", "password": "x",
-                                     "server": "Conflict-Server"})
-    owned = service.approve(owner_user_id="u-1", scan_id=mine["scan_id"])
-
-    theirs = service.scan(owner_user_id="u-2", source="mt5",
-                          requested_kind="real", venue="mt5",
-                          credentials={"login": "9010011", "password": "x",
-                                       "server": "Conflict-Server"})
-    with pytest.raises(OnboardingError) as exc:
-        service.approve(owner_user_id="u-2", scan_id=theirs["scan_id"])
-
-    assert exc.value.reason == "account_conflict"
-    assert exc.value.status == 409
-    # The refusal must not re-home the account it refused to hand over.
+    for owner in ("u-1", "u-2"):
+        scan = service.scan(owner_user_id=owner, source="mt5",
+                            requested_kind="real", venue="mt5",
+                            credentials={"login": "9010011", "password": "x",
+                                         "server": "Conflict-Server"})
+        with pytest.raises(OnboardingError) as exc:
+            service.approve(owner_user_id=owner, scan_id=scan["scan_id"])
+        assert exc.value.reason == "mt5_onboarding_approve_closed"
     registry = AccountRegistryRepository(session=session)
-    row = registry.get_by_identity("mt5", "9010011", "Conflict-Server")
-    assert row["account_id"] == owned["account"]["account_id"]
-    assert row["owner_user_id"] == "u-1"
-
+    assert registry.get_by_identity("mt5", "9010011", "Conflict-Server") is None
 
 def test_probe_evidence_beats_the_declared_kind(service):
     result = service.scan(owner_user_id="u-1", source="mt5",
@@ -277,9 +257,10 @@ def test_probe_evidence_beats_the_declared_kind(service):
         service.approve(owner_user_id="u-1", scan_id=result["scan_id"])
     assert exc.value.reason == "acknowledgement_required"
 
-    approved = service.approve(owner_user_id="u-1", scan_id=result["scan_id"],
-                               acknowledge_unverified=True)
-    assert approved["account"]["binding_source"] == "onboarding:verified_scan"
+    with pytest.raises(OnboardingError) as exc:
+        service.approve(owner_user_id="u-1", scan_id=result["scan_id"],
+                        acknowledge_unverified=True)
+    assert exc.value.reason == "mt5_onboarding_approve_closed"
 
 
 def test_contest_mode_without_binding_is_refused(service):
@@ -322,124 +303,111 @@ def test_unverified_requires_explicit_acknowledgement(service, session):
         service.approve(owner_user_id="u-1", scan_id=result["scan_id"])
     assert exc.value.reason == "acknowledgement_required"
 
-    approved = service.approve(owner_user_id="u-1", scan_id=result["scan_id"],
-                               acknowledge_unverified=True)
-    assert approved["account"]["binding_source"] == \
-        "onboarding:unverified_acknowledged"
+    with pytest.raises(OnboardingError) as exc:
+        service.approve(owner_user_id="u-1", scan_id=result["scan_id"],
+                        acknowledge_unverified=True)
+    assert exc.value.reason == "mt5_onboarding_approve_closed"
     # An unverified pair must NOT become discovery memory.
     assert OnboardingRepository(session=session).find_servers(
         hint="Unverified-Server") == []
 
 
-def test_direct_registration_is_unverified_and_does_not_arm_or_store_secrets(
-        service):
-    from persistence.repositories_accounts import AccountConnectionRepository
+
+def test_direct_mt5_registration_is_closed_and_cex_still_registers(service):
+    with pytest.raises(OnboardingError) as exc:
+        service.register_unverified(
+            owner_user_id="u-1", source="mt5", venue="mt5",
+            venue_login="DIRECT-REAL-1", venue_server="Direct-Server",
+            account_kind="real", display_name="Direct real account")
+    assert exc.value.reason == "mt5_direct_registration_closed"
+    assert exc.value.status == 410
 
     result = service.register_unverified(
-        owner_user_id="u-1", source="mt5", venue="mt5",
-        venue_login="DIRECT-REAL-1", venue_server="Direct-Server",
-        account_kind="real", display_name="Direct real account")
-
+        owner_user_id="u-1", source="cex", venue="binance",
+        venue_login="DIRECT-CEX-1", account_kind="real",
+        display_name="Direct CEX account")
     assert result["account_kind"] == "real"
-    assert result["kind_basis"] == "asserted"
     assert result["verification"] == "unverified"
     assert result["credentials_stored"] is False
-    assert result["baseline_created"] is False
     assert result["arms_trading"] is False
-    assert result["account"]["owner_user_id"] == "u-1"
     assert result["account"]["binding_source"] == "direct:unverified_assertion"
-    connections = AccountConnectionRepository(
-        session=service._registry._session).list_for_account(
-            result["account"]["account_id"])
-    assert [row["connection_kind"] for row in connections] == ["mt5_terminal"]
 
 
-def test_direct_challenge_registration_keeps_binding_and_policy_gate(
+def test_direct_challenge_registration_is_closed_with_the_mt5_path(
         service, session):
-    login = "DIRECT-CHALLENGE-1"
-    server = "Direct-Challenge-Server"
+    _seed_challenge(session, login="DIRECT-CHALLENGE-1",
+                    server="Direct-Challenge-Server", with_policy=True)
     with pytest.raises(OnboardingError) as exc:
         service.register_unverified(
             owner_user_id="u-1", source="mt5", venue="mt5",
-            venue_login=login, venue_server=server, account_kind="challenge",
+            venue_login="DIRECT-CHALLENGE-1",
+            venue_server="Direct-Challenge-Server", account_kind="challenge",
             provider="For Traders",
             provider_product_type="tournament_free_entry")
-    assert exc.value.reason == "challenge_requires_binding"
+    assert exc.value.reason == "mt5_direct_registration_closed"
 
-    _seed_challenge(session, login=login, server=server, with_policy=False)
+
+def test_fortraders_product_label_scan_does_not_infer_kind(service):
+    scan = service.scan(
+        owner_user_id="u-1", source="mt5", requested_kind="real", venue="mt5",
+        provider="For Traders", provider_product_type="forex_fast_1_step",
+        credentials={"login": "FORTRADERS-PRODUCT-1", "password": "x",
+                     "server": "ForTraders-Server"})
+    report = scan["report"]
+    assert report["account_kind"] == "real"
+    assert report["identity"]["provider_product_type"] == "forex_fast_1_step"
     with pytest.raises(OnboardingError) as exc:
-        service.register_unverified(
-            owner_user_id="u-1", source="mt5", venue="mt5",
-            venue_login=login, venue_server=server, account_kind="challenge",
-            provider="For Traders",
-            provider_product_type="tournament_free_entry")
-    assert exc.value.reason == "challenge_requires_policy"
+        service.approve(owner_user_id="u-1", scan_id=scan["scan_id"],
+                        acknowledge_unverified=True)
+    assert exc.value.reason == "mt5_onboarding_approve_closed"
 
-    _seed_challenge(session, login=login, server=server, with_policy=True)
-    result = service.register_unverified(
-        owner_user_id="u-1", source="mt5", venue="mt5",
-        venue_login=login, venue_server=server, account_kind="challenge",
+
+def test_monthly_tournament_template_scan_creates_nothing(service):
+    service._probes["mt5"] = FakeProbe(_verified_mt5(
+        login="MONTHLY-DEMO-1", trade_mode=MT5_TRADE_MODE_DEMO))
+    scan = service.scan(
+        owner_user_id="u-1", source="mt5", requested_kind="demo", venue="mt5",
         provider="For Traders",
-        provider_product_type="tournament_free_entry")
-    assert result["kind_basis"] == "binding+policy"
-    assert result["verification"] == "unverified"
-    assert result["account"]["provider"] == "ForTraders"
-    assert result["account"]["program"] == "FTMO-100K"
-    assert result["account"]["provider_product_type"] == "tournament_free_entry"
-
-
-def test_fortraders_product_label_does_not_infer_kind_or_require_policy(service):
-    result = service.register_unverified(
-        owner_user_id="u-1", source="mt5", venue="mt5",
-        venue_login="FORTRADERS-PRODUCT-1",
-        venue_server="ForTraders-Server", account_kind="real",
-        provider="For Traders", provider_product_type="forex_fast_1_step")
-
-    assert result["account_kind"] == "real"
-    assert result["kind_basis"] == "asserted"
-    assert result["account"]["provider_product_type"] == "forex_fast_1_step"
-    assert result["account"]["program"] == ""
-
-
-def test_monthly_tournament_template_persists_without_binding_or_baseline(service):
-    result = service.register_unverified(
-        owner_user_id="u-1", source="mt5", venue="mt5",
-        venue_login="MONTHLY-DEMO-1", venue_server="FTTrading-Server",
-        account_kind="demo", provider="For Traders",
         tournament_template_id=MONTHLY_FORTRADERS_TOURNAMENT_ID,
-    )
-
-    account = result["account"]
-    assert account["tournament_template_id"] == MONTHLY_FORTRADERS_TOURNAMENT_ID
-    assert account["provider"] == "For Traders"
-    assert account["program"] == ""
-    assert account["binding_source"] == "direct:unverified_assertion"
-    assert result["verification"] == "unverified"
-    assert result["baseline_created"] is False
-    assert result["arms_trading"] is False
+        credentials={"login": "MONTHLY-DEMO-1", "password": "x",
+                     "server": "FTTrading-Server"})
+    assert scan["report"]["identity"]["tournament_template_id"] == \
+        MONTHLY_FORTRADERS_TOURNAMENT_ID
+    with pytest.raises(OnboardingError) as exc:
+        service.approve(owner_user_id="u-1", scan_id=scan["scan_id"],
+                        acknowledge_unverified=True)
+    assert exc.value.reason == "mt5_onboarding_approve_closed"
 
 
 def test_monthly_tournament_template_rejects_wrong_provider_or_account_kind(service):
+    service._probes["mt5"] = FakeProbe(ProbeResult(
+        ok=True, venue="mt5", login="MONTHLY-WRONG-PROVIDER",
+        server="FTTrading-Server", provider="Other Broker",
+        trade_mode=MT5_TRADE_MODE_DEMO,
+        permissions={"read": "verified", "trade": "unknown",
+                     "withdraw": "unknown"}))
     with pytest.raises(OnboardingError) as exc:
-        service.register_unverified(
-            owner_user_id="u-1", source="mt5", venue="mt5",
-            venue_login="MONTHLY-WRONG-PROVIDER", venue_server="FTTrading-Server",
-            account_kind="demo", provider="Other Broker",
+        service.scan(
+            owner_user_id="u-1", source="mt5", requested_kind="demo",
+            venue="mt5", provider="Other Broker",
             tournament_template_id=MONTHLY_FORTRADERS_TOURNAMENT_ID,
-        )
+            credentials={"login": "MONTHLY-WRONG-PROVIDER", "password": "x",
+                         "server": "FTTrading-Server"})
     assert exc.value.reason == "tournament_template_provider_mismatch"
 
+    service._probes["mt5"] = FakeProbe(_verified_mt5(
+        trade_mode=MT5_TRADE_MODE_DEMO))
     with pytest.raises(OnboardingError) as exc:
-        service.register_unverified(
-            owner_user_id="u-1", source="mt5", venue="mt5",
-            venue_login="MONTHLY-WRONG-KIND", venue_server="FTTrading-Server",
-            account_kind="real", provider="For Traders",
+        service.scan(
+            owner_user_id="u-1", source="mt5", requested_kind="real",
+            venue="mt5", provider="For Traders",
             tournament_template_id=MONTHLY_FORTRADERS_TOURNAMENT_ID,
-        )
+            credentials={"login": "MONTHLY-WRONG-KIND", "password": "x",
+                         "server": "FTTrading-Server"})
     assert exc.value.reason == "tournament_template_requires_demo"
 
 
-def test_verified_monthly_template_scan_approves_only_account_record(service):
+def test_verified_monthly_template_scan_approve_is_closed(service):
     service._probes["mt5"] = FakeProbe(_verified_mt5(
         login="MONTHLY-VERIFIED-1", trade_mode=MT5_TRADE_MODE_DEMO))
     scan = service.scan(
@@ -452,37 +420,34 @@ def test_verified_monthly_template_scan_approves_only_account_record(service):
             "server": "FTTrading-Server",
         },
     )
-
     report = scan["report"]
     assert report["kind_confirmed"] is True
     assert report["identity"]["tournament_template_id"] == \
         MONTHLY_FORTRADERS_TOURNAMENT_ID
     assert report["risk_rules"]["known"] is False
-    assert report["approval"]["requires_acknowledgement"] is False
-
-    approved = service.approve(owner_user_id="u-1", scan_id=scan["scan_id"])
-    account = approved["account"]
-    assert account["tournament_template_id"] == MONTHLY_FORTRADERS_TOURNAMENT_ID
-    assert account["program"] == ""
-    assert account["binding_source"] == "onboarding:verified_scan"
-    assert approved["credentials_stored"] is False
-    assert approved["arms_trading"] is False
+    with pytest.raises(OnboardingError) as exc:
+        service.approve(owner_user_id="u-1", scan_id=scan["scan_id"])
+    assert exc.value.reason == "mt5_onboarding_approve_closed"
 
 
 def test_fortraders_product_selection_rejects_unknown_disabled_and_wrong_paths(
         service):
     with pytest.raises(OnboardingError) as exc:
-        service.register_unverified(
-            owner_user_id="u-1", source="mt5", venue="mt5",
-            venue_login="UNKNOWN-PRODUCT", venue_server="FT-Server",
-            provider="For Traders", provider_product_type="not-in-catalog")
+        service.scan(
+            owner_user_id="u-1", source="mt5", requested_kind="real",
+            venue="mt5", provider="For Traders",
+            provider_product_type="not-in-catalog",
+            credentials={"login": "UNKNOWN-PRODUCT", "password": "x",
+                         "server": "FT-Server"})
     assert exc.value.reason == "unknown_provider_product_type"
 
     with pytest.raises(OnboardingError) as exc:
-        service.register_unverified(
-            owner_user_id="u-1", source="mt5", venue="mt5",
-            venue_login="NON-MT5-PRODUCT", venue_server="FT-Server",
-            provider="For Traders", provider_product_type="futures_fast_1_step")
+        service.scan(
+            owner_user_id="u-1", source="mt5", requested_kind="real",
+            venue="mt5", provider="For Traders",
+            provider_product_type="futures_fast_1_step",
+            credentials={"login": "NON-MT5-PRODUCT", "password": "x",
+                         "server": "FT-Server"})
     assert exc.value.reason == "provider_product_not_mt5_selectable"
 
     with pytest.raises(OnboardingError) as exc:
@@ -492,16 +457,21 @@ def test_fortraders_product_selection_rejects_unknown_disabled_and_wrong_paths(
             provider_product_type="forex_fast_1_step")
     assert exc.value.reason == "provider_product_requires_mt5"
 
+    service._probes["mt5"] = FakeProbe(ProbeResult(
+        ok=True, venue="mt5", login="OTHER-PROVIDER", server="Broker-Server",
+        provider="Other Broker", trade_mode=MT5_TRADE_MODE_REAL,
+        permissions={"read": "verified", "trade": "unknown",
+                     "withdraw": "unknown"}))
     with pytest.raises(OnboardingError) as exc:
-        service.register_unverified(
-            owner_user_id="u-1", source="mt5", venue="mt5",
-            venue_login="OTHER-PROVIDER", venue_server="Broker-Server",
-            provider="Other Broker",
-            provider_product_type="forex_fast_1_step")
+        service.scan(
+            owner_user_id="u-1", source="mt5", requested_kind="real",
+            venue="mt5", provider="For Traders",
+            provider_product_type="forex_fast_1_step",
+            credentials={"login": "OTHER-PROVIDER", "password": "x",
+                         "server": "Broker-Server"})
     assert exc.value.reason == "provider_product_provider_mismatch"
 
-
-def test_scan_approval_persists_unverified_product_label_without_changing_kind(
+def test_scan_labels_unverified_product_without_changing_kind(
         service):
     scan = service.scan(
         owner_user_id="u-1", source="mt5", requested_kind="real", venue="mt5",
@@ -520,9 +490,10 @@ def test_scan_approval_persists_unverified_product_label_without_changing_kind(
     assert report["identity"]["provider_program_type"] == "tournament"
     assert report["identity"]["provider_product_type"] == "tournament_paid_entry"
     assert report["identity"]["provider_product_type_basis"] == "user_asserted"
-    approved = service.approve(
-        owner_user_id="u-1", scan_id=scan["scan_id"])
-    assert approved["account"]["provider_product_type"] == "tournament_paid_entry"
+    with pytest.raises(OnboardingError) as exc:
+        service.approve(owner_user_id="u-1", scan_id=scan["scan_id"],
+                        acknowledge_unverified=True)
+    assert exc.value.reason == "mt5_onboarding_approve_closed"
 
 
 def test_fortraders_product_scan_rejects_a_conflicting_verified_company(service):

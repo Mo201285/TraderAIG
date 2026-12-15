@@ -3173,14 +3173,6 @@ export const api = {
       return { ok: false, data: empty, source: "mock", error: String(e) };
     }
   },
-  async bindChallengeProgram(input: {
-    account_id: string;
-    provider: string;
-    program: string;
-    source: string;
-  }): Promise<Envelope<Record<string, unknown>>> {
-    return postJson<Record<string, unknown>>("/challenge/programs/bind", input);
-  },
   async getAccountChallenge(accountId: string): Promise<Envelope<AccountChallengeView>> {
     const empty = {} as AccountChallengeView;
     if (!health.live) {

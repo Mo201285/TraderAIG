@@ -508,6 +508,65 @@ def test_run_cycle_fake_feed_and_lab(tmp_path):
     assert not (tmp_path / ".autogen.lock").exists()
 
 
+def test_run_cycle_archives_results_with_coarse_mtime(tmp_path):
+    """CI #511: a fast rewrite whose mtime lands before the recorded
+    lab start (coarse Windows timestamp tick) is still this run's
+    results and must archive for both frames."""
+    now = 1_767_000_000.0
+    _seed_registry(tmp_path)
+
+    def lab(repo_root, venv_python, csv_path, asset, data_dir,
+              venue="mt5", timeframe="M15"):
+        path = Path(data_dir) / "results.json"
+        path.write_text(json.dumps({"asset": asset,
+                                    "timeframe": timeframe}),
+                        encoding="utf-8")
+        coarse = time.time() - 5
+        os.utime(path, (coarse, coarse))
+        return {"returncode": 0, "tail": ""}
+
+    code, summary = autogen.run_cycle(
+        tmp_path, REPO_ROOT, Path("python.exe"),
+        assets=["btcusd"], count=3, dry_run=True, now=now,
+        fetch_fn=_fake_fetch_factory(now), lab_fn=lab)
+    assert code == 0
+    for frame in ("m15", "h1"):
+        archived = (tmp_path / "autogen" / summary["cycle_id"]
+                    / "btcusd" / frame / "results.json")
+        assert archived.exists()
+        assert json.loads(archived.read_text(
+            encoding="utf-8"))["timeframe"] == frame.upper()
+
+
+def test_run_cycle_no_write_lab_archives_nothing_stale(tmp_path):
+    """The sentinel marking must not weaken the stale guard: a lab
+    that writes nothing archives nothing, and the previous file's
+    mtime is restored untouched."""
+    now = 1_767_000_000.0
+    _seed_registry(tmp_path)
+    stale = tmp_path / "results.json"
+    stale.write_text(json.dumps({"asset": "previous"}),
+                     encoding="utf-8")
+    original_mtime = stale.stat().st_mtime
+
+    def lab(repo_root, venv_python, csv_path, asset, data_dir,
+              venue="mt5", timeframe="M15"):
+        return {"returncode": 0, "tail": ""}
+
+    code, summary = autogen.run_cycle(
+        tmp_path, REPO_ROOT, Path("python.exe"),
+        assets=["btcusd"], count=3, dry_run=True, now=now,
+        fetch_fn=_fake_fetch_factory(now), lab_fn=lab)
+    assert code == 0
+    for frame in ("M15", "H1"):
+        assert summary["assets"]["btcusd"]["timeframes"][frame][
+            "archived"] == []
+        assert not (tmp_path / "autogen" / summary["cycle_id"]
+                    / "btcusd" / frame.lower()
+                    / "results.json").exists()
+    assert stale.stat().st_mtime == original_mtime
+
+
 def test_run_cycle_all_skipped_returns_2(tmp_path):
     _seed_registry(tmp_path)
     code, summary = autogen.run_cycle(

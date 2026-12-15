@@ -446,14 +446,70 @@ def run_lab_subprocess(repo_root: Path, venv_python: Path, csv_path: Path,
                 "tail": "lab run timed out after %ds" % timeout}
 
 
+#: Archive freshness marking. Comparing a rewritten file's mtime
+#: against the lab start instant is not reliable on Windows: file
+#: timestamps derive from a coarse system-clock tick (~15 ms), so a
+#: fast rewrite (the H1 frame, whose strategy already exists) can
+#: carry an mtime *before* the recorded start and be wrongly
+#: rejected as stale -- CI #511. Instead the caller stamps the
+#: archive candidates with a known-old sentinel mtime before the
+#: lab runs; any rewrite moves the mtime to ~now, far past the
+#: archive threshold, while a file the lab never touched keeps the
+#: sentinel and stays excluded. Content is never altered, so the
+#: lab's own read of the previous ``results.json`` (drawdown-policy
+#: persistence) is unaffected.
+ARCHIVE_SENTINEL_AGE_S = 3600.0
+ARCHIVE_THRESHOLD_AGE_S = 3540.0
+
+
+def _archive_candidate_names(asset: str) -> Tuple[str, str]:
+    return ("results.json", "observations_%s.jsonl" % asset.lower())
+
+
+def mark_archive_candidates_stale(data_dir: Path, asset: str,
+                                  lab_started: float) -> Dict[str, float]:
+    """Stamp archive candidates with the sentinel mtime.
+
+    Returns ``{name: original_mtime}`` for the files that existed,
+    so the caller can restore the mtime of any file the lab did
+    not rewrite (a failed or no-write run leaves no trace).
+    """
+    sentinel = lab_started - ARCHIVE_SENTINEL_AGE_S
+    originals: Dict[str, float] = {}
+    for name in _archive_candidate_names(asset):
+        src = Path(data_dir) / name
+        if not src.exists():
+            continue
+        originals[name] = src.stat().st_mtime
+        os.utime(src, (sentinel, sentinel))
+    return originals
+
+
+def restore_archive_candidate_mtimes(data_dir: Path,
+                                     originals: Dict[str, float],
+                                     keep: Sequence[str] = ()) -> None:
+    """Restore pre-mark mtimes for candidates not in ``keep``."""
+    for name, mtime in originals.items():
+        if name in keep:
+            continue
+        src = Path(data_dir) / name
+        if src.exists():
+            os.utime(src, (mtime, mtime))
+
+
 def archive_asset_results(data_dir: Path, cycle_id: str, asset: str,
                           started_at: float,
                           timeframe: str = "M15") -> List[str]:
     """Copy a finished asset's results into the cycle archive.
 
-    Only files the lab actually rewrote in this run (mtime at/after the
-    run start) are archived -- a failed run must never archive the
-    previous asset's ``results.json`` as this asset's. Frames
+    Only files the lab actually rewrote in this run are archived --
+    a failed run must never archive the previous asset's
+    ``results.json`` as this asset's. ``started_at`` is the archive
+    threshold: the caller marks candidates with a sentinel mtime
+    ``ARCHIVE_SENTINEL_AGE_S`` before the lab start and passes
+    ``lab_started - ARCHIVE_THRESHOLD_AGE_S`` here, so a rewrite is
+    recognised however coarse the filesystem timestamp is, and an
+    untouched file (still at the sentinel) is excluded. Frames
     archive side by side (``<asset>/m15``, ``<asset>/h1``); neither
     overwrites the other's results.json.
     """
@@ -461,7 +517,7 @@ def archive_asset_results(data_dir: Path, cycle_id: str, asset: str,
     dest = dest / str(timeframe).lower()
     dest.mkdir(parents=True, exist_ok=True)
     archived = []
-    for name in ("results.json", "observations_%s.jsonl" % asset.lower()):
+    for name in _archive_candidate_names(asset):
         src = Path(data_dir) / name
         if not src.exists():
             continue
@@ -605,11 +661,14 @@ def run_cycle(data_dir: Path, repo_root: Path, venv_python: Path,
                 csv_path = write_bars_csv(bars_dir / csv_name, candles)
                 before = _registry_snapshot(data_dir)
                 lab_started = time.time()
+                marked = mark_archive_candidates_stale(
+                    data_dir, asset, lab_started)
                 try:
                     result = lab(repo_root, venv_python, csv_path,
                                  asset, data_dir, venue=asset_venue,
                                  timeframe=frame)
                 except Exception as exc:  # noqa: BLE001 - per-frame failure
+                    restore_archive_candidate_mtimes(data_dir, marked)
                     per_frame[frame] = {"status": "failed",
                                         "reason": str(exc),
                                         "bars": info,
@@ -619,6 +678,7 @@ def run_cycle(data_dir: Path, repo_root: Path, venv_python: Path,
                           flush=True)
                     continue
                 if result.get("returncode") != 0:
+                    restore_archive_candidate_mtimes(data_dir, marked)
                     per_frame[frame] = {"status": "failed",
                                         "reason": result.get("tail", ""),
                                         "bars": info,
@@ -629,8 +689,11 @@ def run_cycle(data_dir: Path, repo_root: Path, venv_python: Path,
                           flush=True)
                     continue
                 archived = archive_asset_results(
-                    data_dir, cycle_id, asset, lab_started,
+                    data_dir, cycle_id, asset,
+                    lab_started - ARCHIVE_THRESHOLD_AGE_S,
                     timeframe=frame)
+                restore_archive_candidate_mtimes(
+                    data_dir, marked, keep=archived)
                 after = _registry_snapshot(data_dir)
                 new = sorted(sid for sid, (a, _s) in after.items()
                              if sid not in before and a == symbol)

@@ -1012,6 +1012,19 @@ class SmartAccountOnboarding:
             raise OnboardingError("invalid_account", "invalid_account",
                                   str(exc), status=400) from exc
 
+        # Declared state (step 2): an MT5 identity asserted without
+        # credentials is stored_unverified on the row itself --
+        # badged, and blocked from consent/worker until the device
+        # re-verifies stored credentials. Never a silent middle state.
+        if venue == "mt5":
+            from accounts import verification as verification_state
+
+            record = verification_state.stored_unverified_record(
+                verification_state.REASON_DIRECT_REGISTRATION)
+            if verification_state.persist(
+                    self._registry, account["account_id"], record):
+                account = {**account, "verification": record}
+
         return {
             "ok": True,
             "account": account,

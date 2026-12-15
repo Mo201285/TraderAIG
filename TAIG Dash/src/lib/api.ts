@@ -2893,6 +2893,18 @@ export const api = {
       `/accounts/${encodeURIComponent(accountId)}/risk-policy${query}`,
     );
   },
+  // Re-verify stored MT5 credentials through the device identity
+  // probe (POST /accounts/{id}/verify-identity): the exit path from
+  // the declared stored_unverified state. Grants no consent and
+  // starts no worker.
+  async verifyAccountIdentity(
+    accountId: string,
+  ): Promise<Envelope<Record<string, unknown>>> {
+    return postJson<Record<string, unknown>>(
+      `/accounts/${encodeURIComponent(accountId)}/verify-identity`,
+      {},
+    );
+  },
   async grantAccountLiveAuthorization(
     accountId: string,
   ): Promise<Envelope<AccountLiveAuthorizationStatus>> {

@@ -230,7 +230,8 @@ def _enroll_credentials(*, account: Dict[str, Any], login: str,
                         report: Dict[str, Any],
                         audit: Callable[..., None],
                         account_id: str,
-                        extra_audit: Dict[str, Any]) -> None:
+                        extra_audit: Dict[str, Any],
+                        registry: Any = None) -> None:
     """Probe-verify, then store, one MT5 credential set.
 
     The identity probe is the verification path for every server,
@@ -238,19 +239,25 @@ def _enroll_credentials(*, account: Dict[str, Any], login: str,
     before anything is stored (fail closed), and a probe disabled by
     configuration stores the credentials under the explicit
     ``stored_unverified_probe_disabled`` state instead of pretending
-    they were verified. The password is handed to the vault only; it
-    never appears in the report or the audit row.
+    they were verified. Either outcome is persisted as the account's
+    declared verification state (step 2): ``verified`` with the
+    terminal fingerprint, or ``stored_unverified`` -- which blocks
+    live consent and worker start until a device re-verification.
+    The password is handed to the vault only; it never appears in
+    the report or the audit row.
     """
+    from accounts import verification as verification_state
     from accounts.live_authorization import (
         LiveAuthorizationError,
         verify_mt5_credentials,
     )
 
     verified = True
+    identity: Dict[str, Any] = {}
     credential_values = {"login": login, "password": password,
                          "server": server}
     try:
-        verify_mt5_credentials(account, credential_values)
+        identity = verify_mt5_credentials(account, credential_values)
     except LiveAuthorizationError as exc:
         if exc.code != "mt5_identity_probe_disabled":
             raise
@@ -258,12 +265,23 @@ def _enroll_credentials(*, account: Dict[str, Any], login: str,
         # credentials unverified (the onboarding scan's degraded
         # mode, applied to enrolment) instead of refusing with a
         # 503 that reads as a server fault and deadlocks setup.
+        # The declared state below is what makes that honest: the
+        # account is badged unverified and blocked from consent and
+        # worker start until re-verified.
         verified = False
     cred_result = creds.set_credentials(VENUE, account_id,
                                         credential_values)
+    record = (
+        verification_state.verified_record(
+            terminal_identity=str(identity.get("terminal_identity") or ""),
+            environment=identity.get("account_environment"))
+        if verified else verification_state.stored_unverified_record(
+            verification_state.REASON_PROBE_DISABLED))
+    persisted = verification_state.persist(registry, account_id, record)
     report["credentials"] = {**cred_result, "stored": True}
     report["verification"] = (
         "verified" if verified else "stored_unverified_probe_disabled")
+    report["verification_state"] = {**record, "persisted": persisted}
     audit("account.credentials.set", "Account", account_id,
           {"venue": VENUE,
            "fields": list(report["credentials"].get("fields") or []),
@@ -349,7 +367,8 @@ def _register_ordinary_mt5_account(
         server=server_name, creds=creds, report=report, audit=_audit,
         account_id=account_id,
         extra_audit={"account_type": ORDINARY_ACCOUNT_TYPE,
-                     "server_status": server_outcome["status"]})
+                     "server_status": server_outcome["status"]},
+        registry=registry)
 
     report["ok"] = True
     return report
@@ -531,7 +550,7 @@ def register_mt5_account(
         account=account, login=login, password=password,
         server=server, creds=creds, report=report, audit=_audit,
         account_id=account_id,
-        extra_audit={"account_type": key})
+        extra_audit={"account_type": key}, registry=repo)
 
     # 4. Program binding (source is required: a binding is a claim).
     binding = challenge.bind_program(
@@ -568,12 +587,19 @@ def register_mt5_account(
 
     # 6. The Host's managed list, so the next Host cycle supervises
     #    this account's worker (monitoring for a Forex-only account;
-    #    the engine stays the backend's own decision).
+    #    the engine stays the backend's own decision). A
+    #    stored_unverified account is listed held down: no worker
+    #    starts until a device re-verification flips the state (the
+    #    Host also refuses the entry on the verification field
+    #    itself, so a hand-edited enabled flag cannot bypass it).
     from scripts.register_competition import (
         _load_managed_list,
         _upsert_managed_entry,
     )
 
+    verification_status = str(
+        (report.get("verification_state") or {}).get("status") or "")
+    worker_enabled = verification_status != "stored_unverified"
     competitions_path = (Path(competitions_file)
                          if competitions_file is not None
                          else DEFAULT_COMPETITIONS_FILE)
@@ -585,16 +611,19 @@ def register_mt5_account(
         "program": program,
         "competition_type": key,
         "terminal_path": "",
-        "enabled": True,
+        "enabled": worker_enabled,
+        "verification": verification_status,
     }
     action = _upsert_managed_entry(managed, entry, competitions_path)
     report["managed_list"] = {"file": str(competitions_path),
                               "action": action,
                               "account_id": account_id,
-                              "enabled": True}
+                              "enabled": worker_enabled,
+                              "verification": verification_status}
     _audit("account.mt5.register.managed_list", "Account", account_id,
            {"file": str(competitions_path), "action": action,
-            "enabled": True})
+            "enabled": worker_enabled,
+            "verification": verification_status})
 
     report["ok"] = True
     return report

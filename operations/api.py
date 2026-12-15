@@ -2582,10 +2582,12 @@ def set_account_credentials(account_id: str, payload: Dict) -> Dict:
     When the MT5 identity probe is disabled by configuration
     (TRADERAIG_MT5_PROBE off), MT5 credentials are stored UNVERIFIED and
     the response says so (`verified: false`): verification is deferred,
-    not waived -- the live-authorization grant and the engine start
-    re-verify independently, and a wrong credential fails closed at
-    connect time. A probe that is configured but failing still refuses
-    the store (503), as does an identity mismatch (409).
+    not waived. The declared ``stored_unverified`` state is persisted
+    on the account (badged in the UI) and blocks live consent and
+    worker start until a device re-verification
+    (POST /accounts/{id}/verify-identity). A probe that is configured
+    but failing still refuses the store (503), as does an identity
+    mismatch (409).
     """
     from accounts import isolation
     from accounts.registry import CredentialService
@@ -2628,8 +2630,10 @@ def set_account_credentials(account_id: str, payload: Dict) -> Dict:
         )
 
         verified = True
+        identity_verified: Dict = {}
         try:
-            verify_mt5_credentials(account, credential_values)
+            identity_verified = verify_mt5_credentials(
+                account, credential_values)
         except LiveAuthorizationError as exc:
             if exc.code != "mt5_identity_probe_disabled":
                 raise HTTPException(status_code=exc.status_code, detail={
@@ -2637,7 +2641,9 @@ def set_account_credentials(account_id: str, payload: Dict) -> Dict:
             # The probe is switched off by configuration: store the
             # credentials unverified (the onboarding scan's degraded mode,
             # applied to enrolment) instead of refusing with a 503 that
-            # reads as a server fault and deadlocks account setup.
+            # reads as a server fault and deadlocks account setup. The
+            # declared state persisted below badges the account and
+            # blocks consent/worker until re-verified.
             verified = False
     try:
         result = service.set_credentials(venue, account_id, credential_values)
@@ -2645,6 +2651,22 @@ def set_account_credentials(account_id: str, payload: Dict) -> Dict:
         raise HTTPException(status_code=400, detail=str(exc))
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
+
+    verification_record = None
+    if venue == "mt5":
+        from accounts import verification as verification_state
+
+        verification_record = (
+            verification_state.verified_record(
+                terminal_identity=str(
+                    identity_verified.get("terminal_identity") or ""),
+                environment=identity_verified.get("account_environment"))
+            if verified else verification_state.stored_unverified_record(
+                verification_state.REASON_PROBE_DISABLED))
+        verification_state.persist(
+            AccountRegistryRepository(), account_id, verification_record)
+        verification_state.update_managed_entry(
+            account_id, verification_record["status"])
 
     identity.record_audit(principal or "api", "account.credentials.set",
                           "Account", account_id,
@@ -2654,6 +2676,7 @@ def set_account_credentials(account_id: str, payload: Dict) -> Dict:
                 "set": True, "fields": result["fields"],
                 "status": service.status(venue, account_id),
                 "verified": verified,
+                "verification_state": verification_record,
                 "is_authorisation": False,
                 "trade_authority": "risk/governor.py"}
     if verified is False:
@@ -2692,6 +2715,42 @@ def get_account_credential_status(account_id: str) -> Dict:
     venue = str(account.get("venue") or "").strip().lower()
     return {"ok": True, "account_id": account_id,
             "credentials": CredentialService().status(venue, account_id)}
+
+
+@app.post("/accounts/{account_id}/verify-identity")
+def verify_account_identity(account_id: str) -> Dict:
+    """Re-verify stored MT5 credentials through the identity probe.
+
+    The exit path from the declared ``stored_unverified`` state: the
+    device resolves the vault credentials and probe-verifies the
+    exact login/server. Success flips the persisted state to
+    ``verified`` and releases the Host managed-list hold; a disabled
+    probe (503) or mismatch (409) leaves the state untouched.
+    Grants no live consent and starts no worker.
+    """
+    from accounts.live_authorization import (
+        AccountLiveAuthorizationService,
+        LiveAuthorizationError,
+    )
+
+    principal, access = _live_authorization_access(account_id)
+    _guard(Entitlement.CAN_TRADE, owner_user_id=principal)
+    try:
+        result = AccountLiveAuthorizationService().reverify(
+            account_id, owner_user_id=principal)
+    except LiveAuthorizationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    identity.record_audit(
+        principal, "account.verification.reverify", "Account", account_id,
+        {"verification_status": "verified",
+         "account_environment": result.get("account_environment")},
+        account_id=account_id)
+    result["isolation"] = {
+        "caller_authenticated": access["caller_authenticated"],
+        "ownership_verified": access["ownership_verified"],
+    }
+    return result
 
 
 @app.get("/accounts/{account_id}/live-authorization")

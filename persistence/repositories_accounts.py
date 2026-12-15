@@ -112,6 +112,29 @@ def _monotonic_delivery_ts() -> float:
     return now
 
 
+def _verification_of(row: AccountRecord) -> Dict[str, Any]:
+    """The declared verification state, parsed tolerantly for list reads.
+
+    A malformed value reads as status "unknown" here (a list must not
+    crash on one row); the strict getter below raises instead, so a
+    gate never treats corrupt state as verified.
+    """
+    raw = getattr(row, "verification_json", None) or "{}"
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return {"status": "unknown", "reason": "malformed_verification_state"}
+    if not isinstance(parsed, dict):
+        return {"status": "unknown", "reason": "malformed_verification_state"}
+    status = str(parsed.get("status") or "")
+    return {
+        "status": status,
+        "reason": str(parsed.get("reason") or ""),
+        "verified_at": parsed.get("verified_at"),
+        "terminal_identity": str(parsed.get("terminal_identity") or ""),
+    }
+
+
 def _row_to_account(row: AccountRecord) -> Dict[str, Any]:
     # Unified institutional-balance shadow attachment, derived at
     # read time for every account row -- existing accounts and every
@@ -134,6 +157,7 @@ def _row_to_account(row: AccountRecord) -> Dict[str, Any]:
         "provider_product_type": row.provider_product_type or "",
         "tournament_template_id": row.tournament_template_id or "",
         "binding_source": row.binding_source,
+        "verification": _verification_of(row),
         "created_at": row.created_at,
         "updated_at": row.updated_at,
         "institutional_balance": attachment_for_account(
@@ -387,6 +411,43 @@ class AccountRegistryRepository:
             if row is None:
                 return False
             row.live_authorization_json = encoded
+            row.updated_at = datetime.now(timezone.utc).isoformat()
+            session.commit()
+        return True
+
+    def get_verification(self, account_id: str) -> Optional[Dict[str, Any]]:
+        """The declared verification record, strictly parsed.
+
+        ``{}`` means a legacy row with no declared state. Malformed
+        data raises: a gate must never read corruption as verified.
+        """
+        with self._db() as session:
+            row = session.get(AccountRecord, str(account_id or ""))
+            if row is None:
+                return None
+            raw = getattr(row, "verification_json", None) or "{}"
+            try:
+                record = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(
+                    f"account {account_id!r} has malformed verification data"
+                ) from exc
+        if not isinstance(record, dict):
+            raise RuntimeError(
+                f"account {account_id!r} verification must be an object")
+        return record
+
+    def set_verification(self, account_id: str,
+                         record: Dict[str, Any]) -> bool:
+        if not isinstance(record, dict):
+            raise ValueError("account verification must be an object")
+        encoded = json.dumps(
+            record, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        with self._db() as session:
+            row = session.get(AccountRecord, str(account_id or ""))
+            if row is None:
+                return False
+            row.verification_json = encoded
             row.updated_at = datetime.now(timezone.utc).isoformat()
             session.commit()
         return True

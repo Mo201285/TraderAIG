@@ -762,6 +762,20 @@ export default function AccountsPage({
   // verified (with its date when the source carries one); a tournament
   // card is a card; anything unverified says so.
   const verificationLabelFor = (row: AccountRow): string => {
+    // Declared state first (entry unification step 2): it is the
+    // persisted fact, not an inference from the binding source.
+    const declared = row.verification?.status ?? "";
+    if (declared === "stored_unverified") {
+      return en
+        ? "Stored unverified — consent and worker blocked until re-verified"
+        : "محفوظ غير متحقق منه — الموافقة والعامل ممنوعان حتى إعادة التحقق";
+    }
+    if (declared === "verified") {
+      const at = row.verification?.verified_at?.slice(0, 10);
+      return at
+        ? en ? `Verified (${at})` : `متحقق منه (${at})`
+        : en ? "Verified" : "متحقق منه";
+    }
     const source = row.binding_source ?? "";
     const date = source.match(/\d{4}-\d{2}-\d{2}/)?.[0];
     if (/terminal/i.test(source)) {
@@ -1496,6 +1510,32 @@ export default function AccountsPage({
       return;
     }
     setOpenId(null);
+    setVersion((v) => v + 1);
+  };
+
+  // Re-verify a stored_unverified account through the device probe:
+  // the exit path from the declared state. Grants no consent and
+  // starts no worker; the list re-reads the flipped state.
+  const reverifyAccount = async (row: AccountRow) => {
+    setRowError(null);
+    setRowNote(null);
+    setBusy(true);
+    const res = await api.verifyAccountIdentity(row.account_id);
+    setBusy(false);
+    if (!res.ok) {
+      setRowError(
+        res.error ??
+          (en
+            ? "Re-verification refused; account stays unverified"
+            : "رُفضت إعادة التحقق؛ يبقى الحساب غير متحقق منه"),
+      );
+      return;
+    }
+    setRowNote(
+      en
+        ? "Identity verified on the device"
+        : "تم التحقق من الهوية على الجهاز",
+    );
     setVersion((v) => v + 1);
   };
 
@@ -2873,12 +2913,22 @@ export default function AccountsPage({
                         color="#ef4444"
                       />
                     )}
-                  {row.binding_source?.includes("unverified") && (
+                  {(row.verification?.status === "stored_unverified" ||
+                    row.binding_source?.includes("unverified")) && (
                     <StateChip
-                      label={en ? "UNVERIFIED" : "غير متحقق"}
+                      label={en ? "UNVERIFIED" : "غير متحقق منه"}
                       color="#f59e0b"
                     />
                   )}
+                  {venueKey(row.venue) === "mt5" &&
+                    row.verification?.status === "stored_unverified" && (
+                      <Btn
+                        variant="ghost"
+                        onClick={() => void reverifyAccount(row)}
+                      >
+                        {en ? "Re-verify identity" : "إعادة التحقق"}
+                      </Btn>
+                    )}
                   <StateChip
                     label={
                       complete
@@ -2993,6 +3043,12 @@ export default function AccountsPage({
                 <div style={{ marginTop: 8, fontSize: "0.72rem", color: "#f59e0b", fontFamily: ff(lang) }}>
                   {en ? `Missing: ${creds.missing.join(", ")}` : `الناقص: ${creds.missing.join(", ")}`}
                 </div>
+              )}
+              {rowError && (
+                <div style={{ marginTop: 8, fontSize: "0.72rem", color: "#f87171", fontFamily: ff(lang) }}>{rowError}</div>
+              )}
+              {rowNote && (
+                <div style={{ marginTop: 8, fontSize: "0.72rem", color: "#22c55e", fontFamily: ff(lang) }}>{rowNote}</div>
               )}
 
               {open && (

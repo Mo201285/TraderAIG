@@ -618,6 +618,7 @@ class HostSupervisor:
                 "terminal_path": str(
                     entry.get("terminal_path") or "").strip(),
                 "enabled": bool(entry.get("enabled", True)),
+                "verification": str(entry.get("verification") or ""),
                 "symbols": symbols_from(entry.get("symbols")),
             })
         return accounts
@@ -1092,6 +1093,27 @@ class HostSupervisor:
                        operator: bool = False) -> Dict[str, Any]:
         service = f"worker:{account['account_id'][:8]}"
         key = f"worker:{account['account_id']}"
+        if str(account.get("verification") or "") == "stored_unverified":
+            # Declared stored_unverified (entry unification step 2):
+            # credentials were stored without probe verification, so
+            # no worker starts until a device re-verification flips
+            # the state -- even if enabled was hand-edited to True.
+            probe = self._probe_worker(account)
+            attached = bool(probe and probe.get("connected"))
+            return {
+                "service": service, "kind": "account_worker",
+                "account_id": account["account_id"], "healthy": False,
+                "desired": False, "held": True,
+                "held_by": "stored_unverified",
+                "verification": "stored_unverified",
+                "identity": (probe or {}).get("identity"),
+                "detail": ("held: credentials stored unverified; "
+                           "re-verify the account identity before "
+                           "worker start"
+                           + ("; a session is still attached"
+                              if attached else "")),
+                "recovery_attempts": self._budget.attempts(key, now),
+            }
         if account.get("enabled") is False:
             # The managed list holds this account down: never start
             # it, but keep measuring so the state stays truthful.
@@ -1918,7 +1940,9 @@ class HostSupervisor:
             # override it.
             held_down = {str(a.get("account_id") or "")
                          for a in accounts
-                         if a.get("enabled") is False}
+                         if a.get("enabled") is False
+                         or str(a.get("verification") or "")
+                         == "stored_unverified"}
             for engine_account in self._trading_accounts():
                 if str(engine_account.get("account_id") or "") in held_down:
                     continue

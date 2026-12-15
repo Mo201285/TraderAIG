@@ -131,6 +131,7 @@ def _required_schema() -> dict[str, dict[str, str]]:
             "provider_product_type": "TEXT DEFAULT ''",
             "tournament_template_id": "TEXT DEFAULT ''",
             "live_authorization_json": "TEXT DEFAULT '{}'",
+            "verification_json": "TEXT DEFAULT '{}'",
         },
         # The trailing high-water mark. Nullable so the ALTER is additive and no
         # existing row is rewritten: a row written before trailing existed has

@@ -195,6 +195,17 @@ class FakeRepo:
         self.risk[account_id] = dict(policy)
         return True
 
+    def set_verification(self, account_id, record) -> bool:
+        for row in self.rows.values():
+            if row["account_id"] == account_id:
+                row["verification"] = dict(record)
+                return True
+        return False
+
+    def get_verification(self, account_id):
+        row = self.get(account_id)
+        return dict(row.get("verification") or {}) if row else None
+
 
 class FakeCreds:
     def __init__(self) -> None:
@@ -481,6 +492,17 @@ def test_probe_disabled_stores_unverified(fakes, monkeypatch):
     assert report["verification"] == "stored_unverified_probe_disabled"
     assert report["credentials"]["complete"] is True
     assert fakes["creds"].stored[report["account_id"]]["login"] == "7770001"
+    # Declared state persisted on the row and the managed entry is
+    # held down: no worker starts until re-verified (step 2).
+    assert report["verification_state"]["status"] == "stored_unverified"
+    assert report["verification_state"]["persisted"] is True
+    row = fakes["repo"].get(report["account_id"])
+    assert row["verification"]["status"] == "stored_unverified"
+    assert report["managed_list"]["enabled"] is False
+    assert report["managed_list"]["verification"] == "stored_unverified"
+    managed = json.loads(fakes["competitions"].read_text())
+    assert managed["accounts"][0]["enabled"] is False
+    assert managed["accounts"][0]["verification"] == "stored_unverified"
 
 
 def test_dry_run_writes_nothing(fakes, monkeypatch):
@@ -807,6 +829,9 @@ def test_ordinary_free_text_server_probe_disabled_is_explicit(
     assert report["verification"] == "stored_unverified_probe_disabled"
     assert report["server"]["status"] == "free_text"
     assert report["credentials"]["complete"] is True
+    assert report["verification_state"]["status"] == "stored_unverified"
+    row = fakes["repo"].get(report["account_id"])
+    assert row["verification"]["status"] == "stored_unverified"
     _assert_password_absent(report, fakes["audit"])
 
 

@@ -106,6 +106,12 @@ class AccountRecord(Base):
     binding_source: Mapped[str] = mapped_column(Text, default="")
     risk_policy_json: Mapped[str] = mapped_column(Text, default="{}")
     live_authorization_json: Mapped[str] = mapped_column(Text, default="{}")
+    # Declared MT5 identity-verification state (MT5 entry unification
+    # step 2): {"status": "verified"|"stored_unverified", "reason": ...,
+    # "verified_at": ..., "terminal_identity": ...}. An empty object is
+    # a legacy row written before the state existed -- unknown, never
+    # silently "verified" and never retroactively blocked.
+    verification_json: Mapped[str] = mapped_column(Text, default="{}")
     created_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
     updated_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
 

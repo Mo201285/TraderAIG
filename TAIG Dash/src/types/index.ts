@@ -2467,6 +2467,14 @@ export interface TradingAccount {
   provider_product_type?: string;
   tournament_template_id?: string;
   binding_source?: string;
+  // Declared MT5 identity-verification state (entry unification
+  // step 2). Absent/empty status = legacy row, unknown -- never
+  // rendered as verified. stored_unverified blocks consent/worker.
+  verification?: {
+    status?: string;
+    reason?: string;
+    verified_at?: string | null;
+  } | null;
   created_at: string;
   updated_at: string;
 }

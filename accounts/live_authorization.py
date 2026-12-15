@@ -132,11 +132,80 @@ class AccountLiveAuthorizationService:
             raise LiveAuthorizationError(
                 "account_id_required", "account_id is required", 400)
 
+    @staticmethod
+    def _require_not_stored_unverified(account: Dict[str, Any]) -> None:
+        """Declared stored_unverified blocks consent until re-verified.
+
+        Legacy rows with no declared state are not retroactively
+        blocked (step-3 migration tags them); only the explicit
+        state refuses, by name, pointing at the re-verify path.
+        """
+        from accounts.verification import is_stored_unverified
+
+        if is_stored_unverified(account):
+            raise LiveAuthorizationError(
+                "account_stored_unverified",
+                "account credentials are stored unverified; re-verify "
+                "the account identity on the device before live "
+                "consent or worker start",
+                409,
+            )
+
+    def reverify(self, account_id: str,
+                 owner_user_id: str) -> Dict[str, Any]:
+        """Re-verify stored credentials through the identity probe.
+
+        The declared-state exit path: resolves the vault credentials,
+        probe-verifies the exact login/server with environment, and
+        on success flips the persisted state to ``verified`` and
+        releases the Host managed-list hold. A disabled probe (503)
+        or a mismatch (409) leaves ``stored_unverified`` untouched --
+        verification is mandatory where the probe is available and
+        never faked where it is not. Grants no consent and starts
+        no worker; those remain their own separate steps.
+        """
+        from accounts import verification as verification_state
+
+        account = self._accounts.get(account_id)
+        if account is None:
+            raise LiveAuthorizationError("unknown_account", "unknown account", 404)
+        self._checked_account(account, account_id, owner_user_id)
+        try:
+            credentials = self._credentials.resolve_for_account(
+                "mt5", account_id)
+        except (RuntimeError, ValueError) as exc:
+            raise LiveAuthorizationError(
+                "mt5_credentials_unavailable",
+                "complete MT5 credentials are required before "
+                "re-verification",
+                409,
+            ) from exc
+        verified = verify_mt5_credentials(
+            account, credentials, require_environment=True)
+        record = verification_state.verified_record(
+            terminal_identity=str(verified.get("terminal_identity") or ""),
+            environment=verified.get("account_environment"))
+        persisted = verification_state.persist(
+            self._accounts, account_id, record)
+        managed = verification_state.update_managed_entry(
+            account_id, verification_state.VERIFIED)
+        return {
+            "ok": True,
+            "account_id": account_id,
+            "verification": record,
+            "persisted": persisted,
+            "managed_list": managed,
+            "account_environment": verified.get("account_environment"),
+            "is_authorisation": False,
+            "trade_authority": "risk/governor.py",
+        }
+
     def grant(self, account_id: str, owner_user_id: str) -> Dict[str, Any]:
         account = self._accounts.get(account_id)
         if account is None:
             raise LiveAuthorizationError("unknown_account", "unknown account", 404)
         self._checked_account(account, account_id, owner_user_id)
+        self._require_not_stored_unverified(account)
         try:
             credentials = self._credentials.resolve_for_account("mt5", account_id)
         except (RuntimeError, ValueError) as exc:
@@ -158,6 +227,16 @@ class AccountLiveAuthorizationService:
         }
         if not self._accounts.set_live_authorization(account_id, record):
             raise LiveAuthorizationError("unknown_account", "unknown account", 404)
+        # The grant just probe-verified the identity: declare it, so a
+        # legacy row leaves the unknown state through a real check.
+        from accounts import verification as verification_state
+
+        verification_state.persist(
+            self._accounts, account_id,
+            verification_state.verified_record(
+                terminal_identity=str(
+                    verified.get("terminal_identity") or ""),
+                environment=verified.get("account_environment")))
         return self.status(account_id, owner_user_id=owner_user_id)
 
     def revoke(self, account_id: str, owner_user_id: str) -> Dict[str, Any]:
@@ -297,11 +376,17 @@ class AccountLiveAuthorizationService:
             raise LiveAuthorizationError(
                 "account_owner_mismatch", "account owner does not match", 403)
         record = self._accounts.get_live_authorization(account_id) or {}
-        authorized = self._record_matches_account(record, account)
+        from accounts.verification import is_stored_unverified, status_of
+
+        stored_unverified = is_stored_unverified(account)
+        authorized = (self._record_matches_account(record, account)
+                      and not stored_unverified)
         return {
             "ok": True,
             "account_id": account_id,
             "authorized": authorized,
+            "verification_status": status_of(account),
+            "stored_unverified": stored_unverified,
             "account_environment": (
                 record.get("account_environment") if authorized else None),
             "consented_at": record.get("consented_at") if authorized else None,
@@ -342,6 +427,9 @@ class AccountLiveAuthorizationService:
 
     def _require_record(self, account_id: str,
                         account: Dict[str, Any]) -> None:
+        # Credentials rotated into stored_unverified after a grant
+        # suspend the consent's effect until re-verified.
+        self._require_not_stored_unverified(account)
         record = self._accounts.get_live_authorization(account_id) or {}
         if not self._record_matches_account(record, account):
             raise LiveAuthorizationError(
@@ -356,6 +444,12 @@ class AccountLiveAuthorizationService:
         if account is None:
             return {"authorized": False,
                     "reason": "configured MT5 identity is not a registered account"}
+        from accounts.verification import is_stored_unverified
+
+        if is_stored_unverified(account):
+            return {"authorized": False,
+                    "reason": "account credentials are stored unverified; "
+                              "re-verify before live trading"}
         record = self._accounts.get_live_authorization(account["account_id"]) or {}
         if not self._record_matches_account(record, account):
             return {"authorized": False,
@@ -382,6 +476,12 @@ class AccountLiveAuthorizationService:
         if account is None or str(account.get("status") or "").lower() != "active":
             return {"authorized": False,
                     "reason": "current MT5 identity is not an active registered account"}
+        from accounts.verification import is_stored_unverified
+
+        if is_stored_unverified(account):
+            return {"authorized": False,
+                    "reason": "account credentials are stored unverified; "
+                              "re-verify before live trading"}
         record = self._accounts.get_live_authorization(account["account_id"]) or {}
         if not self._record_matches_account(record, account):
             return {"authorized": False,

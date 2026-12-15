@@ -1094,3 +1094,46 @@ class EvaluatorRecommendationDB(Base):
         Text, default="{}")
     source: Mapped[str] = mapped_column(
         String(64), default="evaluator_chain")
+
+
+class UtilityCreditEntryDB(Base):
+    """One leg of a double-entry utility-credit transaction.
+
+    Internal-economy design (adopted 2026-12-16): utility credits are
+    a prepaid service balance inside the platform -- non-transferable,
+    not redeemable for cash, no market price, no yield. Every movement
+    is a transaction of exactly two legs (one debit, one credit, equal
+    integer amounts) with a named reason, so the deferred service
+    liability is auditable the way the execution truth chain is.
+
+    ``account_key`` is ``user:<user_id>:granted`` for a user's granted
+    balance or a ``system:*`` contra account (deferred service
+    revenue, promotional expense, service consumption, expiry
+    release). There is deliberately no purchased bucket yet: sale is
+    a later gated phase, and no column here prices a credit in money.
+    ``lot_id`` ties consumption/expiry legs back to the grant lot they
+    drew from (FIFO by expiry); ``idempotency_key`` is unique and set
+    on one leg only, so a retried posting is the same transaction.
+    """
+
+    __tablename__ = "utility_credit_entries"
+
+    entry_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    transaction_id: Mapped[str] = mapped_column(
+        String(64), index=True)
+    account_key: Mapped[str] = mapped_column(String(160), index=True)
+    user_id: Mapped[str] = mapped_column(
+        String(64), default="", index=True)
+    direction: Mapped[str] = mapped_column(String(8))  # debit/credit
+    amount_credits: Mapped[int] = mapped_column(Integer)
+    reason: Mapped[str] = mapped_column(String(64), index=True)
+    bucket: Mapped[str] = mapped_column(String(16), default="granted")
+    lot_id: Mapped[str] = mapped_column(String(64), default="")
+    expires_at: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(
+        String(128), nullable=True, unique=True)
+    actor: Mapped[str] = mapped_column(String(64), default="")
+    reference: Mapped[str] = mapped_column(Text, default="")
+    allocations_json: Mapped[str] = mapped_column(Text, default="[]")
+    created_at: Mapped[float] = mapped_column(Float, default=0.0)

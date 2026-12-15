@@ -2579,6 +2579,17 @@ export interface LiveGrantRequest {
 }
 
 export interface AccountRow extends TradingAccount {
+  // Cloud->device link-sync state (entry unification step 5): a
+  // stored-unverified cloud link pending device verification, or
+  // its terminal outcome. Absent = no sync row for this account.
+  link_sync?: {
+    status?: string;
+    reason?: string;
+    attempts?: number;
+    credential_erased?: boolean;
+    requested_at?: number;
+    resolved_at?: number | null;
+  } | null;
   connections?: AccountConnection[];
   credentials?: CredentialStatus;
   liveAuthorization?: AccountLiveAuthorizationStatus;
@@ -2873,6 +2884,15 @@ export interface Mt5RegistrationResult {
     effective?: boolean;
   };
   managed_list: { action?: string; enabled?: boolean };
+  // Step 5: present only when the link stored unverified here and
+  // entered the cloud->device sync queue.
+  link_sync?: {
+    state?: string;
+    request_id?: string;
+    already_queued?: boolean;
+    status?: string;
+    reason?: string;
+  } | null;
   baseline: { status: string };
   monitoring_only: boolean;
   ea_question?: { status: string; detail?: string };

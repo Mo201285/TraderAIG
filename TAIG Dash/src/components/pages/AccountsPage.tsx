@@ -766,6 +766,18 @@ export default function AccountsPage({
     // persisted fact, not an inference from the binding source.
     const declared = row.verification?.status ?? "";
     if (declared === "stored_unverified") {
+      // Step 5: say where device verification stands, from the
+      // sync row the server attached -- never inferred.
+      if (row.link_sync?.status === "pending") {
+        return en
+          ? "Stored unverified — device verification pending; consent and worker blocked"
+          : "محفوظ غير متحقق منه — بانتظار تحقق الجهاز؛ الموافقة والعامل ممنوعان";
+      }
+      if (row.link_sync?.status === "refused") {
+        return en
+          ? `Stored unverified — device refused verification (${row.link_sync.reason || "no reason recorded"}); re-link to retry`
+          : `محفوظ غير متحقق منه — رفض الجهاز التحقق (${row.link_sync.reason || "بلا سبب مسجل"})؛ أعد الربط للمحاولة`;
+      }
       return en
         ? "Stored unverified — consent and worker blocked until re-verified"
         : "محفوظ غير متحقق منه — الموافقة والعامل ممنوعان حتى إعادة التحقق";
@@ -1308,6 +1320,13 @@ export default function AccountsPage({
           : "البيانات محفوظة غير متحقق منها (الفحص معطّل)",
       );
     }
+    if (res.data.link_sync?.state === "pending_device_verification") {
+      flags.push(
+        en
+          ? "queued for device verification; the cloud credential is erased once the device confirms"
+          : "في قائمة تحقق الجهاز؛ تُمحى بيانات السحابة بعد تأكيد الجهاز",
+      );
+    }
     if (res.data.ea_question) {
       flags.push(en ? "EA question pending in writing" : "سؤال الـ EA معلّق كتابياً");
     }
@@ -1448,10 +1467,17 @@ export default function AccountsPage({
       );
       return;
     }
+    const queued =
+      (res.data as { link_sync?: { state?: string } }).link_sync?.state ===
+      "pending_device_verification";
     setRowNote(
-      en
-        ? "Identity verified on the device"
-        : "تم التحقق من الهوية على الجهاز",
+      queued
+        ? en
+          ? "Queued for device verification; the account stays unverified until the device confirms"
+          : "أُدرج في قائمة تحقق الجهاز؛ يبقى الحساب غير متحقق حتى يؤكد الجهاز"
+        : en
+          ? "Identity verified on the device"
+          : "تم التحقق من الهوية على الجهاز",
     );
     setVersion((v) => v + 1);
   };
@@ -2837,6 +2863,26 @@ export default function AccountsPage({
                     <StateChip
                       label={en ? "UNVERIFIED" : "غير متحقق منه"}
                       color="#f59e0b"
+                    />
+                  )}
+                  {row.link_sync?.status === "pending" && (
+                    <StateChip
+                      label={
+                        en
+                          ? "DEVICE VERIFICATION PENDING"
+                          : "بانتظار تحقق الجهاز"
+                      }
+                      color="#38bdf8"
+                    />
+                  )}
+                  {row.link_sync?.status === "refused" && (
+                    <StateChip
+                      label={
+                        en
+                          ? "DEVICE VERIFICATION REFUSED"
+                          : "رفض الجهاز التحقق"
+                      }
+                      color="#ef4444"
                     />
                   )}
                   {venueKey(row.venue) === "mt5" &&

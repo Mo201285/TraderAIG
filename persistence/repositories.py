@@ -48,6 +48,7 @@ from persistence.models import (
     MirrorAlertWindowDB,
     MirrorLabSummaryDB,
     MirrorVenueCandlesDB,
+    Mt5LinkSyncRequestDB,
     OpsRunRecordDB,
     ProductEntitlementDB,
     SizingDecisionDB,
@@ -2305,6 +2306,169 @@ class LiveGrantRequestRepository:
             "venue_server": row.venue_server or "",
             "status": row.status or "pending",
             "reason": row.reason or "",
+            "requested_at": row.requested_at,
+            "resolved_at": row.resolved_at,
+            "resolved_by": row.resolved_by or "",
+        }
+
+
+class Mt5LinkSyncRequestRepository:
+    """Cloud -> device MT5 link-sync queue (entry unification step 5).
+
+    One pending row per cloud account: re-linking while a sync is
+    pending refreshes the row's metadata instead of queueing a second
+    device verification (the credential itself is read live from the
+    cloud vault at poll time, so a corrected password is picked up
+    without a new row). Terminal outcomes are ``verified`` /
+    ``refused``; a deferred attempt stays ``pending`` with the
+    attempt counted and the reason recorded, never silently dropped.
+    """
+
+    def __init__(self, session: Optional[Session] = None) -> None:
+        self._session = session if session is not None else bind_test_session()
+
+    def enqueue(self, *, request_id: str, account_id: str,
+                owner_user_id: str, owner_email: str = "",
+                venue_login: str = "", venue_server: str = "",
+                account_type: str = "", program: str = "",
+                provider: str = "", plan: str = "",
+                effective_from: str = "", effective_until: str = "",
+                requested_at: float) -> Dict[str, Any]:
+        existing = self.pending_for_account(account_id)
+        if existing is not None:
+            row = self._session.get(
+                Mt5LinkSyncRequestDB, existing["request_id"])
+            row.owner_user_id = str(owner_user_id)
+            row.owner_email = str(owner_email or "")
+            row.venue_login = str(venue_login or "")
+            row.venue_server = str(venue_server or "")
+            row.account_type = str(account_type or "")
+            row.program = str(program or "")
+            row.provider = str(provider or "")
+            row.plan = str(plan or "")
+            row.effective_from = str(effective_from or "")
+            row.effective_until = str(effective_until or "")
+            self._session.commit()
+            return {**self._row_to_request(row), "already_queued": True}
+        row = Mt5LinkSyncRequestDB(
+            request_id=str(request_id),
+            account_id=str(account_id),
+            owner_user_id=str(owner_user_id),
+            owner_email=str(owner_email or ""),
+            venue_login=str(venue_login or ""),
+            venue_server=str(venue_server or ""),
+            account_type=str(account_type or ""),
+            program=str(program or ""),
+            provider=str(provider or ""),
+            plan=str(plan or ""),
+            effective_from=str(effective_from or ""),
+            effective_until=str(effective_until or ""),
+            status="pending",
+            reason="",
+            attempts=0,
+            device_account_id="",
+            credential_erased=False,
+            requested_at=float(requested_at),
+            resolved_at=None,
+            resolved_by="",
+        )
+        self._session.add(row)
+        self._session.commit()
+        return {**self._row_to_request(row), "already_queued": False}
+
+    def get_request(self, request_id: str) -> Optional[Dict[str, Any]]:
+        row = self._session.get(Mt5LinkSyncRequestDB, str(request_id))
+        return self._row_to_request(row) if row is not None else None
+
+    def pending_for_account(self, account_id: str
+                            ) -> Optional[Dict[str, Any]]:
+        stmt = select(Mt5LinkSyncRequestDB).where(
+            Mt5LinkSyncRequestDB.account_id == str(account_id),
+            Mt5LinkSyncRequestDB.status == "pending",
+        ).order_by(Mt5LinkSyncRequestDB.requested_at.asc())
+        row = self._session.execute(stmt).scalars().first()
+        return self._row_to_request(row) if row is not None else None
+
+    def list_pending(self, limit: int = 100) -> List[Dict[str, Any]]:
+        rows = self._session.execute(
+            select(Mt5LinkSyncRequestDB).where(
+                Mt5LinkSyncRequestDB.status == "pending"
+            ).order_by(
+                Mt5LinkSyncRequestDB.requested_at.asc()).limit(int(limit))
+        ).scalars().all()
+        return [self._row_to_request(r) for r in rows]
+
+    def latest_for_accounts(self, account_ids: Sequence[str]
+                            ) -> Dict[str, Dict[str, Any]]:
+        """Newest sync row per account, for the accounts list surface."""
+        ids = [str(a) for a in account_ids if str(a or "")]
+        if not ids:
+            return {}
+        rows = self._session.execute(
+            select(Mt5LinkSyncRequestDB).where(
+                Mt5LinkSyncRequestDB.account_id.in_(ids)
+            ).order_by(Mt5LinkSyncRequestDB.requested_at.desc())
+        ).scalars().all()
+        latest: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            latest.setdefault(row.account_id, self._row_to_request(row))
+        return latest
+
+    def defer(self, request_id: str, *, reason: str = ""
+              ) -> Optional[Dict[str, Any]]:
+        """Record a transient device attempt; the row stays pending."""
+        row = self._session.get(Mt5LinkSyncRequestDB, str(request_id))
+        if row is None or row.status != "pending":
+            return None
+        row.attempts = int(row.attempts or 0) + 1
+        row.reason = str(reason or "")
+        self._session.commit()
+        return self._row_to_request(row)
+
+    def resolve(self, request_id: str, *, status: str, reason: str = "",
+                device_account_id: str = "",
+                credential_erased: bool = False,
+                resolved_by: str = "", resolved_at: float
+                ) -> Optional[Dict[str, Any]]:
+        """Transition a pending row to verified/refused (idempotent).
+
+        Returns None when the row is unknown or already resolved, so a
+        duplicate resolve is a no-op rather than a second outcome --
+        and the cloud credential erase that rides on it runs once.
+        """
+        row = self._session.get(Mt5LinkSyncRequestDB, str(request_id))
+        if row is None or row.status != "pending":
+            return None
+        row.status = str(status)
+        row.reason = str(reason or "")
+        row.attempts = int(row.attempts or 0) + 1
+        row.device_account_id = str(device_account_id or "")
+        row.credential_erased = bool(credential_erased)
+        row.resolved_at = float(resolved_at)
+        row.resolved_by = str(resolved_by or "")
+        self._session.commit()
+        return self._row_to_request(row)
+
+    @staticmethod
+    def _row_to_request(row: Mt5LinkSyncRequestDB) -> Dict[str, Any]:
+        return {
+            "request_id": row.request_id,
+            "account_id": row.account_id,
+            "owner_user_id": row.owner_user_id,
+            "owner_email": row.owner_email or "",
+            "venue_login": row.venue_login or "",
+            "venue_server": row.venue_server or "",
+            "account_type": row.account_type or "",
+            "program": row.program or "",
+            "provider": row.provider or "",
+            "plan": row.plan or "",
+            "effective_from": row.effective_from or "",
+            "effective_until": row.effective_until or "",
+            "status": row.status or "pending",
+            "reason": row.reason or "",
+            "attempts": int(row.attempts or 0),
+            "device_account_id": row.device_account_id or "",
+            "credential_erased": bool(row.credential_erased),
             "requested_at": row.requested_at,
             "resolved_at": row.resolved_at,
             "resolved_by": row.resolved_by or "",

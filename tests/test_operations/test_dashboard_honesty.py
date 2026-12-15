@@ -3440,3 +3440,30 @@ def test_mt5_side_paths_are_closed_and_unified_entry_is_sole():
         assert code in server, f"backend closure {code} missing"
     assert "mt5_onboarding_approve_closed" in onboarding
     assert "mt5_direct_registration_closed" in onboarding
+
+
+def test_mt5_link_sync_surface_is_declared_and_device_only():
+    """Step 5: cloud links queue for device verification, honestly.
+
+    The page badges pending/refused device verification from the
+    server-attached sync row (never inferred), the register result
+    says the cloud credential is erased on device confirmation, and
+    the queue routes are device-authenticated bridge routes -- the
+    browser service layer carries no link-sync call at all.
+    """
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "AccountsPage.tsx"))
+    service = _strip_comments(_read(DASH / "lib" / "api.ts"))
+    server = _read(REPO / "operations" / "api.py")
+
+    assert "DEVICE VERIFICATION PENDING" in page
+    assert "بانتظار تحقق الجهاز" in page
+    assert "DEVICE VERIFICATION REFUSED" in page
+    assert "رفض الجهاز التحقق" in page
+    assert "row.link_sync?.status" in page
+    assert "pending_device_verification" in page
+    assert "تُمحى بيانات السحابة بعد تأكيد الجهاز" in page
+    # Device-only bridge: no browser call into the queue.
+    assert "/live-state/link-sync" not in service
+    assert '@app.get("/live-state/link-sync/pending")' in server
+    assert '@app.post("/live-state/link-sync/{request_id}/resolve")' in server

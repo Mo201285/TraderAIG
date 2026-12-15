@@ -934,6 +934,56 @@ class LiveGrantRequestDB(Base):
     resolved_by: Mapped[str] = mapped_column(String(64), default="")
 
 
+class Mt5LinkSyncRequestDB(Base):
+    """Cloud -> device MT5 link-sync queue row (entry unification step 5).
+
+    A link made on the cloud site lands ``stored_unverified`` (no
+    terminal there) and enters this explicit device queue. The device
+    polls on the grant-sync cadence, probe-verifies the credential,
+    enrols it in the device vault through the unified entry, creates
+    the Host managed-list entry, and reports back: ``verified``,
+    ``refused`` (named reason, shown to the user), or deferred (the
+    row stays ``pending`` with the attempt recorded). On a terminal
+    outcome the cloud erases its copy of the credential -- the device
+    vault is the only home, the cloud is a transit channel, never a
+    secret store (design §8/§11).
+
+    The password itself is NEVER a column here: it lives only in the
+    cloud secrets vault until the device confirms, and travels only
+    in the device-authenticated pending response over the bridge.
+    ``owner_email`` is the cross-deployment owner key: cloud and
+    device user ids are different namespaces, so the device resolves
+    its own user by email (or by the existing device account's owner)
+    and never trusts the cloud owner id as a device identity.
+    """
+
+    __tablename__ = "mt5_link_sync_requests"
+
+    request_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(String(64), index=True)
+    owner_user_id: Mapped[str] = mapped_column(String(64), default="")
+    owner_email: Mapped[str] = mapped_column(String(255), default="")
+    venue_login: Mapped[str] = mapped_column(String(64), default="")
+    venue_server: Mapped[str] = mapped_column(String(128), default="")
+    account_type: Mapped[str] = mapped_column(String(32), default="")
+    program: Mapped[str] = mapped_column(String(128), default="")
+    provider: Mapped[str] = mapped_column(String(128), default="")
+    plan: Mapped[str] = mapped_column(String(32), default="")
+    effective_from: Mapped[str] = mapped_column(String(64), default="")
+    effective_until: Mapped[str] = mapped_column(String(64), default="")
+    status: Mapped[str] = mapped_column(
+        String(16), default="pending", index=True)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    device_account_id: Mapped[str] = mapped_column(String(64), default="")
+    credential_erased: Mapped[bool] = mapped_column(
+        Boolean, default=False)
+    requested_at: Mapped[float] = mapped_column(Float, default=0.0)
+    resolved_at: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+    resolved_by: Mapped[str] = mapped_column(String(64), default="")
+
+
 class EvaluatorRunDB(Base):
     """One durable row per evaluator-chain run -- the recorded
     loop turn that produced (or refused) recommendations.

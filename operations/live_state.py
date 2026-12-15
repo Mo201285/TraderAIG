@@ -415,6 +415,34 @@ class LiveStateClient:
             "POST", f"/live-state/grant-requests/{request_id}/resolve",
             {"status": status, "reason": reason, "resolved_by": "device"})
 
+    def fetch_pending_link_sync(self) -> List[Dict[str, Any]]:
+        """Pending cloud->device link-sync rows (entry step 5).
+
+        The response is the ONE place a queued credential travels:
+        device-authenticated, over the bridge, straight into the
+        unified entry on the device. Callers must never log it.
+        """
+        result = self._request("GET", "/live-state/link-sync/pending")
+        requests = result.get("requests")
+        if not isinstance(requests, list):
+            raise LiveStateError("pending link-sync response has no list")
+        return requests
+
+    def resolve_link_sync(self, request_id: str, status: str,
+                          reason: str = "", *,
+                          device_account_id: str = "",
+                          terminal_identity: str = "",
+                          account_environment: Any = None
+                          ) -> Dict[str, Any]:
+        """Report one link-sync outcome; carries no credential, ever."""
+        return self._request(
+            "POST", f"/live-state/link-sync/{request_id}/resolve",
+            {"status": status, "reason": reason,
+             "device_account_id": device_account_id,
+             "terminal_identity": terminal_identity,
+             "account_environment": account_environment,
+             "resolved_by": "device"})
+
 
 def process_pending_grant_requests(client: "LiveStateClient", *,
                                    authorization_service=None,

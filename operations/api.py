@@ -1652,6 +1652,35 @@ def list_accounts() -> Dict:
     principal = _tenant_filter() or identity.principal_user_id()
     registry = AccountRegistryRepository()
     owned = isolation.visible_accounts(principal, registry.list_all())
+    # Step 5: the newest cloud->device link-sync row per account, so
+    # a stored-unverified badge can say whether device verification
+    # is pending, refused (named reason), or done. Best-effort: a
+    # deployment without persistence simply carries no sync state.
+    try:
+        from persistence.db import make_live_session, persistence_enabled
+        from persistence.repositories import Mt5LinkSyncRequestRepository
+
+        if persistence_enabled():
+            session = make_live_session()
+            try:
+                sync_rows = Mt5LinkSyncRequestRepository(
+                    session).latest_for_accounts(
+                        [str(a.get("account_id") or "") for a in owned])
+            finally:
+                session.close()
+            for account in owned:
+                row = sync_rows.get(str(account.get("account_id") or ""))
+                if row is not None:
+                    account["link_sync"] = {
+                        "status": row["status"],
+                        "reason": row["reason"],
+                        "attempts": row["attempts"],
+                        "credential_erased": row["credential_erased"],
+                        "requested_at": row["requested_at"],
+                        "resolved_at": row["resolved_at"],
+                    }
+    except Exception:  # noqa: BLE001 - sync state never breaks the list
+        pass
     return {"ok": True, "accounts": owned,
             "owner_user_id": principal,
             "principal_resolved": bool(principal),
@@ -2312,6 +2341,116 @@ def mt5_known_servers() -> Dict:
             "is_authorisation": False}
 
 
+def _enqueue_link_sync(*, account_id: str, principal: str, login: str,
+                       server: str, account_type: str, program: str = "",
+                       provider: str = "", plan: str = "",
+                       effective_from: Any = None,
+                       effective_until: Any = None) -> Optional[Dict]:
+    """Queue a stored-unverified cloud link for device verification.
+
+    Step 5: a link that could not be probe-verified here (cloud
+    posture, probe off) enters the explicit device queue instead of
+    sitting unverified forever. Best-effort by design: the account
+    and its declared state already exist, so a queue failure is
+    reported in the response (``link_sync.state == "queue_failed"``)
+    rather than failing a registration that already succeeded --
+    and the re-verify route re-queues, so nothing is stranded.
+    Carries no credential: the queue row never holds the password.
+    """
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import Mt5LinkSyncRequestRepository
+
+    if not persistence_enabled():
+        return {"state": "queue_failed",
+                "reason": "persistence is unavailable"}
+    user = identity.get_user(principal)
+    session = make_live_session()
+    try:
+        from accounts.link_sync import enqueue_link_sync
+
+        queued = enqueue_link_sync(
+            Mt5LinkSyncRequestRepository(session),
+            account_id=account_id, owner_user_id=principal,
+            owner_email=(user.email if user is not None else ""),
+            venue_login=login, venue_server=server,
+            account_type=account_type, program=program,
+            provider=provider, plan=plan,
+            effective_from=(str(effective_from)
+                            if effective_from is not None else ""),
+            effective_until=(str(effective_until)
+                             if effective_until is not None else ""))
+    except Exception as exc:  # noqa: BLE001 - reported, never silent
+        return {"state": "queue_failed", "reason": str(exc)}
+    finally:
+        session.close()
+    return {"state": "pending_device_verification",
+            "request_id": queued["request_id"],
+            "already_queued": bool(queued.get("already_queued")),
+            "status": queued["status"]}
+
+
+def _queue_link_sync_for_account(account_id: str,
+                                 principal: str) -> Optional[Dict]:
+    """Queue an existing stored-unverified account for device sync.
+
+    The re-verify route's cloud path (step 5): type and competition
+    window are derived from the account row and its program policy,
+    never from the caller. Returns None -- leaving the caller to
+    surface the original probe-disabled refusal -- when the account
+    is unknown, not MT5, holds no complete credential to verify, or
+    is a competition account whose window cannot be resolved: a
+    queue row the device could only refuse is not queued.
+    """
+    from accounts.registry import CredentialService
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories_accounts import AccountRegistryRepository
+
+    if not persistence_enabled():
+        return None
+    session = make_live_session()
+    try:
+        account = AccountRegistryRepository(session).get(account_id)
+    finally:
+        session.close()
+    if account is None:
+        return None
+    if str(account.get("venue") or "").strip().lower() != "mt5":
+        return None
+    if not CredentialService().status("mt5", account_id)["complete"]:
+        return None
+    program = str(account.get("program") or "")
+    provider = str(account.get("provider") or "")
+    if not program:
+        account_type = "ordinary"
+        effective_from = effective_until = None
+    else:
+        account_type = ("wednesday" if program == "Wednesday Clash"
+                        else "monthly")
+        effective_from = effective_until = None
+        try:
+            from challenge.service import challenge_service
+
+            policy = challenge_service.policy_for(provider, program)
+        except Exception:  # noqa: BLE001 - unresolved window, no queue
+            policy = None
+        if policy is not None:
+            effective_from = getattr(policy, "effective_from", None)
+            effective_until = getattr(policy, "effective_until", None)
+        if not effective_from or not effective_until:
+            return None
+    queued = _enqueue_link_sync(
+        account_id=account_id, principal=principal,
+        login=str(account.get("venue_login") or ""),
+        server=str(account.get("venue_server") or ""),
+        account_type=account_type, program=program, provider=provider,
+        plan=(identity.get_user(principal).plan.value
+              if identity.get_user(principal) is not None else ""),
+        effective_from=effective_from, effective_until=effective_until)
+    if queued is None or queued.get("state") == "queue_failed":
+        return None
+    return queued
+
+
 @app.post("/accounts/mt5/register")
 def register_mt5_account_route(payload: Dict) -> Dict:
     """Register an MT5 account in one orchestrated call.
@@ -2435,6 +2574,25 @@ def register_mt5_account_route(payload: Dict) -> Dict:
          "verification": result.get("verification"),
          "server_status": (result.get("server") or {}).get("status")},
         account_id=result.get("account_id") or "")
+    # Step 5: a link stored unverified here (cloud posture, probe
+    # off) enters the device sync queue; the device probe-verifies
+    # it through the same unified entry and the cloud credential is
+    # erased on its confirmation. A verified link queues nothing.
+    if result.get("verification") == "stored_unverified_probe_disabled":
+        account_row = result.get("account") or {}
+        result["link_sync"] = _enqueue_link_sync(
+            account_id=str(result.get("account_id") or ""),
+            principal=principal, login=login,
+            server=str(account_row.get("venue_server")
+                       or (result.get("server") or {}).get("server")
+                       or server or ""),
+            account_type=effective_type,
+            program=str(result.get("program") or ""),
+            provider=str(result.get("provider") or ""),
+            plan=(identity.get_user(principal).plan.value
+                  if identity.get_user(principal) is not None else ""),
+            effective_from=effective_from,
+            effective_until=effective_until)
     return result
 
 
@@ -2774,9 +2932,12 @@ def verify_account_identity(account_id: str) -> Dict:
     The exit path from the declared ``stored_unverified`` state: the
     device resolves the vault credentials and probe-verifies the
     exact login/server. Success flips the persisted state to
-    ``verified`` and releases the Host managed-list hold; a disabled
-    probe (503) or mismatch (409) leaves the state untouched.
-    Grants no live consent and starts no worker.
+    ``verified`` and releases the Host managed-list hold; a mismatch
+    (409) leaves the state untouched. Where the probe is disabled
+    (the cloud posture) the account instead enters the step-5 device
+    sync queue and the response says so -- the device verifies on
+    its next poll and the cloud credential is erased on its
+    confirmation. Grants no live consent and starts no worker.
     """
     from accounts.live_authorization import (
         AccountLiveAuthorizationService,
@@ -2789,8 +2950,29 @@ def verify_account_identity(account_id: str) -> Dict:
         result = AccountLiveAuthorizationService().reverify(
             account_id, owner_user_id=principal)
     except LiveAuthorizationError as exc:
-        raise HTTPException(status_code=exc.status_code, detail={
-            "code": exc.code, "message": str(exc)}) from exc
+        if exc.code != "mt5_identity_probe_disabled":
+            raise HTTPException(status_code=exc.status_code, detail={
+                "code": exc.code, "message": str(exc)}) from exc
+        queued = _queue_link_sync_for_account(account_id, principal)
+        if queued is None:
+            raise HTTPException(status_code=exc.status_code, detail={
+                "code": exc.code, "message": str(exc)}) from exc
+        identity.record_audit(
+            principal, "account.link_sync.queued", "Account", account_id,
+            {"request_id": queued.get("request_id"),
+             "already_queued": queued.get("already_queued")},
+            account_id=account_id)
+        return {
+            "ok": True,
+            "account_id": account_id,
+            "verification": {"status": "stored_unverified"},
+            "link_sync": queued,
+            "is_authorisation": False,
+            "isolation": {
+                "caller_authenticated": access["caller_authenticated"],
+                "ownership_verified": access["ownership_verified"],
+            },
+        }
     identity.record_audit(
         principal, "account.verification.reverify", "Account", account_id,
         {"verification_status": "verified",
@@ -8962,6 +9144,125 @@ def resolve_live_grant_request(request: Request, request_id: str,
             result = existing
     finally:
         session.close()
+    return result
+
+
+@app.get("/live-state/link-sync/pending")
+def list_pending_link_sync(request: Request) -> Dict:
+    """Pending cloud->device link-sync rows, for the device poller.
+
+    Device auth only. This response is the ONE place a queued
+    credential travels: resolved live from the cloud vault, over the
+    bridge, straight into the unified entry on the device. A row
+    whose credential is no longer complete is reported with an empty
+    password so the device refuses it by name instead of guessing.
+    Nothing here grants consent or starts a worker.
+    """
+    from accounts.registry import CredentialService
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import Mt5LinkSyncRequestRepository
+
+    _live_state_device_token(request)
+    if not persistence_enabled():
+        raise HTTPException(
+            status_code=503, detail="persistence is unavailable")
+    session = make_live_session()
+    try:
+        rows = Mt5LinkSyncRequestRepository(session).list_pending()
+    finally:
+        session.close()
+    creds = CredentialService()
+    requests = []
+    for row in rows:
+        values = creds.resolve_for_account("mt5", row["account_id"])
+        requests.append({
+            **row,
+            "credentials": {
+                "login": values.get("login") or row["venue_login"],
+                "password": values.get("password") or "",
+                "server": values.get("server") or row["venue_server"],
+            },
+        })
+    return {"requests": requests}
+
+
+@app.post("/live-state/link-sync/{request_id}/resolve")
+def resolve_link_sync(request: Request, request_id: str,
+                      payload: Dict) -> Dict:
+    """Record the device's link-sync outcome (device auth only).
+
+    ``verified`` flips the cloud account's declared state to
+    verified (terminal fingerprint + environment as reported by the
+    device probe) and erases the cloud credential: the device vault
+    is its only home now. ``refused`` keeps ``stored_unverified``
+    with the refusal as the declared reason and erases the refused
+    credential. ``deferred`` records the attempt and leaves the row
+    pending with the credential retained, declared. Idempotent:
+    resolving an already-resolved row returns its current state and
+    the erase runs once. No consent is granted here, ever.
+    """
+    from accounts import verification as verification_state
+    from accounts.registry import CredentialService
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import Mt5LinkSyncRequestRepository
+    from persistence.repositories_accounts import AccountRegistryRepository
+
+    _live_state_device_token(request)
+    status = str((payload or {}).get("status") or "").strip().lower()
+    if status not in ("verified", "refused", "deferred"):
+        raise HTTPException(
+            status_code=400,
+            detail="status must be verified, refused or deferred")
+    reason = str((payload or {}).get("reason") or "")
+    if not persistence_enabled():
+        raise HTTPException(
+            status_code=503, detail="persistence is unavailable")
+    session = make_live_session()
+    try:
+        repo = Mt5LinkSyncRequestRepository(session)
+        existing = repo.get_request(request_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="unknown request")
+        if existing["status"] != "pending":
+            return existing
+        if status == "deferred":
+            return repo.defer(request_id, reason=reason)
+        # Terminal outcome: erase the cloud credential first, so a
+        # crash between erase and resolve re-runs the device poll
+        # against an empty credential and refuses by name rather
+        # than leaving a confirmed secret sitting in the cloud.
+        erased = CredentialService().clear("mt5", existing["account_id"])
+        result = repo.resolve(
+            request_id, status=status, reason=reason,
+            device_account_id=str(
+                (payload or {}).get("device_account_id") or ""),
+            credential_erased=erased > 0,
+            resolved_by=str((payload or {}).get("resolved_by")
+                            or "device"),
+            resolved_at=time.time())
+        accounts_repo = AccountRegistryRepository(session)
+        if status == "verified":
+            verification_state.persist(
+                accounts_repo, existing["account_id"],
+                verification_state.verified_record(
+                    terminal_identity=str(
+                        (payload or {}).get("terminal_identity") or ""),
+                    environment=(payload or {}).get(
+                        "account_environment")))
+        else:
+            verification_state.persist(
+                accounts_repo, existing["account_id"],
+                verification_state.stored_unverified_record(
+                    f"device_refused:{reason}" if reason
+                    else "device_refused"))
+    finally:
+        session.close()
+    identity.record_audit(
+        existing["owner_user_id"], "account.link_sync.resolved",
+        "Account", existing["account_id"],
+        {"request_id": request_id, "status": status,
+         "credential_erased": bool(result.get("credential_erased"))},
+        account_id=existing["account_id"])
     return result
 
 

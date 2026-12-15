@@ -15,7 +15,14 @@ Operator entry point for the device side of the bridge. Two commands:
     python -m scripts.live_state_sync poll-grants
         Fetch pending deferred grant/revoke requests from the cloud,
         carry each out through the existing probe + grant/revoke path,
-        and report the outcome back.
+        and report the outcome back. The same cycle then polls the
+        cloud->device link-sync queue (entry unification step 5).
+
+    python -m scripts.live_state_sync poll-link-sync
+        Fetch queued cloud MT5 links, probe-verify each through the
+        unified entry on this device, and report verified / refused /
+        deferred back; the cloud erases its credential copy on a
+        terminal outcome. Monitoring only: no consent, no worker.
 
 Configuration (operator-provisioned env; never generated here):
     TRADERAIG_LIVE_STATE_CLOUD_URL  -- cloud API base, e.g. the
@@ -345,15 +352,7 @@ def _cmd_push_venue_candles(_args: argparse.Namespace) -> int:
     return 1 if failures else 0
 
 
-def _cmd_poll_grants(_args: argparse.Namespace) -> int:
-    try:
-        outcomes = process_pending_grant_requests(_client())
-    except LiveStateError as exc:
-        print(f"poll failed: {exc}", file=sys.stderr)
-        return 1
-    if not outcomes:
-        print("no pending deferred requests")
-        return 0
+def _report_poll_outcomes(outcomes) -> None:
     for outcome in outcomes:
         print(f"{outcome['kind']} {outcome['request_id']} "
               f"account={outcome['account_id']} status={outcome['status']} "
@@ -366,7 +365,44 @@ def _cmd_poll_grants(_args: argparse.Namespace) -> int:
             outcome=str(outcome.get("status") or ""),
             reason=str(outcome.get("reason") or ""),
             reported=bool(outcome.get("reported")))
+
+
+def _cmd_poll_link_sync(_args: argparse.Namespace) -> int:
+    """One cloud->device link-sync poll (entry unification step 5).
+
+    Identity rehydrates first: owner resolution reads the device
+    identity mirror by email, and a fresh process starts empty.
+    Outcomes log through the poll log (kind ``link_sync``); the
+    queued credential never reaches stdout or the log.
+    """
+    from accounts.link_sync import process_pending_link_sync
+
+    _rehydrate_identity()
+    try:
+        outcomes = process_pending_link_sync(_client())
+    except LiveStateError as exc:
+        print(f"link-sync poll failed: {exc}", file=sys.stderr)
+        return 1
+    if not outcomes:
+        print("no pending link-sync requests")
+        return 0
+    _report_poll_outcomes(outcomes)
     return 0
+
+
+def _cmd_poll_grants(_args: argparse.Namespace) -> int:
+    try:
+        outcomes = process_pending_grant_requests(_client())
+    except LiveStateError as exc:
+        print(f"poll failed: {exc}", file=sys.stderr)
+        return 1
+    if not outcomes:
+        print("no pending deferred requests")
+    else:
+        _report_poll_outcomes(outcomes)
+    # The link-sync queue rides the same poll cadence (design §8):
+    # the existing scheduled task carries both, no new task needed.
+    return _cmd_poll_link_sync(_args)
 
 
 def main(argv=None) -> int:
@@ -388,6 +424,11 @@ def main(argv=None) -> int:
         "poll-grants",
         help="carry out pending deferred grant/revoke requests")
     poll.set_defaults(func=_cmd_poll_grants)
+
+    link_poll = sub.add_parser(
+        "poll-link-sync",
+        help="verify queued cloud MT5 links on this device")
+    link_poll.set_defaults(func=_cmd_poll_link_sync)
 
     args = parser.parse_args(argv)
     return args.func(args)

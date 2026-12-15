@@ -35,6 +35,14 @@ the file before the alignment (December v1/v3) may still be
 updated or withdrawn -- the guard blocks becoming cleared, it
 never touches an existing clearance.
 
+LIVE-STREAM SIMULATION GATE (design adopted 2026-12-15): a NEW
+entry (no stored entry in the file) is refused unless its evidence
+carries a passing, current, unweakened live-stream simulation for
+this exact strategy (``operations.live_stream_simulation``).
+December's already-active entries are protected -- updating one
+in place needs no simulation; the gate blocks becoming cleared,
+never an existing clearance.
+
 WITHDRAW (stage ``quarantined``, or stepped down below ``paper``
 while the file holds the entry active): the entry is marked
 ``revoked`` in the file (``revoked_at`` + ``revocation_reason``) AND
@@ -211,6 +219,24 @@ def adopt_clearance_entry(*, clearance_file: Any,
                            "evidence"
                            % (LEGACY_CLEARANCE_BLOCK_REASON,
                               strategy_id))}
+    # Live-stream simulation gate: becoming cleared (a NEW entry)
+    # needs a passing simulation in the evidence. An already-active
+    # entry (December v1/v3) is protected and may be updated.
+    if stored is None:
+        from operations.live_stream_simulation import (
+            validate_simulation_evidence)
+        verdict = validate_simulation_evidence(
+            entry.get("evidence"), strategy_id)
+        if not verdict["ok"]:
+            return {"ok": False, "action": "refused",
+                    "strategy_id": strategy_id,
+                    "path": str(clearance_file),
+                    "reason": ("%s: new clearance for %s needs a "
+                               "passing live-stream simulation in "
+                               "its evidence (design 2026-12-15); "
+                               "governance decides after the gate, "
+                               "never instead of it"
+                               % (verdict["reason"], strategy_id))}
     new_entry = dict(entry)
     new_entry["status"] = "active"
     new_entry["revocation_reason"] = None

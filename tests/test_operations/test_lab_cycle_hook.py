@@ -37,6 +37,21 @@ def _iso(epoch):
         "%Y-%m-%dT%H:%M:%SZ")
 
 
+def _sim_evidence(strategy_id):
+    return {
+        "passed": True, "strategy_id": strategy_id,
+        "bar_source": "venue", "valid_until": "2099-01-01T00:00:00Z",
+        "criteria": {"min_trades": 30, "min_ev_r": 0.0,
+                     "min_pf": 1.1, "max_drawdown_pct": 8.0,
+                     "min_window_days": 90.0, "min_oos_days": 30.0,
+                     "max_stale_executions": 0},
+        "metrics": {"trades": 40, "ev_r": 0.2, "pf": 1.5,
+                    "max_drawdown_pct": 3.0, "window_days": 95.0},
+        "injected": {"stale": 2, "gap": 2,
+                     "executions_on_injected": 0},
+    }
+
+
 def _evidence(**overrides):
     ev = {
         "bars_m1": 3000,
@@ -56,6 +71,7 @@ def _evidence(**overrides):
                          "retest_december_dec10.json",
         "verdicts_sha256": "a" * 64,
         "window_utc": "3000 M1 bars ending before 2026-12-01T12:00:00Z",
+        "live_stream_simulation": _sim_evidence(V1_TAGGED),
     }
     ev.update(overrides)
     return ev

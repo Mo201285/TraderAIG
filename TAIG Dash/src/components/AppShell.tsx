@@ -547,7 +547,12 @@ export default function AppShell({ user, lang, onLangToggle, onLogout }: Props) 
             {page === "execution" && <ExecutionCenterPage lang={lang} />}
             {page === "learning" && <LearningPage lang={lang} />}
             {page === "subscriber" && <SubscriberPage lang={lang} user={user} />}
-            {page === "accounts" && <AccountsPage lang={lang} />}
+            {page === "accounts" && (
+              <AccountsPage
+                lang={lang}
+                onUpgrade={() => setPage("subscriber")}
+              />
+            )}
             {page === "services" && <ServicesCenterPage lang={lang} />}
             {page === "offers" && <OffersPage lang={lang} />}
             {page === "referrals" && <ReferralsPage lang={lang} />}

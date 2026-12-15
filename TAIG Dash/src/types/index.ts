@@ -2808,15 +2808,34 @@ export interface AccountRegistrationResult {
 
 // Orchestrated MT5 registration (POST /accounts/mt5/register): one call
 // from the browser, one report back. Never carries a password; the
-// baseline is always pending terminal capture here.
+// baseline is always pending terminal capture here. The unified form's
+// account types are monthly / wednesday (For Traders competitions,
+// server derived server-side) and ordinary (a general MT5 account
+// whose server the user chooses and the server verifies). An ordinary
+// report has no program, policy, binding, challenge state, or
+// managed-list entry -- monitoring only, no worker started.
+export type Mt5AccountType = "monthly" | "wednesday" | "ordinary";
+
+export interface KnownMt5Server {
+  server: string;
+  provider: string;
+}
+
 export interface Mt5RegistrationResult {
   ok: boolean;
   account_id: string;
   account: AccountRow;
   program: string;
+  account_type: Mt5AccountType;
   competition_type: string;
   provider: string;
-  server: { resolved: boolean; server: string | null; status: string };
+  server: {
+    resolved: boolean;
+    server: string | null;
+    status: string;
+    known?: boolean;
+    provider?: string;
+  };
   policy: {
     registered?: boolean;
     already_registered?: boolean;
@@ -2825,7 +2844,9 @@ export interface Mt5RegistrationResult {
     account_size?: number;
     is_fully_specified?: boolean;
     missing_rules?: string[];
-  };
+  } | null;
+  policy_version?: string | null;
+  account_size?: number | null;
   verification: string;
   credentials: {
     complete: boolean;

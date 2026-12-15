@@ -3370,3 +3370,45 @@ def test_operator_unverified_marker_is_a_shared_ui_backend_contract():
     # it must refuse the same self-declared unverified source.
     assert "OPERATOR_UNVERIFIED_SOURCE_MARKER.lower() in source.lower()" in server
     assert '"code": "operator_unverified_binding_source"' in server
+
+
+def test_mt5_unified_form_ordinary_type_and_plan_gate_are_honest():
+    """MT5 entry unification step 1: one form, three account types.
+
+    Monthly/Wednesday keep the server-derived server; ordinary
+    chooses a known or free-text server that the backend verifies.
+    A free/inactive plan is told to activate first, before the form,
+    with the upgrade path -- not after a failed submit. Provider,
+    program, policy and size stay server-derived for every type.
+    """
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "AccountsPage.tsx"))
+    service = _strip_comments(_read(DASH / "lib" / "api.ts"))
+    shell = _strip_comments(
+        _read(DASH / "components" / "AppShell.tsx"))
+    server = _read(REPO / "operations" / "api.py")
+
+    # The three account types in the one form.
+    assert '["monthly", "wednesday", "ordinary"]' in page
+    assert "حساب MT5 عادي" in page
+    assert "account_type: accountType" in page
+    # Ordinary server: known-servers list from the service layer,
+    # free text allowed, verified server-side -- said in the form.
+    assert "api.getMt5KnownServers()" in page
+    assert 'list="mt5-known-servers"' in page
+    assert "verified server-side before anything is stored" in page
+    assert "async getMt5KnownServers(" in service
+    assert '"/accounts/mt5/servers"' in service
+    assert '@app.get("/accounts/mt5/servers")' in server
+    assert '@app.post("/accounts/mt5/register")' in server
+    # The plan gate: explicit, before the form, with upgrade.
+    assert "فعّل خطتك أولاً لربط حساب MT5" in page
+    assert "Activate your plan first to link an MT5 account" in page
+    assert "const planInactive =" in page
+    assert "step === 1 && !planInactive" in page
+    assert "onUpgrade" in page
+    assert 'onUpgrade={() => setPage("subscriber")}' in shell
+    # Monitoring-only result, consent separate, Host-only worker:
+    # the form starts nothing and grants nothing.
+    assert "monitoring only" in page
+    assert "api.startAccountRuntime(" not in page

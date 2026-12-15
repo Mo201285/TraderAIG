@@ -497,7 +497,7 @@ def test_dry_run_writes_nothing(fakes, monkeypatch):
 
 
 def test_unknown_competition_type_refused(fakes, monkeypatch):
-    with pytest.raises(ValueError, match="unknown competition type"):
+    with pytest.raises(ValueError, match="unknown account type"):
         _register(fakes, monkeypatch, competition_type="the6ers")
 
 
@@ -590,7 +590,7 @@ def test_route_happy_path(monkeypatch, route_client):
     assert PASSWORD not in res.text
     assert seen["login"] == "7770001"
     assert seen["owner_user_id"] == OPERATOR
-    assert seen["competition_type"] == "monthly"
+    assert seen["account_type"] == "monthly"
 
 
 def test_route_rejects_caller_supplied_overrides(monkeypatch, route_client):
@@ -717,3 +717,274 @@ def test_monthly_registration_tolerates_a_mixed_zone_window(fakes, monkeypatch):
     assert report["ok"] is True
     assert report["policy_version"] == "2026-12-v1"
 
+
+
+# -- service: ordinary (general MT5) accounts -----------------------------
+#
+# Step 1 of the MT5 entry unification: one form, account types
+# monthly / wednesday / ordinary. An ordinary account chooses its
+# server (known-servers list or free text verified server-side) and
+# stays monitoring-only: no policy, no binding, no challenge state,
+# no Host managed-list entry, no live consent.
+
+def _register_ordinary(fakes, monkeypatch, **overrides):
+    kwargs = {"login": "8800011", "password": PASSWORD,
+              "account_type": "ordinary",
+              "server": "FTTrading-Server",
+              "owner_user_id": OPERATOR,
+              "challenge": fakes["challenge"],
+              "registry": fakes["repo"],
+              "creds": fakes["creds"],
+              "competitions_file": fakes["competitions"],
+              "audit": lambda *a: fakes["audit"].append(a)}
+    kwargs.update(overrides)
+    return register_mt5_account(**kwargs)
+
+
+def test_ordinary_known_server_happy_path(fakes, monkeypatch):
+    _probe_ok(monkeypatch)
+    report = _register_ordinary(fakes, monkeypatch)
+    assert report["ok"] is True
+    assert report["account_type"] == "ordinary"
+    assert report["server"] == {"resolved": True,
+                                "server": "FTTrading-Server",
+                                "status": "known", "known": True,
+                                "provider": "For Traders"}
+    assert report["provider"] == "For Traders"
+    assert report["program"] == ""
+    assert report["policy"] is None
+    assert report["policy_version"] is None
+    assert report["account_size"] is None
+    assert report["binding"]["bound"] is False
+    assert report["challenge_state"]["state"] == "not_applicable"
+    assert report["managed_list"] == {"action": "not_added",
+                                      "enabled": False}
+    assert report["monitoring_only"] is True
+    assert report["is_authorisation"] is False
+    assert report["verification"] == "verified"
+    assert report["account"]["venue_server"] == "FTTrading-Server"
+    assert report["account"]["program"] == ""
+    # No competition machinery was touched.
+    assert fakes["challenge"].policies == {}
+    assert fakes["challenge"].bindings == []
+    assert fakes["challenge"].states == {}
+    assert not fakes["competitions"].exists()
+    _assert_password_absent(report, fakes["audit"])
+    actions = [row[0] for row in fakes["audit"]]
+    assert actions == ["account.register", "account.credentials.set"]
+
+
+def test_ordinary_known_server_canonicalises_case(fakes, monkeypatch):
+    _probe_ok(monkeypatch)
+    report = _register_ordinary(fakes, monkeypatch,
+                                server="fttrading-server")
+    assert report["server"]["server"] == "FTTrading-Server"
+    assert report["server"]["status"] == "known"
+    assert report["account"]["venue_server"] == "FTTrading-Server"
+
+
+def test_ordinary_free_text_server_probe_verified(fakes, monkeypatch):
+    _probe_ok(monkeypatch)
+    report = _register_ordinary(fakes, monkeypatch,
+                                server="SomeBroker-Live01")
+    assert report["server"]["status"] == "free_text"
+    assert report["server"]["known"] is False
+    # Provider is honestly unknown for a free-text server, never
+    # invented and never browser-supplied.
+    assert report["provider"] == ""
+    assert report["verification"] == "verified"
+    assert report["account"]["venue_server"] == "SomeBroker-Live01"
+    _assert_password_absent(report, fakes["audit"])
+
+
+def test_ordinary_free_text_server_probe_disabled_is_explicit(
+        fakes, monkeypatch):
+    _probe_raises(monkeypatch, "mt5_identity_probe_disabled", 503)
+    report = _register_ordinary(fakes, monkeypatch,
+                                server="SomeBroker-Live01")
+    # The unknown server is accepted only under the explicit
+    # unverified state, never as verified.
+    assert report["verification"] == "stored_unverified_probe_disabled"
+    assert report["server"]["status"] == "free_text"
+    assert report["credentials"]["complete"] is True
+    _assert_password_absent(report, fakes["audit"])
+
+
+def test_ordinary_free_text_server_probe_failure_fails_closed(
+        fakes, monkeypatch):
+    _probe_raises(monkeypatch, "mt5_identity_verification_failed", 409)
+    with pytest.raises(LiveAuthorizationError) as excinfo:
+        _register_ordinary(fakes, monkeypatch,
+                           server="SomeBroker-Live01")
+    assert excinfo.value.status_code == 409
+    assert fakes["creds"].stored == {}
+
+
+def test_ordinary_requires_a_server(fakes, monkeypatch):
+    _probe_ok(monkeypatch)
+    with pytest.raises(ValueError, match="needs a server"):
+        _register_ordinary(fakes, monkeypatch, server="")
+    with pytest.raises(ValueError, match="needs a server"):
+        _register_ordinary(fakes, monkeypatch, server=None)
+    assert fakes["repo"].rows == {}
+    assert fakes["creds"].stored == {}
+
+
+def test_ordinary_rejects_a_malformed_server(fakes, monkeypatch):
+    _probe_ok(monkeypatch)
+    for bad in ("Evil/Server", 'x";drop', "a" * 129, "-leading"):
+        with pytest.raises(ValueError, match="not a usable server name"):
+            _register_ordinary(fakes, monkeypatch, server=bad)
+    assert fakes["repo"].rows == {}
+
+
+def test_ordinary_rejects_a_competition_window(fakes, monkeypatch):
+    _probe_ok(monkeypatch)
+    with pytest.raises(ValueError, match="no competition window"):
+        _register_ordinary(fakes, monkeypatch,
+                           effective_from=MONTHLY_FROM,
+                           effective_until=MONTHLY_UNTIL)
+    assert fakes["repo"].rows == {}
+
+
+def test_competition_rejects_a_caller_supplied_server(fakes, monkeypatch):
+    _probe_ok(monkeypatch)
+    with pytest.raises(ValueError, match="derived server-side"):
+        _register(fakes, monkeypatch, server="SomeBroker-Live01")
+    assert fakes["repo"].rows == {}
+
+
+def test_account_type_and_competition_type_must_agree(fakes, monkeypatch):
+    _probe_ok(monkeypatch)
+    with pytest.raises(ValueError, match="disagree"):
+        _register(fakes, monkeypatch, account_type="ordinary",
+                  server="FTTrading-Server")
+    # The older spelling alone still selects the ordinary type.
+    report = _register(fakes, monkeypatch, competition_type="ordinary",
+                       server="FTTrading-Server",
+                       effective_from=None, effective_until=None)
+    assert report["account_type"] == "ordinary"
+
+
+def test_ordinary_dry_run_writes_nothing(fakes, monkeypatch):
+    report = _register_ordinary(fakes, monkeypatch, dry_run=True,
+                                server="SomeBroker-Live01")
+    assert report["dry_run"] is True
+    assert report["would"]["create_account"] == \
+        "8800011@SomeBroker-Live01"
+    assert report["would"]["verify_server"] == "free_text"
+    assert report["would"]["bind_program"] is None
+    assert report["would"]["managed_list"] is None
+    _assert_password_absent(report, fakes["audit"])
+    assert fakes["repo"].rows == {}
+    assert fakes["creds"].stored == {}
+    assert not fakes["competitions"].exists()
+
+
+def test_known_mt5_servers_list_is_server_side():
+    from accounts.mt5_registration import known_mt5_servers
+
+    servers = known_mt5_servers()
+    assert {"server": "FTTrading-Server",
+            "provider": "For Traders"} in servers
+    assert all(set(row) == {"server", "provider"} for row in servers)
+
+
+# -- route: ordinary accounts ----------------------------------------------
+
+def test_route_ordinary_needs_no_challenge_gate(monkeypatch, route_client):
+    # No challenge_management product: a competition would 403, an
+    # ordinary account registers (active subscription + CAN_TRADE +
+    # CAN_MANAGE_RISK still apply).
+    _challenge_product(monkeypatch, False)
+    client, _session = route_client
+    seen = {}
+
+    def _fake(**kwargs):
+        seen.update(kwargs)
+        return {**_canned_report(), "account_type": "ordinary",
+                "program": "",
+                "server": {"resolved": True,
+                           "server": "SomeBroker-Live01",
+                           "status": "free_text"}}
+
+    monkeypatch.setattr(
+        "accounts.mt5_registration.register_mt5_account", _fake)
+    res = client.post("/accounts/mt5/register", json={
+        "login": "8800011", "password": PASSWORD,
+        "account_type": "ordinary", "server": "SomeBroker-Live01"})
+    assert res.status_code == 200, res.text
+    assert seen["account_type"] == "ordinary"
+    assert seen["server"] == "SomeBroker-Live01"
+    assert seen["owner_user_id"] == OPERATOR
+    assert PASSWORD not in res.text
+
+
+def test_route_ordinary_rejects_forced_provider_policy_size(
+        monkeypatch, route_client):
+    _challenge_product(monkeypatch, False)
+    client, _session = route_client
+    monkeypatch.setattr(
+        "accounts.mt5_registration.register_mt5_account",
+        lambda **kwargs: _canned_report())
+    res = client.post("/accounts/mt5/register", json={
+        "login": "8800011", "password": PASSWORD,
+        "account_type": "ordinary", "server": "SomeBroker-Live01",
+        "provider": "Evil Broker", "program": "December Clash",
+        "policy_version": "2026-12-v1", "account_size": 1000000})
+    assert res.status_code == 400
+    detail = res.json()["detail"]
+    assert detail["code"] == "mt5_registration_overrides_rejected"
+    assert set(detail["fields"]) == {"provider", "program",
+                                     "policy_version", "account_size"}
+    assert PASSWORD not in res.text
+
+
+def test_route_type_conflict_refused(monkeypatch, route_client):
+    _challenge_product(monkeypatch, True)
+    client, _session = route_client
+    monkeypatch.setattr(
+        "accounts.mt5_registration.register_mt5_account",
+        lambda **kwargs: _canned_report())
+    res = client.post("/accounts/mt5/register", json={
+        "login": "8800011", "password": PASSWORD,
+        "account_type": "ordinary", "competition_type": "monthly",
+        "server": "SomeBroker-Live01"})
+    assert res.status_code == 400
+    assert res.json()["detail"]["code"] == \
+        "mt5_registration_type_conflict"
+    assert PASSWORD not in res.text
+
+
+def test_route_inactive_subscription_refused(monkeypatch, route_client):
+    # The free/inactive plan gate holds server-side for every type,
+    # ordinary included; the form says so before submit.
+    _challenge_product(monkeypatch, True)
+    client, _session = route_client
+    import governance.identity as gov
+    from governance.identity import SubscriptionStatus
+
+    user = gov.identity._users[OPERATOR]
+    user.subscription_status = SubscriptionStatus.PENDING
+    gov.identity._subscriptions[OPERATOR].status = \
+        SubscriptionStatus.PENDING
+    monkeypatch.setattr(
+        "accounts.mt5_registration.register_mt5_account",
+        lambda **kwargs: _canned_report())
+    res = client.post("/accounts/mt5/register", json={
+        "login": "8800011", "password": PASSWORD,
+        "account_type": "ordinary", "server": "SomeBroker-Live01"})
+    assert res.status_code == 403
+    assert PASSWORD not in res.text
+
+
+def test_route_known_servers_list(monkeypatch, route_client):
+    client, _session = route_client
+    res = client.get("/accounts/mt5/servers")
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["account_types"] == ["monthly", "wednesday", "ordinary"]
+    assert {"server": "FTTrading-Server",
+            "provider": "For Traders"} in body["servers"]
+    assert body["free_text_server"] == "verified_server_side"
+    assert body["is_authorisation"] is False

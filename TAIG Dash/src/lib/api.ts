@@ -15,6 +15,8 @@ import type {
   AccountRow,
   AccountRegistrationResult,
   Mt5RegistrationResult,
+  Mt5AccountType,
+  KnownMt5Server,
   AccountLiveAuthorizationStatus,
   LiveGrantRequest,
   LiveTradingSnapshotEnvelope,
@@ -2695,28 +2697,60 @@ export const api = {
   },
   // Orchestrated MT5 registration (POST /accounts/mt5/register): the
   // website form's single entry point. The browser sends login +
-  // password + competition type + window only; the server derives the
-  // server, provider, program, policy and size, and performs the whole
-  // registration (policy, registry, credentials with probe, binding,
-  // challenge state, managed list). Never grants live consent, binds a
+  // password + account type, plus the derived window for a
+  // competition or the chosen server for an ordinary account; the
+  // server derives provider, program, policy and size and performs
+  // the whole registration. Never grants live consent, binds a
   // strategy, or starts an engine; a registered account stays
   // monitoring-only until those separate, governed steps happen.
   async registerMt5Account(input: {
     login: string;
     password: string;
-    competition_type: "monthly" | "wednesday";
-    effective_from: string;
+    account_type: Mt5AccountType;
+    server?: string;
+    effective_from?: string;
     effective_until?: string | null;
   }): Promise<Envelope<Mt5RegistrationResult>> {
     return postJson<Mt5RegistrationResult>("/accounts/mt5/register", {
       login: input.login,
       password: input.password,
-      competition_type: input.competition_type,
-      effective_from: input.effective_from,
-      ...(input.effective_until
-        ? { effective_until: input.effective_until }
-        : {}),
+      account_type: input.account_type,
+      ...(input.account_type === "ordinary"
+        ? { server: input.server ?? "" }
+        : {
+            effective_from: input.effective_from,
+            ...(input.effective_until
+              ? { effective_until: input.effective_until }
+              : {}),
+          }),
     });
+  },
+  // The known MT5 servers the unified form offers for an ordinary
+  // account (GET /accounts/mt5/servers). One server-side list; a
+  // free-text server is verified server-side at registration.
+  async getMt5KnownServers(): Promise<
+    Envelope<{ servers: KnownMt5Server[]; account_types: string[] }>
+  > {
+    if (!health.live) {
+      return {
+        ok: false,
+        data: { servers: [], account_types: [] },
+        source: "mock",
+        error: "API is not live",
+      };
+    }
+    try {
+      const res = await authorizedFetch("/accounts/mt5/servers");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: await res.json(), source: "live" };
+    } catch (e) {
+      return {
+        ok: false,
+        data: { servers: [], account_types: [] },
+        source: "mock",
+        error: String(e),
+      };
+    }
   },
   async setAccountCredentials(
     accountId: string,

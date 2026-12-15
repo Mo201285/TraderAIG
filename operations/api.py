@@ -2246,26 +2246,54 @@ def register_account(payload: Dict) -> Dict:
     return result
 
 
+@app.get("/accounts/mt5/servers")
+def mt5_known_servers() -> Dict:
+    """The known MT5 servers the unified form offers for ordinary accounts.
+
+    One server-side list (accounts/mt5_registration.py): the form
+    offers these, or a free-text broker server that the registration
+    route then verifies through the identity probe. Provider names
+    here are derived server-side at registration, never typed by the
+    browser.
+    """
+    from accounts.mt5_registration import ACCOUNT_TYPES, known_mt5_servers
+
+    return {"ok": True, "account_types": list(ACCOUNT_TYPES),
+            "servers": known_mt5_servers(),
+            "free_text_server": "verified_server_side",
+            "is_authorisation": False}
+
+
 @app.post("/accounts/mt5/register")
 def register_mt5_account_route(payload: Dict) -> Dict:
-    """Register an MT5 competition account in one orchestrated call.
+    """Register an MT5 account in one orchestrated call.
 
-    The website form's single entry point: the browser sends only
-    ``{login, password, competition_type, effective_from,
-    effective_until}`` and the server performs the whole registration
-    -- policy from the server-side template, registry upsert (plain
-    kind first), vault credential enrolment with the MT5 identity
-    probe, program binding, challenge state ACTIVE, and the Host's
-    managed list -- reusing the same services the operator script and
-    the individual routes use.
+    The website form's single entry point. The browser sends
+    ``{login, password, account_type}`` plus, per type: the derived
+    competition window for ``monthly`` / ``wednesday``, or the chosen
+    ``server`` (known-servers list or free text) for ``ordinary`` --
+    a general MT5 account at any broker. The server performs the
+    whole registration: for a competition, policy from the
+    server-side template, registry upsert, vault credential
+    enrolment with the MT5 identity probe, program binding,
+    challenge state ACTIVE, and the Host's managed list; for an
+    ordinary account, registry upsert and probe-verified credential
+    enrolment only -- no policy, binding, challenge state, or
+    managed-list entry, so no worker starts for it.
 
     Gates are the union of the individual routes' gates, so this route
     cannot become a privilege-escalation bypass: the registration
-    access check (subscription + CAN_TRADE), CAN_MANAGE_RISK, and the
-    `challenge_management` gate all apply. The owner is always the
-    session principal; server, provider, program, policy version and
-    size are derived server-side, and a caller that supplies them is
-    refused rather than silently ignored.
+    access check (active subscription + CAN_TRADE) and
+    CAN_MANAGE_RISK apply to every type, and the
+    `challenge_management` gate applies to the competition types.
+    The owner is always the session principal. Provider, program,
+    policy version and size are derived server-side for every type,
+    and a caller that supplies them is refused 400 rather than
+    silently ignored; the server is derived for competitions (a
+    supplied one is refused) and browser-chosen only for ordinary
+    accounts, where it is verified server-side through the identity
+    probe -- an unknown server is probe-verified or stored under the
+    explicit stored-unverified state, never silently accepted.
 
     The password is never logged, audited, or returned. The response
     carries field names and verification flags only. This route never
@@ -2275,6 +2303,7 @@ def register_mt5_account_route(payload: Dict) -> Dict:
     """
     from accounts.live_authorization import LiveAuthorizationError
     from accounts.mt5_registration import (
+        ORDINARY_ACCOUNT_TYPE,
         register_mt5_account as _register_mt5_account,
     )
     from accounts.risk_profiles import AccountRiskProfileError
@@ -2284,23 +2313,44 @@ def register_mt5_account_route(payload: Dict) -> Dict:
     _require_account_registration_access(
         principal, action="account.mt5.register")
     _guard(Entitlement.CAN_MANAGE_RISK, owner_user_id=principal)
-    _guard_challenge()
 
-    forbidden = {"server", "venue_server", "provider", "program",
-                 "policy_version", "account_size", "policy"}
+    account_type = str(payload.get("account_type") or "").strip().lower()
+    competition_type = str(
+        payload.get("competition_type") or "").strip().lower()
+    if account_type and competition_type \
+            and account_type != competition_type:
+        raise HTTPException(status_code=400, detail={
+            "code": "mt5_registration_type_conflict",
+            "message": "account_type and competition_type disagree; "
+                       "send one account type"})
+    effective_type = account_type or competition_type or "monthly"
+    ordinary = effective_type == ORDINARY_ACCOUNT_TYPE
+
+    # Provider, program, policy and size are never browser-supplied.
+    # The server is browser-chosen only for an ordinary account; for
+    # a competition it is derived, so a supplied one is an override.
+    forbidden = {"provider", "program", "policy_version",
+                 "account_size", "policy"}
+    if not ordinary:
+        forbidden |= {"server", "venue_server"}
     supplied = sorted(forbidden & set(payload))
     if supplied:
         raise HTTPException(status_code=400, detail={
             "code": "mt5_registration_overrides_rejected",
             "fields": supplied,
-            "message": "server, provider, program, policy and size are "
-                       "derived server-side and are not accepted from the "
-                       "browser"})
+            "message": "provider, program, policy and size are "
+                       "derived server-side and are not accepted from "
+                       "the browser"
+                       + ("" if ordinary else
+                          "; the competition server is derived too")})
+    if not ordinary:
+        _guard_challenge()
+
     login = str(payload.get("login") or payload.get("venue_login")
                 or "").strip()
     password = payload.get("password") or ""
-    competition_type = str(
-        payload.get("competition_type") or "monthly").strip().lower()
+    server = str(payload.get("server")
+                 or payload.get("venue_server") or "").strip()
     effective_from = payload.get("effective_from")
     effective_until = payload.get("effective_until")
     if not login or not str(password or ""):
@@ -2309,7 +2359,8 @@ def register_mt5_account_route(payload: Dict) -> Dict:
     try:
         result = _register_mt5_account(
             login=login, password=str(password),
-            competition_type=competition_type,
+            account_type=effective_type,
+            server=server or None,
             effective_from=(str(effective_from)
                             if effective_from is not None else None),
             effective_until=(str(effective_until)
@@ -2328,7 +2379,8 @@ def register_mt5_account_route(payload: Dict) -> Dict:
     identity.record_audit(
         principal, "account.mt5.register", "Account",
         result.get("account_id") or "",
-        {"login": login, "competition_type": competition_type,
+        {"login": login, "account_type": effective_type,
+         "competition_type": effective_type,
          "program": result.get("program"),
          "verification": result.get("verification"),
          "server_status": (result.get("server") or {}).get("status")},

@@ -1,22 +1,39 @@
 """Orchestrated MT5 registration for the website form.
 
 ``POST /accounts/mt5/register`` is one call from the browser carrying only
-``{login, password, competition_type, effective_from, effective_until}``.
-This module performs the whole registration on the server, reusing the
-same services `scripts/register_competition.py` and the individual API
+``{login, password, account_type, ...}`` where ``account_type`` is
+``monthly`` / ``wednesday`` (the For Traders competitions) or
+``ordinary`` (a general MT5 account at any broker/server). This module
+performs the whole registration on the server, reusing the same
+services `scripts/register_competition.py` and the individual API
 routes use, in the same order:
 
-    policy (from the server-side template) -> registry upsert (plain
-    kind first, never "challenge" before binding) -> vault credential
-    enrolment with the MT5 identity probe -> program binding with a
-    sourced source string -> challenge state ACTIVE (only when not
-    already ACTIVE) -> the Host's managed list (`competitions.json`)
-    -> audit of every step.
+    competition: policy (from the server-side template) -> registry
+    upsert (plain kind first, never "challenge" before binding) ->
+    vault credential enrolment with the MT5 identity probe -> program
+    binding with a sourced source string -> challenge state ACTIVE
+    (only when not already ACTIVE) -> the Host's managed list
+    (`competitions.json`) -> audit of every step.
 
-The browser never supplies the server, the provider, the program, the
-policy version, or the size: the server derives them from the
-competition type and the server-side templates, so a caller cannot
-steer a registration at a policy it chose.
+    ordinary: registry upsert -> vault credential enrolment with the
+    MT5 identity probe -> audit. No competition policy, no program
+    binding, no challenge state, and no Host managed-list entry: the
+    account is monitoring-only and no worker is started for it (the
+    Host alone starts workers, from its managed list).
+
+For a competition the browser never supplies the server, the provider,
+the program, the policy version, or the size: the server derives them
+from the competition type and the server-side templates, so a caller
+cannot steer a registration at a policy it chose. For an ordinary
+account the browser supplies the server only -- chosen from the
+known-servers list or written free-text -- and the server verifies it
+through the same identity probe before the credentials are stored; an
+unknown server is never accepted silently: it is either probe-verified
+or stored under the explicit ``stored_unverified_probe_disabled``
+state. Provider, program, policy and size are still never accepted
+from the browser: the provider is derived from the known-servers list
+(empty, honestly unknown, for a free-text server) and an ordinary
+account has no program, policy, or size at all.
 
 WHAT THIS NEVER DOES
     It never grants live consent, never binds or promotes a strategy,
@@ -31,9 +48,10 @@ response flags it "pending_terminal_capture".
 from __future__ import annotations
 
 import calendar
+import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from challenge.competition_policies import (
     COMPETITION_TYPES,
@@ -45,6 +63,66 @@ PROVIDER_FOR_TRADERS = "For Traders"
 SERVER_FOR_TRADERS = "FTTrading-Server"
 WEDNESDAY_PROGRAM = "Wednesday Clash"
 VENUE = "mt5"
+
+#: The unified form's account types: the two For Traders competitions
+#: plus a general ("ordinary") MT5 account at any broker/server.
+ACCOUNT_TYPES = (*COMPETITION_TYPES, "ordinary")
+ORDINARY_ACCOUNT_TYPE = "ordinary"
+
+#: MT5 servers this deployment already knows, server -> provider. The
+#: form offers these as the known-servers list; the provider is
+#: derived from this table server-side, never typed by the browser.
+#: Only servers with a sourced record in this codebase are listed --
+#: a guessed broker server would be a claim nobody verified. A server
+#: outside this list is still registrable as free text, but only
+#: through the identity-probe verification path (or the explicit
+#: stored-unverified state when the probe is disabled).
+KNOWN_MT5_SERVERS: Dict[str, str] = {
+    SERVER_FOR_TRADERS: PROVIDER_FOR_TRADERS,
+    # The FundedNext evaluator's cleared file records this server
+    # (operations/account_profile.py); the terminal may report it
+    # with a space ("FundedNext-Server 3"), which the probe compares
+    # case-insensitively but not space-insensitively, so the spaced
+    # spelling stays a free-text server verified by the probe.
+    "FundedNext-Server3": "FundedNext",
+}
+
+#: A free-text server name: letters, digits, space, dot, underscore,
+#: hyphen. Anything else (quotes, slashes, control characters) is
+#: refused before it can reach a terminal, a file, or a log line.
+_SERVER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]*$")
+
+
+def known_mt5_servers() -> List[Dict[str, str]]:
+    """The known-servers list the form offers (server + provider)."""
+    return [{"server": server, "provider": provider}
+            for server, provider in sorted(KNOWN_MT5_SERVERS.items())]
+
+
+def resolve_ordinary_server(server: Any) -> Dict[str, Any]:
+    """Validate an ordinary account's server and classify it.
+
+    Returns ``{resolved, server, status, known, provider}`` where
+    ``status`` is ``known`` (on the known-servers list, canonical
+    casing, provider derived) or ``free_text`` (not on the list;
+    provider honestly empty until the probe verifies the identity).
+    Raises ``ValueError`` for a missing or malformed name.
+    """
+    raw = str(server or "").strip()
+    if not raw:
+        raise ValueError(
+            "an ordinary MT5 account needs a server: choose a known "
+            "server or write the broker's server name")
+    if len(raw) > 128 or not _SERVER_NAME_RE.match(raw):
+        raise ValueError(
+            "the MT5 server name is not a usable server name "
+            "(letters, digits, space, dot, underscore, hyphen only)")
+    for known, provider in KNOWN_MT5_SERVERS.items():
+        if raw.casefold() == known.casefold():
+            return {"resolved": True, "server": known, "status": "known",
+                    "known": True, "provider": provider}
+    return {"resolved": True, "server": raw, "status": "free_text",
+            "known": False, "provider": ""}
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_COMPETITIONS_FILE = REPO_ROOT / "competitions.json"
@@ -124,8 +202,163 @@ def _parse_iso(value: Any, field: str) -> datetime:
     return moment
 
 
+def _make_audit(audit: Optional[Callable[..., None]],
+                owner_user_id: str) -> Callable[..., None]:
+    """The audit sink: injected in tests, the identity singleton live.
+
+    Audit never breaks registration, and details carry field names
+    only -- never a credential value.
+    """
+    def _audit(action: str, entity: str, entity_id: str,
+               details: Dict[str, Any]) -> None:
+        if audit is not None:
+            audit(action, entity, entity_id, details)
+            return
+        from governance.identity import identity
+
+        try:
+            identity.record_audit(
+                owner_user_id, action, entity, entity_id, details)
+        except Exception:  # noqa: BLE001 - audit never breaks registration
+            pass
+
+    return _audit
+
+
+def _enroll_credentials(*, account: Dict[str, Any], login: str,
+                        password: str, server: str, creds: Any,
+                        report: Dict[str, Any],
+                        audit: Callable[..., None],
+                        account_id: str,
+                        extra_audit: Dict[str, Any]) -> None:
+    """Probe-verify, then store, one MT5 credential set.
+
+    The identity probe is the verification path for every server,
+    known or free-text: a probe failure or identity mismatch raises
+    before anything is stored (fail closed), and a probe disabled by
+    configuration stores the credentials under the explicit
+    ``stored_unverified_probe_disabled`` state instead of pretending
+    they were verified. The password is handed to the vault only; it
+    never appears in the report or the audit row.
+    """
+    from accounts.live_authorization import (
+        LiveAuthorizationError,
+        verify_mt5_credentials,
+    )
+
+    verified = True
+    credential_values = {"login": login, "password": password,
+                         "server": server}
+    try:
+        verify_mt5_credentials(account, credential_values)
+    except LiveAuthorizationError as exc:
+        if exc.code != "mt5_identity_probe_disabled":
+            raise
+        # The probe is switched off by configuration: store the
+        # credentials unverified (the onboarding scan's degraded
+        # mode, applied to enrolment) instead of refusing with a
+        # 503 that reads as a server fault and deadlocks setup.
+        verified = False
+    cred_result = creds.set_credentials(VENUE, account_id,
+                                        credential_values)
+    report["credentials"] = {**cred_result, "stored": True}
+    report["verification"] = (
+        "verified" if verified else "stored_unverified_probe_disabled")
+    audit("account.credentials.set", "Account", account_id,
+          {"venue": VENUE,
+           "fields": list(report["credentials"].get("fields") or []),
+           "verified": verified,
+           "stored": bool(report["credentials"].get("stored")),
+           **extra_audit})
+
+
+def _register_ordinary_mt5_account(
+    *, login: str, password: str, server: Any, owner_user_id: str,
+    registry: Any, creds: Any,
+    audit: Optional[Callable[..., None]],
+    dry_run: bool) -> Dict[str, Any]:
+    """Register a general MT5 account: registry row + credentials.
+
+    Monitoring-only by construction: no competition policy, no
+    program binding, no challenge state, no Host managed-list entry
+    (so no worker starts), no live consent. The server is the one
+    field the browser chooses -- from the known-servers list or
+    free-text -- and it is verified server-side through the identity
+    probe in `_enroll_credentials` before the credentials are stored.
+    """
+    from accounts.registry import AccountRegistry
+
+    server_outcome = resolve_ordinary_server(server)
+    server_name = str(server_outcome["server"])
+    provider = str(server_outcome["provider"])
+    report: Dict[str, Any] = {
+        "program": "",
+        "account_type": ORDINARY_ACCOUNT_TYPE,
+        "competition_type": ORDINARY_ACCOUNT_TYPE,
+        "provider": provider,
+        "login": login,
+        "server": server_outcome,
+        "policy_version": None,
+        "account_size": None,
+        "policy": None,
+        "symbols": [],
+        "binding": {"bound": False, "program": "", "in_force": False},
+        "challenge_state": {"applied": False,
+                            "state": "not_applicable"},
+        "managed_list": {"action": "not_added", "enabled": False},
+        "monitoring_only": True,
+        "is_authorisation": False,
+        "baseline": {"status": "pending_terminal_capture"},
+        "dry_run": dry_run,
+    }
+    if dry_run:
+        report["would"] = {
+            "create_account": f"{login}@{server_name}",
+            "enroll_credentials": "login, password, server",
+            "verify_server": server_outcome["status"],
+            "bind_program": None,
+            "challenge_state": None,
+            "managed_list": None,
+        }
+        return report
+
+    _audit = _make_audit(audit, owner_user_id)
+
+    # 1. Account row (upsert on the venue identity). No program: an
+    #    ordinary account belongs to no competition program, and the
+    #    row must not claim one.
+    account = AccountRegistry(registry).register(
+        venue=VENUE, venue_login=login, venue_server=server_name,
+        owner_user_id=owner_user_id, provider=provider, program="",
+        binding_source=(
+            "accounts/mt5/register: ordinary MT5 registration, "
+            f"server_status={server_outcome['status']}"),
+        display_name=f"MT5 {login}@{server_name}")
+    account_id = str(account.get("account_id") or "")
+    report["account_id"] = account_id
+    report["account"] = account
+    _audit("account.register", "Account", account_id,
+           {"venue": VENUE, "owner_user_id": owner_user_id,
+            "account_type": ORDINARY_ACCOUNT_TYPE,
+            "provider": provider, "program": "",
+            "server_status": server_outcome["status"]})
+
+    # 2. Credentials, probe-verified (or explicitly unverified).
+    _enroll_credentials(
+        account=account, login=login, password=password,
+        server=server_name, creds=creds, report=report, audit=_audit,
+        account_id=account_id,
+        extra_audit={"account_type": ORDINARY_ACCOUNT_TYPE,
+                     "server_status": server_outcome["status"]})
+
+    report["ok"] = True
+    return report
+
+
 def register_mt5_account(
-    *, login: str, password: str, competition_type: str = "monthly",
+    *, login: str, password: str,
+    competition_type: Optional[str] = None,
+    account_type: Optional[str] = None, server: Optional[str] = None,
     effective_from: Optional[str] = None,
     effective_until: Optional[str] = None,
     owner_user_id: str, challenge: Any = None, registry: Any = None,
@@ -134,6 +367,13 @@ def register_mt5_account(
     dry_run: bool = False) -> Dict[str, Any]:
     """Perform one orchestrated MT5 registration. Returns the report.
 
+    ``account_type`` is the unified form's type (``monthly`` /
+    ``wednesday`` / ``ordinary``); ``competition_type`` is the older
+    spelling of the same choice and stays accepted, including
+    ``ordinary``. When both are given they must agree. ``server`` is
+    the ordinary account's chosen server and is refused for the
+    competition types, whose server is derived server-side.
+
     The password is held only long enough to hand it to the vault; it
     never appears in the returned report, in an audit row, or in an
     error. ``challenge`` / ``registry`` / ``creds`` are seams for the
@@ -141,10 +381,6 @@ def register_mt5_account(
     are omitted. With ``dry_run`` nothing is written; the report says
     what would happen.
     """
-    from accounts.live_authorization import (
-        LiveAuthorizationError,
-        verify_mt5_credentials,
-    )
     from accounts.registry import AccountRegistry, CredentialService
     from challenge.service import challenge_service as _challenge_service
     from challenge.state_machine import ChallengeState
@@ -154,16 +390,39 @@ def register_mt5_account(
     repo = registry if registry is not None else AccountRegistryRepository()
     creds = creds if creds is not None else CredentialService()
 
-    key = str(competition_type or "").strip().lower() or "monthly"
-    if key not in COMPETITION_TYPES:
+    # One type choice, two spellings: `account_type` is the unified
+    # form's field, `competition_type` the older one. Two different
+    # explicit choices are a contradiction and are refused, never
+    # silently merged; neither given keeps the monthly default.
+    key = str(competition_type or "").strip().lower()
+    chosen = str(account_type or "").strip().lower()
+    if chosen and key and chosen != key:
         raise ValueError(
-            f"unknown competition type {competition_type!r}; known types "
-            f"are {sorted(COMPETITION_TYPES)}")
+            "account_type and competition_type disagree "
+            f"({chosen!r} vs {key!r}); send one account type")
+    key = chosen or key or "monthly"
+    if key not in ACCOUNT_TYPES:
+        raise ValueError(
+            f"unknown account type {key!r}; known types "
+            f"are {sorted(ACCOUNT_TYPES)}")
     login = str(login or "").strip()
     if not login:
         raise ValueError("an MT5 login is required")
     if not str(password or ""):
         raise ValueError("an MT5 password is required")
+    if key == ORDINARY_ACCOUNT_TYPE:
+        if effective_from or effective_until:
+            raise ValueError(
+                "an ordinary MT5 account has no competition window; "
+                "effective_from/effective_until are not accepted")
+        return _register_ordinary_mt5_account(
+            login=login, password=password, server=server,
+            owner_user_id=owner_user_id, registry=repo, creds=creds,
+            audit=audit, dry_run=dry_run)
+    if str(server or "").strip():
+        raise ValueError(
+            "the competition server is derived server-side and is "
+            "not accepted from the caller")
     if not effective_from:
         raise ValueError("effective_from is required (the competition window)")
     _parse_iso(effective_from, "effective_from")
@@ -198,6 +457,7 @@ def register_mt5_account(
 
     report: Dict[str, Any] = {
         "program": program,
+        "account_type": key,
         "competition_type": key,
         "provider": provider,
         "login": login,
@@ -224,18 +484,7 @@ def register_mt5_account(
         }
         return report
 
-    def _audit(action: str, entity: str, entity_id: str,
-               details: Dict[str, Any]) -> None:
-        if audit is not None:
-            audit(action, entity, entity_id, details)
-            return
-        from governance.identity import identity
-
-        try:
-            identity.record_audit(
-                owner_user_id, action, entity, entity_id, details)
-        except Exception:  # noqa: BLE001 - audit never breaks registration
-            pass
+    _audit = _make_audit(audit, owner_user_id)
 
     # -- apply ---------------------------------------------------------
     # 1. Policy. A version that already exists is a re-run, not an
@@ -278,30 +527,11 @@ def register_mt5_account(
 
     # 3. Credentials. The vault reports the fields written, never the
     #    values; the password is never printed here or anywhere.
-    verified: Optional[bool] = None
-    credential_values = {"login": login, "password": password,
-                         "server": server}
-    verified = True
-    try:
-        verify_mt5_credentials(account, credential_values)
-    except LiveAuthorizationError as exc:
-        if exc.code != "mt5_identity_probe_disabled":
-            raise
-        # The probe is switched off by configuration: store the
-        # credentials unverified (the onboarding scan's degraded
-        # mode, applied to enrolment) instead of refusing with a
-        # 503 that reads as a server fault and deadlocks setup.
-        verified = False
-    cred_result = creds.set_credentials(
-        VENUE, account_id, credential_values)
-    report["credentials"] = {**cred_result, "stored": True}
-    report["verification"] = (
-        "verified" if verified else "stored_unverified_probe_disabled")
-    _audit("account.credentials.set", "Account", account_id,
-           {"venue": VENUE,
-            "fields": list(report["credentials"].get("fields") or []),
-            "verified": verified,
-            "stored": bool(report["credentials"].get("stored"))})
+    _enroll_credentials(
+        account=account, login=login, password=password,
+        server=server, creds=creds, report=report, audit=_audit,
+        account_id=account_id,
+        extra_audit={"account_type": key})
 
     # 4. Program binding (source is required: a binding is a claim).
     binding = challenge.bind_program(

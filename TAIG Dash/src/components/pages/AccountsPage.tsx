@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from "react";
 import type {
   AccountRow,
   Mt5RegistrationResult,
+  Mt5AccountType,
+  KnownMt5Server,
   AccountDecisionDeskView,
   AccountRiskPolicyLimits,
   AccountLearningRecord,
@@ -289,7 +291,16 @@ const PERMISSION_VALUE_LABEL: Record<string, { en: string; ar: string }> = {
   unverified: { en: "unverified", ar: "غير مُتحقَّقة" },
 };
 
-export default function AccountsPage({ lang }: { lang: Language }) {
+export default function AccountsPage({
+  lang,
+  onUpgrade,
+}: {
+  lang: Language;
+  // Navigates to the plan/subscriber surface; the plan gate below
+  // offers it before the form instead of letting a free/inactive
+  // account fill a form that can only fail.
+  onUpgrade?: () => void;
+}) {
   const en = lang === "en";
 
   // Re-read the list after a successful mutation by bumping `version`; the
@@ -399,6 +410,18 @@ export default function AccountsPage({ lang }: { lang: Language }) {
   // program, policy and size server-side; the browser never types them.
   const [competitionType, setCompetitionType] =
     useState<CompetitionType>("monthly");
+  // The unified form's account type: monthly / wednesday competitions
+  // or an ordinary MT5 account at any broker. Competition types keep
+  // their derived server; ordinary chooses its server below.
+  const [accountType, setAccountType] = useState<Mt5AccountType>("monthly");
+  const [ordinaryServer, setOrdinaryServer] = useState("");
+  const [knownServers, setKnownServers] = useState<KnownMt5Server[]>([]);
+  // Plan gate state, read from the entitlements surface: a
+  // free/inactive account is told to activate its plan before the
+  // form, with the upgrade path, instead of after a failed submit.
+  const [entitlementsLoaded, setEntitlementsLoaded] = useState(false);
+  const [subscriptionStatus, setSubscriptionStatus] =
+    useState<string | null>(null);
   const [mt5Registration, setMt5Registration] =
     useState<Mt5RegistrationResult | null>(null);
   const [actorId, setActorId] = useState<string | null>(null);
@@ -420,8 +443,15 @@ export default function AccountsPage({ lang }: { lang: Language }) {
         }
       }
     });
+    api.getMt5KnownServers().then((res) => {
+      if (mounted && res.ok && res.source === "live") {
+        setKnownServers(res.data.servers ?? []);
+      }
+    });
     api.getEntitlementsStatus().then((res) => {
       if (mounted && res.ok && res.source === "live") {
+        setEntitlementsLoaded(true);
+        setSubscriptionStatus(res.data?.subscription_status ?? null);
         const owner = res.data?.owner_override === true;
         setActorId(res.data?.actor ?? null);
         setActorEmail(res.data?.actor_email ?? null);
@@ -765,9 +795,11 @@ export default function AccountsPage({ lang }: { lang: Language }) {
   // hint means the default: For Traders.
   const quickProviderKey =
     source === "mt5"
-      ? isForTradersProvider(hint) || !hint.trim()
-        ? "fortraders"
-        : "other"
+      ? accountType === "ordinary"
+        ? "other"
+        : isForTradersProvider(hint) || !hint.trim()
+          ? "fortraders"
+          : "other"
       : cexVenue;
   const selectedForTradersProduct = forTradersCatalog.data?.account_types.find(
     (item) => item.id === forTradersProductType,
@@ -845,6 +877,15 @@ export default function AccountsPage({ lang }: { lang: Language }) {
     setChallengePolicyOptionKey(option.key);
     setHint(option.provider);
   }, [challengePolicyOptions, challengeProgram, challengePolicyOptionKey]);
+  // Free/inactive plan: no MT5 linking at all. Said explicitly
+  // before the form, with the upgrade path -- never discovered by
+  // filling the form and failing. The owner override and an active
+  // subscription pass; an unloaded entitlements read never flashes
+  // the gate.
+  const planInactive =
+    entitlementsLoaded &&
+    !ownerOverride &&
+    subscriptionStatus !== "active";
   const registrationGateMessage = ownerOverride
     ? en
       ? "Permanent owner access removes the subscription requirement. CAN_TRADE is still required."
@@ -873,6 +914,8 @@ export default function AccountsPage({ lang }: { lang: Language }) {
     setWizardNotice(null);
     setChallengeProgram(monthlyClashNameFor(new Date()));
     setCompetitionType("monthly");
+    setAccountType("monthly");
+    setOrdinaryServer("");
     setMt5Registration(null);
     setChallengePolicyOptionKey("");
     setChallengeEnrollmentSource("");
@@ -1280,14 +1323,30 @@ export default function AccountsPage({ lang }: { lang: Language }) {
       );
       return;
     }
-    const window = competitionWindowFor(competitionType, new Date());
+    const ordinary = accountType === "ordinary";
+    const submittedServer = ordinaryServer.trim();
+    if (ordinary && !submittedServer) {
+      setWizardError(
+        en
+          ? "Choose a known server or write the broker's MT5 server name."
+          : "اختر خادماً معروفاً أو اكتب اسم خادم MT5 لدى الوسيط.",
+      );
+      return;
+    }
+    const window = ordinary
+      ? null
+      : competitionWindowFor(competitionType, new Date());
     setWizardBusy(true);
     const res = await api.registerMt5Account({
       login: submittedLogin,
       password: submittedPassword,
-      competition_type: competitionType,
-      effective_from: window.from,
-      effective_until: window.until,
+      account_type: accountType,
+      ...(ordinary
+        ? { server: submittedServer }
+        : {
+            effective_from: window?.from,
+            effective_until: window?.until,
+          }),
     });
     setWizardBusy(false);
     if (!res.ok || res.source !== "live") {
@@ -1304,6 +1363,13 @@ export default function AccountsPage({ lang }: { lang: Language }) {
         en ? "server pending Hub credentials" : "الخادم بانتظار بيانات الـ Hub",
       );
     }
+    if (res.data.server?.status === "free_text") {
+      flags.push(
+        en
+          ? "free-text server, verified server-side"
+          : "خادم مكتوب يدوياً، تم التحقق منه خادمياً",
+      );
+    }
     if (res.data.verification === "stored_unverified_probe_disabled") {
       flags.push(
         en
@@ -1314,10 +1380,13 @@ export default function AccountsPage({ lang }: { lang: Language }) {
     if (res.data.ea_question) {
       flags.push(en ? "EA question pending in writing" : "سؤال الـ EA معلّق كتابياً");
     }
+    const registeredLabel =
+      res.data.program ||
+      (en ? "Ordinary MT5 account" : "حساب MT5 عادي");
     setWizardNotice(
       en
-        ? `Registered ${res.data.program} ${submittedLogin} — monitoring only.${flags.length ? ` ${flags.join("; ")}.` : ""}`
-        : `تم تسجيل ${res.data.program} ${submittedLogin} — مراقبة فقط.${flags.length ? ` ${flags.join("؛ ")}.` : ""}`,
+        ? `Registered ${registeredLabel} ${submittedLogin} — monitoring only.${flags.length ? ` ${flags.join("; ")}.` : ""}`
+        : `تم تسجيل ${registeredLabel} ${submittedLogin} — مراقبة فقط.${flags.length ? ` ${flags.join("؛ ")}.` : ""}`,
     );
   };
 
@@ -1468,15 +1537,48 @@ export default function AccountsPage({ lang }: { lang: Language }) {
               : "وصول المالك للخدمات دائم: لا يلزم تجديد اشتراك لإضافة حساب. يترك التسجيل المباشر الحساب غير متحقق ولا يفعّل التداول؛ ويظل استحقاق CAN_TRADE مطلوباً."}
           </div>
         )}
-        {!canRegister && (
-          <div style={{ ...hintStyle(en, lang), color: "#f59e0b", marginTop: 10 }}>
-            {registrationGateMessage}
+        {planInactive ? (
+          <div
+            role="status"
+            style={{
+              marginTop: 14,
+              padding: 14,
+              border: "1px solid var(--border)",
+              borderRadius: 8,
+              display: "grid",
+              gap: 8,
+              fontFamily: ff(lang),
+            }}
+          >
+            <div style={{ fontSize: "0.9rem", fontWeight: 600 }}>
+              {en
+                ? "Activate your plan first to link an MT5 account"
+                : "فعّل خطتك أولاً لربط حساب MT5"}
+            </div>
+            <div style={{ fontSize: "0.78rem", color: "var(--muted-foreground)" }}>
+              {en
+                ? "Linking an MT5 account requires an active plan. Your account is free/inactive, so the linking form is not shown."
+                : "يتطلب ربط حساب MT5 خطة مفعّلة. حسابك مجاني/غير مفعّل، لذا لا يظهر نموذج الربط."}
+            </div>
+            {onUpgrade && (
+              <div>
+                <Btn variant="primary" onClick={onUpgrade}>
+                  {en ? "Upgrade plan" : "ترقية الخطة"}
+                </Btn>
+              </div>
+            )}
           </div>
+        ) : (
+          !canRegister && (
+            <div style={{ ...hintStyle(en, lang), color: "#f59e0b", marginTop: 10 }}>
+              {registrationGateMessage}
+            </div>
+          )
         )}
 
         {/* Quick add — the first thing shown: provider, login + password,
             everything else derived. The step machine behind it is unchanged. */}
-        {step === 1 && (
+        {step === 1 && !planInactive && (
           <div className="glass-panel registry-glass-card" style={{ marginTop: 14 }}>
             <SectionLabel lang={lang}>
               {source === "mt5"
@@ -1490,6 +1592,7 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                 variant={quickProviderKey === "fortraders" ? "primary" : "ghost"}
                 onClick={() => {
                   setSource("mt5");
+                  setAccountType("monthly");
                   setCompetitionType("monthly");
                   setChallengeProgram(monthlyClashNameFor(new Date()));
                   setHint("For Traders");
@@ -1521,22 +1624,31 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                 </Btn>
               ))}
             </div>
-            {source === "mt5" && quickProviderKey === "fortraders" && (
+            {source === "mt5" && (
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
-                {(["monthly", "wednesday"] as CompetitionType[]).map((type) => (
+                {(["monthly", "wednesday", "ordinary"] as Mt5AccountType[]).map((type) => (
                   <Btn
                     key={type}
-                    variant={competitionType === type ? "primary" : "ghost"}
+                    variant={accountType === type ? "primary" : "ghost"}
                     onClick={() => {
-                      setCompetitionType(type);
-                      setChallengeProgram(competitionProgramFor(type, new Date()));
-                      setHint("For Traders");
-                      setServer("FTTrading-Server");
+                      setAccountType(type);
+                      setWizardNotice(null);
+                      if (type === "ordinary") {
+                        setHint("");
+                        setServer("");
+                      } else {
+                        setCompetitionType(type);
+                        setChallengeProgram(competitionProgramFor(type, new Date()));
+                        setHint("For Traders");
+                        setServer("FTTrading-Server");
+                      }
                     }}
                   >
                     {type === "monthly"
                       ? en ? "Monthly Clash" : "المسابقة الشهرية"
-                      : en ? "Wednesday Clash" : "مسابقة الأربعاء"}
+                      : type === "wednesday"
+                        ? en ? "Wednesday Clash" : "مسابقة الأربعاء"
+                        : en ? "Ordinary MT5 account" : "حساب MT5 عادي"}
                   </Btn>
                 ))}
               </div>
@@ -1561,10 +1673,52 @@ export default function AccountsPage({ lang }: { lang: Language }) {
                     value={secrets.password ?? ""}
                     onChange={(v) => setSecrets((s) => ({ ...s, password: v }))}
                   />
-                  <div style={{ fontSize: "0.72rem", color: "var(--muted-foreground)", fontFamily: ff(lang), paddingBottom: 6 }}>
-                    {en ? "Server (auto-derived): " : "الخادم (مشتق تلقائياً): "}
-                    {server || "FTTrading-Server"}
-                  </div>
+                  {accountType === "ordinary" ? (
+                    <label style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                      <span style={{ fontSize: "0.62rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)", letterSpacing: "0.04em" }}>
+                        {en ? "MT5 server" : "خادم MT5"}
+                      </span>
+                      <input
+                        type="text"
+                        list="mt5-known-servers"
+                        value={ordinaryServer}
+                        placeholder={
+                          en
+                            ? "known server or broker server name"
+                            : "خادم معروف أو اسم خادم الوسيط"
+                        }
+                        onChange={(e) => setOrdinaryServer(e.target.value)}
+                        autoComplete="off"
+                        style={{
+                          padding: "6px 9px",
+                          borderRadius: 5,
+                          border: "1px solid var(--border)",
+                          background: "var(--muted)",
+                          color: "var(--foreground)",
+                          fontSize: "0.78rem",
+                          fontFamily: "var(--font-body)",
+                          minWidth: 220,
+                        }}
+                      />
+                      <datalist id="mt5-known-servers">
+                        {knownServers.map((item) => (
+                          <option key={item.server} value={item.server}>
+                            {item.provider}
+                          </option>
+                        ))}
+                      </datalist>
+                      <span style={{ fontSize: "0.68rem", color: "var(--muted-foreground)", fontFamily: ff(lang) }}>
+                        {en
+                          ? "Choose a known server or write the broker's server; it is verified server-side before anything is stored."
+                          : "اختر خادماً معروفاً أو اكتب خادم الوسيط؛ يتم التحقق منه خادمياً قبل حفظ أي شيء."}
+                      </span>
+                    </label>
+                  ) : (
+                    <div style={{ fontSize: "0.72rem", color: "var(--muted-foreground)", fontFamily: ff(lang), paddingBottom: 6 }}>
+                      {en ? "Server (auto-derived): " : "الخادم (مشتق تلقائياً): "}
+                      {server || "FTTrading-Server"}
+                    </div>
+                  )}
                 </>
               ) : (
                 <>
@@ -1606,9 +1760,13 @@ export default function AccountsPage({ lang }: { lang: Language }) {
             <div style={{ display: "grid", gap: 4, marginTop: 12, padding: 10, border: "1px solid var(--border)", borderRadius: 8, fontSize: "0.72rem", fontFamily: ff(lang) }}>
               <div>
                 <span style={{ color: "var(--muted-foreground)" }}>{en ? "Program (derived): " : "البرنامج (مشتق): "}</span>
-                {(selectedChallengePolicyOption?.program || challengeProgram.trim()) ||
-                  (en ? "choose a competition in the details step below" : "اختر مسابقة في خطوة التفاصيل أدناه")}
-                {!selectedChallengePolicyOption && isDefaultMonthlyProgram && (
+                {accountType === "ordinary"
+                  ? en
+                    ? "none — ordinary MT5 account, monitoring only"
+                    : "لا يوجد — حساب MT5 عادي، مراقبة فقط"
+                  : (selectedChallengePolicyOption?.program || challengeProgram.trim()) ||
+                    (en ? "choose a competition in the details step below" : "اختر مسابقة في خطوة التفاصيل أدناه")}
+                {accountType !== "ordinary" && !selectedChallengePolicyOption && isDefaultMonthlyProgram && (
                   <span style={{ color: "var(--muted-foreground)" }}>
                     {en ? " (default)" : " (افتراضي)"}
                   </span>
@@ -1616,7 +1774,11 @@ export default function AccountsPage({ lang }: { lang: Language }) {
               </div>
               <div>
                 <span style={{ color: "var(--muted-foreground)" }}>{en ? "Instruments (derived): " : "الأدوات (مشتقة): "}</span>
-                {(selectedChallengePolicyOption?.program || challengeProgram.trim())
+                {accountType === "ordinary"
+                  ? en
+                    ? "none — no competition policy"
+                    : "لا يوجد — بلا سياسة مسابقة"
+                  : (selectedChallengePolicyOption?.program || challengeProgram.trim())
                   ? derivedInstrumentsFor(
                       selectedChallengePolicyOption?.program || challengeProgram.trim(),
                       en,
@@ -1626,7 +1788,13 @@ export default function AccountsPage({ lang }: { lang: Language }) {
               </div>
               <div>
                 <span style={{ color: "var(--muted-foreground)" }}>{en ? "Position sizing (derived): " : "حجم المركز (مشتق): "}</span>
-                {en ? "6% of equity — pilot cap" : "٦٪ من رأس المال — سقف تجريبي"}
+                {accountType === "ordinary"
+                  ? en
+                    ? "none — no policy, monitoring only"
+                    : "لا يوجد — بلا سياسة، مراقبة فقط"
+                  : en
+                    ? "6% of equity — pilot cap"
+                    : "٦٪ من رأس المال — سقف تجريبي"}
               </div>
             </div>
             <div style={{ display: "flex", gap: 8, marginTop: 12, flexWrap: "wrap" }}>
@@ -1647,7 +1815,9 @@ export default function AccountsPage({ lang }: { lang: Language }) {
               <div role="status" style={{ display: "grid", gap: 4, marginTop: 12, padding: 10, border: "1px solid var(--border)", borderRadius: 8, fontSize: "0.72rem", fontFamily: ff(lang) }}>
                 <div>
                   <span style={{ color: "var(--muted-foreground)" }}>{en ? "Registered: " : "تم التسجيل: "}</span>
-                  {mt5Registration.program} {mt5Registration.account?.venue_login ?? ""}
+                  {mt5Registration.program ||
+                    (en ? "Ordinary MT5 account" : "حساب MT5 عادي")}{" "}
+                  {mt5Registration.account?.venue_login ?? ""}
                 </div>
                 <div>
                   <span style={{ color: "var(--muted-foreground)" }}>{en ? "Verification: " : "التحقق: "}</span>
@@ -1682,7 +1852,7 @@ export default function AccountsPage({ lang }: { lang: Language }) {
           </div>
         )}
 
-        {step === 1 && (
+        {step === 1 && !planInactive && (
           <div style={{ marginTop: 12 }}>
             <div style={{ fontSize: "0.68rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)", letterSpacing: "0.07em", marginBottom: 8 }}>
               {en ? "SETUP DETAILS — SOURCE, TYPE & DISCOVERY" : "تفاصيل الإعداد — المصدر والنوع والاكتشاف"}

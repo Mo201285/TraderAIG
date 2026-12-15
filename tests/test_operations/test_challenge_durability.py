@@ -52,6 +52,10 @@ class Backend:
         env = dict(os.environ)
         env.update({
             "TRADERAIG_DB_PATH": str(self.db_path),
+            # Unified-entry seeding provisions profile + clearance;
+            # keep both beside the throwaway database, never config/.
+            "TRADERAIG_ACCOUNT_PROFILES_PATH": str(
+                self.db_path.parent / "config" / "account_profiles.json"),
             "TRADERAIG_AUTH": "0",
             "TRADERAIG_PERSIST": "1",
             "TRADERAIG_STATE_REDIS": "0",
@@ -152,6 +156,10 @@ class Backend:
         that correctly refuse until a principal and an owned registry row exist.
         Seed them over HTTP on the throwaway backend, so the test exercises the
         same control plane a real operator uses and never touches `.data`.
+        The account enters through the unified MT5 entry (step 4 closed
+        direct registration): an ordinary account on a free-text server,
+        stored unverified because this backend runs no identity probe --
+        which is declared state, and does not block the baseline routes.
         """
         user = self.post("/users", {"email": DURABILITY_OWNER_EMAIL,
                                     "display_name": "Durability owner"})
@@ -160,12 +168,12 @@ class Backend:
         plan = self.post(f"/users/{uid}/subscription/activate",
                          {"plan": "institutional"})
         assert "_status" not in plan, plan
-        account = self.post("/accounts", {
-            "venue": "mt5", "venue_login": login, "venue_server": "DURABILITY",
-            "display_name": label,
+        account = self.post("/accounts/mt5/register", {
+            "login": login, "password": "pw",
+            "account_type": "ordinary", "server": "DURABILITY",
         })
-        assert "_status" not in account and account.get("account"), account
-        return str(account["account"]["account_id"])
+        assert "_status" not in account and account.get("account_id"), account
+        return str(account["account_id"])
 
 
 @pytest.fixture

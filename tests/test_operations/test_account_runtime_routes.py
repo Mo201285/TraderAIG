@@ -57,6 +57,11 @@ def temp_vault(tmp_path, monkeypatch):
             "terminal_identity": "verified-test-terminal",
         },
     )
+    # Unified-entry registration provisions profile + empty clearance;
+    # keep both under tmp, never the live config/ registry.
+    monkeypatch.setenv(
+        "TRADERAIG_ACCOUNT_PROFILES_PATH",
+        str(tmp_path / "config" / "account_profiles.json"))
     return test_vault
 
 
@@ -136,12 +141,18 @@ def supervisor(monkeypatch, registry, temp_vault):
 
 
 def _register_mt5(client, login="TEST-ACCT-1", server="FTTrading-Server"):
-    return client.post("/accounts", json={
-        "venue": "mt5", "venue_login": login, "venue_server": server,
-        "display_name": "Live challenge"})
+    """Link through the unified MT5 entry (step 4 closed direct
+    registration): an ordinary account, probe-verified by the
+    temp_vault fixture's fake probe, monitoring-only. The response
+    carries the account row under ``account``, as before."""
+    return client.post("/accounts/mt5/register", json={
+        "login": login, "password": "pw", "account_type": "ordinary",
+        "server": server})
 
 
 def _enroll(client, account_id):
+    """Credential rotation (step 4: first enrolment happens inside the
+    unified entry; this PUT rotates the enrolled set, re-verified)."""
     return client.put(f"/accounts/{account_id}/credentials", json={
         "login": "TEST-ACCT-1", "password": "pw", "server": "FTTrading-Server"})
 

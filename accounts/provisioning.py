@@ -31,12 +31,17 @@ binds no strategy, and starts no worker.
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+#: `TRADERAIG_ACCOUNT_PROFILES_PATH` overrides the registry location
+#: (same knob shape as `TRADERAIG_DB_PATH`, read at call time) so tests
+#: provisioning through the unified entry never write the live
+#: `config/` registry; the clearance dir follows as its sibling.
 DEFAULT_PROFILES_PATH = REPO_ROOT / "config" / "account_profiles.json"
 DEFAULT_CLEARANCE_DIR = REPO_ROOT / "config" / "clearance"
 
@@ -172,7 +177,9 @@ def ensure_profile_and_clearance(
         raise ProvisioningError(
             "provisioning needs the account login and server")
     profiles_file = (Path(profiles_path) if profiles_path is not None
-                     else DEFAULT_PROFILES_PATH)
+                     else Path(os.getenv(
+                         "TRADERAIG_ACCOUNT_PROFILES_PATH") or
+                         DEFAULT_PROFILES_PATH))
     clearance_root = (Path(clearance_dir) if clearance_dir is not None
                       else profiles_file.parent / "clearance")
     name = profile_name_for(login, server)

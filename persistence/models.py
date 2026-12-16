@@ -1180,3 +1180,48 @@ class ExecutionScorecardDB(Base):
             name="uq_execution_scorecard_account_trade",
         ),
     )
+
+
+class AgenticMessageDB(Base):
+    """One documented shadow message/task (Agentic AI, shadow phase).
+
+    Design adopted 2026-12-16: six teams with written bounded
+    authority communicate through an audited log, never free chat.
+    This table is the shadow audit register only -- it observes and
+    records, trades nothing, governs nothing (the cloud never
+    governs), and no row can grant consent, open a clearance,
+    promote a strategy, raise a risk limit, publish, or promise a
+    return; a decision is the owner's tap and is never self-recorded
+    here. One account per message, totals never combined; ``mode``
+    records December monitor-only protection. Unique per
+    (team_id, message_ref) when a ref is supplied: a re-record is
+    the same message, not a second voice.
+    """
+
+    __tablename__ = "agentic_messages"
+
+    message_id: Mapped[str] = mapped_column(
+        String(64), primary_key=True)
+    message_ref: Mapped[str] = mapped_column(
+        String(255), default="", index=True)
+    team_id: Mapped[str] = mapped_column(String(32), index=True)
+    kind: Mapped[str] = mapped_column(String(32), index=True)
+    status: Mapped[str] = mapped_column(
+        String(32), default="proposed", index=True)
+    goal: Mapped[str] = mapped_column(String(255), default="")
+    account_id: Mapped[str] = mapped_column(
+        String(64), default="", index=True)
+    evidence_ref: Mapped[str] = mapped_column(String(255))
+    requested_action: Mapped[str] = mapped_column(
+        String(64), default="")
+    summary: Mapped[str] = mapped_column(Text, default="")
+    mode: Mapped[str] = mapped_column(String(32), default="shadow")
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[float] = mapped_column(Float, default=0.0)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "team_id", "message_ref",
+            name="uq_agentic_message_team_ref",
+        ),
+    )

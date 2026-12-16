@@ -100,6 +100,32 @@ const UI: Record<string, Record<string, string>> = {
     autonomousTab: "Autonomous Ops",
     recommendationsTab: "Recommended Research",
     scorecardsTab: "Execution Scorecards",
+    agenticTab: "Agentic Teams",
+    agenticTitle: "Agentic AI teams — shadow phase",
+    agenticHint:
+      "Six teams with written bounded authority observe and write a documented audit log only — no live effect, no trading from the browser, governance never on the cloud. A decision is the owner tap alone; December accounts are monitor-only.",
+    loadingAgentic: "Reading the shadow team log…",
+    emptyAgenticTitle: "No shadow messages yet",
+    emptyAgenticHint:
+      "Messages appear after a team records one with an evidence reference; none are invented here.",
+    errorAgenticTitle: "Shadow teams unreachable",
+    errorAgenticHint:
+      "The surface reads the shadow route and it could not be reached.",
+    disabledAgenticTitle: "Agentic team is disabled",
+    disabledAgenticHint:
+      "The flag is off on this deployment, so no message is recorded and no team acts; this is a named state, not zero work.",
+    agenticShadowLabel: "Shadow · no live effect",
+    agenticOwnsLabel: "Owns",
+    agenticNeverLabel: "Never",
+    agenticOutputLabel: "Output",
+    agenticGapLabel: "Named gap",
+    agenticLiveLabel: "Live components",
+    agenticDepartmentsLabel: "Departments",
+    agenticWaitingTitle: "Waiting for the owner",
+    agenticNoWaiting: "No decision pack is waiting.",
+    agenticLogTitle: "Documented audit log",
+    agenticEvidenceLabel: "Evidence",
+    agenticResourceLabel: "Resource guard",
     scorecardsTitle: "Per-execution scorecards",
     scorecardsHint:
       "One card per settled trade for the selected account only — totals are never combined. Alerts are visibility only; governance alone decides. December accounts are monitor-only.",
@@ -291,6 +317,32 @@ const UI: Record<string, Record<string, string>> = {
     autonomousTab: "العمليات الذاتية",
     recommendationsTab: "البحث الموصى به",
     scorecardsTab: "بطاقات تقييم التنفيذ",
+    agenticTab: "فرق الوكلاء",
+    agenticTitle: "فرق Agentic AI — المرحلة الظلية",
+    agenticHint:
+      "ستة فرق بسلطة محدودة مكتوبة تراقب وتكتب سجل تدقيق موثقاً فقط — بلا أثر حي، بلا تداول من المتصفح، وحوكمة لا تكون على السحابة أبداً. القرار نقرة المالك وحده؛ وحسابات ديسمبر رصد فقط.",
+    loadingAgentic: "جارٍ قراءة سجل الفرق الظلي…",
+    emptyAgenticTitle: "لا رسائل ظلية بعد",
+    emptyAgenticHint:
+      "تظهر الرسائل بعد أن يسجل فريق واحدة بمرجع دليل؛ لا شيء يُخترع هنا.",
+    errorAgenticTitle: "الفرق الظلية غير قابلة للوصول",
+    errorAgenticHint:
+      "يقرأ السطح مسار الظل ولم يمكن الوصول إليه.",
+    disabledAgenticTitle: "فريق الوكلاء معطّل",
+    disabledAgenticHint:
+      "العلم مطفأ في هذا النشر فلا تُسجل رسالة ولا يتصرف فريق؛ هذه حالة مسماة لا صفر عمل.",
+    agenticShadowLabel: "ظلي · بلا أثر حي",
+    agenticOwnsLabel: "يملك",
+    agenticNeverLabel: "لا يملك أبداً",
+    agenticOutputLabel: "المخرج",
+    agenticGapLabel: "الفجوة المسماة",
+    agenticLiveLabel: "المكونات الحية",
+    agenticDepartmentsLabel: "الأقسام",
+    agenticWaitingTitle: "بانتظار المالك",
+    agenticNoWaiting: "لا حزمة قرار تنتظر.",
+    agenticLogTitle: "سجل التدقيق الموثق",
+    agenticEvidenceLabel: "الدليل",
+    agenticResourceLabel: "حارس الموارد",
     scorecardsTitle: "بطاقات التقييم عند كل تنفيذ",
     scorecardsHint:
       "بطاقة لكل صفقة مسوّاة للحساب المحدد فقط — الإجماليات لا تُجمع أبداً. التنبيهات رؤية فقط والحوكمة وحدها تقرر. حسابات ديسمبر رصد فقط.",
@@ -522,6 +574,8 @@ export default function LearningPage({ lang }: { lang: Language }) {
     };
   }, [selectedScorecardAccount?.account_id, version]);
   const scorecardData = scorecards?.data ?? null;
+  const agentic = useData(() => api.getAgenticShadow(), version);
+  const agenticData = agentic.source === "live" ? agentic.data : null;
 
   const buildDraft = async (proposal: LearningGenerationProposal) => {
     if (!splitLive) return;
@@ -609,6 +663,7 @@ export default function LearningPage({ lang }: { lang: Language }) {
     { id: "autonomous", label: t.autonomousTab },
     { id: "recommendations", label: t.recommendationsTab },
     { id: "scorecards", label: t.scorecardsTab },
+    { id: "agentic", label: t.agenticTab },
   ];
 
   const num2 = (x: unknown): string => Number(x ?? 0).toFixed(2);
@@ -1467,6 +1522,137 @@ export default function LearningPage({ lang }: { lang: Language }) {
                 {scorecardData.note ? (
                   <div style={{ fontSize: "0.66rem", fontFamily: ff(lang), color: "var(--muted-foreground)", marginTop: 8 }}>
                     {scorecardData.note}
+                  </div>
+                ) : null}
+              </div>
+            )}
+          </Card>
+        </div>
+      )}
+
+
+      {tab === "agentic" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
+          <Card style={{ borderTop: "3px solid #c9a227" }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 4, flexWrap: "wrap" }}>
+              <SectionLabel lang={lang}>{t.agenticTitle}</SectionLabel>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <StateChip label={t.agenticShadowLabel} color="#c9a227" />
+                <StateChip label={t.decemberMonitorLabel} color="#0c2d4d" />
+                <StateChip
+                  label={agenticData ? field(agenticData.state) : agentic.source === "loading" ? (rtl ? "جارٍ" : "LOADING") : (rtl ? "متوقف" : "DOWN")}
+                  color={agenticData?.enabled ? "#22c55e" : "#f59e0b"}
+                />
+              </div>
+            </div>
+            <div style={{ fontSize: "0.72rem", fontFamily: ff(lang), color: "var(--muted-foreground)", marginBottom: 10 }}>
+              {t.agenticHint}
+            </div>
+            {agentic.source === "loading" ? (
+              <LoadingState label={t.loadingAgentic} lang={lang} />
+            ) : !agenticData ? (
+              <ErrorState title={t.errorAgenticTitle} hint={t.errorAgenticHint} lang={lang} />
+            ) : !agenticData.enabled ? (
+              <div>
+                <EmptyState title={t.disabledAgenticTitle} hint={t.disabledAgenticHint} lang={lang} />
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: "0.6rem", marginTop: 10 }}>
+                  {agenticData.teams.map((team) => (
+                    <div key={team.team_id} style={{ border: "1px solid var(--border)", borderTop: "3px solid #0c2d4d", borderRadius: 6, padding: "0.6rem" }}>
+                      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 4 }}>
+                        <span style={{ fontFamily: ff(lang), fontSize: "0.78rem", fontWeight: 600 }}>{rtl ? team.name_ar : team.name_en}</span>
+                        <StateChip label={field(team.state)} color="#c9a227" />
+                      </div>
+                      <div style={{ fontSize: "0.66rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                        {t.agenticOwnsLabel}: {team.owns.join(" · ")}
+                      </div>
+                      <div style={{ fontSize: "0.66rem", fontFamily: "var(--font-mono)", color: "#ef4444" }}>
+                        {t.agenticNeverLabel}: {team.never.join(" · ")}
+                      </div>
+                      <div style={{ fontSize: "0.66rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                        {t.agenticOutputLabel}: {field(team.output)} · {field(team.authority)} · {field(team.live_effect)}
+                      </div>
+                      <div style={{ fontSize: "0.66rem", fontFamily: ff(lang), color: "var(--muted-foreground)" }}>
+                        {t.agenticGapLabel}: {field(team.named_gap)}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: "0.6rem", marginBottom: 12 }}>
+                  {agenticData.teams.map((team) => (
+                    <div key={team.team_id} style={{ border: "1px solid var(--border)", borderTop: "3px solid #0c2d4d", borderRadius: 6, padding: "0.6rem" }}>
+                      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 4 }}>
+                        <span style={{ fontFamily: ff(lang), fontSize: "0.78rem", fontWeight: 600 }}>{rtl ? team.name_ar : team.name_en}</span>
+                        <StateChip label={field(team.state)} color="#c9a227" />
+                        <span style={{ marginInlineStart: "auto", fontFamily: "var(--font-mono)", fontSize: "0.7rem" }}>
+                          {team.messages_in_window ?? 0}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: "0.66rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                        {t.agenticOwnsLabel}: {team.owns.join(" · ")}
+                      </div>
+                      <div style={{ fontSize: "0.66rem", fontFamily: "var(--font-mono)", color: "#ef4444" }}>
+                        {t.agenticNeverLabel}: {team.never.join(" · ")}
+                      </div>
+                      <div style={{ fontSize: "0.66rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                        {t.agenticOutputLabel}: {field(team.output)} · {field(team.authority)} · {field(team.live_effect)}
+                      </div>
+                      <div style={{ fontSize: "0.66rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                        {t.agenticLiveLabel}: {team.live_components.join(" · ")}
+                      </div>
+                      <div style={{ fontSize: "0.66rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                        {t.agenticDepartmentsLabel}: {team.departments.join(" · ")}
+                      </div>
+                      <div style={{ fontSize: "0.66rem", fontFamily: ff(lang), color: "var(--muted-foreground)" }}>
+                        {t.agenticGapLabel}: {field(team.named_gap)}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                {agenticData.resource_guard ? (
+                  <div style={{ fontSize: "0.66rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)", marginBottom: 10 }}>
+                    {t.agenticResourceLabel}: {agenticData.resource_guard.min_free_mb}MB · {agenticData.resource_guard.max_concurrent_shadow_agents} · {agenticData.resource_guard.priority_teams.join(" · ")}
+                  </div>
+                ) : null}
+                <SectionLabel lang={lang}>{t.agenticWaitingTitle}</SectionLabel>
+                {agenticData.waiting_queue.length === 0 ? (
+                  <div style={{ fontSize: "0.72rem", fontFamily: ff(lang), color: "var(--muted-foreground)", marginBottom: 10 }}>
+                    {t.agenticNoWaiting}
+                  </div>
+                ) : agenticData.waiting_queue.map((msg) => (
+                  <div key={msg.message_id} style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", padding: "6px 0", borderTop: "1px solid var(--border)" }}>
+                    <StateChip label={field(msg.team_id)} color="#0c2d4d" />
+                    <StateChip label={field(msg.status)} color="#c9a227" />
+                    <span style={{ fontSize: "0.72rem", fontFamily: ff(lang) }}>{field(msg.summary)}</span>
+                    <span style={{ fontSize: "0.64rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                      {t.agenticEvidenceLabel}: {field(msg.evidence_ref)} · {field(msg.account_id)} · {field(msg.mode)}
+                    </span>
+                  </div>
+                ))}
+                <SectionLabel lang={lang}>{t.agenticLogTitle}</SectionLabel>
+                {agenticData.messages.length === 0 ? (
+                  <EmptyState title={t.emptyAgenticTitle} hint={t.emptyAgenticHint} lang={lang} />
+                ) : agenticData.messages.map((msg) => (
+                  <div key={msg.message_id} style={{ borderTop: "1px solid var(--border)", padding: "8px 0" }}>
+                    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 4 }}>
+                      <StateChip label={field(msg.team_id)} color="#0c2d4d" />
+                      <StateChip label={field(msg.kind)} color="#c9a227" />
+                      <StateChip label={field(msg.status)} color="#64748b" />
+                      <span style={{ fontSize: "0.72rem", fontFamily: ff(lang) }}>{field(msg.summary)}</span>
+                      <span style={{ marginInlineStart: "auto", fontSize: "0.64rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                        {new Date(msg.created_at * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC
+                      </span>
+                    </div>
+                    <div style={{ fontSize: "0.66rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                      {field(msg.goal)} · {t.agenticEvidenceLabel}: {field(msg.evidence_ref)} · {field(msg.account_id)} · {field(msg.requested_action)} · {field(msg.mode)} · {field(msg.live_effect)}
+                    </div>
+                  </div>
+                ))}
+                {agenticData.note ? (
+                  <div style={{ fontSize: "0.66rem", fontFamily: ff(lang), color: "var(--muted-foreground)", marginTop: 8 }}>
+                    {agenticData.note}
                   </div>
                 ) : null}
               </div>

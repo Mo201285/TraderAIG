@@ -452,6 +452,55 @@ export interface DeviceScorecards {
   note?: string;
 }
 
+export interface AgenticTeamView {
+  team_id: string;
+  name_en: string;
+  name_ar: string;
+  state: string;
+  authority: string;
+  live_effect: string;
+  owns: string[];
+  never: string[];
+  output: string;
+  departments: string[];
+  live_components: string[];
+  named_gap: string;
+  messages_in_window?: number;
+}
+
+export interface AgenticMessageView {
+  message_id: string;
+  message_ref: string;
+  team_id: string;
+  kind: string;
+  status: string;
+  goal: string;
+  account_id: string;
+  evidence_ref: string;
+  requested_action: string;
+  summary: string;
+  mode: string;
+  live_effect: string;
+  created_at: number;
+}
+
+export interface AgenticShadow {
+  ok: boolean;
+  enabled: boolean;
+  state: string;
+  authority: string;
+  live_effect: string;
+  teams: AgenticTeamView[];
+  messages: AgenticMessageView[];
+  waiting_queue: AgenticMessageView[];
+  resource_guard?: {
+    min_free_mb: number;
+    max_concurrent_shadow_agents: number;
+    priority_teams: string[];
+  };
+  note?: string;
+}
+
 export type DeviceResult<T> = {
   data: T | null;
   stale: boolean;
@@ -3892,6 +3941,16 @@ export const api = {
       "scorecards",
       `/device/accounts/${encodeURIComponent(accountId)}/scorecards${qs}`,
     );
+  },
+  async getAgenticShadow(): Promise<Envelope<AgenticShadow | null>> {
+    if (!health.live) return { ok: false, data: null, source: "mock" };
+    try {
+      const res = await authorizedFetch("/ops/agentic/shadow");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: (await res.json()) as AgenticShadow, source: "live" };
+    } catch (e) {
+      return { ok: false, data: null, source: "mock", error: String(e) };
+    }
   },
   // --- merged from repo (alerts/referrals/runtime) ---
   async startAccountRuntime(

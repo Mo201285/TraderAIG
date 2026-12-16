@@ -14726,6 +14726,77 @@ def device_account_scorecards(account_id: str, limit: int = 50) -> Dict:
     }
 
 
+@app.get("/ops/agentic/shadow")
+def agentic_shadow(limit: int = 100) -> Dict:
+    """Read-only Agentic AI shadow surface (design adopted 2026-12-16).
+
+    Six teams with written bounded authority, the documented audit
+    log, and the owner's waiting queue -- display only. The shadow
+    phase observes and records; it trades nothing, governs nothing
+    (the cloud never governs), and a decision is the owner's tap
+    alone. With the flag off the state is named, never an empty
+    team map pretending to be a measurement.
+    """
+    from operations.agentic_team import (  # noqa: PLC0415
+        AgenticTeam, agentic_enabled_by_env, team_registry)
+
+    if not agentic_enabled_by_env():
+        return {
+            "ok": True,
+            "enabled": False,
+            "state": "agentic_team_disabled",
+            "authority": "bounded_written",
+            "live_effect": "none",
+            "teams": team_registry(),
+            "messages": [],
+            "waiting_queue": [],
+            "note": ("the shadow flag is off on this deployment; "
+                     "no message is recorded and no team acts"),
+        }
+    from persistence.db import make_live_session  # noqa: PLC0415
+
+    session = make_live_session()
+    try:
+        snapshot = AgenticTeam(session).snapshot(
+            limit=max(1, min(int(limit), 500)))
+    finally:
+        session.close()
+    return {"ok": True, **snapshot}
+
+
+@app.post("/ops/agentic/shadow/messages")
+def agentic_shadow_record(payload: Optional[Dict] = None) -> Dict:
+    """Record one documented shadow message/task (audit log only).
+
+    Guarded like other operator writes. Forbidden requested
+    actions, self-recorded decisions, missing evidence references,
+    multi-account messages, and execution-touching proposals for
+    December-protected accounts are refused by name (409 with the
+    named code). Nothing recorded here trades or governs.
+    """
+    _guard(Entitlement.CAN_MANAGE_RISK)
+    from operations.agentic_team import (  # noqa: PLC0415
+        AgenticError, AgenticTeam)
+    from operations.per_execution_wiring import (  # noqa: PLC0415
+        is_december_protected)
+    from persistence.db import make_live_session  # noqa: PLC0415
+
+    body = dict(payload or {})
+    account_id = str(body.get("account_id") or "").strip()
+    if account_id and "december_protected" not in body:
+        body["december_protected"] = is_december_protected(account_id)
+    session = make_live_session()
+    try:
+        try:
+            recorded = AgenticTeam(session).record(body)
+        except AgenticError as exc:
+            raise HTTPException(
+                status_code=409, detail=exc.code) from exc
+    finally:
+        session.close()
+    return {"ok": True, "message": recorded, "live_effect": "none"}
+
+
 @app.get("/execution/truth")
 def execution_truth() -> Dict:
     """Read-only Execution Truth plane (spec section 7 line 118)."""

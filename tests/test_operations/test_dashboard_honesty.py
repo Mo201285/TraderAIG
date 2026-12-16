@@ -2921,6 +2921,87 @@ def test_scorecard_surface_is_bilingual_with_named_states():
         assert state in body
 
 
+
+def test_agentic_shadow_surface_reads_registered_route_end_to_end():
+    """The agentic tab reads one registered shadow route.
+
+    Agentic design sections 4-6: display/manage only inside the
+    Learning Center -- GET /ops/agentic/shadow through the service
+    layer, no postJson anywhere on the page, no browser trading.
+    """
+    service = _strip_comments(_read(DASH / "lib" / "api.ts"))
+    server = _read(REPO / "operations" / "api.py")
+    page = _strip_comments(_read(LEARN_PAGE))
+    assert '"/ops/agentic/shadow"' in service
+    assert '@app.get("/ops/agentic/shadow")' in server
+    assert "async getAgenticShadow(" in service
+    assert "api.getAgenticShadow(" in page
+    assert '{ id: "agentic", label: t.agenticTab }' in page
+    assert "postJson(" not in page
+
+
+def test_agentic_shadow_surface_derives_from_payload():
+    """Every team/log figure dips the payload; nothing invented.
+
+    Bounded authority (owns/never/output), the named gap, the
+    waiting queue, the audit log and the resource guard render
+    from payload fields; shadow and December monitor-only are
+    declared, never a live claim.
+    """
+    body = _strip_comments(_read(LEARN_PAGE))
+    for field in (".teams", ".messages", ".waiting_queue",
+                  ".resource_guard", ".team_id", ".name_en",
+                  ".name_ar", ".owns", ".never", ".output",
+                  ".departments", ".live_components", ".named_gap",
+                  ".messages_in_window", ".kind", ".status",
+                  ".goal", ".account_id", ".evidence_ref",
+                  ".requested_action", ".summary", ".mode",
+                  ".enabled", ".state", ".authority",
+                  ".live_effect", ".min_free_mb",
+                  ".max_concurrent_shadow_agents",
+                  ".priority_teams"):
+        assert re.search(rf"{re.escape(field)}\b", body), (
+            f"the agentic surface stopped deriving: {field}")
+    assert "#c9a227" in body and "#0c2d4d" in body, (
+        "the agentic surface lost the navy/gold identity")
+
+
+def test_agentic_shadow_surface_is_bilingual_with_named_states():
+    """EN + AR copy, and disabled/empty/unreachable stay distinct.
+
+    A disabled flag is a named state, never zero teams acting; an
+    empty log and an unreachable route render their own states.
+    """
+    body = _strip_comments(_read(LEARN_PAGE))
+    en_at = body.find("  en: {")
+    ar_at = body.find("  ar: {")
+    ar_end = body.find("\n};", ar_at)
+    en = body[en_at:ar_at]
+    ar = body[ar_at:ar_end]
+    keys = (
+        "agenticTab", "agenticTitle", "agenticHint",
+        "loadingAgentic", "emptyAgenticTitle", "emptyAgenticHint",
+        "errorAgenticTitle", "errorAgenticHint",
+        "disabledAgenticTitle", "disabledAgenticHint",
+        "agenticShadowLabel", "agenticOwnsLabel",
+        "agenticNeverLabel", "agenticOutputLabel",
+        "agenticGapLabel", "agenticLiveLabel",
+        "agenticDepartmentsLabel", "agenticWaitingTitle",
+        "agenticNoWaiting", "agenticLogTitle",
+        "agenticEvidenceLabel", "agenticResourceLabel",
+    )
+    missing = []
+    for key in keys:
+        if f"{key}:" not in en:
+            missing.append(f"{key}: missing (EN)")
+        if f"{key}:" not in ar:
+            missing.append(f"{key}: missing (AR)")
+        if f"t.{key}" not in body:
+            missing.append(f"{key}: never referenced from the render")
+    assert not missing, "; ".join(missing)
+    for state in ("LoadingState", "EmptyState", "ErrorState"):
+        assert state in body
+
 SERVICES_PAGE = DASH / "components" / "pages" / "ServicesCenterPage.tsx"
 
 

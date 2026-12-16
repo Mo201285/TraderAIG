@@ -2955,8 +2955,20 @@ def verify_account_identity(account_id: str) -> Dict:
                 "code": exc.code, "message": str(exc)}) from exc
         queued = _queue_link_sync_for_account(account_id, principal)
         if queued is None:
-            raise HTTPException(status_code=exc.status_code, detail={
-                "code": exc.code, "message": str(exc)}) from exc
+            # No complete cloud credential to hand the device (erased
+            # after a refused verification, by design): queueing would
+            # strand, and the raw probe-disabled 503 reads as a server
+            # fault on every account. Name the real exit instead --
+            # re-link through the unified entry, which stores the
+            # credential and queues device verification in one call.
+            raise HTTPException(status_code=409, detail={
+                "code": "mt5_credential_reentry_required",
+                "message": "no stored credential is available for "
+                           "device verification on this deployment; "
+                           "re-link the account through the unified "
+                           "MT5 entry to store the credential and "
+                           "queue device verification",
+                "unified_entry": "POST /accounts/mt5/register"}) from exc
         identity.record_audit(
             principal, "account.link_sync.queued", "Account", account_id,
             {"request_id": queued.get("request_id"),

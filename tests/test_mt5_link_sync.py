@@ -474,3 +474,29 @@ def test_reverify_on_cloud_queues_instead_of_dead_503(
     assert body["link_sync"]["state"] == "pending_device_verification"
     assert body["verification"]["status"] == "stored_unverified"
     assert PASSWORD not in resp.text
+
+
+def test_reverify_without_cloud_credential_names_reentry_not_503(
+        client, session, monkeypatch, fake_credentials):
+    account = _seed_cloud_account(session, _unique("login"))
+    fake_credentials.store.pop(account["account_id"], None)
+    monkeypatch.setattr(
+        "operations.api._live_authorization_access",
+        lambda account_id: ("cloud-owner-1", {
+            "caller_authenticated": True, "ownership_verified": True}))
+    monkeypatch.setattr("operations.api._guard", lambda *args, **kwargs: {})
+
+    class _Service:
+        def reverify(self, account_id, owner_user_id):
+            raise LiveAuthorizationError(
+                "mt5_identity_probe_disabled", "probe off", 503)
+
+    monkeypatch.setattr(
+        "accounts.live_authorization.AccountLiveAuthorizationService",
+        _Service)
+    resp = client.post(f"/accounts/{account['account_id']}/verify-identity",
+                       json={})
+    assert resp.status_code == 409
+    detail = resp.json()["detail"]
+    assert detail["code"] == "mt5_credential_reentry_required"
+    assert detail["unified_entry"] == "POST /accounts/mt5/register"

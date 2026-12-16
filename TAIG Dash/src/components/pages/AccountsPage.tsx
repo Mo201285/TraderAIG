@@ -1459,11 +1459,16 @@ export default function AccountsPage({
     const res = await api.verifyAccountIdentity(row.account_id);
     setBusy(false);
     if (!res.ok) {
+      const reentry = (res.error ?? "").includes("re-link the account");
       setRowError(
-        res.error ??
-          (en
-            ? "Re-verification refused; account stays unverified"
-            : "رُفضت إعادة التحقق؛ يبقى الحساب غير متحقق منه"),
+        reentry
+          ? en
+            ? "No stored credential for device verification — re-link the account through the MT5 form above (same login, password and server); it will queue device verification automatically"
+            : "لا اعتماد محفوظ لتحقق الجهاز — أعد ربط الحساب من نموذج MT5 أعلاه (نفس الرقم وكلمة المرور والخادم) وسيُدرج في قائمة تحقق الجهاز تلقائياً"
+          : res.error ??
+            (en
+              ? "Re-verification refused; account stays unverified"
+              : "رُفضت إعادة التحقق؛ يبقى الحساب غير متحقق منه"),
       );
       return;
     }

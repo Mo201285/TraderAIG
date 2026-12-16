@@ -367,6 +367,43 @@ def _report_poll_outcomes(outcomes) -> None:
             reported=bool(outcome.get("reported")))
 
 
+def _cmd_poll_identity(_args: argparse.Namespace) -> int:
+    """One cloud->device identity-provisioning poll.
+
+    Rides the existing poll cadence before link-sync, so a freshly
+    provisioned owner can link in the same cycle. Flag off is a
+    named inactive state, not a failure: nothing is fetched and
+    linking keeps today's behaviour.
+    """
+    # .env before any persistence binding (shadow-pass lesson):
+    # a fresh CLI process must not bind SQLite instead of PG.
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv(REPO_ROOT / ".env", override=False)
+    except Exception:  # noqa: BLE001
+        pass
+    from accounts.device_identity_provisioning import (
+        DeviceIdentityError)
+    from accounts.device_identity_wiring import (
+        device_poll_identity_requests)
+
+    try:
+        outcomes = device_poll_identity_requests(_client())
+    except DeviceIdentityError as exc:
+        print(f"device identity poll inactive: {exc.code}")
+        return 0
+    except LiveStateError as exc:
+        print(f"device identity poll failed: {exc}",
+              file=sys.stderr)
+        return 1
+    if not outcomes:
+        print("no pending device-identity requests")
+        return 0
+    _report_poll_outcomes(outcomes)
+    return 0
+
+
 def _cmd_poll_link_sync(_args: argparse.Namespace) -> int:
     """One cloud->device link-sync poll (entry unification step 5).
 
@@ -400,9 +437,12 @@ def _cmd_poll_grants(_args: argparse.Namespace) -> int:
         print("no pending deferred requests")
     else:
         _report_poll_outcomes(outcomes)
-    # The link-sync queue rides the same poll cadence (design §8):
-    # the existing scheduled task carries both, no new task needed.
-    return _cmd_poll_link_sync(_args)
+    # Identity provisioning rides the same cadence, before
+    # link-sync; the link-sync queue rides it too (design §8):
+    # the existing scheduled task carries all, no new task needed.
+    identity_rc = _cmd_poll_identity(_args)
+    link_rc = _cmd_poll_link_sync(_args)
+    return identity_rc or link_rc
 
 
 def main(argv=None) -> int:
@@ -429,6 +469,11 @@ def main(argv=None) -> int:
         "poll-link-sync",
         help="verify queued cloud MT5 links on this device")
     link_poll.set_defaults(func=_cmd_poll_link_sync)
+
+    identity_poll = sub.add_parser(
+        "poll-identity",
+        help="apply queued cloud identity provisioning on this device")
+    identity_poll.set_defaults(func=_cmd_poll_identity)
 
     args = parser.parse_args(argv)
     return args.func(args)

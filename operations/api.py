@@ -9266,6 +9266,72 @@ def resolve_link_sync(request: Request, request_id: str,
     return result
 
 
+
+# -- Device identity provisioning wiring (flag-gated, default off) -------
+# Cloud enqueue for the acting principal only; the device pulls on the
+# poll cadence and reports applied/refused/deferred. Owner definition
+# only: no credential, live consent, clearance or invitation travels
+# here, and with the flag off every route refuses by name.
+
+
+def _identity_wiring_call(fn):
+    from accounts.device_identity_provisioning import (
+        DeviceIdentityError)
+    from persistence.db import make_live_session, persistence_enabled
+
+    if not persistence_enabled():
+        raise HTTPException(
+            status_code=503, detail="persistence is unavailable")
+    session = make_live_session()
+    try:
+        return fn(session)
+    except DeviceIdentityError as exc:
+        raise HTTPException(status_code=409, detail={
+            "code": exc.code, "message": str(exc),
+            "live_effect": "none"}) from exc
+    finally:
+        session.close()
+
+
+@app.post("/device-identity/requests")
+def enqueue_device_identity_request(payload: Dict) -> Dict:
+    """Queue provisioning for the acting principal (own identity)."""
+    from accounts.device_identity_wiring import (
+        cloud_enqueue_identity_request)
+
+    principal = _acting_actor()
+    return _identity_wiring_call(
+        lambda session: cloud_enqueue_identity_request(
+            session, principal=principal or "", payload=payload or {}))
+
+
+@app.get("/live-state/device-identity/pending")
+def list_pending_device_identity(request: Request) -> Dict:
+    """Pending identity-provisioning rows, for the device poller."""
+    from accounts.device_identity_wiring import (
+        pending_identity_requests)
+
+    _live_state_device_token(request)
+    return {"requests": _identity_wiring_call(
+        lambda session: pending_identity_requests(session))}
+
+
+@app.post("/live-state/device-identity/{request_id}/resolve")
+def resolve_device_identity(request: Request, request_id: str,
+                            payload: Dict) -> Dict:
+    """Record the device outcome (device auth only)."""
+    from accounts.device_identity_wiring import (
+        resolve_identity_request)
+
+    _live_state_device_token(request)
+    return _identity_wiring_call(
+        lambda session: resolve_identity_request(
+            session, request_id=request_id,
+            status=str((payload or {}).get("status") or ""),
+            outcome_code=str(
+                (payload or {}).get("outcome_code") or "")))
+
+
 # ---------------------------------------------------------------------------
 # Cloud mirror (design §3): display-only snapshots the device publishes.
 #

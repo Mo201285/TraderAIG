@@ -444,6 +444,32 @@ class LiveStateClient:
              "resolved_by": "device"})
 
 
+    def fetch_pending_identity_requests(self) -> List[Dict[str, Any]]:
+        """Pending cloud->device identity-provisioning rows.
+
+        Owner definitions only -- no credential, no consent, no
+        clearance ever travels in this response.
+        """
+        result = self._request(
+            "GET", "/live-state/device-identity/pending")
+        requests = result.get("requests")
+        if not isinstance(requests, list):
+            raise LiveStateError(
+                "pending identity response has no list")
+        return requests
+
+    def resolve_identity_request(self, request_id: str,
+                                 status: str, *,
+                                 outcome_code: str = ""
+                                 ) -> Dict[str, Any]:
+        """Report one identity-provisioning outcome."""
+        return self._request(
+            "POST",
+            f"/live-state/device-identity/{request_id}/resolve",
+            {"status": status, "outcome_code": outcome_code,
+             "resolved_by": "device"})
+
+
 def process_pending_grant_requests(client: "LiveStateClient", *,
                                    authorization_service=None,
                                    accounts=None,

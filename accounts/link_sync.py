@@ -129,7 +129,8 @@ def _resolve_device_owner(request: Dict[str, Any], *, accounts: Any,
 
 def process_pending_link_sync(client: Any, *, accounts: Any = None,
                               identity_service: Any = None,
-                              register_fn: Optional[Callable] = None
+                              register_fn: Optional[Callable] = None,
+                              identity_guard: Optional[Callable] = None
                               ) -> List[Dict[str, Any]]:
     """One device poll cycle over the cloud link-sync queue.
 
@@ -158,6 +159,10 @@ def process_pending_link_sync(client: Any, *, accounts: Any = None,
         from accounts.mt5_registration import register_mt5_account
 
         register_fn = register_mt5_account
+    if identity_guard is None:
+        from accounts.device_identity_wiring import link_guard_verdict
+
+        identity_guard = link_guard_verdict
 
     outcomes: List[Dict[str, Any]] = []
     for request in client.fetch_pending_link_sync():
@@ -180,7 +185,32 @@ def process_pending_link_sync(client: Any, *, accounts: Any = None,
             owner = _resolve_device_owner(
                 request, accounts=accounts,
                 identity_service=identity_service)
-            if not owner["ok"]:
+            guard = {"guard_active": False, "allowed": None}
+            if owner.get("existing_account") is None:
+                # New link only: an already-linked account (December
+                # included) bypasses the identity guard entirely.
+                cloud_owner = str(
+                    request.get("owner_user_id") or "").strip()
+                try:
+                    count = len(accounts.list_for_owner(cloud_owner))
+                except Exception:  # noqa: BLE001
+                    count = 0
+                guard = identity_guard(
+                    cloud_owner, current_account_count=count)
+                if guard.get("guard_active") and guard.get("allowed") \
+                        and not owner["ok"]:
+                    # Provisioned on the device: the cloud identity
+                    # is the device owner definition; linking opens
+                    # monitoring-only through the unified entry.
+                    owner = {"ok": True,
+                             "owner_user_id": cloud_owner,
+                             "existing_account": None}
+            if guard.get("guard_active") and not guard.get("allowed"):
+                reason = (
+                    f"{guard.get('code')}: device identity guard "
+                    "refused this link; provisioning is the "
+                    "explicit measured step before linking")
+            elif not owner["ok"]:
                 reason = f"{owner['code']}: {owner['message']}"
             else:
                 account_type = str(

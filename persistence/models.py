@@ -1137,3 +1137,46 @@ class UtilityCreditEntryDB(Base):
     reference: Mapped[str] = mapped_column(Text, default="")
     allocations_json: Mapped[str] = mapped_column(Text, default="[]")
     created_at: Mapped[float] = mapped_column(Float, default=0.0)
+
+
+class ExecutionScorecardDB(Base):
+    """One per-execution scorecard (per-execution learning, phase 1).
+
+    Design adopted 2026-12-16: every settled trade is evaluated at
+    execution over the seven truth-chain stages with named verdicts,
+    instead of waiting for the weekly cycle to discover an error.
+    This table is the evaluation register only -- it reads the truth
+    chain and writes here, never the strategy registry, and nothing
+    in it can change a parameter, a stage, a clearance, or a risk
+    limit (learning proposes, governance alone decides; alerts are
+    visibility only). Cards are per account and totals are never
+    combined; ``mode`` records December monitor-only protection.
+    Unique per (account_id, trade_ref): a re-derivation is the same
+    card, not a second verdict on the same trade.
+    """
+
+    __tablename__ = "execution_scorecards"
+
+    scorecard_id: Mapped[str] = mapped_column(
+        String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(
+        String(64), index=True)
+    trade_ref: Mapped[str] = mapped_column(String(255), index=True)
+    strategy_id: Mapped[str] = mapped_column(
+        String(128), default="", index=True)
+    symbol: Mapped[str] = mapped_column(String(64), default="")
+    mode: Mapped[str] = mapped_column(
+        String(32), default="monitor_only")
+    stages_json: Mapped[str] = mapped_column(Text, default="{}")
+    alerts_json: Mapped[str] = mapped_column(Text, default="[]")
+    deviations_json: Mapped[str] = mapped_column(Text, default="[]")
+    unmeasurable_json: Mapped[str] = mapped_column(
+        Text, default="[]")
+    created_at: Mapped[float] = mapped_column(Float, default=0.0)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "account_id", "trade_ref",
+            name="uq_execution_scorecard_account_trade",
+        ),
+    )

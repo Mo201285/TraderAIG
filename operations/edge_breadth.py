@@ -261,7 +261,8 @@ class EdgeBreadth:
             except Exception as exc:  # noqa: BLE001 -- named
                 return {"cell": cell,
                         "rejection": "breadth_cell_failed",
-                        "detail": type(exc).__name__}
+                        "detail": getattr(
+                            exc, "code", type(exc).__name__)}
             rejection = _validate_evidence(cell, evidence)
             return {"cell": cell, "evidence": evidence,
                     "rejection": rejection}
@@ -274,10 +275,13 @@ class EdgeBreadth:
         for outcome in outcomes:
             cell = outcome["cell"]
             if outcome["rejection"]:
-                result["rejected"].append({
+                rejected = {
                     "cell_id": cell["cell_id"],
                     "state": outcome["rejection"],
-                })
+                }
+                if outcome.get("detail"):
+                    rejected["detail"] = outcome["detail"]
+                result["rejected"].append(rejected)
                 continue
             ev = outcome["evidence"]
             measured = {
@@ -291,6 +295,14 @@ class EdgeBreadth:
                 "net_of_costs": True,
                 "live_effect": "none",
             }
+            # Declared evidence identity rides through so a
+            # persisted proposal names the exact variant/cycle
+            # it came from; absent fields stay absent.
+            for key in ("strategy_id", "cycle_id", "venue",
+                        "selection", "family_variants",
+                        "cost_model"):
+                if ev.get(key) is not None:
+                    measured[key] = ev[key]
             result["measured"].append(measured)
             if measured["trades"] >= CANDIDATE_MIN_TRADES \
                     and measured["ev_r"] > 0 \

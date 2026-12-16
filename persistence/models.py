@@ -1265,6 +1265,48 @@ class GenerationProposalDB(Base):
     created_at: Mapped[float] = mapped_column(Float, default=0.0)
 
 
+class EdgeBreadthSimulationProposalDB(Base):
+    """One persisted edge-breadth simulation proposal.
+
+    Wiring adopted 2026-12-16: parallel breadth cells measured
+    by the real lab cycle (M15/H1, net of costs) that meet the
+    pre-registered floor persist here as proposals for the
+    live-stream simulation gate -- propose-only. A row promotes
+    nothing, opens no clearance, and changes no risk limit; the
+    simulation gate is unchanged and mandatory, then governance
+    decides. December-protected symbols never appear here.
+    Unique per evidence key: the same cell evidence re-measured
+    is the same proposal. Ships behind TRADERAIG_EDGE_BREADTH
+    (default off, no activation).
+    """
+
+    __tablename__ = "edge_breadth_simulation_proposals"
+
+    proposal_id: Mapped[str] = mapped_column(
+        String(64), primary_key=True)
+    evidence_key: Mapped[str] = mapped_column(
+        String(64), unique=True, index=True)
+    cell_id: Mapped[str] = mapped_column(
+        String(255), index=True)
+    family: Mapped[str] = mapped_column(String(128), default="")
+    symbol: Mapped[str] = mapped_column(
+        String(64), default="", index=True)
+    timeframe: Mapped[str] = mapped_column(
+        String(16), default="")
+    strategy_id: Mapped[str] = mapped_column(
+        String(128), default="", index=True)
+    trades: Mapped[int] = mapped_column(Integer, default=0)
+    ev_r: Mapped[float] = mapped_column(Float, default=0.0)
+    pf: Mapped[float] = mapped_column(Float, default=0.0)
+    status: Mapped[str] = mapped_column(
+        String(32), default="proposed_for_simulation", index=True)
+    next_gate: Mapped[str] = mapped_column(
+        String(64), default="live_stream_simulation")
+    evidence_json: Mapped[str] = mapped_column(
+        Text, default="{}")
+    created_at: Mapped[float] = mapped_column(Float, default=0.0)
+
+
 class DeviceOwnerDB(Base):
     """One provisioned device owner (device identity provisioning).
 

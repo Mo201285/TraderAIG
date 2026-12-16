@@ -466,6 +466,7 @@ class LiveEngine:
         """One per-symbol decision loop (and its paper desk, if any)."""
         desk = PaperExecutor() if self._paper else None
         if desk is not None:
+            desk.scorecard_account_id = self._account_id
             self._paper_desks[sym] = desk
         return TradingLoop(
             sym, self._timeframe, enable_execution=True,

@@ -110,6 +110,7 @@ class CexLiveEngine:
         for sym in self._symbols:
             desk = PaperExecutor() if self._paper else None
             if desk is not None:
+                desk.scorecard_account_id = self._account_id
                 self._paper_desks[sym] = desk
             self._loops[sym] = TradingLoop(
                 sym, timeframe, enable_execution=True,

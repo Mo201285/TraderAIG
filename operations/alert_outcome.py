@@ -710,6 +710,17 @@ class OutcomeJob:
                     {"alert_id": alert_id, "reason": str(exc)})
                 continue
             if outcome["status"] in SETTLED_ALERT_STATUSES:
+                # Per-execution scorecard (design 2026-12-16 §6):
+                # settled recommendations only, flag-gated
+                # (default off), visibility only, fail-safe -- a
+                # scorecard must never break settlement.
+                try:
+                    from operations.per_execution_wiring import (
+                        record_recommendation_settlement)
+                    record_recommendation_settlement(settled)
+                except Exception:  # noqa: BLE001
+                    pass
+            if outcome["status"] in SETTLED_ALERT_STATUSES:
                 summary["settled"] += 1
                 action = "settled"
             else:

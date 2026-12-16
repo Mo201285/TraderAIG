@@ -86,6 +86,11 @@ class PaperExecutor(ExecutionEngine):
         self._by_ticket: Dict[str, Dict[str, Any]] = {}
         self.trades: List[Dict[str, Any]] = []   # open
         self.closed: List[Dict[str, Any]] = []   # realized outcomes
+        # Per-execution scorecard wiring (design 2026-12-16 §6):
+        # the paper engines set this from their account; the
+        # backtest desk leaves it empty so replay never writes
+        # scorecards. Recording itself is flag-gated (default off).
+        self.scorecard_account_id = ""
 
     # -- Order routing (paper instead of MT5) --------------------------
     def _market_submit(self, order) -> OrderTicket:
@@ -307,6 +312,16 @@ class PaperExecutor(ExecutionEngine):
         if trade:
             self.trades.remove(trade)
         self._by_ticket.pop(ticket, None)
+        if self.scorecard_account_id:
+            # Visibility only, flag-gated, fail-safe: a scorecard
+            # must never break a paper close.
+            try:
+                from operations.per_execution_wiring import (
+                    record_paper_close)
+                record_paper_close(outcome, self.scorecard_account_id)
+            except Exception as exc:  # noqa: BLE001
+                log.warning(f"per-execution scorecard hook failed: "
+                            f"{exc}")
         log.info(f"Paper close {ticket[:8]} {pos.symbol} {reason} "
                  f"pnl={net:.2f}")
         return outcome

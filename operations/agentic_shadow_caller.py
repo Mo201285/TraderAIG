@@ -38,17 +38,24 @@ same ``TRADERAIG_AGENTIC_TEAM`` flag (default off):
   message refs are deterministic over the source evidence, so
   the same evidence is the same message, not a second voice.
 
-No scheduler is activated here: this module is an invocable
-pass. Wiring it to a cadence (and any expansion past shadow) is
-a separate gated decision behind recorded criteria.
+The cadence wiring (owner decision 2026-12-16) is the CLI
+below: ``python -m operations.agentic_shadow_caller`` fetches
+the loopback ``/system/health`` snapshot (full report on
+loopback by design), runs one pass, and prints a counts-only
+JSON summary. ``--dry-run`` measures flag, health, memory, and
+source-row counts and writes nothing. Any expansion past
+shadow remains a separate gated decision behind recorded
+criteria.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import time
+import urllib.request
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -64,8 +71,12 @@ from persistence.models import (
 
 __all__ = [
     "CallerCaps",
+    "fetch_health_snapshot",
+    "main",
     "run_shadow_pass",
 ]
+
+DEFAULT_HEALTH_URL = "http://127.0.0.1:8000/system/health"
 
 # Message-ref prefix marking caller-written rows (daily-cap count
 # and audit attribution); human/other writers never use it.
@@ -420,3 +431,161 @@ def run_shadow_pass(
                  "monitor-only, and no scheduler is activated "
                  "by this pass"),
     }
+
+
+def fetch_health_snapshot(
+        url: str = DEFAULT_HEALTH_URL,
+        timeout: float = 10.0,
+        opener: Optional[Callable[..., Any]] = None,
+        ) -> Optional[Dict[str, Any]]:
+    """Loopback /system/health snapshot, or None when unmeasured.
+
+    Loopback receives the full component report by design; any
+    transport/parse failure returns None so the pass names the
+    health source ``unmeasurable_named`` instead of assuming
+    healthy. Never raises.
+    """
+    try:
+        open_url = opener or urllib.request.urlopen
+        with open_url(url, timeout=timeout) as response:
+            payload = json.loads(
+                response.read().decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001 -- named unmeasurable
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if not isinstance(payload.get("components"), dict):
+        return None
+    return payload
+
+
+def _counts_summary(result: Dict[str, Any]) -> Dict[str, Any]:
+    """Counts-only CLI summary: no account figure, no summary
+    text, totals never combined (messages counted per team)."""
+    by_team: Dict[str, int] = {}
+    for row in result.get("recorded") or []:
+        team = str(row.get("team_id") or "")
+        by_team[team] = by_team.get(team, 0) + 1
+    deferred_states: Dict[str, int] = {}
+    for row in result.get("deferred") or []:
+        state = str(row.get("state") or "")
+        deferred_states[state] = deferred_states.get(state, 0) + 1
+    note_states: Dict[str, int] = {}
+    for row in result.get("notes") or []:
+        state = str(row.get("state") or "")
+        note_states[state] = note_states.get(state, 0) + 1
+    return {
+        "enabled": bool(result.get("enabled")),
+        "state": result.get("state"),
+        "recorded_count": int(result.get("recorded_count") or 0),
+        "recorded_by_team": by_team,
+        "deferred_states": deferred_states,
+        "note_states": note_states,
+        "free_memory_mb": result.get("free_memory_mb"),
+        "live_effect": "none",
+    }
+
+
+def _dry_run_summary(session: Session,
+                     health: Optional[Dict[str, Any]],
+                     ) -> Dict[str, Any]:
+    """Measure flag/health/memory/source rows; write nothing."""
+    caps = CallerCaps()
+    since = time.time() - caps.lookback_seconds
+    try:
+        free_mb: Optional[float] = _probe_mb()
+    except Exception:  # noqa: BLE001 -- named unmeasurable
+        free_mb = None
+
+    def _count(model: Any, column: Any) -> int:
+        return len(session.execute(
+            select(model).where(column >= since)
+            .limit(caps.source_row_limit)).scalars().all())
+
+    components = (health or {}).get("components") or {}
+    return {
+        "dry_run": True,
+        "enabled": agentic_enabled_by_env(),
+        "state": ("shadow" if agentic_enabled_by_env()
+                  else "agentic_team_disabled"),
+        "health_snapshot": ("present" if health
+                            else "unmeasurable_named"),
+        "health_components": len(components),
+        "free_memory_mb": free_mb,
+        "source_rows_in_window": {
+            "scorecards": _count(
+                ExecutionScorecardDB,
+                ExecutionScorecardDB.created_at),
+            "vetoes": _count(
+                VetoRecordDB, VetoRecordDB.recorded_at),
+            "generation_proposals_proposed": len(
+                session.execute(
+                    select(GenerationProposalDB).where(
+                        GenerationProposalDB.status == "proposed")
+                    .limit(caps.source_row_limit)).scalars().all()),
+            "agentic_messages_existing": len(
+                session.execute(
+                    select(AgenticMessageDB)
+                    .limit(caps.source_row_limit)).scalars().all()),
+        },
+        "live_effect": "none",
+    }
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """CLI: one daily shadow pass (owner cadence decision).
+
+    Usage (on the device, repo venv python):
+        python -m operations.agentic_shadow_caller [--dry-run]
+            [--health-url URL] [--timeout SECONDS]
+    Exit 0 on a completed pass (deferrals are named states, not
+    failure); exit 2 when the pass itself cannot run. The flag
+    off state is a named result, never a silent zero.
+    """
+    parser = argparse.ArgumentParser(
+        description=(
+            "Agentic shadow caller: one observation pass over "
+            "scorecards/vetoes/health/generation proposals, "
+            "shadow messages only, live_effect none"))
+    parser.add_argument(
+        "--dry-run", action="store_true",
+        help="measure flag/health/memory/source rows, write "
+             "nothing")
+    parser.add_argument(
+        "--health-url", default=DEFAULT_HEALTH_URL,
+        help="loopback /system/health URL "
+             "(default: %(default)s)")
+    parser.add_argument(
+        "--timeout", type=float, default=10.0,
+        help="health fetch timeout seconds (default: 10)")
+    args = parser.parse_args(argv)
+
+    # Load .env (flag + persistence) before the engine binds.
+    import core.config  # noqa: F401
+    from persistence.db import SessionLocal
+
+    health = fetch_health_snapshot(
+        args.health_url, timeout=args.timeout)
+    session = SessionLocal()
+    try:
+        if args.dry_run:
+            summary = _dry_run_summary(session, health)
+        else:
+            summary = _counts_summary(
+                run_shadow_pass(session, health=health))
+            summary["health_snapshot"] = (
+                "present" if health else "unmeasurable_named")
+    except Exception as exc:  # noqa: BLE001 -- named failure
+        print(json.dumps({
+            "state": "shadow_pass_failed",
+            "error": "%s: %s" % (type(exc).__name__, exc),
+            "live_effect": "none"}, sort_keys=True))
+        return 2
+    finally:
+        session.close()
+    print(json.dumps(summary, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

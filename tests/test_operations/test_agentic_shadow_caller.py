@@ -14,7 +14,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from operations.agentic_shadow_caller import (  # noqa: E402
-    CallerCaps, run_shadow_pass)
+    CallerCaps, _counts_summary, _dry_run_summary,
+    fetch_health_snapshot, run_shadow_pass)
 from persistence.db import bind_test_session  # noqa: E402
 from persistence.models import (  # noqa: E402
     AgenticMessageDB, ExecutionScorecardDB, GenerationProposalDB,
@@ -207,3 +208,58 @@ def test_daily_cap_per_team_named(session):
     assert result["recorded_count"] == 1
     assert any(d["state"] == "caller_daily_cap"
                for d in result["deferred"])
+
+
+
+class _FakeResponse:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return json.dumps(self._payload).encode()
+
+
+def test_fetch_health_snapshot_loopback_shape():
+    payload = {"components": {"api": {"status": "Healthy"}}}
+    got = fetch_health_snapshot(
+        opener=lambda url, timeout: _FakeResponse(payload))
+    assert got == payload
+
+
+def test_fetch_health_snapshot_failure_is_unmeasurable():
+    def _boom(url, timeout):
+        raise OSError("connection refused")
+    assert fetch_health_snapshot(opener=_boom) is None
+    assert fetch_health_snapshot(
+        opener=lambda url, timeout: _FakeResponse(
+            {"status": "ok"})) is None
+
+
+def test_counts_summary_carries_no_account_figure(session):
+    _card(session, 1, alerts=[{"code": "fill_without_order"}])
+    _veto(session, 1)
+    summary = _counts_summary(_run(session))
+    assert summary["live_effect"] == "none"
+    assert summary["recorded_count"] == 2
+    assert summary["recorded_by_team"] == {
+        "learning": 1, "risk": 1}
+    assert "acct-1" not in json.dumps(summary)
+
+
+def test_dry_run_summary_writes_nothing(session, monkeypatch):
+    monkeypatch.setenv("TRADERAIG_AGENTIC_TEAM", "1")
+    _card(session, 1, alerts=[{"code": "fill_without_order"}])
+    summary = _dry_run_summary(session, HEALTHY)
+    assert summary["dry_run"] is True
+    assert summary["enabled"] is True
+    assert summary["health_snapshot"] == "present"
+    assert summary["live_effect"] == "none"
+    assert session.query(AgenticMessageDB).count() == 0
+    absent = _dry_run_summary(session, None)
+    assert absent["health_snapshot"] == "unmeasurable_named"

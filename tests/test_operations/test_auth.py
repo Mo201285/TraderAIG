@@ -1026,7 +1026,7 @@ def test_every_route_is_covered_by_the_policy(client):
     open read path passed this suite for so long.
     """
     from governance.auth import (
-        LIVE_STATE_DEVICE_RESOLVE,
+        LIVE_STATE_DEVICE_RESOLVES,
         LIVE_STATE_DEVICE_ROUTES,
         OPEN_PATHS,
         PUBLIC_REDIRECT_PATHS,
@@ -1074,12 +1074,12 @@ def test_every_route_is_covered_by_the_policy(client):
             return True
         if (method.upper(), clean) in LIVE_STATE_DEVICE_ROUTES:
             return True
-        resolve_method, shape = LIVE_STATE_DEVICE_RESOLVE
         segments = clean.strip("/").split("/")
-        if (method.upper() == resolve_method
-                and len(segments) == len(shape)
-                and all(want is None or want == got
-                        for want, got in zip(shape, segments))):
+        if any(method.upper() == resolve_method
+               and len(segments) == len(shape)
+               and all(want is None or want == got
+                       for want, got in zip(shape, segments))
+               for resolve_method, shape in LIVE_STATE_DEVICE_RESOLVES):
             return True
         return auth_svc.is_reference(path) and _multi_tenant()
 
@@ -1103,6 +1103,99 @@ def test_every_route_is_covered_by_the_policy(client):
                 assert needs, f"{method} {path} is not covered by policy"
     assert mutating > 20, "route table looks unexpectedly small; the walk is not testing anything"
     assert reading > 50, "read walk looks unexpectedly small; the walk is not testing anything"
+
+
+def test_device_poll_routes_are_session_exempt_but_token_gated(
+        client, monkeypatch):
+    """The identity/link-sync device polls must reach their handlers.
+
+    Regression (2026-12-16): identity provisioning was activated live and
+    `poll-identity` failed 401 "no session token supplied" -- the session
+    gate refused the device before the handler's own bridge-token check
+    could run, because the pending/resolve routes were missing from the
+    device-route exemptions (link-sync had the same gap). The exemption is
+    pinned exactly here so widening it is seen in review, and the handlers
+    still authenticate the device token themselves: exempt from the
+    session gate is not open.
+    """
+    from governance.auth import (
+        LIVE_STATE_DEVICE_RESOLVE,
+        LIVE_STATE_DEVICE_RESOLVES,
+        LIVE_STATE_DEVICE_ROUTES,
+        auth as auth_svc,
+    )
+
+    assert LIVE_STATE_DEVICE_ROUTES == frozenset({
+        ("POST", "/live-state/snapshots"),
+        ("GET", "/live-state/grant-requests/pending"),
+        ("GET", "/live-state/link-sync/pending"),
+        ("GET", "/live-state/device-identity/pending"),
+        ("GET", "/market/candles"),
+        ("POST", "/mirror/lab-summary"),
+        ("POST", "/mirror/venue-candles"),
+        ("POST", "/mirror/alert-window"),
+        ("POST", "/mirror/alert-window/append"),
+        ("POST", "/mirror/alert"),
+        ("POST", "/mirror/alert/outcome"),
+        ("POST", "/mirror/alert/revoke"),
+    })
+    assert LIVE_STATE_DEVICE_RESOLVES == (
+        ("POST", ("live-state", "grant-requests", None, "resolve")),
+        ("POST", ("live-state", "link-sync", None, "resolve")),
+        ("POST", ("live-state", "device-identity", None, "resolve")),
+    )
+    assert LIVE_STATE_DEVICE_RESOLVE == LIVE_STATE_DEVICE_RESOLVES[0]
+
+    # The four poll routes need no session...
+    for method, path in (
+            ("GET", "/live-state/link-sync/pending"),
+            ("POST", "/live-state/link-sync/req-1/resolve"),
+            ("GET", "/live-state/device-identity/pending"),
+            ("POST", "/live-state/device-identity/req-1/resolve")):
+        assert auth_svc.requires_session(method, path) is False, path
+    # ...but no neighbour inherits the exemption: wrong method, the user
+    # enqueue route, a bare prefix and an extra segment all stay gated.
+    for method, path in (
+            ("POST", "/live-state/link-sync/pending"),
+            ("GET", "/live-state/link-sync/req-1/resolve"),
+            ("POST", "/live-state/device-identity/pending"),
+            ("GET", "/live-state/device-identity/req-1/resolve"),
+            ("POST", "/device-identity/requests"),
+            ("GET", "/live-state/device-identity"),
+            ("POST", "/live-state/device-identity/req-1/resolve/extra"),
+            ("POST", "/live-state/link-sync/req-1/delete")):
+        assert auth_svc.requires_session(method, path) is True, path
+
+    # Behavioural half, enforcement ON: the session gate lets the poll
+    # through and the handler's own device-token check decides. No token
+    # and a wrong token are refused by name; the right token reaches the
+    # handler (503 here: persistence is off in the suite, which is the
+    # handler answering, not the session gate).
+    monkeypatch.setenv("TRADERAIG_AUTH", "1")
+    monkeypatch.setenv("TRADERAIG_LIVE_STATE_TOKEN", "bridge-test-token")
+    for method, path in (
+            ("GET", "/live-state/link-sync/pending"),
+            ("GET", "/live-state/device-identity/pending")):
+        refused = client.request(method, path)
+        assert refused.status_code == 401, path
+        assert "live-state token" in refused.json()["detail"], path
+        wrong = client.request(
+            method, path, headers={"Authorization": "Bearer wrong"})
+        assert wrong.status_code == 401, path
+        reached = client.request(
+            method, path,
+            headers={"Authorization": "Bearer bridge-test-token"})
+        assert reached.status_code == 503, path
+        assert "persistence" in reached.json()["detail"], path
+    for path in ("/live-state/link-sync/req-1/resolve",
+                 "/live-state/device-identity/req-1/resolve"):
+        refused = client.post(path, json={"status": "deferred"})
+        assert refused.status_code == 401, path
+        assert "live-state token" in refused.json()["detail"], path
+        reached = client.post(
+            path, json={"status": "deferred"},
+            headers={"Authorization": "Bearer bridge-test-token"})
+        assert reached.status_code == 503, path
 
 
 def test_claiming_enforcement_while_no_credential_exists_is_refused(client, monkeypatch):

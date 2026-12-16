@@ -136,12 +136,25 @@ WEBHOOK_OPEN_EXCLUDES = frozenset({"/webhooks/deliveries"})
 # alert/outcome, alert/revoke) belong here too: the December bridge pushes
 # them with the same token, and each handler authenticates it via
 # _mirror_envelope before any write.
+# The link-sync and device-identity polls belong here for the same reason:
+# the device pulls pending cloud->device rows (GET .../pending) and reports
+# the outcome (POST .../<request_id>/resolve) with the bridge token, and
+# every one of those handlers calls _live_state_device_token before any
+# read or write. Leaving them out did not add security -- it made the
+# session gate refuse the device poll with 401 "no session token supplied"
+# before the handler's own device-token check could run (proven live
+# 2026-12-16 when identity provisioning was activated: poll-identity could
+# never reach the cloud queue). The cloud enqueue route
+# POST /device-identity/requests is deliberately NOT here: it is a user
+# action for the acting principal and stays session-gated.
 # The routes are declared as importable constants (webhook precedent) so the
 # policy-coverage test can mirror the exemption without calling the policy
 # itself: a policy asserted only against itself is a comment, not a control.
 LIVE_STATE_DEVICE_ROUTES = frozenset({
     ("POST", "/live-state/snapshots"),
     ("GET", "/live-state/grant-requests/pending"),
+    ("GET", "/live-state/link-sync/pending"),
+    ("GET", "/live-state/device-identity/pending"),
     ("GET", "/market/candles"),
     ("POST", "/mirror/lab-summary"),
     ("POST", "/mirror/venue-candles"),
@@ -151,11 +164,19 @@ LIVE_STATE_DEVICE_ROUTES = frozenset({
     ("POST", "/mirror/alert/outcome"),
     ("POST", "/mirror/alert/revoke"),
 })
-# The resolve route carries a variable request id: POST
-# /live-state/grant-requests/<request_id>/resolve. None marks the variable
-# segment; every other segment must match literally.
-LIVE_STATE_DEVICE_RESOLVE = (
-    "POST", ("live-state", "grant-requests", None, "resolve"))
+# The resolve routes carry a variable request id:
+# POST /live-state/grant-requests/<request_id>/resolve,
+# POST /live-state/link-sync/<request_id>/resolve and
+# POST /live-state/device-identity/<request_id>/resolve.
+# None marks the variable segment; every other segment must match
+# literally, so no neighbouring route inherits the exemption.
+LIVE_STATE_DEVICE_RESOLVES = (
+    ("POST", ("live-state", "grant-requests", None, "resolve")),
+    ("POST", ("live-state", "link-sync", None, "resolve")),
+    ("POST", ("live-state", "device-identity", None, "resolve")),
+)
+# Backwards-compatible alias: the original grant-requests shape.
+LIVE_STATE_DEVICE_RESOLVE = LIVE_STATE_DEVICE_RESOLVES[0]
 
 
 def _live_state_device_route(method: str, path: str) -> bool:
@@ -163,12 +184,13 @@ def _live_state_device_route(method: str, path: str) -> bool:
     clean = path.split("?")[0].rstrip("/") or "/"
     if (method.upper(), clean) in LIVE_STATE_DEVICE_ROUTES:
         return True
-    resolve_method, shape = LIVE_STATE_DEVICE_RESOLVE
     segments = clean.strip("/").split("/")
-    return (method.upper() == resolve_method
-            and len(segments) == len(shape)
-            and all(want is None or want == got
-                    for want, got in zip(shape, segments)))
+    return any(
+        method.upper() == resolve_method
+        and len(segments) == len(shape)
+        and all(want is None or want == got
+                for want, got in zip(shape, segments))
+        for resolve_method, shape in LIVE_STATE_DEVICE_RESOLVES)
 
 # The machine rails the 24/7 supervisor is allowed to drive with the service
 # token. The service token is a MACHINE credential for keeping the engine and the

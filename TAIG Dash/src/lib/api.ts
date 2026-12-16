@@ -484,6 +484,22 @@ export interface AgenticMessageView {
   created_at: number;
 }
 
+export interface AgenticSpecialistView {
+  specialist_id: string;
+  team_id: string;
+  name_en: string;
+  name_ar: string;
+  goal: string;
+  input_register: string;
+  output: string;
+  max_per_pass: number;
+  daily_cap: number;
+  assignment_state: string;
+  assigned: number;
+  waiting_evidence: number;
+  live_effect: string;
+}
+
 export interface AgenticShadow {
   ok: boolean;
   enabled: boolean;
@@ -493,6 +509,12 @@ export interface AgenticShadow {
   teams: AgenticTeamView[];
   messages: AgenticMessageView[];
   waiting_queue: AgenticMessageView[];
+  employment?: {
+    state: string;
+    mode: string;
+    specialists: AgenticSpecialistView[];
+    live_effect: string;
+  };
   resource_guard?: {
     min_free_mb: number;
     max_concurrent_shadow_agents: number;

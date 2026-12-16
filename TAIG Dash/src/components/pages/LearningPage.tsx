@@ -126,6 +126,8 @@ const UI: Record<string, Record<string, string>> = {
     agenticLogTitle: "Documented audit log",
     agenticEvidenceLabel: "Evidence",
     agenticResourceLabel: "Resource guard",
+    agenticEmploymentTitle: "Specialist employment — propose-only",
+    agenticSpecialistLabel: "Specialist",
     scorecardsTitle: "Per-execution scorecards",
     scorecardsHint:
       "One card per settled trade for the selected account only — totals are never combined. Alerts are visibility only; governance alone decides. December accounts are monitor-only.",
@@ -343,6 +345,8 @@ const UI: Record<string, Record<string, string>> = {
     agenticLogTitle: "سجل التدقيق الموثق",
     agenticEvidenceLabel: "الدليل",
     agenticResourceLabel: "حارس الموارد",
+    agenticEmploymentTitle: "التوظيف المتخصص — اقتراح فقط",
+    agenticSpecialistLabel: "المتخصص",
     scorecardsTitle: "بطاقات التقييم عند كل تنفيذ",
     scorecardsHint:
       "بطاقة لكل صفقة مسوّاة للحساب المحدد فقط — الإجماليات لا تُجمع أبداً. التنبيهات رؤية فقط والحوكمة وحدها تقرر. حسابات ديسمبر رصد فقط.",
@@ -1614,6 +1618,29 @@ export default function LearningPage({ lang }: { lang: Language }) {
                 {agenticData.resource_guard ? (
                   <div style={{ fontSize: "0.66rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)", marginBottom: 10 }}>
                     {t.agenticResourceLabel}: {agenticData.resource_guard.min_free_mb}MB · {agenticData.resource_guard.max_concurrent_shadow_agents} · {agenticData.resource_guard.priority_teams.join(" · ")}
+                  </div>
+                ) : null}
+
+                {agenticData.employment ? (
+                  <div style={{ marginBottom: 12 }}>
+                    <SectionLabel lang={lang}>{t.agenticEmploymentTitle}</SectionLabel>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: "0.6rem" }}>
+                      {agenticData.employment.specialists.map((spec) => (
+                        <div key={spec.specialist_id} style={{ border: "1px solid var(--border)", borderTop: "3px solid #c9a227", borderRadius: 6, padding: "0.6rem" }}>
+                          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 4 }}>
+                            <span style={{ fontFamily: ff(lang), fontSize: "0.78rem", fontWeight: 600 }}>{rtl ? spec.name_ar : spec.name_en}</span>
+                            <StateChip label={field(spec.assignment_state)} color="#0c2d4d" />
+                            <span style={{ marginInlineStart: "auto", fontFamily: "var(--font-mono)", fontSize: "0.7rem" }}>{spec.assigned}/{spec.waiting_evidence}</span>
+                          </div>
+                          <div style={{ fontSize: "0.66rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                            {t.agenticSpecialistLabel}: {field(spec.team_id)} · {field(spec.goal)} · {field(spec.input_register)}
+                          </div>
+                          <div style={{ fontSize: "0.66rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                            {t.agenticOutputLabel}: {field(spec.output)} · {spec.max_per_pass}/{spec.daily_cap} · {field(spec.live_effect)}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 ) : null}
                 <SectionLabel lang={lang}>{t.agenticWaitingTitle}</SectionLabel>

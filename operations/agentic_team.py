@@ -269,6 +269,12 @@ def resource_guard(team_id: str, free_memory_mb: Optional[float],
     }
 
 
+def _employment() -> Dict[str, Any]:
+    # Local import: employment builds on this registry.
+    from operations.agentic_employment import employment_snapshot
+    return employment_snapshot()
+
+
 class AgenticTeam:
     """Shadow audit log: documented messages/tasks, no live effect."""
 
@@ -416,6 +422,7 @@ class AgenticTeam:
             "teams": teams,
             "messages": log,
             "waiting_queue": self.waiting_queue(limit=limit),
+            "employment": _employment(),
             "resource_guard": {
                 "min_free_mb": RESOURCE_MIN_FREE_MB,
                 "max_concurrent_shadow_agents":

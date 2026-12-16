@@ -83,8 +83,8 @@ from operations.generation_sync import (  # noqa: E402
 from operations.per_execution_learning import (  # noqa: E402
     pattern_alerts)
 from persistence.models import (  # noqa: E402
-    AgenticMessageDB, ExecutionScorecardDB, GenerationProposalDB,
-    VetoRecordDB)
+    AgenticMessageDB, EdgeBreadthSimulationProposalDB,
+    ExecutionScorecardDB, GenerationProposalDB, VetoRecordDB)
 
 __all__ = [
     "CallerCaps",
@@ -386,6 +386,60 @@ def _proposal_messages(pass_: _Pass, session: Session,
         })
 
 
+def _breadth_messages(pass_: _Pass, session: Session,
+                      caps: CallerCaps) -> None:
+    """Edge-breadth scout: simulation proposals awaiting owner.
+
+    December symbols never persist as breadth proposals, and a
+    row is propose-only evidence for the live-stream simulation
+    gate -- the scout requests no action, promotes nothing and
+    opens no clearance; governance decides after simulation.
+    """
+    try:
+        rows = session.execute(
+            select(EdgeBreadthSimulationProposalDB).where(
+                EdgeBreadthSimulationProposalDB.status
+                == "proposed_for_simulation")
+            .order_by(
+                EdgeBreadthSimulationProposalDB.created_at.asc())
+            .limit(caps.source_row_limit)).scalars().all()
+    except Exception:  # noqa: BLE001 -- pre-migration named
+        session.rollback()
+        pass_.notes.append({
+            "team_id": "research",
+            "state": "unmeasurable_named",
+            "reason": "edge_breadth_table_absent",
+            "specialist_id": "edge_breadth_scout"})
+        return
+    for row in rows[:3]:  # edge_breadth_scout max_per_pass
+        pass_.offer({
+            "team_id": "research", "kind": "proposal",
+            "status": "awaiting_owner",
+            "goal": "edge_breadth_simulation",
+            "account_id": "",
+            "evidence_ref": "edge-breadth-proposal:%s"
+                            % row.proposal_id,
+            "message_ref": _ref("breadth-scout", row.proposal_id),
+            "summary": (
+                "edge-breadth cell %s/%s %s: %d trades EV %.3fR "
+                "PF %.2f net of costs; simulation gate next, "
+                "awaiting owner tap, nothing promoted"
+                % (row.family, row.symbol, row.timeframe,
+                   row.trades, row.ev_r, row.pf)),
+            "payload": {"specialist_id": "edge_breadth_scout",
+                        "cell_id": row.cell_id,
+                        "next_gate": row.next_gate,
+                        "trades": row.trades},
+        })
+    if len(rows) > 3:
+        pass_.notes.append({
+            "team_id": "research",
+            "state": "specialist_cap_overflow",
+            "specialist_id": "edge_breadth_scout",
+            "overflow": len(rows) - 3})
+
+
+
 def run_shadow_pass(
         session: Session,
         *,
@@ -428,6 +482,7 @@ def run_shadow_pass(
     _veto_messages(pass_, session, caps, since, december_accounts)
     _health_messages(pass_, health, moment)
     _proposal_messages(pass_, session, caps, december_accounts)
+    _breadth_messages(pass_, session, caps)
     return {
         "enabled": True,
         "state": "shadow",
@@ -503,6 +558,20 @@ def _counts_summary(result: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _breadth_count(session: Session, caps: CallerCaps) -> int:
+    """Breadth proposals count; absent table is -1 named in the
+    dry-run summary, never a crashed pass."""
+    try:
+        return len(session.execute(
+            select(EdgeBreadthSimulationProposalDB).where(
+                EdgeBreadthSimulationProposalDB.status
+                == "proposed_for_simulation")
+            .limit(caps.source_row_limit)).scalars().all())
+    except Exception:  # noqa: BLE001 -- pre-migration named
+        session.rollback()
+        return -1
+
+
 def _dry_run_summary(session: Session,
                      health: Optional[Dict[str, Any]],
                      ) -> Dict[str, Any]:
@@ -540,6 +609,8 @@ def _dry_run_summary(session: Session,
                     select(GenerationProposalDB).where(
                         GenerationProposalDB.status == "proposed")
                     .limit(caps.source_row_limit)).scalars().all()),
+            "edge_breadth_proposals_proposed":
+                _breadth_count(session, caps),
             "agentic_messages_existing": len(
                 session.execute(
                     select(AgenticMessageDB)

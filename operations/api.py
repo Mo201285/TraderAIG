@@ -14737,6 +14737,8 @@ def agentic_shadow(limit: int = 100) -> Dict:
     alone. With the flag off the state is named, never an empty
     team map pretending to be a measurement.
     """
+    from operations.agentic_employment import (  # noqa: PLC0415
+        employment_snapshot)
     from operations.agentic_team import (  # noqa: PLC0415
         AgenticTeam, agentic_enabled_by_env, team_registry)
 
@@ -14748,6 +14750,7 @@ def agentic_shadow(limit: int = 100) -> Dict:
             "authority": "bounded_written",
             "live_effect": "none",
             "teams": team_registry(),
+            "employment": employment_snapshot(),
             "messages": [],
             "waiting_queue": [],
             "note": ("the shadow flag is off on this deployment; "

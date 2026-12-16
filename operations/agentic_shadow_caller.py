@@ -1,0 +1,422 @@
+"""Agentic shadow caller: the live caller the shadow phase lacked.
+
+Design adopted 2026-12-16 (agentic-ai-team/design.md): the six
+teams observe real registers and write a documented log with no
+live effect. This caller is that observation pass, behind the
+same ``TRADERAIG_AGENTIC_TEAM`` flag (default off):
+
+* it READS four existing registers -- per-execution scorecards,
+  risk vetoes, a system-health snapshot handed in by the caller,
+  and generation proposals -- and REGISTERS shadow messages/tasks
+  through :class:`operations.agentic_team.AgenticTeam` only. It
+  trades nothing, promotes nothing, opens no clearance, changes
+  no limit, starts no worker, and governs nothing (the cloud
+  never governs); ``live_effect`` is always ``"none"`` and no
+  message carries a requested action;
+* noise is capped by the design's own rules: a safety alert on a
+  scorecard is one event and records at once, deviation patterns
+  need the per-execution pattern threshold (>=10 cards or 3
+  consecutive identical deviations) and are otherwise named
+  ``insufficient_sample`` in the pass result, vetoes group by
+  account + reason code, health records only active-mode
+  non-Healthy components (by-design-off is a deployment fact,
+  not an alert), and a per-pass plus per-team daily cap bound
+  the log -- a team that floods the owner is a failed team;
+* December-protected accounts (named by their scorecards' mode)
+  are monitor-only: their scorecard/veto evidence records as
+  observation/alert/veto in ``december_monitor_only`` mode, and
+  a generation proposal naming such an account is skipped by
+  name, never turned into a decision pack touching execution;
+* totals are never combined: scorecard and veto evidence groups
+  per account, one account per message, and the health pass
+  carries component states, never an account figure;
+* the resource guard defers non-priority teams by name under
+  memory pressure (execution/risk keep priority); deferral is a
+  named state in the result, never a silent skip, and missing
+  memory measurement is ``unmeasurable_named``;
+* re-running a pass over the same evidence is idempotent:
+  message refs are deterministic over the source evidence, so
+  the same evidence is the same message, not a second voice.
+
+No scheduler is activated here: this module is an invocable
+pass. Wiring it to a cadence (and any expansion past shadow) is
+a separate gated decision behind recorded criteria.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from operations.agentic_team import (
+    AgenticError, AgenticTeam, agentic_enabled_by_env,
+    resource_guard)
+from operations.generation_sync import free_memory_mb as _probe_mb
+from operations.per_execution_learning import pattern_alerts
+from persistence.models import (
+    AgenticMessageDB, ExecutionScorecardDB, GenerationProposalDB,
+    VetoRecordDB)
+
+__all__ = [
+    "CallerCaps",
+    "run_shadow_pass",
+]
+
+# Message-ref prefix marking caller-written rows (daily-cap count
+# and audit attribution); human/other writers never use it.
+_REF_PREFIX = "caller:"
+
+
+@dataclass(frozen=True)
+class CallerCaps:
+    """Pre-registered noise caps (design section 3)."""
+
+    lookback_seconds: float = 86400.0     # evidence window
+    max_messages_per_pass: int = 20
+    daily_cap_per_team: int = 50
+    source_row_limit: int = 500
+
+
+def _ref(*parts: Any) -> str:
+    digest = hashlib.sha256(
+        "|".join(str(p) for p in parts).encode()).hexdigest()[:24]
+    return _REF_PREFIX + digest
+
+
+def _loads(raw: Optional[str], fallback: Any) -> Any:
+    try:
+        value = json.loads(raw or "")
+    except (TypeError, ValueError):
+        return fallback
+    return value if isinstance(value, type(fallback)) else fallback
+
+
+class _Pass:
+    """One shadow pass: collect candidate messages, then record
+    them under guard + caps, naming every deferral."""
+
+    def __init__(self, session: Session, caps: CallerCaps,
+                 free_mb: Optional[float], now: float) -> None:
+        self._session = session
+        self._caps = caps
+        self._free_mb = free_mb
+        self._now = now
+        self._team = AgenticTeam(session, enabled=True)
+        self.recorded: List[Dict[str, Any]] = []
+        self.deferred: List[Dict[str, Any]] = []
+        self.notes: List[Dict[str, Any]] = []
+        self._day_start = now - (now % 86400.0)
+        self._daily_counts: Dict[str, int] = {}
+
+    def _daily_count(self, team_id: str) -> int:
+        if team_id not in self._daily_counts:
+            rows = self._session.execute(
+                select(AgenticMessageDB).where(
+                    AgenticMessageDB.team_id == team_id,
+                    AgenticMessageDB.created_at >= self._day_start,
+                    AgenticMessageDB.message_ref.like(
+                        _REF_PREFIX + "%"))
+            ).scalars().all()
+            self._daily_counts[team_id] = len(rows)
+        return self._daily_counts[team_id]
+
+    def offer(self, message: Dict[str, Any]) -> None:
+        """Record one candidate message, or name why not."""
+        team_id = message["team_id"]
+        if len(self.recorded) >= self._caps.max_messages_per_pass:
+            self.deferred.append({
+                "team_id": team_id, "state": "caller_pass_cap",
+                "evidence_ref": message["evidence_ref"]})
+            return
+        guard = resource_guard(team_id, self._free_mb)
+        if not guard["allowed"]:
+            self.deferred.append({
+                "team_id": team_id, "state": guard["state"],
+                "reason": guard["reason"],
+                "evidence_ref": message["evidence_ref"]})
+            return
+        if self._daily_count(team_id) \
+                >= self._caps.daily_cap_per_team:
+            self.deferred.append({
+                "team_id": team_id, "state": "caller_daily_cap",
+                "evidence_ref": message["evidence_ref"]})
+            return
+        try:
+            row = self._team.record(message, now=self._now)
+        except AgenticError as exc:
+            # A named refusal (e.g. December monitor-only) is a
+            # result, never a crash of the pass.
+            self.deferred.append({
+                "team_id": team_id, "state": exc.code,
+                "evidence_ref": message["evidence_ref"]})
+            return
+        self._daily_counts[team_id] = \
+            self._daily_count(team_id) + 1
+        self.recorded.append(row)
+
+
+def _scorecard_messages(pass_: _Pass, session: Session,
+                        caps: CallerCaps, since: float,
+                        ) -> set:
+    """Learning-team messages from scorecards, per account.
+    Returns the December-protected account ids seen."""
+    rows = session.execute(
+        select(ExecutionScorecardDB).where(
+            ExecutionScorecardDB.created_at >= since)
+        .order_by(ExecutionScorecardDB.created_at.asc())
+        .limit(caps.source_row_limit)).scalars().all()
+    by_account: Dict[str, List[ExecutionScorecardDB]] = {}
+    for row in rows:
+        by_account.setdefault(row.account_id, []).append(row)
+    december_accounts = set()
+    for account_id, cards in sorted(by_account.items()):
+        december = any(c.mode == "december_monitor_only"
+                       for c in cards)
+        if december:
+            december_accounts.add(account_id)
+        safety = [c for c in cards
+                  if _loads(c.alerts_json, [])]
+        latest = cards[-1]
+        if safety:
+            codes = sorted({
+                str(a.get("code") or a.get("deviation_code") or "")
+                for c in safety
+                for a in _loads(c.alerts_json, [])
+                if isinstance(a, dict)} - {""})
+            pass_.offer({
+                "team_id": "learning", "kind": "alert",
+                "status": "proposed",
+                "goal": "early_error_detection",
+                "account_id": account_id,
+                "evidence_ref": "scorecard:%s" % latest.scorecard_id,
+                "message_ref": _ref(
+                    "scorecard-safety", account_id,
+                    latest.scorecard_id, len(safety),
+                    ",".join(codes)),
+                "summary": (
+                    "%d scorecard(s) with safety alerts (%s); "
+                    "visibility only, no stop authority"
+                    % (len(safety), ", ".join(codes) or "named")),
+                "december_protected": december,
+                "payload": {"cards_in_window": len(cards),
+                            "safety_cards": len(safety),
+                            "alert_codes": codes},
+            })
+            continue
+        verdict = pattern_alerts([{
+            "account_id": c.account_id,
+            "deviations": _loads(c.deviations_json, []),
+        } for c in cards])
+        if verdict["alerts"]:
+            codes = sorted({str(a.get("code") or "")
+                            for a in verdict["alerts"]} - {""})
+            pass_.offer({
+                "team_id": "learning", "kind": "observation",
+                "status": "proposed",
+                "goal": "early_error_detection",
+                "account_id": account_id,
+                "evidence_ref": "scorecard:%s" % latest.scorecard_id,
+                "message_ref": _ref(
+                    "scorecard-pattern", account_id,
+                    latest.scorecard_id, len(cards),
+                    ",".join(codes)),
+                "summary": (
+                    "deviation pattern over %d card(s) (%s); "
+                    "propose-only evidence"
+                    % (len(cards), ", ".join(codes))),
+                "december_protected": december,
+                "payload": {"cards_in_window": len(cards),
+                            "pattern_codes": codes},
+            })
+        elif any(_loads(c.deviations_json, []) for c in cards):
+            pass_.notes.append({
+                "team_id": "learning",
+                "state": "insufficient_sample",
+                "account_id": account_id,
+                "cards_in_window": len(cards)})
+    return december_accounts
+
+
+def _veto_messages(pass_: _Pass, session: Session,
+                   caps: CallerCaps, since: float,
+                   december_accounts: set) -> None:
+    """Risk-team veto messages, grouped account + reason code."""
+    rows = session.execute(
+        select(VetoRecordDB).where(
+            VetoRecordDB.recorded_at >= since)
+        .order_by(VetoRecordDB.recorded_at.asc())
+        .limit(caps.source_row_limit)).scalars().all()
+    groups: Dict[Any, List[VetoRecordDB]] = {}
+    for row in rows:
+        key = (row.account_id or "", row.reason_code or row.kind)
+        groups.setdefault(key, []).append(row)
+    for (account_id, reason), vetoes in sorted(groups.items()):
+        latest = vetoes[-1]
+        pass_.offer({
+            "team_id": "risk", "kind": "veto",
+            "status": "proposed",
+            "goal": "documented_veto",
+            "account_id": account_id,
+            "evidence_ref": "veto:%s" % latest.decision_id,
+            "message_ref": _ref(
+                "veto", account_id, reason,
+                latest.decision_id, len(vetoes)),
+            "summary": (
+                "%d veto(es) %s; documented refusal, no limit "
+                "raised and no veto overridden"
+                % (len(vetoes), reason)),
+            "december_protected": account_id in december_accounts,
+            "payload": {"vetoes_in_window": len(vetoes),
+                        "reason_code": reason,
+                        "strategy_id": latest.strategy_id or "",
+                        "symbol": latest.symbol or ""},
+        })
+
+
+def _health_messages(pass_: _Pass,
+                     health: Optional[Dict[str, Any]],
+                     now: float) -> None:
+    """Product/ops ground alerts from a health snapshot dict
+    (the /system/health shape). Absent snapshot is named."""
+    if not health:
+        pass_.notes.append({
+            "team_id": "product_ops",
+            "state": "unmeasurable_named",
+            "reason": "health_snapshot_absent"})
+        return
+    components = health.get("components") or {}
+    day = int(now // 86400)
+    for label, comp in sorted(components.items()):
+        if not isinstance(comp, dict):
+            continue
+        if comp.get("mode", "active") != "active":
+            continue    # by-design-off: deployment fact, no alert
+        status = str(comp.get("status") or "")
+        if status == "Healthy" or comp.get("ok"):
+            continue
+        pass_.offer({
+            "team_id": "product_ops", "kind": "alert",
+            "status": "proposed",
+            "goal": "ground_health",
+            "account_id": "",
+            "evidence_ref": "health:%s:%s" % (label, status),
+            "message_ref": _ref("health", label, status, day),
+            "summary": (
+                "component %s is %s (%s); ground alert only, "
+                "no owner application stopped"
+                % (label, status, comp.get("detail") or "")),
+            "payload": {"component": label, "status": status},
+        })
+
+
+def _proposal_messages(pass_: _Pass, session: Session,
+                       caps: CallerCaps,
+                       december_accounts: set) -> None:
+    """Governance decision packs from generation proposals.
+
+    A proposal is evidence for the owner's queue, never a lab
+    run: the pack awaits the owner's tap and requests no action.
+    """
+    rows = session.execute(
+        select(GenerationProposalDB).where(
+            GenerationProposalDB.status == "proposed")
+        .order_by(GenerationProposalDB.created_at.asc())
+        .limit(caps.source_row_limit)).scalars().all()
+    for row in rows:
+        if row.account_id in december_accounts:
+            pass_.notes.append({
+                "team_id": "governance",
+                "state": "december_monitor_only",
+                "evidence_ref": "generation-proposal:%s"
+                                % row.proposal_id})
+            continue
+        triggers = _loads(row.triggers_json, [])
+        pass_.offer({
+            "team_id": "governance", "kind": "decision_pack",
+            "status": "awaiting_owner",
+            "goal": "generation_proposal_review",
+            "account_id": row.account_id,
+            "evidence_ref": "generation-proposal:%s"
+                            % row.proposal_id,
+            "message_ref": _ref("proposal-pack", row.proposal_id),
+            "summary": (
+                "generation proposal for %s/%s on evidence "
+                "trigger(s) %s, compute cap %d variants; "
+                "awaiting owner tap, nothing runs"
+                % (row.strategy_id, row.symbol,
+                   ", ".join(str(t) for t in triggers),
+                   row.compute_cap_variants)),
+            "payload": {"triggers": triggers,
+                        "compute_cap_variants":
+                            row.compute_cap_variants,
+                        "sunday_audit": "retained"},
+        })
+
+
+def run_shadow_pass(
+        session: Session,
+        *,
+        health: Optional[Dict[str, Any]] = None,
+        free_memory_mb: Optional[float] = None,
+        caps: Optional[CallerCaps] = None,
+        enabled: Optional[bool] = None,
+        now: Optional[float] = None,
+        memory_probe: Optional[Callable[[], Optional[float]]] = None,
+        ) -> Dict[str, Any]:
+    """One shadow observation pass over the real registers.
+
+    Flag off returns the named disabled state and touches
+    nothing. ``health`` is a /system/health-shaped snapshot the
+    caller supplies (this module never calls the API in-process);
+    absent health is named ``unmeasurable_named``, never healthy.
+    Free memory defaults to the stdlib probe; an unmeasured value
+    defers non-priority teams by name.
+    """
+    if enabled is None:
+        enabled = agentic_enabled_by_env()
+    if not enabled:
+        return {"enabled": False,
+                "state": "agentic_team_disabled",
+                "recorded": [], "deferred": [], "notes": [],
+                "live_effect": "none"}
+    caps = caps or CallerCaps()
+    moment = float(now if now is not None else time.time())
+    free_mb = free_memory_mb
+    if free_mb is None:
+        probe = memory_probe or _probe_mb
+        try:
+            free_mb = probe()
+        except Exception:  # noqa: BLE001 -- named unmeasurable
+            free_mb = None
+    pass_ = _Pass(session, caps, free_mb, moment)
+    since = moment - caps.lookback_seconds
+    december_accounts = _scorecard_messages(
+        pass_, session, caps, since)
+    _veto_messages(pass_, session, caps, since, december_accounts)
+    _health_messages(pass_, health, moment)
+    _proposal_messages(pass_, session, caps, december_accounts)
+    return {
+        "enabled": True,
+        "state": "shadow",
+        "recorded": pass_.recorded,
+        "recorded_count": len(pass_.recorded),
+        "deferred": pass_.deferred,
+        "notes": pass_.notes,
+        "free_memory_mb": free_mb,
+        "caps": {
+            "max_messages_per_pass": caps.max_messages_per_pass,
+            "daily_cap_per_team": caps.daily_cap_per_team,
+            "lookback_seconds": caps.lookback_seconds,
+        },
+        "live_effect": "none",
+        "note": ("shadow caller observes registers and writes "
+                 "the documented log only; learning proposes, "
+                 "governance alone decides, December is "
+                 "monitor-only, and no scheduler is activated "
+                 "by this pass"),
+    }

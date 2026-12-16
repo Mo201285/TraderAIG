@@ -1263,3 +1263,130 @@ class GenerationProposalDB(Base):
     compute_cap_variants: Mapped[int] = mapped_column(
         Integer, default=40)
     created_at: Mapped[float] = mapped_column(Float, default=0.0)
+
+
+class DeviceOwnerDB(Base):
+    """One provisioned device owner (device identity provisioning).
+
+    Design adopted 2026-12-16: identity is defined in the cloud and
+    provisioned on the device by an explicit, measured step before
+    linking; governance stays on the device. This row is an owner
+    *definition* only -- cloud identity id, alias, plan snapshot,
+    the standing risk template (1%/3%/10%, never looser) and the
+    cloud-declared account cap. It deliberately carries NO
+    credential, NO live consent, NO clearance and NO worker state:
+    those live in the device vault, the per-account clearance
+    file, the per-account consent register and the Host managed
+    list. A provisioned owner starts monitoring-only; every
+    account still passes its own gates. ``generation`` counts
+    explicit re-provisionings after a revocation (a new request
+    with new consent, audit-linked, never a silent revival).
+    """
+
+    __tablename__ = "device_owners"
+
+    owner_id: Mapped[str] = mapped_column(
+        String(64), primary_key=True)
+    cloud_identity_id: Mapped[str] = mapped_column(
+        String(128), unique=True, index=True)
+    alias: Mapped[str] = mapped_column(String(128), default="")
+    plan: Mapped[str] = mapped_column(String(32), default="")
+    plan_status: Mapped[str] = mapped_column(
+        String(32), default="")
+    risk_template_json: Mapped[str] = mapped_column(
+        Text, default="{}")
+    # Cloud-declared cap; NULL = unmeasured, named at link time,
+    # never invented on the device.
+    account_cap: Mapped[int | None] = mapped_column(
+        Integer, nullable=True)
+    state: Mapped[str] = mapped_column(
+        String(32), default="provisioned", index=True)
+    generation: Mapped[int] = mapped_column(Integer, default=1)
+    consent_ref: Mapped[str] = mapped_column(
+        String(128), default="")
+    invite_ref: Mapped[str] = mapped_column(
+        String(128), default="")
+    last_sync_ref: Mapped[str] = mapped_column(
+        String(128), default="")
+    last_sync_at: Mapped[float] = mapped_column(
+        Float, default=0.0)
+    created_at: Mapped[float] = mapped_column(Float, default=0.0)
+    updated_at: Mapped[float] = mapped_column(Float, default=0.0)
+
+
+class DeviceIdentitySyncRequestDB(Base):
+    """One cloud -> device identity-provisioning queue row.
+
+    The explicit provisioning step (design §2 option 3): invite
+    accepted + confirmed cloud identity + active plan + separate
+    provisioning consent enqueue a request; the device applies it
+    on the sync cadence and reports applied / refused (named) /
+    deferred (named, stays pending). Kinds: ``provision``,
+    ``plan_update``, ``suspend``, ``revoke``. There is deliberately
+    NO credential column and no live-consent or clearance field:
+    provisioning transfers an owner definition, never a secret or
+    an authorisation. ``request_id`` is the idempotency reference:
+    a re-delivered request is the same request, never a second
+    owner.
+    """
+
+    __tablename__ = "device_identity_sync_requests"
+
+    request_id: Mapped[str] = mapped_column(
+        String(128), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32), index=True)
+    cloud_identity_id: Mapped[str] = mapped_column(
+        String(128), index=True)
+    alias: Mapped[str] = mapped_column(String(128), default="")
+    plan: Mapped[str] = mapped_column(String(32), default="")
+    plan_status: Mapped[str] = mapped_column(
+        String(32), default="")
+    account_cap: Mapped[int | None] = mapped_column(
+        Integer, nullable=True)
+    consent_given: Mapped[bool] = mapped_column(
+        Boolean, default=False)
+    consent_ref: Mapped[str] = mapped_column(
+        String(128), default="")
+    identity_confirmed: Mapped[bool] = mapped_column(
+        Boolean, default=False)
+    invite_ref: Mapped[str] = mapped_column(
+        String(128), default="")
+    accounts_detached: Mapped[bool] = mapped_column(
+        Boolean, default=False)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(
+        String(16), default="pending", index=True)
+    outcome_code: Mapped[str] = mapped_column(
+        String(64), default="")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    requested_at: Mapped[float] = mapped_column(
+        Float, default=0.0)
+    resolved_at: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+
+
+class DeviceIdentityAuditDB(Base):
+    """One audited identity-provisioning transition (design §7).
+
+    Every request / applied / refused / deferred / plan update /
+    suspend / revoke is recorded with its reference and named
+    outcome -- cloud identity id and alias only, never an email
+    and never a credential. The audit survives revocation.
+    """
+
+    __tablename__ = "device_identity_audit"
+
+    audit_id: Mapped[str] = mapped_column(
+        String(64), primary_key=True)
+    cloud_identity_id: Mapped[str] = mapped_column(
+        String(128), index=True)
+    owner_id: Mapped[str] = mapped_column(
+        String(64), default="", index=True)
+    event: Mapped[str] = mapped_column(String(48), index=True)
+    outcome_code: Mapped[str] = mapped_column(
+        String(64), default="")
+    request_ref: Mapped[str] = mapped_column(
+        String(128), default="", index=True)
+    detail_json: Mapped[str] = mapped_column(
+        Text, default="{}")
+    created_at: Mapped[float] = mapped_column(Float, default=0.0)

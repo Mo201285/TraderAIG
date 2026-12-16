@@ -103,6 +103,7 @@ def _record(evidence: Dict[str, Any], *, session: Any = None,
             session = SessionLocal()
         card = PerExecutionLearning(
             session, enabled=True).record(evidence, now=now)
+        sync = _generation_sync(card, session, now)
     except PerExecutionError as exc:
         return {"recorded": False, "reason": exc.code,
                 "live_effect": "none"}
@@ -115,6 +116,47 @@ def _record(evidence: Dict[str, Any], *, session: Any = None,
         if own_session and session is not None:
             session.close()
     return {"recorded": True, "reason": None, "card": card,
+            "generation_sync": sync, "live_effect": "none"}
+
+
+def _generation_sync(card: Dict[str, Any], session: Any,
+                     now: Optional[float]) -> Dict[str, Any]:
+    """Evidence-triggered generation proposal (design §5).
+
+    Behind ``TRADERAIG_GENERATION_SYNC`` (default off): with the
+    flag off this returns the named disabled state and touches no
+    database. A fired trigger records a proposal only -- no lab
+    run, no promotion, no clearance -- and a failure here is named,
+    never raised into the paper close or settlement pass.
+    December cards are monitor-only inside the evaluation itself.
+    """
+    from operations.generation_sync import (
+        GenerationSync, GenerationSyncError, free_memory_mb,
+        generation_sync_enabled_by_env)
+    if not generation_sync_enabled_by_env():
+        return {"state": "generation_sync_disabled",
+                "proposal": None, "live_effect": "none"}
+    if session is None:
+        return {"state": "generation_sync_no_session",
+                "proposal": None, "live_effect": "none"}
+    try:
+        result = GenerationSync(session, enabled=True) \
+            .evaluate_account_family(
+                card["account_id"], card["strategy_id"],
+                card["symbol"], free_memory_mb=free_memory_mb(),
+                now=now)
+    except GenerationSyncError as exc:
+        return {"state": exc.code, "proposal": None,
+                "live_effect": "none"}
+    except Exception as exc:  # noqa: BLE001 -- fail-safe by design
+        log.warning("generation sync failed: %s", exc)
+        return {"state": "generation_sync_failed",
+                "proposal": None, "live_effect": "none"}
+    return {"state": result["sample_state"],
+            "triggers_fired": result["triggers_fired"],
+            "deferred": result["deferred"],
+            "proposal": result["proposal"],
+            "sunday_audit": "retained",
             "live_effect": "none"}
 
 

@@ -1225,3 +1225,41 @@ class AgenticMessageDB(Base):
             name="uq_agentic_message_team_ref",
         ),
     )
+
+
+class GenerationProposalDB(Base):
+    """One evidence-triggered generation proposal (design phase 4).
+
+    Design adopted 2026-12-16: per-execution scorecards trigger
+    generation by pre-registered evidence threshold, not by the
+    Sunday cycle alone (which remains the audit). This table is a
+    proposal register only -- a row runs no lab cycle, writes no
+    registry entry, promotes nothing, opens no clearance, and
+    changes no risk limit; governance decides whether generation
+    runs, and its output still passes validation, live-stream
+    simulation, and a governance decision. One account per
+    proposal, totals never combined; December accounts are
+    monitor-only and never appear here. Unique per evidence key:
+    the same evidence re-evaluated is the same proposal.
+    """
+
+    __tablename__ = "generation_proposals"
+
+    proposal_id: Mapped[str] = mapped_column(
+        String(64), primary_key=True)
+    evidence_key: Mapped[str] = mapped_column(
+        String(64), unique=True, index=True)
+    family_key: Mapped[str] = mapped_column(
+        String(255), index=True)
+    account_id: Mapped[str] = mapped_column(
+        String(64), index=True)
+    strategy_id: Mapped[str] = mapped_column(
+        String(128), default="", index=True)
+    symbol: Mapped[str] = mapped_column(String(64), default="")
+    triggers_json: Mapped[str] = mapped_column(Text, default="[]")
+    evidence_json: Mapped[str] = mapped_column(Text, default="{}")
+    status: Mapped[str] = mapped_column(
+        String(32), default="proposed", index=True)
+    compute_cap_variants: Mapped[int] = mapped_column(
+        Integer, default=40)
+    created_at: Mapped[float] = mapped_column(Float, default=0.0)

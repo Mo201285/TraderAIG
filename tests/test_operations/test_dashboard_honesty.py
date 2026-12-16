@@ -3634,3 +3634,77 @@ def test_mt5_link_sync_surface_is_declared_and_device_only():
     assert "/live-state/link-sync" not in service
     assert '@app.get("/live-state/link-sync/pending")' in server
     assert '@app.post("/live-state/link-sync/{request_id}/resolve")' in server
+
+
+def test_operator_surface_reads_registered_routes_end_to_end():
+    """Breadth + identity tabs read registered read-only routes."""
+    service = _strip_comments(_read(DASH / "lib" / "api.ts"))
+    server = _read(REPO / "operations" / "api.py")
+    page = _strip_comments(_read(LEARN_PAGE))
+    assert '"/ops/edge-breadth"' in service
+    assert '"/ops/device-identity"' in service
+    assert '@app.get("/ops/edge-breadth")' in server
+    assert '@app.get("/ops/device-identity")' in server
+    assert "async getEdgeBreadth(" in service
+    assert "async getDeviceIdentity(" in service
+    assert "api.getEdgeBreadth(" in page
+    assert "api.getDeviceIdentity(" in page
+    assert '{ id: "breadth", label: t.breadthTab }' in page
+    assert '{ id: "identity", label: t.identityTab }' in page
+    assert "postJson(" not in page
+
+
+def test_operator_surface_derives_from_payload_alias_only():
+    """Every figure dips the payload; aliases only, no logins."""
+    body = _strip_comments(_read(LEARN_PAGE))
+    for field in (".proposals", ".counts_by_status", ".next_gate",
+                  ".owners", ".sync_requests", ".audit",
+                  ".pending_count", ".alias", ".plan",
+                  ".plan_status", ".account_cap", ".generation",
+                  ".kind", ".outcome_code", ".attempts", ".event",
+                  ".request_ref", ".cell_id", ".family", ".symbol",
+                  ".timeframe", ".strategy_id", ".trades",
+                  ".ev_r", ".pf", ".enabled", ".state",
+                  ".authority", ".live_effect"):
+        assert re.search(rf"{re.escape(field)}\b", body), (
+            f"the operator surface stopped deriving: {field}")
+    assert "cloud_identity_id" not in body
+    assert "#c9a227" in body and "#0c2d4d" in body, (
+        "the operator surface lost the navy/gold identity")
+
+
+def test_operator_surface_is_bilingual_with_named_states():
+    """EN + AR copy; disabled/empty/unreachable stay distinct."""
+    body = _strip_comments(_read(LEARN_PAGE))
+    en_at = body.find("  en: {")
+    ar_at = body.find("  ar: {")
+    ar_end = body.find("\n};", ar_at)
+    en = body[en_at:ar_at]
+    ar = body[ar_at:ar_end]
+    keys = (
+        "breadthTab", "breadthTitle", "breadthHint",
+        "loadingBreadth", "emptyBreadthTitle", "emptyBreadthHint",
+        "errorBreadthTitle", "errorBreadthHint",
+        "disabledBreadthTitle", "disabledBreadthHint",
+        "breadthProposeOnlyLabel", "breadthNextGateLabel",
+        "breadthCellLabel",
+        "identityTab", "identityTitle", "identityHint",
+        "loadingIdentity", "emptyIdentityTitle",
+        "emptyIdentityHint", "errorIdentityTitle",
+        "errorIdentityHint", "disabledIdentityTitle",
+        "disabledIdentityHint", "identityMonitoringLabel",
+        "identityOwnersTitle", "identitySyncTitle",
+        "identityAuditTitle", "identityPendingLabel",
+        "identityCapLabel", "identityGenerationLabel",
+    )
+    missing = []
+    for key in keys:
+        if f"{key}:" not in en:
+            missing.append(f"{key}: missing (EN)")
+        if f"{key}:" not in ar:
+            missing.append(f"{key}: missing (AR)")
+        if f"t.{key}" not in body:
+            missing.append(f"{key}: never referenced from the render")
+    assert not missing, "; ".join(missing)
+    for state in ("LoadingState", "EmptyState", "ErrorState"):
+        assert state in body

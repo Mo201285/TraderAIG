@@ -523,6 +523,80 @@ export interface AgenticShadow {
   note?: string;
 }
 
+export interface EdgeBreadthProposalView {
+  proposal_id: string;
+  cell_id: string;
+  family: string;
+  symbol: string;
+  timeframe: string;
+  strategy_id: string;
+  trades: number;
+  ev_r: number;
+  pf: number;
+  status: string;
+  next_gate: string;
+  created_at: number;
+  live_effect: string;
+}
+
+export interface EdgeBreadthSurface {
+  ok: boolean;
+  enabled: boolean;
+  state: string;
+  authority: string;
+  live_effect: string;
+  next_gate: string;
+  proposals: EdgeBreadthProposalView[];
+  counts_by_status: Record<string, number>;
+  note?: string;
+}
+
+export interface DeviceOwnerView {
+  alias: string;
+  plan: string;
+  plan_status: string;
+  account_cap: number | null;
+  state: string;
+  generation: number;
+  last_sync_at: number;
+  live_effect: string;
+}
+
+export interface DeviceIdentitySyncView {
+  alias: string;
+  kind: string;
+  plan: string;
+  plan_status: string;
+  status: string;
+  outcome_code: string;
+  attempts: number;
+  requested_at: number;
+  resolved_at: number | null;
+  live_effect: string;
+}
+
+export interface DeviceIdentityAuditView {
+  alias: string;
+  event: string;
+  outcome_code: string;
+  request_ref: string;
+  created_at: number;
+  live_effect: string;
+}
+
+export interface DeviceIdentitySurface {
+  ok: boolean;
+  enabled: boolean;
+  state: string;
+  authority: string;
+  live_effect: string;
+  owners: DeviceOwnerView[];
+  sync_requests: DeviceIdentitySyncView[];
+  audit: DeviceIdentityAuditView[];
+  pending_count: number;
+  note?: string;
+}
+
 export type DeviceResult<T> = {
   data: T | null;
   stale: boolean;
@@ -3970,6 +4044,26 @@ export const api = {
       const res = await authorizedFetch("/ops/agentic/shadow");
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return { ok: true, data: (await res.json()) as AgenticShadow, source: "live" };
+    } catch (e) {
+      return { ok: false, data: null, source: "mock", error: String(e) };
+    }
+  },
+  async getEdgeBreadth(): Promise<Envelope<EdgeBreadthSurface | null>> {
+    if (!health.live) return { ok: false, data: null, source: "mock" };
+    try {
+      const res = await authorizedFetch("/ops/edge-breadth");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: (await res.json()) as EdgeBreadthSurface, source: "live" };
+    } catch (e) {
+      return { ok: false, data: null, source: "mock", error: String(e) };
+    }
+  },
+  async getDeviceIdentity(): Promise<Envelope<DeviceIdentitySurface | null>> {
+    if (!health.live) return { ok: false, data: null, source: "mock" };
+    try {
+      const res = await authorizedFetch("/ops/device-identity");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: (await res.json()) as DeviceIdentitySurface, source: "live" };
     } catch (e) {
       return { ok: false, data: null, source: "mock", error: String(e) };
     }

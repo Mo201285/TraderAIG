@@ -128,6 +128,44 @@ const UI: Record<string, Record<string, string>> = {
     agenticResourceLabel: "Resource guard",
     agenticEmploymentTitle: "Specialist employment — propose-only",
     agenticSpecialistLabel: "Specialist",
+    breadthTab: "Edge Breadth",
+    breadthTitle: "Edge breadth — simulation proposals",
+    breadthHint:
+      "Parallel breadth cells measured net of costs persist as simulation proposals only — no promotion, no clearance; the live-stream simulation gate stays mandatory, then governance decides. December symbols never appear here.",
+    loadingBreadth: "Reading edge-breadth proposals…",
+    emptyBreadthTitle: "No simulation proposals yet",
+    emptyBreadthHint:
+      "Proposals appear after a measured cell meets the registered floor; none are invented here.",
+    errorBreadthTitle: "Edge breadth unreachable",
+    errorBreadthHint:
+      "The surface reads the edge-breadth route and it could not be reached.",
+    disabledBreadthTitle: "Edge breadth is disabled",
+    disabledBreadthHint:
+      "The flag is off on this deployment, so no cell is measured; this is a named state, not zero proposals.",
+    breadthProposeOnlyLabel: "Propose only · no live effect",
+    breadthNextGateLabel: "Next gate",
+    breadthCellLabel: "Cell",
+    identityTab: "Device Identity",
+    identityTitle: "Device identity — provisioned owners",
+    identityHint:
+      "Identity is defined in the cloud and provisioned on the device by alias only — never a credential, live consent or clearance. The cloud never governs; a provisioned owner starts monitoring-only.",
+    loadingIdentity: "Reading device-identity owners…",
+    emptyIdentityTitle: "No provisioned owners yet",
+    emptyIdentityHint:
+      "Owners appear after an audited provisioning step; none are invented here.",
+    errorIdentityTitle: "Device identity unreachable",
+    errorIdentityHint:
+      "The surface reads the device-identity route and it could not be reached.",
+    disabledIdentityTitle: "Device identity provisioning is disabled",
+    disabledIdentityHint:
+      "The flag is off on this deployment, so no owner is provisioned; this is a named state, not zero owners.",
+    identityMonitoringLabel: "Monitoring only · no live effect",
+    identityOwnersTitle: "Provisioned owners",
+    identitySyncTitle: "Sync queue",
+    identityAuditTitle: "Provisioning audit",
+    identityPendingLabel: "pending",
+    identityCapLabel: "Account cap",
+    identityGenerationLabel: "Generation",
     scorecardsTitle: "Per-execution scorecards",
     scorecardsHint:
       "One card per settled trade for the selected account only — totals are never combined. Alerts are visibility only; governance alone decides. December accounts are monitor-only.",
@@ -347,6 +385,44 @@ const UI: Record<string, Record<string, string>> = {
     agenticResourceLabel: "حارس الموارد",
     agenticEmploymentTitle: "التوظيف المتخصص — اقتراح فقط",
     agenticSpecialistLabel: "المتخصص",
+    breadthTab: "اتساع الحافة",
+    breadthTitle: "اتساع الحافة — اقتراحات المحاكاة",
+    breadthHint:
+      "خلايا الاتساع المتوازي المقاسة صافي التكاليف تُحفظ اقتراحات محاكاة فقط — بلا ترقية ولا تصريح؛ بوابة محاكاة البث الحي إلزامية ثم تقرر الحوكمة. رموز ديسمبر لا تظهر هنا أبداً.",
+    loadingBreadth: "جارٍ قراءة اقتراحات اتساع الحافة…",
+    emptyBreadthTitle: "لا اقتراحات محاكاة بعد",
+    emptyBreadthHint:
+      "تظهر الاقتراحات بعد أن تجتاز خلية مقاسة الأرضية المسجلة؛ لا يُخترع شيء هنا.",
+    errorBreadthTitle: "اتساع الحافة غير متاح",
+    errorBreadthHint:
+      "يقرأ السطح مسار اتساع الحافة ولم يمكن الوصول إليه.",
+    disabledBreadthTitle: "اتساع الحافة معطّل",
+    disabledBreadthHint:
+      "العلم مطفأ في هذا النشر فلا تُقاس خلية؛ هذه حالة مسماة لا صفر اقتراحات.",
+    breadthProposeOnlyLabel: "اقتراح فقط · بلا أثر حي",
+    breadthNextGateLabel: "البوابة التالية",
+    breadthCellLabel: "الخلية",
+    identityTab: "هوية الجهاز",
+    identityTitle: "هوية الجهاز — المالكون المهيأون",
+    identityHint:
+      "تُعرّف الهوية في السحابة وتُهيأ على الجهاز بالاسم المستعار فقط — أبداً اعتماد أو موافقة حية أو تصريح. السحابة لا تحكم أبداً؛ والمالك المهيأ يبدأ رصداً فقط.",
+    loadingIdentity: "جارٍ قراءة مالكي هوية الجهاز…",
+    emptyIdentityTitle: "لا مالكون مهيأون بعد",
+    emptyIdentityHint:
+      "يظهر المالكون بعد خطوة تهيئة مدققة؛ لا يُخترع شيء هنا.",
+    errorIdentityTitle: "هوية الجهاز غير متاحة",
+    errorIdentityHint:
+      "يقرأ السطح مسار هوية الجهاز ولم يمكن الوصول إليه.",
+    disabledIdentityTitle: "تهيئة هوية الجهاز معطّلة",
+    disabledIdentityHint:
+      "العلم مطفأ في هذا النشر فلا يُهيأ مالك؛ هذه حالة مسماة لا صفر مالكين.",
+    identityMonitoringLabel: "رصد فقط · بلا أثر حي",
+    identityOwnersTitle: "المالكون المهيأون",
+    identitySyncTitle: "قائمة المزامنة",
+    identityAuditTitle: "تدقيق التهيئة",
+    identityPendingLabel: "معلّق",
+    identityCapLabel: "سقف الحسابات",
+    identityGenerationLabel: "الجيل",
     scorecardsTitle: "بطاقات التقييم عند كل تنفيذ",
     scorecardsHint:
       "بطاقة لكل صفقة مسوّاة للحساب المحدد فقط — الإجماليات لا تُجمع أبداً. التنبيهات رؤية فقط والحوكمة وحدها تقرر. حسابات ديسمبر رصد فقط.",
@@ -580,6 +656,10 @@ export default function LearningPage({ lang }: { lang: Language }) {
   const scorecardData = scorecards?.data ?? null;
   const agentic = useData(() => api.getAgenticShadow(), version);
   const agenticData = agentic.source === "live" ? agentic.data : null;
+  const breadth = useData(() => api.getEdgeBreadth(), version);
+  const breadthData = breadth.source === "live" ? breadth.data : null;
+  const identity = useData(() => api.getDeviceIdentity(), version);
+  const identityData = identity.source === "live" ? identity.data : null;
 
   const buildDraft = async (proposal: LearningGenerationProposal) => {
     if (!splitLive) return;
@@ -668,6 +748,8 @@ export default function LearningPage({ lang }: { lang: Language }) {
     { id: "recommendations", label: t.recommendationsTab },
     { id: "scorecards", label: t.scorecardsTab },
     { id: "agentic", label: t.agenticTab },
+    { id: "breadth", label: t.breadthTab },
+    { id: "identity", label: t.identityTab },
   ];
 
   const num2 = (x: unknown): string => Number(x ?? 0).toFixed(2);
@@ -1680,6 +1762,144 @@ export default function LearningPage({ lang }: { lang: Language }) {
                 {agenticData.note ? (
                   <div style={{ fontSize: "0.66rem", fontFamily: ff(lang), color: "var(--muted-foreground)", marginTop: 8 }}>
                     {agenticData.note}
+                  </div>
+                ) : null}
+              </div>
+            )}
+          </Card>
+        </div>
+      )}
+
+      {tab === "breadth" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
+          <Card style={{ borderTop: "3px solid #c9a227" }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 4, flexWrap: "wrap" }}>
+              <SectionLabel lang={lang}>{t.breadthTitle}</SectionLabel>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <StateChip label={t.breadthProposeOnlyLabel} color="#c9a227" />
+                <StateChip label={t.decemberMonitorLabel} color="#0c2d4d" />
+                <StateChip
+                  label={breadthData ? field(breadthData.state) : breadth.source === "loading" ? (rtl ? "جارٍ" : "LOADING") : (rtl ? "متوقف" : "DOWN")}
+                  color={breadthData?.enabled ? "#22c55e" : "#f59e0b"}
+                />
+              </div>
+            </div>
+            <div style={{ fontSize: "0.72rem", fontFamily: ff(lang), color: "var(--muted-foreground)", marginBottom: 10 }}>
+              {t.breadthHint}
+            </div>
+            {breadth.source === "loading" ? (
+              <LoadingState label={t.loadingBreadth} lang={lang} />
+            ) : !breadthData ? (
+              <ErrorState title={t.errorBreadthTitle} hint={t.errorBreadthHint} lang={lang} />
+            ) : !breadthData.enabled ? (
+              <EmptyState title={t.disabledBreadthTitle} hint={t.disabledBreadthHint} lang={lang} />
+            ) : breadthData.proposals.length === 0 ? (
+              <EmptyState title={t.emptyBreadthTitle} hint={t.emptyBreadthHint} lang={lang} />
+            ) : (
+              <div>
+                <div style={{ fontSize: "0.66rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)", marginBottom: 10 }}>
+                  {Object.entries(breadthData.counts_by_status).map(([k, v]) => `${k}: ${v}`).join(" · ")}
+                  {" · "}{t.breadthNextGateLabel}: {field(breadthData.next_gate)} · {field(breadthData.authority)} · {field(breadthData.live_effect)}
+                </div>
+                {breadthData.proposals.map((p) => (
+                  <div key={p.proposal_id} style={{ borderTop: "1px solid var(--border)", padding: "8px 0" }}>
+                    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 4 }}>
+                      <StateChip label={field(p.symbol)} color="#0c2d4d" />
+                      <StateChip label={field(p.timeframe)} color="#c9a227" />
+                      <StateChip label={field(p.status)} color="#64748b" />
+                      <span style={{ fontSize: "0.72rem", fontFamily: ff(lang) }}>{field(p.family)} · {field(p.strategy_id)}</span>
+                      <span style={{ marginInlineStart: "auto", fontSize: "0.64rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                        {new Date(p.created_at * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC
+                      </span>
+                    </div>
+                    <div style={{ fontSize: "0.66rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                      {t.breadthCellLabel}: {field(p.cell_id)} · {p.trades} · EV {num2(p.ev_r)}R · PF {num2(p.pf)} · {t.breadthNextGateLabel}: {field(p.next_gate)} · {field(p.live_effect)}
+                    </div>
+                  </div>
+                ))}
+                {breadthData.note ? (
+                  <div style={{ fontSize: "0.66rem", fontFamily: ff(lang), color: "var(--muted-foreground)", marginTop: 8 }}>
+                    {breadthData.note}
+                  </div>
+                ) : null}
+              </div>
+            )}
+          </Card>
+        </div>
+      )}
+
+      {tab === "identity" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
+          <Card style={{ borderTop: "3px solid #c9a227" }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 4, flexWrap: "wrap" }}>
+              <SectionLabel lang={lang}>{t.identityTitle}</SectionLabel>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <StateChip label={t.identityMonitoringLabel} color="#c9a227" />
+                <StateChip
+                  label={identityData ? field(identityData.state) : identity.source === "loading" ? (rtl ? "جارٍ" : "LOADING") : (rtl ? "متوقف" : "DOWN")}
+                  color={identityData?.enabled ? "#22c55e" : "#f59e0b"}
+                />
+              </div>
+            </div>
+            <div style={{ fontSize: "0.72rem", fontFamily: ff(lang), color: "var(--muted-foreground)", marginBottom: 10 }}>
+              {t.identityHint}
+            </div>
+            {identity.source === "loading" ? (
+              <LoadingState label={t.loadingIdentity} lang={lang} />
+            ) : !identityData ? (
+              <ErrorState title={t.errorIdentityTitle} hint={t.errorIdentityHint} lang={lang} />
+            ) : !identityData.enabled ? (
+              <EmptyState title={t.disabledIdentityTitle} hint={t.disabledIdentityHint} lang={lang} />
+            ) : (
+              <div>
+                <SectionLabel lang={lang}>{t.identityOwnersTitle}</SectionLabel>
+                {identityData.owners.length === 0 ? (
+                  <EmptyState title={t.emptyIdentityTitle} hint={t.emptyIdentityHint} lang={lang} />
+                ) : (
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: "0.6rem", marginBottom: 12 }}>
+                    {identityData.owners.map((o) => (
+                      <div key={o.alias} style={{ border: "1px solid var(--border)", borderTop: "3px solid #0c2d4d", borderRadius: 6, padding: "0.6rem" }}>
+                        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 4 }}>
+                          <span style={{ fontFamily: ff(lang), fontSize: "0.78rem", fontWeight: 600 }}>{field(o.alias)}</span>
+                          <StateChip label={field(o.state)} color="#c9a227" />
+                        </div>
+                        <div style={{ fontSize: "0.66rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                          {field(o.plan)} · {field(o.plan_status)} · {t.identityCapLabel}: {o.account_cap ?? "—"} · {t.identityGenerationLabel}: {o.generation} · {field(o.live_effect)}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <SectionLabel lang={lang}>{t.identitySyncTitle} · {identityData.pending_count} {t.identityPendingLabel}</SectionLabel>
+                {identityData.sync_requests.map((r, i) => (
+                  <div key={`${r.alias}-${r.kind}-${i}`} style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", padding: "6px 0", borderTop: "1px solid var(--border)" }}>
+                    <StateChip label={field(r.alias)} color="#0c2d4d" />
+                    <StateChip label={field(r.kind)} color="#c9a227" />
+                    <StateChip label={field(r.status)} color="#64748b" />
+                    <span style={{ fontSize: "0.66rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                      {field(r.plan)} · {field(r.plan_status)} · {field(r.outcome_code)} · {r.attempts} · {field(r.live_effect)}
+                    </span>
+                  </div>
+                ))}
+                <SectionLabel lang={lang}>{t.identityAuditTitle}</SectionLabel>
+                {identityData.audit.map((a, i) => (
+                  <div key={`${a.alias}-${a.event}-${i}`} style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", padding: "6px 0", borderTop: "1px solid var(--border)" }}>
+                    <StateChip label={field(a.alias)} color="#0c2d4d" />
+                    <StateChip label={field(a.event)} color="#c9a227" />
+                    <span style={{ fontSize: "0.66rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                      {field(a.outcome_code)} · {field(a.request_ref)} · {field(a.live_effect)}
+                    </span>
+                    <span style={{ marginInlineStart: "auto", fontSize: "0.64rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                      {new Date(a.created_at * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC
+                    </span>
+                  </div>
+                ))}
+                <div style={{ fontSize: "0.66rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)", marginTop: 8 }}>
+                  {field(identityData.authority)} · {field(identityData.live_effect)}
+                </div>
+                {identityData.note ? (
+                  <div style={{ fontSize: "0.66rem", fontFamily: ff(lang), color: "var(--muted-foreground)", marginTop: 8 }}>
+                    {identityData.note}
                   </div>
                 ) : null}
               </div>

@@ -14833,6 +14833,56 @@ def agentic_shadow(limit: int = 100) -> Dict:
     return {"ok": True, **snapshot}
 
 
+@app.get("/ops/edge-breadth")
+def edge_breadth_operator(limit: int = 100) -> Dict:
+    """Read-only edge-breadth operator surface (2026-12-16).
+
+    Persisted simulation proposals, display only: a proposal
+    promotes nothing and opens no clearance -- the live-stream
+    simulation gate stays mandatory, then governance decides.
+    With the flag off the state is named, never zero proposals.
+    """
+    from operations.edge_breadth import (  # noqa: PLC0415
+        edge_breadth_enabled_by_env)
+    from operations.operator_surface import (  # noqa: PLC0415
+        edge_breadth_snapshot)
+
+    if not edge_breadth_enabled_by_env():
+        return edge_breadth_snapshot(None, limit=limit)
+    from persistence.db import make_live_session  # noqa: PLC0415
+
+    session = make_live_session()
+    try:
+        return edge_breadth_snapshot(session, limit=limit)
+    finally:
+        session.close()
+
+
+@app.get("/ops/device-identity")
+def device_identity_operator(limit: int = 100) -> Dict:
+    """Read-only device-identity operator surface (2026-12-16).
+
+    Provisioned owners, the sync queue and the audit log by alias
+    only -- never a cloud identity id, email or account login,
+    and never a credential, consent or clearance. The cloud
+    never governs; with the flag off the state is named.
+    """
+    from accounts.device_identity_provisioning import (  # noqa: PLC0415
+        device_identity_provisioning_enabled_by_env)
+    from operations.operator_surface import (  # noqa: PLC0415
+        device_identity_snapshot)
+
+    if not device_identity_provisioning_enabled_by_env():
+        return device_identity_snapshot(None, limit=limit)
+    from persistence.db import make_live_session  # noqa: PLC0415
+
+    session = make_live_session()
+    try:
+        return device_identity_snapshot(session, limit=limit)
+    finally:
+        session.close()
+
+
 @app.post("/ops/agentic/shadow/messages")
 def agentic_shadow_record(payload: Optional[Dict] = None) -> Dict:
     """Record one documented shadow message/task (audit log only).

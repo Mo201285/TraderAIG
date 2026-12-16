@@ -2835,6 +2835,92 @@ def test_learning_center_is_bilingual_with_states_and_no_inline_mocks():
         assert state in body, f"the Learning Center lost the {state} state"
 
 
+def test_scorecard_surface_reads_registered_route_end_to_end():
+    """The scorecard tab reads one registered read-only route.
+
+    Per-execution design §2-§3: the operator surface is a read of
+    GET /device/accounts/{id}/scorecards through the service layer,
+    per selected account, with no postJson anywhere on the page.
+    """
+    service = _strip_comments(_read(DASH / "lib" / "api.ts"))
+    server = _read(REPO / "operations" / "api.py")
+    page = _strip_comments(_read(LEARN_PAGE))
+    assert "`/device/accounts/${encodeURIComponent(accountId)}" \
+        "/scorecards${qs}`" in service
+    assert '@app.get("/device/accounts/{account_id}/scorecards")' \
+        in server
+    assert "async getDeviceScorecards(" in service
+    assert "api.getDeviceScorecards(" in page
+    assert "api.getAccounts(" in page
+    assert '{ id: "scorecards", label: t.scorecardsTab }' in page
+    assert "postJson(" not in page
+
+
+def test_scorecard_surface_derives_from_payload_per_account():
+    """Every scorecard figure dips the payload; nothing is combined.
+
+    Cards, safety alerts and pattern alerts render from payload
+    fields for the one selected account; the December monitor-only
+    and visibility-only declarations come from the payload too.
+    """
+    body = _strip_comments(_read(LEARN_PAGE))
+    for field in (".scorecards", ".safety_alerts", ".pattern",
+                  ".december_monitor_only", ".scorecard_keys",
+                  ".trade_ref", ".strategy_id", ".symbol", ".mode",
+                  ".stages", ".deviations", ".unmeasurable",
+                  ".sample_state", ".trades_in_window",
+                  ".deviation_count", ".alerts_suppressed_by_cap",
+                  ".enabled", ".state"):
+        assert re.search(rf"{re.escape(field)}\b", body), (
+            f"the scorecard surface stopped deriving: {field}")
+    for stage in ("signal", "gates", "order", "fill", "management",
+                  "exit", "settlement"):
+        assert f'"{stage}"' in body, (
+            f"the scorecard surface lost the {stage} stage")
+    for verdict in ("as_designed", "deviation_named",
+                    "unmeasurable_named"):
+        assert verdict in body, (
+            f"the scorecard surface lost the {verdict} verdict")
+    assert "#c9a227" in body and "#0c2d4d" in body, (
+        "the scorecard surface lost the navy/gold identity")
+
+
+def test_scorecard_surface_is_bilingual_with_named_states():
+    """EN + AR copy, and disabled/empty/unreachable stay distinct.
+
+    A disabled flag is a named state, never zero cards; an empty
+    account and an unreachable device render their own states.
+    """
+    body = _strip_comments(_read(LEARN_PAGE))
+    en_at = body.find("  en: {")
+    ar_at = body.find("  ar: {")
+    ar_end = body.find("\n};", ar_at)
+    en = body[en_at:ar_at]
+    ar = body[ar_at:ar_end]
+    keys = (
+        "scorecardsTab", "scorecardsTitle", "scorecardsHint",
+        "scorecardAccountLabel", "loadingScorecards",
+        "emptyScorecardsTitle", "emptyScorecardsHint",
+        "errorScorecardsTitle", "errorScorecardsHint",
+        "disabledScorecardsTitle", "disabledScorecardsHint",
+        "decemberMonitorLabel", "visibilityOnlyLabel",
+        "safetyAlertsTitle", "noSafetyAlerts", "patternAlertsTitle",
+        "insufficientSampleLabel", "tradesInWindowLabel",
+        "deviationsLabel", "unmeasurableLabel", "modeLabel",
+    )
+    missing = []
+    for key in keys:
+        if f"{key}:" not in en:
+            missing.append(f"{key}: missing (EN)")
+        if f"{key}:" not in ar:
+            missing.append(f"{key}: missing (AR)")
+        if f"t.{key}" not in body:
+            missing.append(f"{key}: never referenced from the render")
+    assert not missing, "; ".join(missing)
+    for state in ("LoadingState", "EmptyState", "ErrorState"):
+        assert state in body
+
+
 SERVICES_PAGE = DASH / "components" / "pages" / "ServicesCenterPage.tsx"
 
 

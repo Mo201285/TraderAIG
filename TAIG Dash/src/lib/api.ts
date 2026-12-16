@@ -388,6 +388,70 @@ export interface DeviceHealth {
   note?: string;
 }
 
+export interface ScorecardStage {
+  verdict: string;
+  deviation_code: string;
+  evidence: Record<string, unknown>;
+}
+
+export interface ExecutionScorecard {
+  scorecard_id: string;
+  account_id: string;
+  trade_ref: string;
+  strategy_id: string;
+  symbol: string;
+  mode: string;
+  live_effect: string;
+  stages: Record<string, ScorecardStage>;
+  alerts: Array<Record<string, unknown>>;
+  deviations: string[];
+  unmeasurable: string[];
+  created_at: number;
+}
+
+export interface ScorecardSafetyAlert {
+  code: string;
+  stage?: string;
+  kind?: string;
+  authority?: string;
+  trade_ref?: string;
+  symbol?: string;
+  created_at?: number;
+}
+
+export interface DeviceScorecards {
+  ok: boolean;
+  source: string;
+  account_id: string;
+  account_login: string;
+  venue: string;
+  as_of: string;
+  scorecard_keys: string[];
+  december_monitor_only: boolean;
+  authority: string;
+  live_effect: string;
+  enabled: boolean;
+  state: string;
+  scorecards: ExecutionScorecard[];
+  safety_alerts: ScorecardSafetyAlert[];
+  pattern: {
+    account_id: string;
+    trades_in_window: number;
+    sample_state: string;
+    alerts: Array<{
+      code: string;
+      kind: string;
+      authority: string;
+      trades_in_window: number;
+      deviation_count: number;
+      trigger: string;
+    }>;
+    alerts_suppressed_by_cap: number;
+    live_effect: string;
+  };
+  note?: string;
+}
+
 export type DeviceResult<T> = {
   data: T | null;
   stale: boolean;
@@ -3816,6 +3880,17 @@ export const api = {
       accountId,
       "health",
       `/device/accounts/${encodeURIComponent(accountId)}/health`,
+    );
+  },
+  async getDeviceScorecards(
+    accountId: string,
+    limit?: number,
+  ): Promise<DeviceResult<DeviceScorecards>> {
+    const qs = limit != null ? `?limit=${encodeURIComponent(String(limit))}` : "";
+    return fetchDevice<DeviceScorecards>(
+      accountId,
+      "scorecards",
+      `/device/accounts/${encodeURIComponent(accountId)}/scorecards${qs}`,
     );
   },
   // --- merged from repo (alerts/referrals/runtime) ---

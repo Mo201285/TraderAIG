@@ -14635,6 +14635,97 @@ def device_account_health(account_id: str) -> Dict:
                  "runtime surfaces; this route never invents them"),
     }
 
+@app.get("/device/accounts/{account_id}/scorecards")
+def device_account_scorecards(account_id: str, limit: int = 50) -> Dict:
+    """Read-only per-execution scorecards for one account (design §2-§3).
+
+    One account only -- totals are never combined. Cards recorded
+    under the account id and under its venue login are the same
+    account's cards (paper desk vs recommendation register keys),
+    merged and declared in ``scorecard_keys``. Alerts are visibility
+    only; December-clearance accounts are monitor-only. With the
+    flag off the state is named, never rendered as zero cards.
+    """
+    from persistence.db import make_live_session  # noqa: PLC0415
+    from operations.per_execution_learning import (  # noqa: PLC0415
+        PerExecutionLearning, pattern_alerts,
+        per_execution_enabled_by_env)
+    from operations.per_execution_wiring import (  # noqa: PLC0415
+        is_december_protected)
+
+    context = _device_account_context(account_id)
+    login = str(context.get("account_login") or "")
+    keys = [account_id] + ([login] if login and login != account_id
+                           else [])
+    december = is_december_protected(login or account_id)
+    base = {
+        **context,
+        "scorecard_keys": keys,
+        "december_monitor_only": december,
+        "authority": "visibility_only",
+        "live_effect": "none",
+        "note": ("scorecards measure execution; alerts are visibility "
+                 "only and governance alone decides"),
+    }
+    if not per_execution_enabled_by_env():
+        return {
+            **base,
+            "enabled": False,
+            "state": "per_execution_learning_disabled",
+            "scorecards": [],
+            "safety_alerts": [],
+            "pattern": {
+                "account_id": account_id,
+                "trades_in_window": 0,
+                "sample_state": "insufficient_sample",
+                "alerts": [],
+                "alerts_suppressed_by_cap": 0,
+                "live_effect": "none",
+            },
+        }
+    session = make_live_session()
+    try:
+        store = PerExecutionLearning(session)
+        merged: Dict[str, Dict] = {}
+        for key in keys:
+            for card in store.cards_for_account(
+                    key, limit=max(1, min(int(limit), 500))):
+                merged.setdefault(card["scorecard_id"], card)
+    finally:
+        session.close()
+    cards = sorted(merged.values(),
+                   key=lambda c: float(c.get("created_at") or 0),
+                   reverse=True)
+    safety: List[Dict] = []
+    seen = set()
+    for card in cards:
+        for alert in card.get("alerts") or []:
+            marker = (str(alert.get("code") or ""),
+                      str(card.get("trade_ref") or ""))
+            if marker in seen:
+                continue
+            seen.add(marker)
+            safety.append({
+                **alert,
+                "trade_ref": card.get("trade_ref"),
+                "symbol": card.get("symbol"),
+                "created_at": card.get("created_at"),
+            })
+    chronological = list(reversed(cards))
+    # pattern_alerts refuses multi-account input by design; the two
+    # keys are one account, so present it under one id.
+    pattern_input = [
+        {**c, "account_id": account_id} for c in chronological]
+    return {
+        **base,
+        "enabled": True,
+        "state": "december_monitor_only" if december else "active",
+        "scorecards": cards,
+        "safety_alerts": safety,
+        "pattern": pattern_alerts(pattern_input),
+    }
+
+
 @app.get("/execution/truth")
 def execution_truth() -> Dict:
     """Read-only Execution Truth plane (spec section 7 line 118)."""

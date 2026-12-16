@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type {
   Language,
   LearningExperience,
@@ -7,6 +7,7 @@ import type {
 import { Card, PageHeader, SectionLabel, StateChip, Btn, Tab, ff, fd, isRtl } from "../ui/shared";
 import { EmptyState, ErrorState, LoadingState } from "../../design";
 import { api, useData } from "../../lib/useData";
+import type { DeviceResult, DeviceScorecards } from "../../lib/api";
 
 const XP_COLORS: Record<LearningExperience["type"], string> = {
   mistake: "#ef4444",
@@ -57,6 +58,32 @@ const QUALITY_COLOR: Record<string, string> = {
   error: "#ef4444",
 };
 
+const SCORECARD_STAGES = [
+  "signal", "gates", "order", "fill", "management", "exit", "settlement",
+] as const;
+
+const STAGE_LABEL: Record<string, [string, string]> = {
+  signal: ["Signal", "الإشارة"],
+  gates: ["Gates", "البوابات"],
+  order: ["Order", "الأمر"],
+  fill: ["Fill", "الملء"],
+  management: ["Management", "الإدارة"],
+  exit: ["Exit", "الخروج"],
+  settlement: ["Settlement", "التسوية"],
+};
+
+const VERDICT_LABEL: Record<string, [string, string]> = {
+  as_designed: ["As designed", "كما صُمم"],
+  deviation_named: ["Deviation", "انحراف مسمى"],
+  unmeasurable_named: ["Unmeasurable", "غير قابل للقياس"],
+};
+
+const VERDICT_COLOR: Record<string, string> = {
+  as_designed: "#22c55e",
+  deviation_named: "#ef4444",
+  unmeasurable_named: "#c9a227",
+};
+
 type DraftActionState = {
   busy?: "building" | "validating";
   strategyId?: string;
@@ -72,6 +99,31 @@ const UI: Record<string, Record<string, string>> = {
     driftTab: "Register Drift",
     autonomousTab: "Autonomous Ops",
     recommendationsTab: "Recommended Research",
+    scorecardsTab: "Execution Scorecards",
+    scorecardsTitle: "Per-execution scorecards",
+    scorecardsHint:
+      "One card per settled trade for the selected account only — totals are never combined. Alerts are visibility only; governance alone decides. December accounts are monitor-only.",
+    scorecardAccountLabel: "Account",
+    loadingScorecards: "Reading execution scorecards…",
+    emptyScorecardsTitle: "No scorecards yet",
+    emptyScorecardsHint:
+      "Cards appear after a paper close or a settled recommendation for this account; none are invented here.",
+    errorScorecardsTitle: "Scorecards unreachable",
+    errorScorecardsHint:
+      "The surface reads the device scorecards route for the selected account and it could not be reached.",
+    disabledScorecardsTitle: "Per-execution learning is disabled",
+    disabledScorecardsHint:
+      "The flag is off on this deployment, so no card is recorded; this is a named state, not zero trades.",
+    decemberMonitorLabel: "December · monitor only",
+    visibilityOnlyLabel: "Visibility only",
+    safetyAlertsTitle: "Immediate safety alerts",
+    noSafetyAlerts: "No immediate safety alert on these cards.",
+    patternAlertsTitle: "Pattern alerts",
+    insufficientSampleLabel: "Insufficient sample — not evidence yet",
+    tradesInWindowLabel: "trades in window",
+    deviationsLabel: "Deviations",
+    unmeasurableLabel: "Unmeasurable stages",
+    modeLabel: "Mode",
     recordsCount: "Experience Records",
     researchCount: "Research Learnings",
     executionCount: "Execution Learnings",
@@ -238,6 +290,31 @@ const UI: Record<string, Record<string, string>> = {
     driftTab: "سجل الانجراف",
     autonomousTab: "العمليات الذاتية",
     recommendationsTab: "البحث الموصى به",
+    scorecardsTab: "بطاقات تقييم التنفيذ",
+    scorecardsTitle: "بطاقات التقييم عند كل تنفيذ",
+    scorecardsHint:
+      "بطاقة لكل صفقة مسوّاة للحساب المحدد فقط — الإجماليات لا تُجمع أبداً. التنبيهات رؤية فقط والحوكمة وحدها تقرر. حسابات ديسمبر رصد فقط.",
+    scorecardAccountLabel: "الحساب",
+    loadingScorecards: "جارٍ قراءة بطاقات التقييم…",
+    emptyScorecardsTitle: "لا بطاقات بعد",
+    emptyScorecardsHint:
+      "تظهر البطاقات بعد إغلاق ورقي أو تسوية توصية لهذا الحساب؛ لا شيء يُخترع هنا.",
+    errorScorecardsTitle: "البطاقات غير قابلة للوصول",
+    errorScorecardsHint:
+      "يقرأ السطح مسار بطاقات الجهاز للحساب المحدد ولم يمكن الوصول إليه.",
+    disabledScorecardsTitle: "التعلم عند كل تنفيذ معطّل",
+    disabledScorecardsHint:
+      "العلم مطفأ في هذا النشر فلا تُسجل بطاقة؛ هذه حالة مسماة لا صفر صفقات.",
+    decemberMonitorLabel: "ديسمبر · رصد فقط",
+    visibilityOnlyLabel: "رؤية فقط",
+    safetyAlertsTitle: "تنبيهات سلامة فورية",
+    noSafetyAlerts: "لا تنبيه سلامة فوري على هذه البطاقات.",
+    patternAlertsTitle: "تنبيهات النمط",
+    insufficientSampleLabel: "عينة غير كافية — ليست دليلاً بعد",
+    tradesInWindowLabel: "صفقة في النافذة",
+    deviationsLabel: "الانحرافات",
+    unmeasurableLabel: "مراحل غير قابلة للقياس",
+    modeLabel: "الوضع",
     recordsCount: "سجلات الخبرة",
     researchCount: "تعلم البحث",
     executionCount: "تعلم التنفيذ",
@@ -417,6 +494,34 @@ export default function LearningPage({ lang }: { lang: Language }) {
     version,
   );
   const autonomousLive = autonomousSource === "live";
+  const accounts = useData(() => api.getAccounts(), version);
+  const accountRows = accounts.source === "live" ? (accounts.data ?? []) : [];
+  const [scorecardAccountId, setScorecardAccountId] = useState("");
+  const [scorecards, setScorecards] =
+    useState<DeviceResult<DeviceScorecards> | null>(null);
+  const [scorecardsLoading, setScorecardsLoading] = useState(false);
+  const selectedScorecardAccount =
+    accountRows.find((a) => a.account_id === scorecardAccountId) ??
+    accountRows[0];
+  useEffect(() => {
+    if (!selectedScorecardAccount) {
+      setScorecards(null);
+      setScorecardsLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setScorecardsLoading(true);
+    void api.getDeviceScorecards(selectedScorecardAccount.account_id, 50)
+      .then((result) => {
+        if (cancelled) return;
+        setScorecards(result);
+        setScorecardsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedScorecardAccount?.account_id, version]);
+  const scorecardData = scorecards?.data ?? null;
 
   const buildDraft = async (proposal: LearningGenerationProposal) => {
     if (!splitLive) return;
@@ -503,6 +608,7 @@ export default function LearningPage({ lang }: { lang: Language }) {
     { id: "review", label: t.reviewTab },
     { id: "autonomous", label: t.autonomousTab },
     { id: "recommendations", label: t.recommendationsTab },
+    { id: "scorecards", label: t.scorecardsTab },
   ];
 
   const num2 = (x: unknown): string => Number(x ?? 0).toFixed(2);
@@ -1231,6 +1337,139 @@ export default function LearningPage({ lang }: { lang: Language }) {
                   </div>
                 </Card>
               ))
+            )}
+          </Card>
+        </div>
+      )}
+
+      {tab === "scorecards" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
+          <Card style={{ borderTop: "3px solid #c9a227" }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 4, flexWrap: "wrap" }}>
+              <SectionLabel lang={lang}>{t.scorecardsTitle}</SectionLabel>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <StateChip label={t.visibilityOnlyLabel} color="#c9a227" />
+                {scorecardData?.december_monitor_only ? (
+                  <StateChip label={t.decemberMonitorLabel} color="#0c2d4d" />
+                ) : null}
+                <StateChip
+                  label={scorecardData ? field(scorecardData.state) : scorecardsLoading ? (rtl ? "جارٍ" : "LOADING") : (rtl ? "متوقف" : "DOWN")}
+                  color={scorecardData?.enabled ? "#22c55e" : "#f59e0b"}
+                />
+              </div>
+            </div>
+            <div style={{ fontSize: "0.72rem", fontFamily: ff(lang), color: "var(--muted-foreground)", marginBottom: 10 }}>
+              {t.scorecardsHint}
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10, flexWrap: "wrap" }}>
+              <span style={{ fontSize: "0.68rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)", textTransform: "uppercase" }}>
+                {t.scorecardAccountLabel}
+              </span>
+              {accountRows.map((a) => (
+                <Btn
+                  key={a.account_id}
+                  variant={selectedScorecardAccount?.account_id === a.account_id ? "primary" : "ghost"}
+                  onClick={() => setScorecardAccountId(a.account_id)}
+                >
+                  {field(a.venue_login)}
+                </Btn>
+              ))}
+              {scorecardData ? (
+                <span style={{ fontSize: "0.64rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                  {scorecardData.scorecard_keys.join(" · ")} · {field(scorecardData.as_of)}
+                </span>
+              ) : null}
+            </div>
+            {scorecardsLoading ? (
+              <LoadingState label={t.loadingScorecards} lang={lang} />
+            ) : !scorecardData ? (
+              <ErrorState title={t.errorScorecardsTitle} hint={t.errorScorecardsHint} lang={lang} />
+            ) : !scorecardData.enabled ? (
+              <EmptyState title={t.disabledScorecardsTitle} hint={t.disabledScorecardsHint} lang={lang} />
+            ) : scorecardData.scorecards.length === 0 ? (
+              <EmptyState title={t.emptyScorecardsTitle} hint={t.emptyScorecardsHint} lang={lang} />
+            ) : (
+              <div>
+                <div style={{ marginBottom: 12 }}>
+                  <SectionLabel lang={lang}>{t.safetyAlertsTitle}</SectionLabel>
+                  {scorecardData.safety_alerts.length === 0 ? (
+                    <div style={{ fontSize: "0.72rem", fontFamily: ff(lang), color: "var(--muted-foreground)" }}>
+                      {t.noSafetyAlerts}
+                    </div>
+                  ) : scorecardData.safety_alerts.map((alert, i) => (
+                    <div key={`${alert.code}-${alert.trade_ref ?? i}`} style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", padding: "6px 0", borderTop: "1px solid var(--border)" }}>
+                      <StateChip label={alert.code} color="#ef4444" />
+                      <span style={{ fontFamily: "var(--font-mono)", fontSize: "0.7rem" }}>{field(alert.trade_ref)}</span>
+                      <span style={{ fontFamily: "var(--font-mono)", fontSize: "0.68rem", color: "var(--muted-foreground)" }}>{field(alert.symbol)}</span>
+                      <span style={{ fontSize: "0.64rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>{field(alert.authority)}</span>
+                    </div>
+                  ))}
+                </div>
+                <div style={{ marginBottom: 12 }}>
+                  <SectionLabel lang={lang}>{t.patternAlertsTitle}</SectionLabel>
+                  <div style={{ fontSize: "0.72rem", fontFamily: ff(lang), color: "var(--muted-foreground)", marginBottom: 6 }}>
+                    {scorecardData.pattern.sample_state === "insufficient_sample"
+                      ? t.insufficientSampleLabel
+                      : field(scorecardData.pattern.sample_state)}
+                    {" · "}{scorecardData.pattern.trades_in_window} {t.tradesInWindowLabel}
+                    {scorecardData.pattern.alerts_suppressed_by_cap > 0
+                      ? ` · +${scorecardData.pattern.alerts_suppressed_by_cap}`
+                      : ""}
+                  </div>
+                  {scorecardData.pattern.alerts.map((alert) => (
+                    <div key={alert.code} style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", padding: "6px 0", borderTop: "1px solid var(--border)" }}>
+                      <StateChip label={alert.code} color="#f59e0b" />
+                      <span style={{ fontFamily: "var(--font-mono)", fontSize: "0.7rem" }}>
+                        {alert.deviation_count}/{alert.trades_in_window}
+                      </span>
+                      <span style={{ fontSize: "0.64rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                        {field(alert.trigger)} · {field(alert.authority)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+                {scorecardData.scorecards.map((card) => (
+                  <div key={card.scorecard_id} style={{ borderTop: "1px solid var(--border)", padding: "10px 0" }}>
+                    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 6 }}>
+                      <span style={{ fontFamily: "var(--font-mono)", fontSize: "0.74rem", fontWeight: 600 }}>{field(card.trade_ref)}</span>
+                      <span style={{ fontFamily: "var(--font-mono)", fontSize: "0.68rem", color: "var(--muted-foreground)" }}>{field(card.symbol)}</span>
+                      <span style={{ fontFamily: "var(--font-mono)", fontSize: "0.68rem", color: "var(--muted-foreground)" }}>{field(card.strategy_id)}</span>
+                      <span style={{ marginInlineStart: "auto", fontSize: "0.64rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)" }}>
+                        {t.modeLabel}: {field(card.mode)} · {new Date(card.created_at * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC
+                      </span>
+                    </div>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(120px, 1fr))", gap: "0.45rem" }}>
+                      {SCORECARD_STAGES.map((stage) => {
+                        const verdict = card.stages[stage]?.verdict ?? "unmeasurable_named";
+                        const code = card.stages[stage]?.deviation_code ?? "";
+                        return (
+                          <div key={stage} style={{ border: "1px solid var(--border)", borderRadius: 6, padding: "0.5rem" }}>
+                            <div style={{ fontSize: "0.6rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)", textTransform: "uppercase", marginBottom: 4 }}>
+                              {STAGE_LABEL[stage][rtl ? 1 : 0]}
+                            </div>
+                            <StateChip
+                              label={VERDICT_LABEL[verdict]?.[rtl ? 1 : 0] ?? verdict}
+                              color={VERDICT_COLOR[verdict] ?? "#64748b"}
+                            />
+                            {code && code !== "unmeasurable_named" ? (
+                              <div style={{ fontSize: "0.62rem", fontFamily: "var(--font-mono)", color: "#ef4444", marginTop: 4 }}>{code}</div>
+                            ) : null}
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <div style={{ display: "flex", gap: 12, flexWrap: "wrap", fontSize: "0.66rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)", marginTop: 6 }}>
+                      <span>{t.deviationsLabel}: {card.deviations.length ? card.deviations.join(" · ") : "—"}</span>
+                      <span>{t.unmeasurableLabel}: {card.unmeasurable.length ? card.unmeasurable.join(" · ") : "—"}</span>
+                    </div>
+                  </div>
+                ))}
+                {scorecardData.note ? (
+                  <div style={{ fontSize: "0.66rem", fontFamily: ff(lang), color: "var(--muted-foreground)", marginTop: 8 }}>
+                    {scorecardData.note}
+                  </div>
+                ) : null}
+              </div>
             )}
           </Card>
         </div>

@@ -43,9 +43,12 @@ below: ``python -m operations.agentic_shadow_caller`` fetches
 the loopback ``/system/health`` snapshot (full report on
 loopback by design), runs one pass, and prints a counts-only
 JSON summary. ``--dry-run`` measures flag, health, memory, and
-source-row counts and writes nothing. Any expansion past
-shadow remains a separate gated decision behind recorded
-criteria.
+source-row counts and writes nothing. Run as a CLI, the repo
+``.env`` loads before any persistence-touching import binds
+the engine (the first scheduled pass, 2026-12-16, bound the
+SQLite fallback instead of PostgreSQL and failed by name).
+Any expansion past shadow remains a separate gated decision
+behind recorded criteria.
 """
 from __future__ import annotations
 
@@ -55,17 +58,31 @@ import json
 import time
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+if __name__ == "__main__":
+    # CLI entry only: load the repo .env (flag + POSTGRES_*)
+    # BEFORE the operations/persistence imports below create
+    # the engine at import time. Imported as a library (the
+    # backend, tests) this module loads no .env and changes
+    # no binding; the importing process owns its environment.
+    from dotenv import load_dotenv
 
-from operations.agentic_team import (
+    load_dotenv(Path(__file__).resolve().parents[1] / ".env",
+                override=False)
+
+from sqlalchemy import select  # noqa: E402
+from sqlalchemy.orm import Session  # noqa: E402
+
+from operations.agentic_team import (  # noqa: E402
     AgenticError, AgenticTeam, agentic_enabled_by_env,
     resource_guard)
-from operations.generation_sync import free_memory_mb as _probe_mb
-from operations.per_execution_learning import pattern_alerts
-from persistence.models import (
+from operations.generation_sync import (  # noqa: E402
+    free_memory_mb as _probe_mb)
+from operations.per_execution_learning import (  # noqa: E402
+    pattern_alerts)
+from persistence.models import (  # noqa: E402
     AgenticMessageDB, ExecutionScorecardDB, GenerationProposalDB,
     VetoRecordDB)
 
@@ -560,7 +577,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="health fetch timeout seconds (default: 10)")
     args = parser.parse_args(argv)
 
-    # Load .env (flag + persistence) before the engine binds.
+    # .env already loaded at module top under __main__, before
+    # the persistence imports bound the engine; core.config is
+    # imported for its settings side effects only.
     import core.config  # noqa: F401
     from persistence.db import SessionLocal
 

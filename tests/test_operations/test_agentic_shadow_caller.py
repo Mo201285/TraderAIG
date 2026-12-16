@@ -6,17 +6,20 @@ scheduler activation, December monitor-only, resource guard and
 noise caps defer by name, totals never combined.
 """
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from sqlalchemy import create_engine
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from operations.agentic_shadow_caller import (  # noqa: E402
     CallerCaps, _counts_summary, _dry_run_summary,
     fetch_health_snapshot, run_shadow_pass)
-from persistence.db import bind_test_session  # noqa: E402
+from persistence.db import Base, bind_test_session  # noqa: E402
 from persistence.models import (  # noqa: E402
     AgenticMessageDB, ExecutionScorecardDB, GenerationProposalDB,
     VetoRecordDB)
@@ -263,3 +266,70 @@ def test_dry_run_summary_writes_nothing(session, monkeypatch):
     assert session.query(AgenticMessageDB).count() == 0
     absent = _dry_run_summary(session, None)
     assert absent["health_snapshot"] == "unmeasurable_named"
+
+
+def test_cli_env_loads_before_persistence_imports():
+    # First scheduled pass 2026-12-16: the module-level
+    # persistence import bound the SQLite fallback before
+    # main() loaded .env, so the pass failed on a missing
+    # execution_scorecards table instead of reading
+    # PostgreSQL. The .env load must stay ahead of every
+    # persistence-touching import, CLI entry only.
+    root = Path(__file__).resolve().parents[2]
+    source = (root / "operations" /
+              "agentic_shadow_caller.py").read_text(
+                  encoding="utf-8", errors="replace")
+    assert 'if __name__ == "__main__":' in source
+    assert source.index("load_dotenv(") < source.index(
+        "from operations.agentic_team import")
+    assert source.index("load_dotenv(") < source.index(
+        "from persistence.models import")
+
+
+def test_cli_dry_run_env_file_binds_engine(tmp_path):
+    # Behavioural twin of the guard above: a clean subprocess
+    # whose only flag/database source is the repo .env (the
+    # scheduled-task shape) must bind that database and
+    # complete --dry-run writing nothing. With the old order
+    # the engine bound the .data SQLite fallback and the
+    # dry-run failed shadow_pass_failed, as on the device.
+    root = Path(__file__).resolve().parents[2]
+    env_file = root / ".env"
+    if env_file.exists():
+        pytest.skip("repo .env present; source guard covers "
+                    "the order, never overwrite a live .env")
+    db_path = tmp_path / "cli-dry-run.db"
+    engine = create_engine("sqlite:///%s" % db_path.as_posix())
+    Base.metadata.create_all(bind=engine, tables=[
+        AgenticMessageDB.__table__,
+        ExecutionScorecardDB.__table__,
+        GenerationProposalDB.__table__,
+        VetoRecordDB.__table__])
+    engine.dispose()
+    env_file.write_text(
+        "TRADERAIG_AGENTIC_TEAM=1\n"
+        "TRADERAIG_DB_PATH=%s\n" % db_path.as_posix(),
+        encoding="utf-8")
+    child_env = {
+        key: value for key, value in os.environ.items()
+        if not key.startswith("POSTGRES_")
+        and key not in ("TRADERAIG_AGENTIC_TEAM",
+                        "TRADERAIG_DB_PATH")}
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m",
+             "operations.agentic_shadow_caller", "--dry-run",
+             "--health-url", "http://127.0.0.1:9/system/health",
+             "--timeout", "2"],
+            cwd=str(root), env=child_env,
+            capture_output=True, text=True, timeout=120)
+    finally:
+        env_file.unlink(missing_ok=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    summary = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert summary["dry_run"] is True
+    assert summary["enabled"] is True
+    assert summary["health_snapshot"] == "unmeasurable_named"
+    assert summary["source_rows_in_window"][
+        "agentic_messages_existing"] == 0
+    assert summary["live_effect"] == "none"

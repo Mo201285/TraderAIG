@@ -165,6 +165,116 @@ export function StateChip({ label, color }: { label: string; color: string }) {
   );
 }
 
+
+// Unified surface status (site rearrangement, approved prototype
+// 2026-12-17): every destination declares one of these states so a
+// surface that is disabled by design never looks broken.
+export type SurfaceStatus =
+  | "working"
+  | "monitoring_only"
+  | "propose_only"
+  | "on_device"
+  | "in_development";
+
+export const SURFACE_STATUS: Record<
+  SurfaceStatus,
+  { ar: string; en: string; color: string; noteAr: string; noteEn: string }
+> = {
+  working: {
+    ar: "يعمل", en: "Working", color: "#22c55e",
+    noteAr: "خدمة عاملة ببياناتها الحية.",
+    noteEn: "A working service with its live data.",
+  },
+  monitoring_only: {
+    ar: "مراقبة فقط", en: "Monitoring only", color: "#3b82f6",
+    noteAr: "عرض ومراقبة فقط؛ لا تنفيذ ولا تغيير من هنا.",
+    noteEn: "Display and monitoring only; no execution or change from here.",
+  },
+  propose_only: {
+    ar: "اقتراح فقط", en: "Propose only", color: "#f59e0b",
+    noteAr: "اقتراحات فقط؛ الحوكمة وحدها تقرر. أول قياس قادم: 20 ديسمبر.",
+    noteEn: "Proposals only; governance alone decides. Next measurement: 20 December.",
+  },
+  on_device: {
+    ar: "على الجهاز", en: "On device", color: "#a78bfa",
+    noteAr: "بيانات هذه الخدمة على جهاز التنفيذ، والسحابة لا تحكم؛ الفراغ هنا لا يعني عطلاً. أول قياس قادم: 20 ديسمبر.",
+    noteEn: "This service's data lives on the execution device and the cloud never governs; emptiness here is not a failure. Next measurement: 20 December.",
+  },
+  in_development: {
+    ar: "قيد التطوير", en: "In development", color: "#64748b",
+    noteAr: "قيد التطوير ومخفية عن المستخدم العادي؛ تظهر في وضع المشغّل فقط.",
+    noteEn: "In development and hidden from regular users; shown in operator mode only.",
+  },
+};
+
+export function StatusBadge({
+  status,
+  lang,
+}: {
+  status: SurfaceStatus;
+  lang: Language;
+}) {
+  const meta = SURFACE_STATUS[status];
+  return (
+    <span
+      data-surface-status={status}
+      title={lang === "ar" ? meta.noteAr : meta.noteEn}
+      style={{
+        padding: "2px 8px",
+        borderRadius: 10,
+        fontSize: "0.62rem",
+        fontFamily: ff(lang),
+        color: meta.color,
+        background: `${meta.color}16`,
+        border: `1px solid ${meta.color}40`,
+        whiteSpace: "nowrap",
+        flexShrink: 0,
+      }}
+    >
+      {lang === "ar" ? meta.ar : meta.en}
+    </span>
+  );
+}
+
+// An empty state that explains itself: why it is empty and when the
+// next measurement lands, instead of a bare blank that reads as broken.
+export function ExplainedEmptyState({
+  status,
+  lang,
+  title,
+}: {
+  status: SurfaceStatus;
+  lang: Language;
+  title?: string;
+}) {
+  const meta = SURFACE_STATUS[status];
+  const rtl = lang === "ar";
+  return (
+    <div
+      role="status"
+      style={{
+        padding: "14px 16px",
+        border: "1px dashed var(--border)",
+        borderRadius: 8,
+        display: "grid",
+        gap: 6,
+        fontFamily: ff(lang),
+      }}
+    >
+      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <StatusBadge status={status} lang={lang} />
+        <span style={{ fontSize: "0.85rem", fontWeight: 600 }}>
+          {title ??
+            (rtl ? "لا بيانات بعد — وهذا متوقع" : "No data yet — and that is expected")}
+        </span>
+      </div>
+      <p style={{ margin: 0, fontSize: "0.78rem", color: "var(--muted-foreground)" }}>
+        {rtl ? meta.noteAr : meta.noteEn}
+      </p>
+    </div>
+  );
+}
+
 export function Btn({
   children,
   variant = "ghost",

@@ -3731,3 +3731,49 @@ def test_account_action_messages_are_scoped_to_one_account():
     assert "{rowError &&" not in page
     assert "{rowNote &&" not in page
 
+
+
+def test_site_rearrangement_six_sections_operator_hidden_in_development():
+    """Approved prototype (2026-12-17): six sections, nothing scattered.
+
+    The 23 destinations collapse into القيادة | حساباتي | التوصيات |
+    الاستراتيجيات | المخاطر والحوكمة | الخدمات, each tab carries a
+    unified status badge, in-development surfaces stay hidden behind
+    operator mode, the chart with its analysis journey lives in
+    القيادة, and account registration is حساباتي ← ربط حساب جديد.
+    """
+    shell = _strip_comments(_read(DASH / "components" / "AppShell.tsx"))
+    for label in ("القيادة", "حساباتي", "التوصيات", "الاستراتيجيات",
+                  "المخاطر والحوكمة", "الخدمات"):
+        assert label in shell, f"section {label} missing from the shell"
+    assert "const SECTIONS" in shell
+    assert "NAV_GROUPS" not in shell
+    # In-development is operator-only, never a regular nav group.
+    assert "IN_DEVELOPMENT_ITEMS" in shell
+    assert "operatorMode &&" in shell
+    assert "taig-operator-mode" in shell
+    # Unified status badge on tabs and in the section strip.
+    assert "StatusBadge" in shell and "PAGE_STATUS" in shell
+    shared = _read(DASH / "components" / "ui" / "shared.tsx")
+    for status in ("working", "monitoring_only", "propose_only",
+                   "on_device", "in_development"):
+        assert status in shared
+    for label in ("يعمل", "مراقبة فقط", "اقتراح فقط", "على الجهاز",
+                  "قيد التطوير"):
+        assert label in shared
+    assert "ExplainedEmptyState" in shared
+    assert "20 ديسمبر" in shared  # explained empty names next measurement
+    # Chart + analysis journey inside القيادة (the Dashboard).
+    dashboard = _strip_comments(_read(DASH / "components" / "Dashboard.tsx"))
+    assert "الشارت ببيانات التحليل ورحلته" in dashboard
+    assert "AnalysisJourney" in dashboard
+    assert "ChartPage" in dashboard
+    journey = _read(DASH / "components" / "AnalysisJourney.tsx")
+    for stage in ("إشارة", "بوابات", "توصية", "تنفيذ", "إدارة",
+                  "خروج", "تسوية", "تعلّم"):
+        assert stage in journey
+    # Registration lives in حساباتي ← ربط حساب جديد.
+    accounts = _read(DASH / "components" / "pages" / "AccountsPage.tsx")
+    assert "حساباتي" in accounts
+    assert "ربط حساب جديد" in accounts
+    assert "حساباتي ← ربط حساب جديد" in shell

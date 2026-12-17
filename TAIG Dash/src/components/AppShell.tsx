@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useState } from "react";
 import { translations } from "../i18n/translations";
 import { useBackendStatus } from "../lib/useData";
 import type { Language, User } from "../types";
-import { SourceBadge } from "./ui/shared";
+import { SourceBadge, StatusBadge, SURFACE_STATUS, type SurfaceStatus } from "./ui/shared";
 import NotificationCenter from "./NotificationCenter";
 import Dashboard from "./Dashboard";
 import { LoadingState } from "../design";
@@ -53,7 +53,7 @@ const NAV_EN = [
   { id: "execution", label: "Execution Center", icon: SendIcon },
   { id: "learning", label: "Learning Center", icon: BookIcon },
   { id: "subscriber", label: "Subscriber", icon: StarIcon },
-  { id: "accounts", label: "Accounts", icon: PlugIcon },
+  { id: "accounts", label: "My Accounts", icon: PlugIcon },
   { id: "services", label: "Services Center", icon: GridIcon },
   { id: "offers", label: "Offers", icon: TagIcon },
   { id: "referrals", label: "Referrals", icon: SendIcon },
@@ -79,7 +79,7 @@ const NAV_AR = [
   { id: "execution", label: "مركز التنفيذ" },
   { id: "learning", label: "مركز التعلم" },
   { id: "subscriber", label: "المشترك" },
-  { id: "accounts", label: "الحسابات" },
+  { id: "accounts", label: "حساباتي" },
   { id: "services", label: "مركز الخدمات" },
   { id: "offers", label: "العروض" },
   { id: "referrals", label: "الإحالات" },
@@ -91,27 +91,59 @@ const NAV_AR = [
   { id: "developer", label: "بوابة المطوّر" },
 ] as const;
 
-// The 20 destinations above, arranged into operator groups. The flat
-// list was the dashboard's main source of clutter: every destination
-// sat at one level. Grouping changes presentation only -- ids, labels,
-// icons and routing are untouched, and "in development" destinations
-// stay reachable but visually quiet at the bottom.
-const NAV_GROUPS = [
-  { id: "command", labelEn: "Command", labelAr: "القيادة", muted: false,
-    items: ["dashboard", "chart", "alerts", "register"] },
-  { id: "trading", labelEn: "Trading", labelAr: "التداول", muted: false,
-    items: ["accounts", "execution", "paper", "ops"] },
-  { id: "strategies", labelEn: "Strategies", labelAr: "الاستراتيجيات", muted: false,
-    items: ["strategy-lab", "builder"] },
-  { id: "risk-governance", labelEn: "Risk & Governance", labelAr: "المخاطر والحوكمة", muted: false,
-    items: ["risk", "governance", "system"] },
-  { id: "research-learning", labelEn: "Research & Learning", labelAr: "البحث والتعلم", muted: false,
-    items: ["research", "intelligence", "learning"] },
-  { id: "services-growth", labelEn: "Services & Growth", labelAr: "الخدمات والنمو", muted: false,
+// Site rearrangement (approved prototype, 2026-12-17): the 23
+// destinations collapse into SIX sections -- القيادة | حساباتي |
+// التوصيات | الاستراتيجيات | المخاطر والحوكمة | الخدمات. Each section
+// opens on its first tab and expands its own tabs in the sidebar;
+// every tab carries a unified status badge so a surface disabled by
+// design never looks broken. "In development" destinations are hidden
+// behind operator mode and never shown to a regular user. Routing ids
+// and page components are untouched: this is presentation only.
+const SECTIONS = [
+  { id: "command", labelEn: "Command", labelAr: "القيادة",
+    items: ["dashboard", "chart"] },
+  { id: "my-accounts", labelEn: "My Accounts", labelAr: "حساباتي",
+    items: ["accounts", "execution", "paper"] },
+  { id: "recommendations", labelEn: "Recommendations", labelAr: "التوصيات",
+    items: ["alerts", "register"] },
+  { id: "strategies", labelEn: "Strategies", labelAr: "الاستراتيجيات",
+    items: ["strategy-lab", "builder", "research", "intelligence", "learning"] },
+  { id: "risk-governance", labelEn: "Risk & Governance", labelAr: "المخاطر والحوكمة",
+    items: ["risk", "governance", "system", "ops"] },
+  { id: "services-section", labelEn: "Services", labelAr: "الخدمات",
     items: ["subscriber", "services", "offers", "referrals"] },
-  { id: "in-development", labelEn: "In Development", labelAr: "قيد التطوير", muted: true,
-    items: ["rea", "economy", "developer"] },
 ] as const;
+
+const IN_DEVELOPMENT_ITEMS = ["rea", "economy", "developer"] as const;
+
+// One declared state per destination (see ui/shared SurfaceStatus).
+const PAGE_STATUS: Record<string, SurfaceStatus> = {
+  dashboard: "working",
+  chart: "working",
+  accounts: "working",
+  execution: "monitoring_only",
+  paper: "propose_only",
+  alerts: "working",
+  register: "monitoring_only",
+  "strategy-lab": "propose_only",
+  builder: "propose_only",
+  research: "propose_only",
+  intelligence: "propose_only",
+  learning: "on_device",
+  risk: "monitoring_only",
+  governance: "propose_only",
+  system: "monitoring_only",
+  ops: "monitoring_only",
+  subscriber: "working",
+  services: "working",
+  offers: "working",
+  referrals: "working",
+  rea: "in_development",
+  economy: "in_development",
+  developer: "in_development",
+};
+
+const OPERATOR_MODE_KEY = "taig-operator-mode";
 
 function BellIcon() {
   return <svg width="15" height="15" viewBox="0 0 15 15" fill="none"><path d="M7.5 2a4.5 4.5 0 00-4.5 4.5c0 3-1 4-1 4h11s-1-1-1-4A4.5 4.5 0 007.5 2Z" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round"/><path d="M6 12.5a1.5 1.5 0 003 0" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round"/></svg>;
@@ -188,6 +220,25 @@ export default function AppShell({ user, lang, onLangToggle, onLogout }: Props) 
       typeof window !== "undefined" &&
       window.matchMedia("(max-width: 760px)").matches,
   );
+  const [operatorMode, setOperatorMode] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      window.localStorage.getItem(OPERATOR_MODE_KEY) === "1",
+  );
+  const toggleOperatorMode = () => {
+    setOperatorMode((on) => {
+      const next = !on;
+      window.localStorage.setItem(OPERATOR_MODE_KEY, next ? "1" : "0");
+      if (!next && (IN_DEVELOPMENT_ITEMS as readonly string[]).includes(page)) {
+        setPage("dashboard");
+      }
+      return next;
+    });
+  };
+  const activeSection =
+    SECTIONS.find((section) =>
+      (section.items as readonly string[]).includes(page),
+    ) ?? null;
   const t = translations[lang];
   const backend = useBackendStatus();
 
@@ -273,65 +324,161 @@ export default function AppShell({ user, lang, onLangToggle, onLogout }: Props) 
           aria-label={isRtl ? "التنقل الرئيسي" : "Primary navigation"}
           style={{ flex: 1, padding: "8px 0", overflowY: "auto" }}
         >
-          {NAV_GROUPS.map((group) => {
-            const groupItems = group.items
+          {SECTIONS.map((section) => {
+            const sectionItems = section.items
               .map((id) => navItems.find((n) => n.id === id))
               .filter((n): n is (typeof navItems)[number] => Boolean(n));
-            if (groupItems.length === 0) return null;
+            const sectionActive = activeSection?.id === section.id;
+            const first = sectionItems[0];
+            if (!first) return null;
+            const FirstIcon = first.icon;
             return (
-              <div key={group.id} style={{ marginTop: 10, opacity: group.muted ? 0.62 : 1 }}>
-                {collapsed ? (
-                  <div aria-hidden="true" style={{ height: 1, background: "var(--border)", margin: "4px 12px 6px" }} />
-                ) : (
-                  <div style={{ padding: "2px 16px 4px", fontSize: "0.62rem", letterSpacing: isRtl ? "0" : "0.08em", textTransform: isRtl ? "none" : "uppercase", color: "var(--muted-foreground)", fontFamily: isRtl ? "var(--font-arabic)" : "var(--font-body)", fontWeight: 600, whiteSpace: "nowrap" }}>
-                    {isRtl ? group.labelAr : group.labelEn}
-                  </div>
-                )}
-                {groupItems.map((item) => {
-                  const Icon = item.icon;
-                  const active = page === item.id;
-                  return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setPage(item.id as Page)}
-                title={collapsed ? item.labelDisplay : undefined}
-                aria-label={item.labelDisplay}
-                aria-current={active ? "page" : undefined}
-                style={{
-                  width: "100%",
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 10,
-                  padding: collapsed ? "10px 0" : "10px 16px",
-                  justifyContent: collapsed ? "center" : "flex-start",
-                  background: active ? "var(--muted)" : "transparent",
-                  border: "none",
-                  borderInlineEnd: active ? "2px solid var(--primary)" : "2px solid transparent",
-                  cursor: "pointer",
-                  color: active ? "var(--primary)" : "var(--muted-foreground)",
-                  fontSize: "0.82rem",
-                  fontFamily: isRtl ? "var(--font-arabic)" : "var(--font-body)",
-                  fontWeight: active ? 500 : 400,
-                  transition: "color 0.12s, background-color 0.12s",
-                  whiteSpace: "nowrap",
-                  textAlign: isRtl ? "right" : "left",
-                }}
-                onMouseEnter={(e) => {
-                  if (!active) (e.currentTarget as HTMLElement).style.color = "var(--foreground)";
-                }}
-                onMouseLeave={(e) => {
-                  if (!active) (e.currentTarget as HTMLElement).style.color = "var(--muted-foreground)";
-                }}
-              >
-                <Icon />
-                {!collapsed && item.labelDisplay}
-              </button>
-                  );
-                })}
+              <div key={section.id} style={{ marginTop: 6 }}>
+                <button
+                  type="button"
+                  data-section={section.id}
+                  onClick={() => setPage(first.id as Page)}
+                  title={collapsed ? (isRtl ? section.labelAr : section.labelEn) : undefined}
+                  aria-label={isRtl ? section.labelAr : section.labelEn}
+                  aria-expanded={sectionActive}
+                  style={{
+                    width: "100%",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 10,
+                    padding: collapsed ? "10px 0" : "10px 16px",
+                    justifyContent: collapsed ? "center" : "flex-start",
+                    background: sectionActive ? "var(--muted)" : "transparent",
+                    border: "none",
+                    borderInlineEnd: sectionActive ? "2px solid var(--primary)" : "2px solid transparent",
+                    cursor: "pointer",
+                    color: sectionActive ? "var(--primary)" : "var(--foreground)",
+                    fontSize: "0.88rem",
+                    fontFamily: isRtl ? "var(--font-arabic)" : "var(--font-body)",
+                    fontWeight: 600,
+                    whiteSpace: "nowrap",
+                    textAlign: isRtl ? "right" : "left",
+                  }}
+                >
+                  <FirstIcon />
+                  {!collapsed && (isRtl ? section.labelAr : section.labelEn)}
+                </button>
+                {sectionActive && !collapsed &&
+                  sectionItems.map((item) => {
+                    const Icon = item.icon;
+                    const active = page === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => setPage(item.id as Page)}
+                        aria-label={item.labelDisplay}
+                        aria-current={active ? "page" : undefined}
+                        style={{
+                          width: "100%",
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 8,
+                          padding: "7px 16px",
+                          paddingInlineStart: 34,
+                          justifyContent: "flex-start",
+                          background: active ? "var(--muted)" : "transparent",
+                          border: "none",
+                          cursor: "pointer",
+                          color: active ? "var(--primary)" : "var(--muted-foreground)",
+                          fontSize: "0.8rem",
+                          fontFamily: isRtl ? "var(--font-arabic)" : "var(--font-body)",
+                          fontWeight: active ? 500 : 400,
+                          whiteSpace: "nowrap",
+                          textAlign: isRtl ? "right" : "left",
+                        }}
+                      >
+                        <Icon />
+                        <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis" }}>
+                          {item.labelDisplay}
+                        </span>
+                        <StatusBadge status={PAGE_STATUS[item.id]} lang={lang} />
+                      </button>
+                    );
+                  })}
               </div>
             );
           })}
+          {operatorMode && (
+            <div style={{ marginTop: 14, opacity: 0.75 }}>
+              {!collapsed && (
+                <div style={{ padding: "2px 16px 4px", fontSize: "0.68rem", color: "var(--muted-foreground)", fontFamily: isRtl ? "var(--font-arabic)" : "var(--font-body)", fontWeight: 600, whiteSpace: "nowrap" }}>
+                  {isRtl ? "قيد التطوير — وضع المشغّل" : "In development — operator mode"}
+                </div>
+              )}
+              {IN_DEVELOPMENT_ITEMS.map((id) => {
+                const item = navItems.find((n) => n.id === id);
+                if (!item) return null;
+                const Icon = item.icon;
+                const active = page === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setPage(item.id as Page)}
+                    title={collapsed ? item.labelDisplay : undefined}
+                    aria-label={item.labelDisplay}
+                    aria-current={active ? "page" : undefined}
+                    style={{
+                      width: "100%",
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      padding: collapsed ? "10px 0" : "7px 16px",
+                      paddingInlineStart: collapsed ? undefined : 34,
+                      justifyContent: collapsed ? "center" : "flex-start",
+                      background: active ? "var(--muted)" : "transparent",
+                      border: "none",
+                      cursor: "pointer",
+                      color: active ? "var(--primary)" : "var(--muted-foreground)",
+                      fontSize: "0.8rem",
+                      fontFamily: isRtl ? "var(--font-arabic)" : "var(--font-body)",
+                      whiteSpace: "nowrap",
+                      textAlign: isRtl ? "right" : "left",
+                    }}
+                  >
+                    <Icon />
+                    {!collapsed && (
+                      <>
+                        <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis" }}>
+                          {item.labelDisplay}
+                        </span>
+                        <StatusBadge status="in_development" lang={lang} />
+                      </>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {!collapsed && (
+            <button
+              type="button"
+              onClick={toggleOperatorMode}
+              aria-pressed={operatorMode}
+              style={{
+                margin: "14px 16px 4px",
+                padding: "6px 10px",
+                background: "transparent",
+                border: "1px dashed var(--border)",
+                borderRadius: 6,
+                cursor: "pointer",
+                color: "var(--muted-foreground)",
+                fontSize: "0.72rem",
+                fontFamily: isRtl ? "var(--font-arabic)" : "var(--font-body)",
+                width: "calc(100% - 32px)",
+              }}
+            >
+              {isRtl
+                ? operatorMode ? "إيقاف وضع المشغّل" : "وضع المشغّل"
+                : operatorMode ? "Exit operator mode" : "Operator mode"}
+            </button>
+          )}
         </nav>
 
         {/* Collapse toggle */}
@@ -526,6 +673,43 @@ export default function AppShell({ user, lang, onLangToggle, onLogout }: Props) 
 
         {/* Content */}
         <main className="app-shell__content" style={{ flex: 1, overflow: "auto" }}>
+          {/* Unified status strip: which section, which surface, and
+              its declared state -- explained, never a bare blank. */}
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 10,
+              flexWrap: "wrap",
+              padding: "10px 20px",
+              borderBottom: "1px solid var(--border)",
+              fontFamily: isRtl ? "var(--font-arabic)" : "var(--font-body)",
+            }}
+          >
+            <span style={{ fontWeight: 700, fontSize: "0.9rem" }}>
+              {activeSection
+                ? isRtl ? activeSection.labelAr : activeSection.labelEn
+                : isRtl ? "قيد التطوير" : "In development"}
+            </span>
+            <span style={{ color: "var(--muted-foreground)", fontSize: "0.82rem" }}>
+              {navItems.find((n) => n.id === page)?.labelDisplay}
+            </span>
+            <StatusBadge status={PAGE_STATUS[page]} lang={lang} />
+            {PAGE_STATUS[page] !== "working" && (
+              <span style={{ color: "var(--muted-foreground)", fontSize: "0.75rem" }}>
+                {isRtl
+                  ? SURFACE_STATUS[PAGE_STATUS[page]].noteAr
+                  : SURFACE_STATUS[PAGE_STATUS[page]].noteEn}
+              </span>
+            )}
+            {page === "accounts" && (
+              <span style={{ color: "var(--muted-foreground)", fontSize: "0.75rem" }}>
+                {isRtl
+                  ? "تسجيل الحسابات هنا: حساباتي ← ربط حساب جديد"
+                  : "Account registration lives here: My Accounts → Link a new account"}
+              </span>
+            )}
+          </div>
           <Suspense
             fallback={
               <LoadingState

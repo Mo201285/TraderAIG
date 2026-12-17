@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import type { Language, User } from "../types";
 import { useData, api } from "../lib/useData";
 import { EmptyState, LoadingState } from "../design";
@@ -6,6 +6,9 @@ import { Card, SourceBadge, type ProvenanceState } from "./ui/shared";
 import ProvenanceChip from "./ProvenanceChip";
 import InvestmentIntelligence from "./InvestmentIntelligence";
 import ResearchLoopStrip from "./ResearchLoopStrip";
+import AnalysisJourney from "./AnalysisJourney";
+
+const ChartPage = lazy(() => import("./pages/ChartPage"));
 
 interface Props {
   lang: Language;
@@ -188,6 +191,34 @@ export default function Dashboard({ lang, user }: Props) {
           />
         </div>
       </div>
+
+      {/* الشارت ببيانات التحليل ورحلته -- inside القيادة, as approved.
+          The chart reads venue data through ChartPage; the journey
+          strip names each stage and what decides it. */}
+      <section
+        aria-label={isRtl ? "الشارت وبيانات التحليل ورحلته" : "Chart, analysis data and its journey"}
+        style={{ marginBottom: "1rem" }}
+      >
+        <h2 style={{ fontFamily: fd, fontSize: "1.05rem", margin: "0 0 4px" }}>
+          {isRtl ? "الشارت ببيانات التحليل ورحلته" : "Chart with analysis data and its journey"}
+        </h2>
+        <p style={{ fontFamily: ff, fontSize: "0.78rem", color: "var(--muted-foreground)", margin: 0 }}>
+          {isRtl
+            ? "شموع المنصة والاتجاه والبنية ومستويات الدخول والوقف والهدف، ثم رحلة الإشارة حتى التعلم."
+            : "Venue candles, trend, structure and entry/stop/target levels, then the signal journey through to learning."}
+        </p>
+        <AnalysisJourney lang={lang} />
+        <Suspense
+          fallback={
+            <LoadingState
+              label={isRtl ? "جارٍ تحميل الشارت…" : "Loading chart…"}
+              lang={lang}
+            />
+          }
+        >
+          <ChartPage lang={lang} />
+        </Suspense>
+      </section>
 
       <div
         style={{

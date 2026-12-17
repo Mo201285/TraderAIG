@@ -1507,7 +1507,7 @@ export default function AccountsPage({
   return (
     <div>
       <PageHeader
-        title={en ? "Accounts" : "الحسابات"}
+        title={en ? "My Accounts" : "حساباتي"}
         subtitle={
           en
             ? "One entry point: MT5 login + password, and the server, program, policy and size are derived. Registration never creates a baseline or arms live trading."
@@ -1526,7 +1526,7 @@ export default function AccountsPage({
       {/* Smart Account Onboarding wizard */}
       <Card className="glass-panel" style={{ marginBottom: "1.25rem" }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
-          <SectionLabel lang={lang}>{en ? "SMART ACCOUNT ONBOARDING" : "إضافة حساب ذكية"}</SectionLabel>
+          <SectionLabel lang={lang}>{en ? "LINK A NEW ACCOUNT" : "ربط حساب جديد"}</SectionLabel>
           {step !== 1 && (
             <Btn variant="ghost" onClick={resetWizard} disabled={wizardBusy}>
               {en ? "Start over" : "البدء من جديد"}

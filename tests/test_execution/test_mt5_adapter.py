@@ -68,6 +68,14 @@ def _make_fake_mt5():
     mt5.terminal_info = lambda: SimpleNamespace(name="fake",
                                                 trade_allowed=True,
                                                 connected=True)
+    # Default live identity matches _live_creds: every sync path now
+    # re-verifies it per cycle, so a fake with no account_info would
+    # (correctly) quarantine. Tests override this to stage a foreign
+    # or unreadable session.
+    mt5.account_info = lambda: SimpleNamespace(
+        login=123456, company="FakeBroker", balance=10000.0,
+        equity=10000.0, margin=0.0, margin_free=10000.0, leverage=100,
+        currency="USD", server="Broker-Demo", trade_mode=0)
     return mt5
 
 
@@ -1300,3 +1308,367 @@ def test_account_id_empty_resolution_is_not_cached(monkeypatch):
     # The success is cached: no third registry read.
     assert adapter.account_id() == "59198dfd6c9d46c0b20b506af18bd559"
     assert calls["n"] == 2
+
+
+# ----------------------------------------------------------------------
+# Per-sync identity gate (2026-12-17 foreign-session attribution fault)
+# ----------------------------------------------------------------------
+# connect() verifies the attached account once; the terminal session can
+# switch afterwards. Each sync ingestion path must re-verify the live
+# (login, server) and quarantine by name -- writing nothing -- when it
+# is foreign or unreadable, so the correct session can ingest later.
+
+def _scoped_adapter():
+    """Worker-shaped adapter: expected identity + injected scope id."""
+    adapter = MT5Adapter(login=123456, server="Broker-Demo", password="",
+                         account_id="scoped-acct")
+    adapter._account_scope_id = "scoped-acct"
+    adapter._initialized = True
+    return adapter
+
+
+def _foreign_account(fake):
+    fake.account_info = lambda: SimpleNamespace(
+        login=9990001, company="ForeignBroker", balance=98692.73,
+        equity=98692.73, margin=0.0, margin_free=98692.73, leverage=100,
+        currency="USD", server="Foreign-Server", trade_mode=0)
+
+
+def test_foreign_session_sync_account_writes_nothing(monkeypatch):
+    from core.state import AccountState
+
+    fake = _make_fake_mt5()
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    adapter = _scoped_adapter()
+    state.set_account(AccountState(
+        login=123456, balance=5000.0, equity=5000.0, server="Broker-Demo"))
+    state.risk.peak_equity = 6000.0
+
+    _foreign_account(fake)
+    assert adapter.sync_account() is None
+    # Canonical account and peak untouched; refusal named in stats/error.
+    assert state.get_account().login == 123456
+    assert state.get_account().equity == 5000.0
+    assert state.risk.peak_equity == 6000.0
+    assert adapter._account_ref == ""
+    assert "account_syncs" not in adapter._sync_stats
+    assert adapter._sync_stats["identity_gate"] == "quarantined_mismatch"
+    assert adapter._sync_stats["identity_live_login"] == 9990001
+    assert "MT5_IDENTITY_QUARANTINE" in adapter._last_error
+    assert adapter.status()["identity_gate"] == "quarantined_mismatch"
+
+    # The correct session syncs again and clears the quarantine.
+    fake.account_info = lambda: SimpleNamespace(
+        login=123456, company="FakeBroker", balance=5100.0, equity=5100.0,
+        margin=0.0, margin_free=5100.0, leverage=100, currency="USD",
+        server="Broker-Demo")
+    acc = adapter.sync_account()
+    assert acc is not None and acc.equity == 5100.0
+    assert adapter._sync_stats["identity_gate"] == "ok"
+    assert adapter._last_error == ""
+
+
+def test_foreign_session_sync_positions_writes_and_closes_nothing(monkeypatch):
+    fake = _make_fake_mt5()
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    adapter = _scoped_adapter()
+    state.add_position(PositionState(
+        position_id="9001", symbol="XAUUSD", direction=TradeDirection.LONG,
+        volume=0.1, entry_price=2000.0, current_price=2005.0,
+        account_id="scoped-acct", venue="mt5"))
+    calls = {"positions_get": 0, "persist": 0}
+
+    def positions_get():
+        calls["positions_get"] += 1
+        return [SimpleNamespace(
+            ticket=555, symbol="BTCUSD.x", type=1, volume=1.0,
+            price_open=43922.7, price_current=45212.4, sl=45200.0, tp=0.0,
+            time=1000, profit=-1289.70, swap=0.0)]
+
+    fake.positions_get = positions_get
+    monkeypatch.setattr(
+        "execution.trade_persistence.persist_position",
+        lambda *a, **k: calls.__setitem__("persist", calls["persist"] + 1))
+
+    _foreign_account(fake)
+    with pytest.raises(RuntimeError, match="MT5_IDENTITY_QUARANTINE"):
+        adapter.sync_positions()
+    # No venue read, no durable write, local position neither closed
+    # nor replaced by the foreign one.
+    assert calls == {"positions_get": 0, "persist": 0}
+    assert state.get_position("9001").status.value == "open"
+    assert state.get_position("555") is None
+    assert adapter._sync_stats["identity_gate"] == "quarantined_mismatch"
+
+    # Matching session syncs the same terminal rows normally.
+    fake.account_info = lambda: SimpleNamespace(
+        login=123456, server="Broker-Demo")
+    rows = adapter.sync_positions()
+    assert [p.position_id for p in rows] == ["555"]
+    assert state.get_position("555") is not None
+    assert adapter._sync_stats["identity_gate"] == "ok"
+
+
+def test_foreign_session_sync_history_books_nothing_and_consumes_no_deal(
+        monkeypatch):
+    fake = _make_fake_mt5()
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    adapter = _scoped_adapter()
+    adapter._recent_closed_ids = [777]
+    calls = {"deals": 0, "persist": 0}
+
+    def deals_get(*args, **kwargs):
+        calls["deals"] += 1
+        return [SimpleNamespace(
+            deal=424242, ticket=424242, time=2000, symbol="BTCUSD.x",
+            volume=1.0, price=45212.4, type=0, entry=1, profit=-1289.70,
+            commission=-17.57, swap=0.0, magic=0, comment="[sl 45200.00]",
+            position=555)]
+
+    fake.history_deals_get = deals_get
+    monkeypatch.setattr(
+        "execution.trade_persistence.persist_mt5_deal",
+        lambda *a, **k: calls.__setitem__("persist", calls["persist"] + 1))
+    before = len(ledger.all())
+
+    _foreign_account(fake)
+    assert adapter.sync_history(days=7) == []
+    # Gate runs before any history query: nothing booked under the
+    # scoped account, no deal marked seen, recent ids preserved.
+    assert calls == {"deals": 0, "persist": 0}
+    assert len(ledger.all()) == before
+    assert adapter._seen_deals == set()
+    assert adapter._recent_closed_ids == [777]
+    assert adapter._sync_stats["identity_gate"] == "quarantined_mismatch"
+    assert "MT5_IDENTITY_QUARANTINE" in adapter._last_error
+
+    # The correct session can still ingest the same deal afterwards.
+    fake.account_info = lambda: SimpleNamespace(
+        login=123456, server="Broker-Demo")
+    records = adapter.sync_history(days=7)
+    assert len(records) == 1
+    assert 424242 in adapter._seen_deals
+    assert calls["persist"] == 1
+    ids = {r.record_id for r in ledger.all()}
+    assert "mt5:scoped-acct:424242" in ids
+    assert adapter._sync_stats["identity_gate"] == "ok"
+    assert adapter._last_error == ""
+
+
+def test_foreign_session_history_order_fallback_books_nothing(monkeypatch):
+    """history_deals unavailable -> filled-orders fallback is gated too."""
+    fake = _make_fake_mt5()
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    adapter = _scoped_adapter()
+    fake.ORDER_STATE_FILLED = 4
+    calls = {"deals": 0, "orders": 0}
+
+    def deals_get(*args, **kwargs):
+        calls["deals"] += 1
+        return None
+
+    def orders_get(*args, **kwargs):
+        calls["orders"] += 1
+        return [SimpleNamespace(
+            ticket=31337, state=4, type=1, symbol="BTCUSD.x", volume=1.0,
+            price_open=43922.7, time_setup=1000, time_done=2000, magic=0,
+            comment="", position=555)]
+
+    fake.history_deals_get = deals_get
+    fake.history_orders_get = orders_get
+    before = len(ledger.all())
+
+    _foreign_account(fake)
+    assert adapter.sync_history(days=7) == []
+    assert calls == {"deals": 0, "orders": 0}
+    assert len(ledger.all()) == before
+
+    fake.account_info = lambda: SimpleNamespace(
+        login=123456, server="Broker-Demo")
+    records = adapter.sync_history(days=7)
+    assert len(records) == 1
+    assert calls == {"deals": 1, "orders": 1}
+    ids = {r.record_id for r in ledger.all()}
+    assert "mt5o:scoped-acct:31337" in ids
+
+
+def test_foreign_session_recent_closed_fallback_preserves_ids(monkeypatch):
+    """Position-keyed recent-closed fallback: ids survive quarantine."""
+    fake = _make_fake_mt5()
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    adapter = _scoped_adapter()
+    adapter._recent_closed_ids = [777]
+    calls = {"deals": 0}
+
+    def deals_get(*args, **kwargs):
+        calls["deals"] += 1
+        if kwargs.get("position"):
+            return [SimpleNamespace(
+                deal=424243, ticket=424243, time=2000, symbol="XAUUSD",
+                volume=0.1, price=2010.0, type=1, entry=1, profit=5.0,
+                commission=0.0, swap=0.0, magic=123456,
+                comment="TraderAIG:x", position=777)]
+        return []
+
+    fake.history_deals_get = deals_get
+
+    _foreign_account(fake)
+    assert adapter.sync_history(days=7) == []
+    assert calls["deals"] == 0
+    assert adapter._recent_closed_ids == [777]
+    assert adapter._seen_deals == set()
+
+    fake.account_info = lambda: SimpleNamespace(
+        login=123456, server="Broker-Demo")
+    records = adapter.sync_history(days=7)
+    assert len(records) == 1
+    assert adapter._recent_closed_ids == []
+    assert 424243 in adapter._seen_deals
+
+
+def test_unreadable_identity_quarantines_every_sync_path(monkeypatch):
+    fake = _make_fake_mt5()
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    adapter = _scoped_adapter()
+    fake.positions_get = lambda: []
+    fake.history_deals_get = lambda *a, **k: []
+
+    for unreadable in (lambda: None,
+                       lambda: (_ for _ in ()).throw(RuntimeError("gone"))):
+        fake.account_info = unreadable
+        assert adapter.sync_account() is None
+        assert adapter._sync_stats["identity_gate"] == (
+            "quarantined_unreadable")
+        with pytest.raises(RuntimeError, match="MT5_IDENTITY_QUARANTINE"):
+            adapter.sync_positions()
+        assert adapter.sync_history(days=7) == []
+        assert adapter._sync_stats["identity_gate"] == (
+            "quarantined_unreadable")
+        assert "live unreadable" in adapter._last_error
+    assert adapter._sync_stats["identity_gate_refusals"] >= 6
+    assert state.get_account().login == 0  # default, never ingested
+    assert adapter._seen_deals == set()
+
+
+def test_foreign_session_run_sync_cycle_ingests_nothing(monkeypatch):
+    fake = _make_fake_mt5()
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    adapter = _scoped_adapter()
+    monkeypatch.setattr(adapter, "_lazy_connect_if_possible", lambda: True)
+    calls = {"symbols": 0, "positions": 0, "history": 0,
+             "baseline": 0, "durable": 0}
+    fake.symbols_get = lambda: calls.__setitem__(
+        "symbols", calls["symbols"] + 1) or []
+    fake.positions_get = lambda: calls.__setitem__(
+        "positions", calls["positions"] + 1) or []
+    fake.history_deals_get = lambda *a, **k: calls.__setitem__(
+        "history", calls["history"] + 1) or []
+    monkeypatch.setattr(
+        adapter, "_observe_challenge_baseline",
+        lambda account: calls.__setitem__("baseline", calls["baseline"] + 1))
+    monkeypatch.setattr(
+        adapter, "_durable_sync_best_effort",
+        lambda: calls.__setitem__("durable", calls["durable"] + 1))
+
+    _foreign_account(fake)
+    result = adapter.run_sync_cycle()
+    assert result["identity_gate"] == "quarantined_mismatch"
+    assert result["connected"] is True
+    assert "MT5_IDENTITY_QUARANTINE" in result["last_error"]
+    assert calls == {"symbols": 0, "positions": 0, "history": 0,
+                     "baseline": 0, "durable": 0}
+    assert state.get_account().login == 0  # default, never ingested
+
+    # Matching session: the whole cycle runs (symbols pinned empty so
+    # no market rows are needed).
+    fake.account_info = lambda: SimpleNamespace(
+        login=123456, company="FakeBroker", balance=10000.0,
+        equity=10000.0, margin=0.0, margin_free=10000.0, leverage=100,
+        currency="USD", server="Broker-Demo")
+    result = adapter.run_sync_cycle(symbols=[])
+    assert result["identity_gate"] == "ok"
+    assert result["account_syncs"] == 1
+    assert calls["positions"] == 1
+    assert calls["history"] == 1
+    assert calls["baseline"] == 1
+    assert calls["durable"] == 1
+    assert state.get_account().login == 123456
+
+
+def test_foreign_session_durable_sync_writes_nothing(monkeypatch):
+    fake = _make_fake_mt5()
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    adapter = _scoped_adapter()
+    calls = {"persist": 0, "rebuild": 0}
+    monkeypatch.setattr(
+        "execution.trade_persistence.persist_account_state",
+        lambda acct: calls.__setitem__("persist", calls["persist"] + 1)
+        or {"orders": 0, "positions": 0})
+    monkeypatch.setattr(
+        "execution.trade_persistence.rebuild_round_trips_and_cycles",
+        lambda acct: calls.__setitem__("rebuild", calls["rebuild"] + 1)
+        or {"round_trips_upserted": 0, "cycles_upserted": 0})
+
+    _foreign_account(fake)
+    adapter._durable_sync_best_effort()
+    assert calls == {"persist": 0, "rebuild": 0}
+    assert adapter._sync_stats["identity_gate"] == "quarantined_mismatch"
+
+    fake.account_info = lambda: SimpleNamespace(
+        login=123456, server="Broker-Demo")
+    adapter._durable_sync_best_effort()
+    assert calls == {"persist": 1, "rebuild": 1}
+    assert adapter._sync_stats["identity_gate"] == "ok"
+
+
+def test_foreign_session_market_and_candles_write_nothing(monkeypatch):
+    fake = _make_fake_mt5()
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    adapter = _scoped_adapter()
+    calls = {"select": 0, "rates": 0, "symbols": 0}
+    fake.symbol_select = lambda sym, sel: calls.__setitem__(
+        "select", calls["select"] + 1) or True
+    fake.copy_rates_from_pos = lambda *a: calls.__setitem__(
+        "rates", calls["rates"] + 1) or []
+    fake.symbols_get = lambda: calls.__setitem__(
+        "symbols", calls["symbols"] + 1) or []
+
+    _foreign_account(fake)
+    assert adapter.sync_market("XAUUSD") is None
+    assert adapter.fetch_candles("XAUUSD") == []
+    assert adapter.sync_candles("XAUUSD") == []
+    assert adapter.sync_symbols() == []
+    assert calls == {"select": 0, "rates": 0, "symbols": 0}
+    assert state.get_market("XAUUSD") is None
+    assert adapter._sync_stats["identity_gate"] == "quarantined_mismatch"
+
+    fake.account_info = lambda: SimpleNamespace(
+        login=123456, server="Broker-Demo")
+    fake.symbol_info_tick = lambda sym: SimpleNamespace(
+        bid=1999.9, ask=2000.1, last=2000.0, time=1000)
+    fake.symbol_info = lambda sym: SimpleNamespace(
+        trade_tick_size=0.01, trade_tick_value=1.0,
+        trade_contract_size=100.0, volume_min=0.01, volume_step=0.01,
+        volume_max=10.0, trade_mode=4)
+    assert adapter.sync_market("XAUUSD") is not None
+    state.market.pop("XAUUSD", None)
+
+
+def test_no_expected_identity_keeps_legacy_sync_behaviour(monkeypatch):
+    """No expected (login, server): ingest whatever the terminal holds,
+    without even reading account_info on the positions/history paths."""
+    _no_creds(monkeypatch)
+    fake = _make_fake_mt5()
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    adapter = MT5Adapter()
+    adapter._initialized = True
+
+    def _boom():
+        raise AssertionError("legacy path must not read identity")
+
+    fake.account_info = _boom
+    fake.positions_get = lambda: []
+    fake.history_deals_get = lambda *a, **k: []
+    assert adapter.sync_positions() == []
+    assert adapter.sync_history(days=7) == []
+    assert adapter._sync_stats["identity_gate"] == "not_configured"

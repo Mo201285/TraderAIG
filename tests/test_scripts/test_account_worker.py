@@ -501,3 +501,20 @@ def test_main_records_exit_on_unknown_account(monkeypatch, capsys):
     assert any(event == "exit" and fields.get("return_code") == 2
                and "SystemExit" in fields.get("cause", "")
                for _, event, fields in recorded)
+
+
+
+def test_sync_reports_identity_quarantine_as_failure():
+    """A quarantined cycle ingested nothing (foreign terminal session):
+    the worker reports not-ok + health last_error, never a clean sync."""
+    state = aw.WorkerState("acct-1")
+    adapter = _FakeAdapter(connect_ok=True)
+    adapter.run_sync_cycle = lambda symbols=None: {
+        "identity_gate": "quarantined_mismatch",
+        "last_error": "MT5_IDENTITY_QUARANTINE: run_sync_cycle refused",
+    }
+    state.attach(adapter)
+    result = state.sync()
+    assert result["ok"] is False
+    assert "MT5_IDENTITY_QUARANTINE" in result["error"]
+    assert "MT5_IDENTITY_QUARANTINE" in state.health()["last_error"]

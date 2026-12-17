@@ -710,7 +710,18 @@ class LiveEngine:
                     self._errors.append(f"history sync: {exc}")
                     log.warning("LiveEngine account history sync failed: %s", exc)
                 else:
-                    self._history_initial_pending = False
+                    # A refused sync (identity quarantine) returns []
+                    # with last_error set: keep the initial window
+                    # pending so the correct session still pulls it.
+                    sync_error = getattr(
+                        self._adapter, "_last_error", None)
+                    if sync_error:
+                        self._errors.append(f"history sync: {sync_error}")
+                        log.warning(
+                            "LiveEngine account history sync refused: %s",
+                            sync_error)
+                    else:
+                        self._history_initial_pending = False
 
         latest: Dict[str, Any] = {}
         for sym in self._symbols:

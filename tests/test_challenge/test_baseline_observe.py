@@ -39,7 +39,7 @@ def _epoch(year, month, day, hour=0, minute=0):
 def _account(equity, balance=None):
     return AccountState(login=123456,
                         balance=balance if balance is not None else equity,
-                        equity=equity, margin=0.0)
+                        equity=equity, margin=0.0, server="Broker-Demo")
 
 
 @pytest.fixture(autouse=True)
@@ -233,3 +233,33 @@ def test_run_sync_cycle_observes_the_synced_account(svc, adapter, monkeypatch):
     status = svc.baseline_status("123456")
     assert status["equity_peak"] == 100100.0
     assert status["trading_days"] == 1
+
+
+def test_foreign_reading_never_moves_the_baseline(svc):
+    """Per-sync identity gate: a foreign session's equity reading must
+    not fold into this account's durable peak/day marks."""
+    adapter = MT5Adapter(login=123456, server="Broker-Demo", password="")
+    adapter._baseline_observe_min_interval_s = 0.0
+    foreign = AccountState(login=9990001, balance=98692.73,
+                           equity=98692.73, margin=0.0,
+                           server="Foreign-Server")
+    adapter._observe_challenge_baseline(
+        foreign, now=_epoch(2026, 12, 17, 12))
+    status = svc.baseline_status("123456")
+    assert status["equity_peak"] is None
+    assert status["trading_days"] == 0
+    assert adapter._sync_stats["identity_gate"] == "quarantined_mismatch"
+    assert "MT5_IDENTITY_QUARANTINE" in adapter._last_error
+
+    # Same login on the wrong server is a different account too.
+    wrong_server = AccountState(login=123456, balance=1.0, equity=1.0,
+                                margin=0.0, server="Foreign-Server")
+    adapter._observe_challenge_baseline(
+        wrong_server, now=_epoch(2026, 12, 17, 13))
+    assert svc.baseline_status("123456")["equity_peak"] is None
+
+    # The matching reading still observes normally.
+    adapter._observe_challenge_baseline(
+        _account(100100.0), now=_epoch(2026, 12, 17, 14))
+    assert svc.baseline_status("123456")["equity_peak"] == 100100.0
+    assert adapter._sync_stats["identity_gate"] == "ok"

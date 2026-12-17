@@ -301,6 +301,17 @@ class WorkerState:
             return {"ok": False, "error": str(exc)}
         self.cycles += 1
         self.last_cycle_at = time.time()
+        # A quarantined cycle ingested nothing because the terminal
+        # session is not this account's: report it as the failure it
+        # is (health last_error + not-ok), never as a clean sync.
+        if isinstance(stats, dict) and str(
+                stats.get("identity_gate") or "").startswith("quarantined"):
+            self.last_error = str(
+                stats.get("last_error")
+                or getattr(self._adapter, "_last_error", None)
+                or "MT5_IDENTITY_QUARANTINE")
+            return {"ok": False, "error": self.last_error,
+                    "cycles": self.cycles, "stats": stats}
         self.last_error = None
         return {"ok": True, "cycles": self.cycles, "stats": stats}
 

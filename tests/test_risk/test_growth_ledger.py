@@ -557,6 +557,10 @@ def _make_fake_mt5():
     mt5.symbol_select = lambda sym, select: True
     mt5.terminal_info = lambda: SimpleNamespace(
         name="fake", trade_allowed=True, connected=True)
+    # Matching live identity for _live_creds: sync paths re-verify it
+    # per cycle (identity gate), so the fake must report it.
+    mt5.account_info = lambda: SimpleNamespace(
+        login=123456, server="Broker-Demo")
     return mt5
 
 

@@ -80,8 +80,15 @@ class Deliberation:
 
 
 class SchoolBoard:
-    def __init__(self, timeframe: str = "M15") -> None:
+    def __init__(self, timeframe: str = "M15",
+                 allowed_source_ids=None) -> None:
         self.timeframe = timeframe
+        # Optional source isolation for strategy-specific measurement
+        # (live-stream simulation of one research family): confirmation
+        # and gate schools still run; only SOURCE voices are filtered.
+        self.allowed_source_ids = (
+            None if allowed_source_ids is None
+            else {str(x) for x in allowed_source_ids})
         self._last: Optional[Deliberation] = None
         self._runs = 0
         self._attrib: Dict[str, dict] = {}
@@ -133,7 +140,9 @@ class SchoolBoard:
         if htf is not None:
             delib.htf_key = f"{htf.trend.value}/{htf.structure.value}"
 
-        sources = [s for s in _schools if s.tier.value == "source"]
+        sources = [s for s in _schools if s.tier.value == "source"
+                   and (self.allowed_source_ids is None
+                        or s.school_id in self.allowed_source_ids)]
         confirmers = [s for s in _schools if s.tier.value == "confirmation"]
 
         # 1) SOURCE schools propose

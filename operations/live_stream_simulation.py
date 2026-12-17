@@ -101,6 +101,8 @@ class _Position:
     school_id: str = ""
     pattern: str = ""
     injected_entry: bool = False
+    entry_index: int = -1
+    max_bars: Optional[int] = None
 
 
 def _iso(epoch: float) -> str:
@@ -122,6 +124,8 @@ def pipeline_fingerprint() -> str:
     digest = hashlib.sha256()
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     for rel in ("schools/board.py",
+                "schools/channel_breakout.py",
+                "intelligence/channel_breakout.py",
                 "research/strategy_lab/cost_model.py",
                 "operations/live_stream_simulation.py"):
         try:
@@ -223,7 +227,16 @@ def run_live_stream_simulation(
     tf_seconds = TIMEFRAME_SECONDS[timeframe]
     if board is None:
         from schools.board import SchoolBoard
-        board = SchoolBoard(timeframe=timeframe)
+        # A channel-breakout strategy is measured on its own research
+        # school alone (confirmers/gates still run); otherwise an
+        # approved school's suggestion would be measured under this
+        # strategy's name.
+        family = str(strategy_id).split(":")[1] if ":" in str(strategy_id) else ""
+        board = SchoolBoard(
+            timeframe=timeframe,
+            allowed_source_ids=(
+                {"channel_breakout"} if family == "channel_breakout"
+                else None))
 
     history: List[Candle] = []
     position: Optional[_Position] = None
@@ -269,7 +282,7 @@ def run_live_stream_simulation(
             "injected_entry": pos.injected_entry,
         })
 
-    for bar in series:
+    for bar_index, bar in enumerate(series):
         bar_day = _iso(bar.time)[:10]
         if bar_day != day_key:
             day_key = bar_day
@@ -288,6 +301,14 @@ def run_live_stream_simulation(
                 slip = signal["slippage"]
                 entry = bar.open + direction * slip
                 stop = signal["stop"]
+                target = signal["target"]
+                if signal.get("stop_distance"):
+                    # Card terms bind at the filled entry, not at the
+                    # signal close (Hutchinson: 2 ATR stop, 3R target).
+                    stop = entry - direction * signal["stop_distance"]
+                    if signal.get("target_r"):
+                        target = (entry + direction * signal["target_r"]
+                                  * signal["stop_distance"])
                 sl_dist = direction * (entry - stop)
                 if sl_dist <= 0:
                     refusals["stop_invalid_after_latency"] += 1
@@ -300,17 +321,24 @@ def run_live_stream_simulation(
                                   + 2.0 * slip / sl_dist)
                     position = _Position(
                         direction=direction, entry=entry, stop=stop,
-                        target=signal["target"], sl_dist=sl_dist,
+                        target=target, sl_dist=sl_dist,
                         cost_r=cost_r, entry_time=bar.time,
                         signal_time=signal["signal_time"],
                         school_id=signal["school_id"],
                         pattern=signal["pattern"],
-                        injected_entry=bool(bar.injected))
+                        injected_entry=bool(bar.injected),
+                        entry_index=bar_index,
+                        max_bars=signal.get("max_bars"))
                     if bar.injected:
                         stale_executions += 1
 
         # -- manage the open position on this bar (SL first) --
-        if position is not None and bar.time > position.entry_time:
+        # Card positions (max_bars set) are also managed on their entry
+        # bar and time-exit at the close of the max_bars-th held bar;
+        # legacy positions keep the historical next-bar management.
+        if position is not None and (
+                bar.time > position.entry_time
+                or position.max_bars is not None):
             pos = position
             hit_stop = (bar.low <= pos.stop if pos.direction > 0
                         else bar.high >= pos.stop)
@@ -324,6 +352,10 @@ def run_live_stream_simulation(
             elif hit_target:
                 close_position(pos, float(pos.target), bar.time,
                                "take_profit")
+                position = None
+            elif (pos.max_bars is not None and pos.entry_index >= 0
+                    and bar_index - pos.entry_index + 1 >= pos.max_bars):
+                close_position(pos, bar.close, bar.time, "time_stop")
                 position = None
 
         # -- stream integrity: injected / real gap / stale --
@@ -365,7 +397,13 @@ def run_live_stream_simulation(
             continue
         direction = 1 if direction_value == TradeDirection.LONG.value else -1
         stop = float(selected.stop_loss)
-        sl_dist_ref = direction * (bar.close - stop)
+        meta = getattr(selected, "meta", None) or {}
+        stop_distance = meta.get("stop_distance")
+        stop_distance = (float(stop_distance)
+                         if stop_distance and float(stop_distance) > 0
+                         else None)
+        sl_dist_ref = (stop_distance if stop_distance is not None
+                       else direction * (bar.close - stop))
         if sl_dist_ref <= 0:
             refusals["stop_invalid"] += 1
             continue
@@ -404,6 +442,7 @@ def run_live_stream_simulation(
             slippage = config.cex_slippage_rate * bar.close
 
         targets = list(getattr(selected, "take_profit", []) or [])
+        max_bars = meta.get("max_bars")
         pending = {
             "direction": direction,
             "stop": stop,
@@ -413,6 +452,10 @@ def run_live_stream_simulation(
             "signal_time": bar.time,
             "school_id": str(getattr(selected, "school_id", "")),
             "pattern": str(getattr(selected, "pattern", "")),
+            "stop_distance": stop_distance,
+            "target_r": (float(meta["target_r"])
+                         if meta.get("target_r") else None),
+            "max_bars": (int(max_bars) if max_bars else None),
         }
 
     if position is not None and series:

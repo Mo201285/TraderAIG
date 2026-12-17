@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from core.contracts import Candle
+from intelligence.channel_breakout import detect_channel_breakouts
 from intelligence.institutional import institutional_flow
 from intelligence.scalp_matrix import SetupDecision, score_setup, families
 from schools.matrix import (
@@ -52,6 +53,10 @@ class FeatureRow:
     matrix_trade: bool = False
     trend: Optional[str] = None
     volatility: Optional[str] = None
+    # Exact Hutchinson channel-breakout signal on this bar, if any.
+    channel_direction: Optional[str] = None
+    channel_atr: float = 0.0
+    channel_stop_distance: float = 0.0
 
     def as_dict(self) -> dict:
         d = dict(vars(self))
@@ -131,6 +136,9 @@ def extract_features(
     if len(candles) < 30:
         return rows
     fams = families()
+    channel_by_index = {
+        signal.signal_index: signal
+        for signal in detect_channel_breakouts(candles)}
     for i in range(29, len(candles)):
         c = candles[i]
         ctx = candles[: i + 1]
@@ -210,6 +218,14 @@ def extract_features(
                 matrix_trade=trade,
                 trend=_regime_label(c, ctx).split("/")[0],
                 volatility=volatility,
+                channel_direction=(
+                    channel_by_index[i].direction
+                    if i in channel_by_index else None),
+                channel_atr=(
+                    channel_by_index[i].atr if i in channel_by_index else 0.0),
+                channel_stop_distance=(
+                    channel_by_index[i].stop_distance
+                    if i in channel_by_index else 0.0),
             )
         )
     return rows

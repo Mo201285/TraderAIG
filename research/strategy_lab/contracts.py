@@ -154,6 +154,7 @@ class TriggerModel(str, enum.Enum):
     CLOSE_CONFIRM = "close_confirm"
     RETEST_CONFIRM = "retest_confirm"
     M1_REFINEMENT = "m1_refinement"
+    NEXT_BAR_OPEN = "next_bar_open"
 
 
 class ExitModel(str, enum.Enum):
@@ -161,6 +162,7 @@ class ExitModel(str, enum.Enum):
     LIQUIDITY_TARGET = "liquidity_target"
     TIME_STOP = "time_stop"
     STRUCTURE_TRAIL = "structure_trail"
+    FIXED_R_TIME_STOP = "fixed_r_time_stop"
 
 
 class DrawdownMode(str, enum.Enum):
@@ -196,6 +198,7 @@ class StrategyFamily(str, enum.Enum):
     PATTERN_GEOMETRY_DOUBLE_TOP_BOTTOM = "pattern_geometry_double_top_bottom"
     PATTERN_GEOMETRY_FLAG_TRIANGLE = "pattern_geometry_flag_triangle"
     OB_MITIGATION = "ob_mitigation"
+    CHANNEL_BREAKOUT = "channel_breakout"
 
 
 # matrix family id -> lab StrategyFamily, used by the genome generator.

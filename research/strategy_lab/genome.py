@@ -35,17 +35,33 @@ class VariantSpec:
     sl_atr: float = 1.0
     time_stop_bars: int = 6
     trail_after_r: float = 1.2
+    channel_bars: float = 20.0
+    ema_period: float = 50.0
+    ema_slope_bars: float = 4.0
+    atr_period: float = 14.0
+    min_breakout_atr: float = 0.1
     sessions: Tuple[str, ...] = ()
     regimes_allowed: Tuple[str, ...] = ()
 
     def as_params(self) -> Dict[str, float]:
-        return {
+        params = {
             "min_rr": self.min_rr,
             "size_r": self.size_r,
             "sl_atr": self.sl_atr,
             "time_stop_bars": float(self.time_stop_bars),
             "trail_after_r": self.trail_after_r,
         }
+        if self.trigger_model is TriggerModel.NEXT_BAR_OPEN:
+            # Exact-card detector parameters; emitted only for the
+            # next-bar family so legacy variant hashes are unchanged.
+            params.update({
+                "channel_bars": float(self.channel_bars),
+                "ema_period": float(self.ema_period),
+                "ema_slope_bars": float(self.ema_slope_bars),
+                "atr_period": float(self.atr_period),
+                "min_breakout_atr": float(self.min_breakout_atr),
+            })
+        return params
 
 
 # Curated per-family starting grid (spec 5.2 timeframe/efficiency guidance).
@@ -95,6 +111,14 @@ _REGIME_GRID = (
 
 def default_grid(family: StrategyFamily) -> GenomeGrid:
     """The default starting genome for a lab family (bounded, ~<=8 variants)."""
+    if family is StrategyFamily.CHANNEL_BREAKOUT:
+        # Sealed Hutchinson card: one exact variant, no parameter search.
+        spec = VariantSpec(
+            trigger_model=TriggerModel.NEXT_BAR_OPEN,
+            exit_model=ExitModel.FIXED_R_TIME_STOP,
+            min_rr=3.0, size_r=1.0, sl_atr=2.0, time_stop_bars=48)
+        return GenomeGrid(
+            family=family, default_params=spec.as_params(), specs=(spec,))
     base: Dict[str, float] = {"min_rr": 1.5, "size_r": 1.0, "sl_atr": 1.0}
     trigger_set = list(_TRIGGER[_trigger_set_for(family)])
     exit_set = [
@@ -198,7 +222,9 @@ def generate_variants(
             htf_tf=htf_tf,
             setup_tf=setup_tf,
             trigger_tf=trigger_tf,
-            entry_model="pool_level",
+            entry_model=("next_bar_open"
+                         if spec.trigger_model is TriggerModel.NEXT_BAR_OPEN
+                         else "pool_level"),
             trigger_model=spec.trigger_model,
             exit_model=spec.exit_model,
             params=spec.as_params(),

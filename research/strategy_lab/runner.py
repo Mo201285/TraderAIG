@@ -32,10 +32,12 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence
 
 from core.contracts import Candle
+from intelligence.channel_breakout import detect_channel_breakouts
 from .contracts import (
     ExitModel,
     ExitReason,
     OosSplit,
+    StrategyFamily,
     StrategyVariant,
     TradeObservation,
     TriggerModel,
@@ -170,6 +172,102 @@ class StrategyRunner:
         # that has none -- never a silent zero there.
         self.spread = spread
 
+
+    def _run_channel_breakout(
+        self,
+        candles: Sequence[Candle],
+        rows: Sequence[FeatureRow],
+        variant: StrategyVariant,
+        run_id: str,
+        split_index: Optional[int] = None,
+        walkforward_window: int = 0,
+    ) -> RunResult:
+        """Exact sealed-card replay: next-bar open, 2 ATR stop from the
+        filled entry, 3R target, 48-held-bar time exit at the close.
+
+        Stop wins a same-bar stop/target tie; the entry bar itself is
+        managed; a signal on the exit bar may enter the next bar
+        (``signal_index < busy_until`` is the only overlap refusal) --
+        identical semantics to the card runner behind the Instabox
+        evidence, so lab metrics reproduce it number for number.
+        """
+        params = variant.definition.params
+        signals = detect_channel_breakouts(
+            candles,
+            channel_bars=int(params.get("channel_bars", 20)),
+            ema_period=int(params.get("ema_period", 50)),
+            ema_slope_bars=int(params.get("ema_slope_bars", 4)),
+            atr_period=int(params.get("atr_period", 14)),
+            min_breakout_atr=float(params.get("min_breakout_atr", 0.1)),
+            stop_atr=float(params.get("sl_atr", 2.0)),
+            target_r=float(params.get("min_rr", 3.0)),
+            max_bars=int(params.get("time_stop_bars", 48)),
+        )
+        row_by_time: Dict[float, FeatureRow] = {r.time: r for r in rows}
+        obs: List[TradeObservation] = []
+        equity = [0.0]
+        busy_until = -1
+        for signal in signals:
+            entry_index = signal.signal_index + 1
+            if entry_index >= len(candles) or signal.signal_index < busy_until:
+                continue
+            sign = 1.0 if signal.direction == "long" else -1.0
+            entry = candles[entry_index].open
+            sl_dist = signal.stop_distance
+            if sl_dist <= 0:
+                continue
+            if (self.min_stop_pct > 0
+                    and sl_dist / entry < self.min_stop_pct):
+                continue
+            sl = entry - sign * sl_dist
+            tp = entry + sign * signal.target_r * sl_dist
+            row = row_by_time.get(candles[signal.signal_index].time)
+            if row is None:
+                continue
+            pos = _Position(
+                row, signal.direction, entry, candles[entry_index].time,
+                entry_index, sl, tp, sl_dist, signal.max_bars)
+            last_index = min(len(candles) - 1,
+                             entry_index + signal.max_bars - 1)
+            exit_price = candles[last_index].close
+            reason = (ExitReason.TIME_STOP
+                      if last_index == entry_index + signal.max_bars - 1
+                      else ExitReason.END_OF_SAMPLE)
+            exit_index = last_index
+            for j in range(entry_index, last_index + 1):
+                bar = candles[j]
+                if signal.direction == "long":
+                    pos.mf = max(pos.mf, bar.high - entry)
+                    pos.mae = max(pos.mae, entry - bar.low)
+                    hit_sl = bar.low <= sl
+                    hit_tp = bar.high >= tp
+                else:
+                    pos.mf = max(pos.mf, entry - bar.low)
+                    pos.mae = max(pos.mae, bar.high - entry)
+                    hit_sl = bar.high >= sl
+                    hit_tp = bar.low <= tp
+                if hit_sl:
+                    exit_price, reason, exit_index = sl, ExitReason.STOP, j
+                    break
+                if hit_tp:
+                    exit_price, reason, exit_index = tp, ExitReason.TARGET, j
+                    break
+            obs.append(pos.realize(
+                exit_price, reason, candles[:exit_index + 1], split_index,
+                self.cost_r, variant, walkforward_window,
+                fee_rate=self.fee_rate, spread=self.spread))
+            equity.append(round(equity[-1] + obs[-1].r_multiple, 4))
+            busy_until = exit_index
+        return RunResult(
+            run_id=run_id,
+            variant_hash=variant.variant_hash,
+            trade_count=len(obs),
+            observations=obs,
+            equity=equity[1:],
+            realized_rs=[o.r_multiple for o in obs],
+            geometry_rejections={},
+        )
+
     def run(
         self,
         candles: Sequence[Candle],
@@ -179,6 +277,10 @@ class StrategyRunner:
         split_index: Optional[int] = None,
         walkforward_window: int = 0,
     ) -> RunResult:
+        if variant.family is StrategyFamily.CHANNEL_BREAKOUT:
+            return self._run_channel_breakout(
+                candles, rows, variant, run_id, split_index,
+                walkforward_window)
         row_by_time: Dict[float, FeatureRow] = {r.time: r for r in rows}
         params = variant.definition.params
         spec = VariantSpec(
@@ -301,7 +403,8 @@ class StrategyRunner:
                             exit_price, reason = pos.sl, ExitReason.TRAIL_STOP
 
                 if exit_price is None and (
-                        spec.exit_model is ExitModel.TIME_STOP
+                        spec.exit_model in (ExitModel.TIME_STOP,
+                                            ExitModel.FIXED_R_TIME_STOP)
                         and pos.used_bars >= spec.time_stop_bars):
                     exit_price, reason = bar_i.close, ExitReason.TIME_STOP
 
@@ -371,7 +474,8 @@ class StrategyRunner:
                             None)
                     if tp is None:
                         tp = entry + sign * rr_floor * sl_dist
-                elif spec.exit_model is ExitModel.FIXED_R:
+                elif spec.exit_model in (ExitModel.FIXED_R,
+                                         ExitModel.FIXED_R_TIME_STOP):
                     tp = entry + sign * rr_floor * sl_dist
 
                 if not geometry_ok:

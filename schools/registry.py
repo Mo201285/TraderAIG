@@ -1,7 +1,7 @@
 ﻿"""School registry: the known analytical schools of the fund."""
 
 from .base import SchoolStatus
-from . import structure, ict, wyckoff, price_action, volume_flow, pattern_geometry, quant, macro, ai, institutional, pulse, matrix
+from . import structure, ict, wyckoff, price_action, volume_flow, pattern_geometry, quant, macro, ai, institutional, pulse, matrix, channel_breakout
 
 _schools = [
     structure.structure_school,
@@ -15,6 +15,7 @@ _schools = [
     institutional.institutional_school,
     pulse.pulse_school,
     matrix.matrix_school,
+    channel_breakout.channel_breakout_school,  # RESEARCH: Hutchinson card
 ]
 
 # The principal strategy. ICT/SMC owns the geometric zone (chart_ref) of a

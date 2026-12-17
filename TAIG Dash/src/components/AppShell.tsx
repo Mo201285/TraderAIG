@@ -27,6 +27,7 @@ const LiveOpsPage = lazy(() => import("./pages/LiveOpsPage"));
 const EconomyPage = lazy(() => import("./pages/EconomyPage"));
 const AccountsPage = lazy(() => import("./pages/AccountsPage"));
 const ServicesCenterPage = lazy(() => import("./pages/ServicesCenterPage"));
+const ServicesLaunchPage = lazy(() => import("./pages/ServicesLaunchPage"));
 const OffersPage = lazy(() => import("./pages/OffersPage"));
 const ReaPage = lazy(() => import("./pages/ReaPage"));
 const ReferralsPage = lazy(() => import("./pages/ReferralsPage"));
@@ -38,7 +39,7 @@ interface Props {
   onLogout: () => void;
 }
 
-type Page = "dashboard" | "chart" | "alerts" | "register" | "recommended-research" | "research" | "intelligence" | "strategies-pipeline" | "strategy-lab" | "builder" | "risk-governance" | "risk" | "learning" | "subscriber" | "governance" | "ops" | "system" | "developer" | "economy" | "accounts" | "services" | "offers" | "referrals" | "rea";
+type Page = "dashboard" | "chart" | "alerts" | "register" | "recommended-research" | "research" | "intelligence" | "strategies-pipeline" | "strategy-lab" | "builder" | "risk-governance" | "risk" | "learning" | "subscriber" | "governance" | "ops" | "system" | "developer" | "economy" | "accounts" | "services-launch" | "services" | "offers" | "referrals" | "rea";
 
 const NAV_EN = [
   { id: "dashboard", label: "Command Center", icon: GridIcon },
@@ -56,6 +57,7 @@ const NAV_EN = [
   { id: "learning", label: "Learning Center", icon: BookIcon },
   { id: "subscriber", label: "Subscriber", icon: StarIcon },
   { id: "accounts", label: "My Accounts", icon: PlugIcon },
+  { id: "services-launch", label: "Services — Launch Pending", icon: GridIcon },
   { id: "services", label: "Services Center", icon: GridIcon },
   { id: "offers", label: "Offers", icon: TagIcon },
   { id: "referrals", label: "Referrals", icon: SendIcon },
@@ -83,6 +85,7 @@ const NAV_AR = [
   { id: "learning", label: "مركز التعلم" },
   { id: "subscriber", label: "المشترك" },
   { id: "accounts", label: "حساباتي" },
+  { id: "services-launch", label: "الخدمات — قيد الإطلاق" },
   { id: "services", label: "مركز الخدمات" },
   { id: "offers", label: "العروض" },
   { id: "referrals", label: "الإحالات" },
@@ -114,10 +117,10 @@ const SECTIONS = [
   { id: "risk-governance", labelEn: "Risk & Governance", labelAr: "المخاطر والحوكمة",
     items: ["risk-governance", "risk", "governance", "system", "ops"] },
   { id: "services-section", labelEn: "Services", labelAr: "الخدمات",
-    items: ["subscriber", "services", "offers", "referrals"] },
+    items: ["services-launch", "subscriber", "services"] },
 ] as const;
 
-const IN_DEVELOPMENT_ITEMS = ["rea", "economy", "developer"] as const;
+const IN_DEVELOPMENT_ITEMS = ["offers", "referrals", "rea", "economy", "developer"] as const;
 
 // One declared state per destination (see ui/shared SurfaceStatus).
 const PAGE_STATUS: Record<string, SurfaceStatus> = {
@@ -138,10 +141,11 @@ const PAGE_STATUS: Record<string, SurfaceStatus> = {
   governance: "propose_only",
   system: "monitoring_only",
   ops: "monitoring_only",
-  subscriber: "working",
-  services: "working",
-  offers: "working",
-  referrals: "working",
+  "services-launch": "launch_pending",
+  subscriber: "monitoring_only",
+  services: "monitoring_only",
+  offers: "in_development",
+  referrals: "in_development",
   rea: "in_development",
   economy: "in_development",
   developer: "in_development",
@@ -743,8 +747,11 @@ export default function AppShell({ user, lang, onLangToggle, onLogout }: Props) 
             {page === "accounts" && (
               <AccountsPage
                 lang={lang}
-                onUpgrade={() => setPage("subscriber")}
+                onUpgrade={() => setPage("services-launch")}
               />
+            )}
+            {page === "services-launch" && (
+              <ServicesLaunchPage lang={lang} onNavigate={(p) => setPage(p as Page)} />
             )}
             {page === "services" && <ServicesCenterPage lang={lang} />}
             {page === "offers" && <OffersPage lang={lang} />}

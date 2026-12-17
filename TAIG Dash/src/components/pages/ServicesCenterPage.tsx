@@ -260,7 +260,7 @@ export default function ServicesCenterPage({ lang }: { lang: Language }) {
                 <div>
                   <div style={{ fontSize: "1rem", fontWeight: 600, fontFamily: ff(lang) }}>{plan.data.name}</div>
                   <div style={{ fontSize: "0.72rem", color: "var(--muted-foreground)", marginTop: 3 }}>
-                    {en ? `$${plan.data.priceMonthly}/month` : `${plan.data.priceMonthly}$ شهرياً`}
+                    {en ? "Launch pending — price unannounced, no payment or activation here" : "قيد الإطلاق — السعر غير معلن، ولا دفع ولا تفعيل هنا"}
                   </div>
                 </div>
                 {plan.data.status && <StateChip label={statusLabel(plan.data.status, lang)} color={statusColor(plan.data.status)} />}

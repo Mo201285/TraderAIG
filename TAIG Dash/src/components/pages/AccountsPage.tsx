@@ -1803,8 +1803,8 @@ export default function AccountsPage({
           >
             <div style={{ fontSize: "0.9rem", fontWeight: 600 }}>
               {en
-                ? "Activate your plan first to link an MT5 account"
-                : "فعّل خطتك أولاً لربط حساب MT5"}
+                ? "An active plan is required to link an MT5 account — plans are launch pending"
+                : "يلزم خطة نشطة لربط حساب MT5 — الخطط قيد الإطلاق"}
             </div>
             <div style={{ fontSize: "0.78rem", color: "var(--muted-foreground)" }}>
               {en
@@ -1814,7 +1814,7 @@ export default function AccountsPage({
             {onUpgrade && (
               <div>
                 <Btn variant="primary" onClick={onUpgrade}>
-                  {en ? "Upgrade plan" : "ترقية الخطة"}
+                  {en ? "Plans — launch pending" : "الخطط — قيد الإطلاق"}
                 </Btn>
               </div>
             )}

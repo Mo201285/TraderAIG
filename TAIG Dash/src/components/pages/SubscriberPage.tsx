@@ -36,7 +36,7 @@ export default function SubscriberPage({ lang, user }: { lang: Language; user: U
     <div>
       <PageHeader
         title={en ? "Subscriber Dashboard" : "لوحة المشترك"}
-        subtitle={en ? "Premium intelligence, workflow control, and full replay access." : "ذكاء مميز، تحكم كامل بسير العمل، ووصول كامل لإعادة التشغيل."}
+        subtitle={en ? "Current plan and entitlements, read live. Commercial launch is pending: no payment, no activation, no return promise." : "الخطة والحقوق الحالية بقراءة حية. الإطلاق التجاري قيد الانتظار: لا دفع ولا تفعيل ولا وعد بعائد."}
         lang={lang}
         actions={
           <>
@@ -71,8 +71,8 @@ export default function SubscriberPage({ lang, user }: { lang: Language; user: U
             <div style={{ fontSize: "0.75rem", color: "var(--muted-foreground)", marginTop: 4, fontFamily: ff(lang) }}>
               {plan.data
                 ? en
-                  ? `${plan.data.name} tier · $${plan.data.priceMonthly}/mo`
-                  : `باقة ${plan.data.name} · ${plan.data.priceMonthly}$ شهرياً`
+                  ? `${plan.data.name} tier · launch pending, price unannounced`
+                  : `باقة ${plan.data.name} · قيد الإطلاق، السعر غير معلن`
                 : en
                   ? "Plan unavailable — the identity service could not be reached."
                   : "الخطة غير متاحة — تعذّر الوصول إلى خدمة الهوية."}

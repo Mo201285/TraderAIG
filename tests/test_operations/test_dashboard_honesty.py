@@ -3597,12 +3597,12 @@ def test_mt5_unified_form_ordinary_type_and_plan_gate_are_honest():
     assert '@app.get("/accounts/mt5/servers")' in server
     assert '@app.post("/accounts/mt5/register")' in server
     # The plan gate: explicit, before the form, with upgrade.
-    assert "فعّل خطتك أولاً لربط حساب MT5" in page
-    assert "Activate your plan first to link an MT5 account" in page
+    assert "يلزم خطة نشطة لربط حساب MT5 — الخطط قيد الإطلاق" in page
+    assert "An active plan is required to link an MT5 account — plans are launch pending" in page
     assert "const planInactive =" in page
     assert "step === 1 && !planInactive" in page
     assert "onUpgrade" in page
-    assert 'onUpgrade={() => setPage("subscriber")}' in shell
+    assert 'onUpgrade={() => setPage("services-launch")}' in shell
     # Monitoring-only result, consent separate, Host-only worker:
     # the form starts nothing and grants nothing.
     assert "monitoring only" in page
@@ -3948,3 +3948,68 @@ def test_risk_governance_health_ops_one_unified_surface():
     assert "api.denyChangeRequest(" not in page
     assert "api.updateAccountRiskPolicy(" not in page
     assert "api.startAccountRuntime(" not in page
+
+
+def test_services_launch_pending_honest_surface():
+    """Site completion (2026-12-18): الخدمات as honest قيد الإطلاق --
+    four declared plans with server-mirrored entitlements, prices
+    unannounced, no payment/activation/return promise, real current
+    plan/entitlements/catalog sources, launch gates named, and
+    incomplete commercial surfaces operator-hidden."""
+    shell = _strip_comments(_read(DASH / "components" / "AppShell.tsx"))
+    assert 'items: ["services-launch", "subscriber", "services"]' in shell
+    assert '"services-launch": "launch_pending"' in shell
+    assert 'subscriber: "monitoring_only"' in shell
+    assert 'services: "monitoring_only"' in shell
+    assert 'offers: "in_development"' in shell
+    assert 'referrals: "in_development"' in shell
+    assert 'IN_DEVELOPMENT_ITEMS = ["offers", "referrals", "rea", "economy", "developer"]' in shell
+    assert "الخدمات — قيد الإطلاق" in shell
+    assert "Services — Launch Pending" in shell
+
+    shared = _strip_comments(_read(DASH / "components" / "ui" / "shared.tsx"))
+    assert '"launch_pending"' in shared
+    assert 'ar: "قيد الإطلاق"' in shared
+    assert "#c9a227" in shared
+
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "ServicesLaunchPage.tsx"))
+    for plan in ('id: "free"', 'id: "starter"', 'id: "pro"',
+                 'id: "institutional"'):
+        assert plan in page, f"declared plan missing: {plan}"
+    for entitlement in ("read_only", "can_trade", "can_copy",
+                        "multi_account", "can_manage_risk", "api_access",
+                        "challenge_management"):
+        assert entitlement in page, f"entitlement missing: {entitlement}"
+    for loader in ("api.getSubscriberPlan()", "api.getEntitlementsStatus()",
+                   "api.getProducts()"):
+        assert loader in page, f"real source loader missing: {loader}"
+    for source in ("/users/current/plan", "/entitlements/status",
+                   "/payments/products"):
+        assert source in page, f"named source missing: {source}"
+    for phrase in ("قيد الإطلاق", "السعر غير معلن", "غير متاحة للشراء بعد",
+                   "لا دفع ولا تفعيل", "لا وعد بعائد",
+                   "بوابات الإطلاق التجاري", "ما يعمل الآن داخلياً للقياس",
+                   "خدمات غير مكتملة", "وضع المشغّل فقط",
+                   "Launch pending", "Price unannounced",
+                   "Not available for purchase yet", "no return promise"):
+        assert phrase in page, f"honest launch copy missing: {phrase}"
+    # No commercial write path and no price literals on the surface.
+    assert "postJson" not in page
+    assert "priceMonthly" not in page
+    assert "price_usd" not in page
+    for banned in ("$49", "$129", "$399", "$9.99", "Go Pro", "Upgrade plan"):
+        assert banned not in page, f"commercial claim on launch surface: {banned}"
+
+    landing = _strip_comments(_read(LANDING))
+    for phrase in ("قيد الإطلاق", "السعر غير معلن", "Price unannounced",
+                   "not available for purchase yet", "no return promise"):
+        assert phrase in landing, f"landing launch copy missing: {phrase}"
+    # Ban the sales-button CTA only; governance "promotion" copy is legitimate.
+    for banned in ("$129/mo", "$399/mo", "Go Pro", 'cta: "ترقية"'):
+        assert banned not in landing, f"landing still sells a plan: {banned}"
+
+    for rel in ("SubscriberPage.tsx", "ServicesCenterPage.tsx"):
+        body = _strip_comments(_read(DASH / "components" / "pages" / rel))
+        assert "priceMonthly" not in body, (
+            f"{rel} still displays an unannounced plan price")

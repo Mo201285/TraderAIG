@@ -174,6 +174,7 @@ export type SurfaceStatus =
   | "monitoring_only"
   | "propose_only"
   | "on_device"
+  | "launch_pending"
   | "in_development";
 
 export const SURFACE_STATUS: Record<
@@ -199,6 +200,11 @@ export const SURFACE_STATUS: Record<
     ar: "على الجهاز", en: "On device", color: "#a78bfa",
     noteAr: "بيانات هذه الخدمة على جهاز التنفيذ، والسحابة لا تحكم؛ الفراغ هنا لا يعني عطلاً. أول قياس قادم: 20 ديسمبر.",
     noteEn: "This service's data lives on the execution device and the cloud never governs; emptiness here is not a failure. Next measurement: 20 December.",
+  },
+  launch_pending: {
+    ar: "قيد الإطلاق", en: "Launch pending", color: "#c9a227",
+    noteAr: "قيد الإطلاق: لا إطلاق تجاري بعد، ولا دفع ولا تفعيل، ولا وعد بعائد.",
+    noteEn: "Launch pending: no commercial launch yet, no payment or activation, and no return promise.",
   },
   in_development: {
     ar: "قيد التطوير", en: "In development", color: "#64748b",

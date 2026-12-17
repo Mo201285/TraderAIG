@@ -3777,3 +3777,32 @@ def test_site_rearrangement_six_sections_operator_hidden_in_development():
     assert "حساباتي" in accounts
     assert "ربط حساب جديد" in accounts
     assert "حساباتي ← ربط حساب جديد" in shell
+
+
+def test_accounts_page_rearrangement_compact_list_wizard_six_tabs():
+    """Approved accounts prototype: compact list first, linking wizard
+    an independent view, one account page with six tabs over the
+    existing panels, competitions behind operator mode -- and no
+    linking/verification/consent logic change (same handlers)."""
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "AccountsPage.tsx"))
+    # Compact list first; wizard only in its own view.
+    assert 'useState<\n    "list" | "wizard" | "account"\n  >("list")' in page \
+        or '"list" | "wizard" | "account"' in page
+    assert 'accountsView === "list"' in page
+    assert 'accountsView === "wizard"' in page
+    assert 'setAccountsView("wizard")' in page
+    # Six account tabs, Arabic labels.
+    for label in ("نظرة عامة", "التوصيات والصفقات", "الاستراتيجية والمكتب",
+                  "المخاطر والتفويض", "التعلم", "الإعدادات"):
+        assert label in page, f"account tab {label} missing"
+    assert "ACCOUNT_TABS" in page and "applyAccountTab" in page
+    # Detail view filters the registry to the selected account only.
+    assert "row.account_id === selectedAccountId" in page
+    # Competitions timeline/management are operator-only.
+    assert 'operatorMode && accountsView === "list"' in page
+    assert "taig-operator-mode" in page
+    # Logic untouched: same handlers, no runtime start from the page.
+    for handler in ("saveCredentials", "removeAccount", "reverifyAccount"):
+        assert handler in page
+    assert "api.startAccountRuntime(" not in page

@@ -162,7 +162,8 @@ def _entry_logins(entry: Any) -> list:
 
 
 def sanitize_card(entry: Dict[str, Any],
-                  aliases: Optional[Dict[str, str]] = None
+                  aliases: Optional[Dict[str, str]] = None,
+                  account_alias: Optional[str] = None
                   ) -> Dict[str, Any]:
     """One register entry -> one snapshot card (allowlist only).
 
@@ -182,6 +183,22 @@ def sanitize_card(entry: Dict[str, Any],
             card["timeframe"] = _scrub_text(
                 str(ref["timeframe"]), aliases)
     card["card_id"] = _card_id(payload)
+    # The alias rides on every card itself, not only the group
+    # heading: a card lifted out of its section must still say
+    # which account it belongs to. Lots/risk amounts stay behind
+    # (public bucket); the authenticated register shows them from
+    # the device record.
+    if account_alias:
+        card["account_alias"] = account_alias
+    else:
+        for login in _entry_logins(entry):
+            if login in aliases:
+                card["account_alias"] = aliases[login]
+                break
+    reason = payload.get("reason")
+    if isinstance(reason, dict) and reason.get("decision"):
+        card["clearance_decision"] = _scrub_text(
+            str(reason["decision"]), aliases)
     outcome = payload.get("outcome")
     if isinstance(outcome, dict):
         card["outcome"] = _allow(outcome, OUTCOME_FIELDS, aliases)
@@ -198,6 +215,11 @@ def sanitize_card(entry: Dict[str, Any],
                 _scrub_text(str(k), aliases):
                 _scrub_text(str(v), aliases) for k, v in
                 (readiness.get("conditions") or {}).items()
+            },
+            "reasons": {
+                _scrub_text(str(k), aliases):
+                _scrub_text(str(v), aliases) for k, v in
+                (readiness.get("reasons") or {}).items()
             },
         }
     countdown = entry.get("countdown") if isinstance(entry, dict) else None
@@ -253,9 +275,9 @@ def build_snapshot(feed: Dict[str, Any], *, now: Optional[float] = None
             group = next((g for k, g in groups.items()
                           if str(k) == acct), {})
         group = group if isinstance(group, dict) else {}
-        new_cards = [sanitize_card(e, aliases)
+        new_cards = [sanitize_card(e, aliases, aliases[acct])
                      for e in group.get("new") or []]
-        finished = [sanitize_card(e, aliases)
+        finished = [sanitize_card(e, aliases, aliases[acct])
                     for e in group.get("finished") or []]
         accounts[aliases[acct]] = {
             "new": new_cards,

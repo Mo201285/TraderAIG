@@ -209,7 +209,9 @@ def compute_display_readiness(
     alert's symbol exists in that account (None when unknown).
 
     Returns ``{"conditions": {code: "pass" | "fail" | "unknown", ...},
-    "overall": "ready" | "not_ready" | "unknown"}``. The overall is
+    "overall": ..., "reasons": {code: named_reason}}`` where every
+    unknown condition carries a named reason code (never a bare
+    unknown the reader cannot act on). The overall is
     ``unknown`` when any condition is unknown, ``not_ready`` when any
     is failed, ``ready`` only when all five pass. Losing a condition
     never cancels the measurement — the caller keeps the alert open
@@ -228,10 +230,13 @@ def compute_display_readiness(
         range_ok = low < high
     except (TypeError, ValueError, IndexError):
         range_ok = False
+    reasons: Dict[str, str] = {}
     if not range_ok:
         entry_state = CONDITION_UNKNOWN
+        reasons["entry_untouched"] = "entry_range_missing"
     elif not after:
         entry_state = CONDITION_UNKNOWN
+        reasons["entry_untouched"] = "no_bars_after_issue"
     else:
         touched = any(
             bar["low"] <= high and bar["high"] >= low for bar in after)
@@ -240,6 +245,7 @@ def compute_display_readiness(
     # 2. Expiry is still alive.
     if expires is None:
         expiry_state = CONDITION_UNKNOWN
+        reasons["expiry_alive"] = "expiry_missing"
     else:
         expiry_state = CONDITION_FAIL if float(now) >= expires else CONDITION_PASS
 
@@ -253,8 +259,10 @@ def compute_display_readiness(
     direction = str(alert.get("direction") or "")
     if not stop_ok or direction not in ("long", "short"):
         invalidated_state = CONDITION_UNKNOWN
+        reasons["not_invalidated"] = "stop_or_direction_missing"
     elif not after:
         invalidated_state = CONDITION_UNKNOWN
+        reasons["not_invalidated"] = "no_bars_after_issue"
     else:
         if direction == "long":
             closed_beyond = any(bar["close"] <= stop for bar in after)
@@ -269,16 +277,20 @@ def compute_display_readiness(
     # An uncovered account never shows green on a device-wide read.
     if not account_covered:
         risk_state = CONDITION_UNKNOWN
+        reasons["risk_lines_green"] = "account_not_covered_by_live_read"
     elif risk_breaches is None:
         risk_state = CONDITION_UNKNOWN
+        reasons["risk_lines_green"] = "risk_read_unavailable"
     else:
         risk_state = CONDITION_FAIL if risk_breaches > 0 else CONDITION_PASS
 
     # 5. No open position on the same symbol in the same account.
     if not account_covered:
         position_state = CONDITION_UNKNOWN
+        reasons["no_open_position"] = "account_not_covered_by_live_read"
     elif position_open is None:
         position_state = CONDITION_UNKNOWN
+        reasons["no_open_position"] = "position_read_unavailable"
     else:
         position_state = CONDITION_FAIL if position_open else CONDITION_PASS
 
@@ -296,7 +308,8 @@ def compute_display_readiness(
         overall = READINESS_NOT_READY
     else:
         overall = READINESS_READY
-    return {"conditions": conditions, "overall": overall}
+    return {"conditions": conditions, "overall": overall,
+            "reasons": reasons}
 
 
 def alert_chart_lines(alert: Dict[str, Any]) -> List[Dict[str, Any]]:

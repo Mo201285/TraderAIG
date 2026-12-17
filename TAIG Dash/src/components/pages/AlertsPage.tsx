@@ -33,6 +33,7 @@ import type {
 } from "../../types";
 import { api } from "../../lib/useData";
 import {
+  accountAliases,
   alertChartLines,
   computeDisplayReadiness,
   entryBarEpoch,
@@ -273,6 +274,19 @@ const CONDITION_LABEL: Record<string, [string, string]> = {
   no_open_position: ["No open position on the symbol", "لا موضع مفتوح على الرمز نفسه"],
 };
 
+const REASON_LABEL: Record<string, [string, string]> = {
+  entry_range_missing: ["entry range missing from the record", "نطاق الدخول غير موجود في السجل"],
+  no_bars_after_issue: ["no bars after issue yet", "لا شموع بعد الإصدار بعد"],
+  expiry_missing: ["expiry missing from the record", "وقت الانتهاء غير موجود في السجل"],
+  stop_or_direction_missing: ["stop or direction missing", "الوقف أو الاتجاه غير موجود"],
+  account_not_covered_by_live_read: [
+    "account not covered by the live device read",
+    "الحساب غير مشمول بالقراءة الحية من الجهاز",
+  ],
+  risk_read_unavailable: ["risk read unavailable", "قراءة المخاطر غير متاحة"],
+  position_read_unavailable: ["position read unavailable", "قراءة المراكز غير متاحة"],
+};
+
 // The register polls lightly: alerts change slowly (a new alert every
 // ~30 minutes, an outcome every ~5), while the countdown ticks locally.
 const REGISTER_POLL_MS = 30_000;
@@ -425,8 +439,18 @@ function ReadinessCard({
           const state = readiness.conditions[code];
           const label =
             CONDITION_LABEL[code][rtl ? 1 : 0] ?? code;
+          const reason = readiness.reasons?.[code];
+          const reasonLabel = reason
+            ? REASON_LABEL[reason]?.[rtl ? 1 : 0] ?? reason
+            : null;
           const stateLabel =
-            state === "pass" ? t.ready : state === "fail" ? t.notReady : t.unknown;
+            state === "pass"
+              ? t.ready
+              : state === "fail"
+                ? t.notReady
+                : reasonLabel
+                  ? `${t.unknown} — ${reasonLabel}`
+                  : t.unknown;
           return (
             <StateChip
               key={code}
@@ -527,6 +551,7 @@ function OutcomeBlock({
 
 function AlertCard({
   entry,
+  alias,
   lang,
   truth,
   riskBreaches,
@@ -537,6 +562,7 @@ function AlertCard({
   allEntries,
 }: {
   entry: AlertRegisterEntry;
+  alias?: string;
   lang: Language;
   truth: ExecutionTruthView | null;
   riskBreaches: number | null;
@@ -609,6 +635,7 @@ function AlertCard({
           <b className="text-sm">
             {record.symbol} {record.strategy_id} {dirLabel}
           </b>
+          {alias && <StateChip label={alias} color="#c9a227" />}
           <StateChip label={statusLabel} color={statusColor} />
           <StateChip
             label={
@@ -637,10 +664,13 @@ function AlertCard({
           {t.tp2}: {fmtPrice(record.take_profit_2)}
         </span>
         <span>
-          {t.lots}: {fmtNum(record.lots, 2)}
+          {t.lots}: {Number.isFinite(record.lots) ? fmtNum(record.lots, 2) : t.unknown}
         </span>
         <span>
-          {t.risk}: {fmtUsd(record.risk_usd)}
+          {t.risk}: {Number.isFinite(record.risk_usd) ? fmtUsd(record.risk_usd) : t.unknown}
+        </span>
+        <span>
+          {t.decision}: {ev?.decision ?? t.unknown}
         </span>
         {record.outcome && (
           <span>
@@ -649,7 +679,7 @@ function AlertCard({
         )}
       </div>
       <div className="mt-1 text-[11px] text-muted-foreground">
-        {t.issued}: {fmtDateTime(record.issued_at)} · {t.account}: {record.account} · {t.venue}: {record.venue}
+        {t.issued}: {fmtDateTime(record.issued_at)} · {t.account}: {alias ?? record.account} · {t.venue}: {record.venue}
       </div>
     </button>
   );
@@ -967,6 +997,7 @@ export default function AlertsPage({ lang }: { lang: Language }) {
       (!strategyFilter || e.payload.strategy_id === strategyFilter),
   );
   const groups = groupAlerts(filtered);
+  const aliases = accountAliases(entries);
 
   const selectClass =
     "rounded-md border bg-card px-2 py-1 text-xs text-foreground";
@@ -1086,6 +1117,7 @@ export default function AlertsPage({ lang }: { lang: Language }) {
                 <AlertCard
                   key={entry.payload.alert_id}
                   entry={entry}
+                  alias={aliases[String(entry.payload.account ?? "").trim()]}
                   lang={lang}
                   truth={truth}
                   riskBreaches={riskBreaches}
@@ -1112,6 +1144,7 @@ export default function AlertsPage({ lang }: { lang: Language }) {
                 <AlertCard
                   key={entry.payload.alert_id}
                   entry={entry}
+                  alias={aliases[String(entry.payload.account ?? "").trim()]}
                   lang={lang}
                   truth={truth}
                   riskBreaches={riskBreaches}

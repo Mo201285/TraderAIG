@@ -334,3 +334,17 @@ def test_module_has_no_settle_or_order_surface():
              if not name.startswith("_")}
     assert not {name for name in names
                 if "settle" in name or "order" in name}
+
+
+def test_readiness_unknown_conditions_carry_named_reasons():
+    result = compute_display_readiness(
+        _alert(), [], **_ready_kwargs(account_covered=False))
+    assert result["reasons"]["entry_untouched"] == "no_bars_after_issue"
+    assert result["reasons"]["not_invalidated"] == "no_bars_after_issue"
+    assert result["reasons"]["risk_lines_green"] == \
+        "account_not_covered_by_live_read"
+    assert result["reasons"]["no_open_position"] == \
+        "account_not_covered_by_live_read"
+    for code, state in result["conditions"].items():
+        if state == "unknown":
+            assert result["reasons"][code]

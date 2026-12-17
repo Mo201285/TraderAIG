@@ -29,18 +29,6 @@ const IMPACT_LABEL: Record<LearningExperience["impact"], [string, string]> = {
   high: ["High", "مرتفع"],
 };
 
-const PRIORITY_LABEL: Record<string, [string, string]> = {
-  now: ["Act now", "عالِج الآن"],
-  review: ["Review", "مراجعة"],
-  later: ["Later", "لاحقاً"],
-};
-
-const PRIORITY_COLOR: Record<string, string> = {
-  now: "#ef4444",
-  review: "#f59e0b",
-  later: "#6b7280",
-};
-
 const SIGNAL_COLOR: Record<string, string> = {
   ok: "#22c55e",
   watch: "#f59e0b",
@@ -98,7 +86,6 @@ const UI: Record<string, Record<string, string>> = {
     splitTab: "Learning Split",
     driftTab: "Register Drift",
     autonomousTab: "Autonomous Ops",
-    recommendationsTab: "Recommended Research",
     scorecardsTab: "Execution Scorecards",
     agenticTab: "Agentic Teams",
     agenticTitle: "Agentic AI teams — shadow phase",
@@ -228,7 +215,6 @@ const UI: Record<string, Record<string, string>> = {
       "Research drafts can be registered and tested here after confirmation. A passing test reaches Candidate only; governance controls later stages, and no action here places trades. Every recommendation enters the RESEARCH → VALIDATION → GOVERNANCE rail before anything changes.",
     splitTitle: "Tracked learnings",
     driftTitle: "Market drift register",
-    recommTitle: "Recommended research",
     splitHint:
       "Research learning reads the Strategy Lab observation corpus; execution learning reads the filled Experience Ledger. The two tracks are separate stores and are never merged.",
     generationTitle: "Learning-driven experiment drafts",
@@ -271,22 +257,18 @@ const UI: Record<string, Record<string, string>> = {
     actionFailed: "The research action failed.",
     loadingSplit: "Reading the learning split…",
     loadingDrift: "Reading the drift register…",
-    loadingRecom: "Reading recommendations…",
     emptySplitTitle: "Nothing learned yet",
     emptySplitHint:
       "The split reports only what the live stores hold — no research or execution record is invented here.",
     emptyDriftTitle: "No drift watched",
     emptyDriftHint:
       "Every strategy in the register is either healthy or carrying a live watch count; none are invented here.",
-    emptyRecommTitle: "No recommendations pending",
     emptyRecommHint:
       "Recommendations come from the live opportunity board and governance vetoes; none are invented here.",
     errorSplitTitle: "Learning split unreachable",
     errorSplitHint: "The split reads /learning/split and it could not be reached.",
     errorDriftTitle: "Drift register unreachable",
     errorDriftHint: "The register reads /monitoring/drift and it could not be reached.",
-    errorRecomTitle: "Recommendations unreachable",
-    errorRecomHint: "The list reads /recommendations and it could not be reached.",
     errorRecordsTitle: "Experience records unreachable",
     errorRecordsHint: "The records read /learning/experiences and it could not be reached.",
     emptyRecordsTitle: "No experiences recorded yet",
@@ -348,14 +330,13 @@ const UI: Record<string, Record<string, string>> = {
     queueCountLabel: "Queued",
     authority:
       "Learning data is read-only until you explicitly register or test a draft. These actions never place trades or grant trade authority.",
-    accountsLabel: "/learning/split · /monitoring/drift · /monitoring/quality · /monitoring/review · /recommendations · /ops/autonomous/status",
+    accountsLabel: "/learning/split · /monitoring/drift · /monitoring/quality · /monitoring/review · /ops/autonomous/status",
   },
   ar: {
     recordsTab: "سجلات الخبرة",
     splitTab: "تقسيم التعلم",
     driftTab: "سجل الانجراف",
     autonomousTab: "العمليات الذاتية",
-    recommendationsTab: "البحث الموصى به",
     scorecardsTab: "بطاقات تقييم التنفيذ",
     agenticTab: "فرق الوكلاء",
     agenticTitle: "فرق Agentic AI — المرحلة الظلية",
@@ -485,7 +466,6 @@ const UI: Record<string, Record<string, string>> = {
       "يمكن تسجيل مسودات البحث واختبارها هنا بعد التأكيد. الاختبار الناجح يصل إلى مرحلة المرشح فقط؛ الحوكمة تتحكم في المراحل اللاحقة، ولا يرسل أي إجراء هنا صفقات. كل توصية تمر عبر RESEARCH → VALIDATION → GOVERNANCE قبل أي تغيير.",
     splitTitle: "التعلمات المتتبّعة",
     driftTitle: "سجل انجراف السوق",
-    recommTitle: "البحث الموصى به",
     splitHint:
       "تعلم البحث يقرأ مستودع ملاحظات مختبر الاستراتيجية؛ وتعلم التنفيذ يقرأ سجل الخبرة المكتمل. المساران مخزنان منفصلان ولا يُدمجان أبداً.",
     generationTitle: "مسودات تجارب من التعلّم",
@@ -528,19 +508,14 @@ const UI: Record<string, Record<string, string>> = {
     actionFailed: "فشل إجراء البحث.",
     loadingSplit: "جارٍ قراءة تقسيم التعلم…",
     loadingDrift: "جارٍ قراءة سجل الانجراف…",
-    loadingRecom: "جارٍ قراءة التوصيات…",
     emptySplitTitle: "لم يُتعلَّم شيء بعد",
     emptySplitHint: "التقسيم لا يعرض إلا ما تحمله المستودعات الحية — لا يُختلَق أي سجل هنا.",
     emptyDriftTitle: "لا انجراف مُراقَب",
     emptyDriftHint: "كل استراتيجية في السجل إما سليمة أو تحمل عدد مراقبة حيّ — لا شيء مُختلَق.",
-    emptyRecommTitle: "لا توصيات معلّقة",
-    emptyRecommHint: "التوصيات تأتي من لوحة الفرص ومن رفضات الحوكمة — لا شيء مُختلَق هنا.",
     errorSplitTitle: "تقسيم التعلم غير متاح",
     errorSplitHint: "السطح يقرأ /learning/split ويتعذر الوصول إليه.",
     errorDriftTitle: "سجل الانجراف غير متاح",
     errorDriftHint: "السجل يقرأ /monitoring/drift ويتعذر الوصول إليه.",
-    errorRecomTitle: "التوصيات غير متاحة",
-    errorRecomHint: "القائمة تقرأ /recommendations ويتعذر الوصول إليها.",
     errorRecordsTitle: "سجلات الخبرة غير متاحة",
     errorRecordsHint: "السجلات تقرأ /learning/experiences ويتعذر الوصول إليها.",
     emptyRecordsTitle: "لا تجارب مسجّلة بعد",
@@ -599,7 +574,7 @@ const UI: Record<string, Record<string, string>> = {
     queueCountLabel: "في الطابور",
     authority:
       "بيانات التعلم للقراءة فقط حتى تسجل مسودة أو تختبرها صراحةً. هذه الإجراءات لا ترسل صفقات ولا تمنح صلاحية تداول.",
-    accountsLabel: "/learning/split · /monitoring/drift · /monitoring/quality · /monitoring/review · /recommendations · /ops/autonomous/status",
+    accountsLabel: "/learning/split · /monitoring/drift · /monitoring/quality · /monitoring/review · /ops/autonomous/status",
   },
 };
 
@@ -615,8 +590,6 @@ export default function LearningPage({ lang }: { lang: Language }) {
   const splitLive = splitSource === "live";
   const { data: drift, source: driftSource } = useData(() => api.getMonitoringDrift(), version);
   const driftLive = driftSource === "live";
-  const { data: recoms, source: recomSource } = useData(() => api.getRecommendations(), version);
-  const recomLive = recomSource === "live";
   const { data: quality, source: qualitySource } = useData(() => api.getMonitoringQuality(), version);
   const qualityLive = qualitySource === "live";
   const { data: review, source: reviewSource } = useData(() => api.getMonitoringReview(), version);
@@ -745,7 +718,6 @@ export default function LearningPage({ lang }: { lang: Language }) {
     { id: "quality", label: t.qualityTab },
     { id: "review", label: t.reviewTab },
     { id: "autonomous", label: t.autonomousTab },
-    { id: "recommendations", label: t.recommendationsTab },
     { id: "scorecards", label: t.scorecardsTab },
     { id: "agentic", label: t.agenticTab },
     { id: "breadth", label: t.breadthTab },
@@ -797,7 +769,6 @@ export default function LearningPage({ lang }: { lang: Language }) {
   const strategies = research?.strategies ?? [];
   const signals = driftLive ? (drift?.signals ?? []) : [];
   const proposals = driftLive ? (drift?.quarantine_proposals ?? []) : [];
-  const recommendations = recomLive ? (recoms ?? []) : [];
   const qualityAreas = qualityLive ? Object.entries(quality?.areas ?? {}) : [];
   const reviewItems = reviewLive ? (review?.items ?? []) : [];
   const autonomous = autonomousLive ? autonomousStatus : null;
@@ -813,7 +784,7 @@ export default function LearningPage({ lang }: { lang: Language }) {
     <div>
       <PageHeader
         title={rtl ? "مركز التعلم" : "Learning Center"}
-        subtitle={rtl ? "كل صفقة تصبح درساً، وكل توصية تمر من الحوكمة." : "Every trade becomes a lesson; every recommendation passes through governance."}
+        subtitle={rtl ? "كل صفقة تصبح درساً؛ التعلم يقرأ النتائج فقط، والتوصيات في قسمها الواحد." : "Every trade becomes a lesson; learning reads outcomes only, recommendations live in their one section."}
         lang={lang}
       />
 
@@ -1436,48 +1407,6 @@ export default function LearningPage({ lang }: { lang: Language }) {
                   </div>
                 ) : null}
               </div>
-            )}
-          </Card>
-        </div>
-      )}
-
-      {tab === "recommendations" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
-          <Card>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 4 }}>
-              <SectionLabel lang={lang}>{t.recommTitle}</SectionLabel>
-              <StateChip
-                label={recomLive ? (rtl ? "مباشر" : "LIVE") : recomSource === "loading" ? (rtl ? "جارٍ" : "LOADING") : (rtl ? "متوقف" : "DOWN")}
-                color={recomLive ? "#22c55e" : "#f59e0b"}
-              />
-            </div>
-            {recomSource === "loading" ? (
-              <LoadingState label={t.loadingRecom} lang={lang} />
-            ) : recomSource === "mock" ? (
-              <ErrorState title={t.errorRecomTitle} hint={t.errorRecomHint} lang={lang} />
-            ) : recommendations.length === 0 ? (
-              <EmptyState title={t.emptyRecommTitle} hint={t.emptyRecommHint} lang={lang} />
-            ) : (
-              recommendations.map((r) => (
-                <Card key={r.id} style={{ marginBottom: "0.6rem" }}>
-                  <div style={{ display: "flex", gap: 12, alignItems: "flex-start" }}>
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 5 }}>
-                        <span style={{ fontFamily: "var(--font-mono)", fontSize: "0.68rem", color: "var(--muted-foreground)" }}>{r.id}</span>
-                        <StateChip label={PRIORITY_LABEL[r.priority]?.[rtl ? 1 : 0] ?? String(r.priority)} color={PRIORITY_COLOR[r.priority] ?? "#6b7280"} />
-                      </div>
-                      <div style={{ fontSize: "0.82rem", fontFamily: fd(lang), fontWeight: 500, marginBottom: 4 }}>{r.title}</div>
-                      <div style={{ fontSize: "0.74rem", fontFamily: ff(lang), color: "var(--muted-foreground)", lineHeight: 1.5 }}>
-                        {r.detail}
-                      </div>
-                    </div>
-                    <div style={{ flexShrink: 0, display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 6 }}>
-                      <span style={{ fontSize: "0.62rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)", textTransform: "uppercase", letterSpacing: "0.05em" }}>{r.cta}</span>
-                      <span style={{ fontSize: "0.62rem", fontFamily: "var(--font-mono)", color: "var(--primary)" }}>→ {r.page}</span>
-                    </div>
-                  </div>
-                </Card>
-              ))
             )}
           </Card>
         </div>

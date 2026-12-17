@@ -2685,13 +2685,11 @@ LEARN_SHELL = DASH / "components" / "AppShell.tsx"
 LEARN_ROUTES = (
     "/learning/split",
     "/monitoring/drift",
-    "/recommendations",
     "/ops/autonomous/status",
 )
 LEARN_LOADERS = (
     "getLearningSplit",
     "getMonitoringDrift",
-    "getRecommendations",
     "getAutonomousOpsStatus",
 )
 
@@ -2700,8 +2698,9 @@ def test_learning_center_reads_only_registered_routes_end_to_end():
     """The Learning Center reads are registered routes, end to end.
 
     UX-17 (spec section 7 line 120) surfaces what the system learned -- the
-    research/execution split, market drift register, recommended research
-    queue, and autonomous-review status -- all through the service layer.
+    research/execution split, market drift register, and
+    autonomous-review status (the recommended-research queue moved to
+    the one Recommendations section, 2026-12-17) -- all through the service layer.
     Every route the page reads is a literal in `lib/api.ts`, is decorated with
     `@app.get` on the server, and the page actually calls the loader; the shell
     still wires the page, and nothing posts outside the service layer.
@@ -2735,7 +2734,7 @@ def test_learning_center_derives_every_metric_from_the_payload():
     """Every Learning Center metric dips a live payload field.
 
     The split (research + execution tracks), the strategy rows, the drift
-    register, the quarantine proposals and the recommendation rows must all
+    register and the quarantine proposals must all
     derive from registered-route payload fields -- nothing the spec or the
     earlier surface illustrated may be hard-coded. The recommendation rail
     must explain the ReviewLoop path and the opt-in autonomous loop, without
@@ -2750,7 +2749,7 @@ def test_learning_center_derives_every_metric_from_the_payload():
                   ".avg_fees", ".error_counts", ".fill_count", ".watched",
                   ".alerts", ".watch", ".signals", ".status", ".reasons",
                   ".quarantine_proposals", ".contract", ".current", ".id",
-                  ".priority", ".title", ".detail", ".cta", ".page", ".note"):
+                  ".note"):
         assert re.search(rf"{re.escape(field)}\b", body), (
             f"the Learning Center stopped deriving from the payload: {field}")
     for field in (".enabled_by_env", ".running", ".interval_seconds",
@@ -2795,7 +2794,6 @@ def test_learning_center_is_bilingual_with_states_and_no_inline_mocks():
     ar = body[ar_at:ar_end]
     keys = (
         "recordsTab", "splitTab", "driftTab", "autonomousTab",
-        "recommendationsTab",
         "recordsCount", "researchCount", "executionCount", "driftWatch",
         "researchTrack", "executionTrack", "strategiesLabel",
         "byRegimeLabel", "bySessionLabel", "winRateLabel",
@@ -2806,12 +2804,12 @@ def test_learning_center_is_bilingual_with_states_and_no_inline_mocks():
         "baselineLabel", "currentLabel", "reasonsLabel", "watchedLabel",
         "alertsLabel", "watchLabel", "quarantineLabel", "contractLabel",
         "signalsLabel", "bannerTitle", "bannerBody", "splitTitle",
-        "driftTitle", "recommTitle", "splitHint", "loadingSplit",
-        "loadingDrift", "loadingRecom", "emptySplitTitle",
+        "driftTitle", "splitHint", "loadingSplit",
+        "loadingDrift", "emptySplitTitle",
         "emptySplitHint", "emptyDriftTitle", "emptyDriftHint",
-        "emptyRecommTitle", "emptyRecommHint", "errorSplitTitle",
+        "errorSplitTitle",
         "errorSplitHint", "errorDriftTitle", "errorDriftHint",
-        "errorRecomTitle", "errorRecomHint", "errorRecordsTitle",
+        "errorRecordsTitle",
         "errorRecordsHint", "emptyRecordsTitle", "emptyRecordsHint",
         "autonomousTitle", "autonomousHint", "loadingAutonomous",
         "errorAutonomousTitle", "errorAutonomousHint", "enabledLabel",
@@ -2833,6 +2831,36 @@ def test_learning_center_is_bilingual_with_states_and_no_inline_mocks():
     for state in ("LoadingState", "EmptyState", "ErrorState",
                   'source === "loading"'):
         assert state in body, f"the Learning Center lost the {state} state"
+
+
+def test_recommendations_live_in_one_section_only():
+    """Recommendations unification (2026-12-17): one source section.
+
+    The recommended-research queue used to be a duplicate tab inside the
+    Learning Center. It now lives only in the التوصيات section beside the
+    live recommendations and their register; learning reads outcomes
+    only and must not re-grow a recommendations surface or loader.
+    """
+    shell = _strip_comments(_read(LEARN_SHELL))
+    assert 'items: ["alerts", "register", "recommended-research"]' in shell, (
+        "the Recommendations section lost its three unified tabs")
+    assert 'lazy(() => import("./pages/RecommendedResearchPage"))' in shell
+    assert 'page === "recommended-research" && <RecommendedResearchPage' in shell
+    assert '"recommended-research": "propose_only"' in shell
+    page_path = DASH / "components" / "pages" / "RecommendedResearchPage.tsx"
+    assert page_path.exists(), "RecommendedResearchPage.tsx is missing"
+    page = _strip_comments(_read(page_path))
+    assert "api.getRecommendations(" in page, (
+        "the unified queue no longer reads /recommendations")
+    for state in ("LoadingState", "EmptyState", "ErrorState"):
+        assert state in page, f"the unified queue lost the {state} state"
+    assert "البحث الموصى به" in page and "Recommended Research" in page
+    learn = _strip_comments(_read(LEARN_PAGE))
+    assert "getRecommendations" not in learn, (
+        "Learning re-grew a recommendations loader")
+    assert '{ id: "recommendations"' not in learn, (
+        "Learning re-grew the duplicate recommendations tab")
+    assert "recommendationsTab" not in learn
 
 
 def test_scorecard_surface_reads_registered_route_end_to_end():

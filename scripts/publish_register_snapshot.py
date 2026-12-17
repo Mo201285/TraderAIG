@@ -57,20 +57,31 @@ def log(msg):
 def build_live_snapshot(now=None):
     """The sanitized snapshot from the live mirror store."""
     from operations.register_feed import build_register_feed
-    from operations.register_snapshot import build_snapshot
+    from operations.register_snapshot import (
+        build_snapshot, validate_snapshot_contract)
     from persistence.db import make_live_session, persistence_enabled
 
     if not persistence_enabled():
         feed = {"schema": 1, "generated_at": None, "accounts": {},
                 "under_review": [],
                 "problems": ["persistence is unavailable"]}
-        return build_snapshot(feed, now=now)
+        snapshot = build_snapshot(feed, now=now)
+        problems = validate_snapshot_contract(snapshot)
+        if problems:
+            raise ValueError(
+                "snapshot_contract_failed: %s" % ",".join(problems[:10]))
+        return snapshot
     session = make_live_session()
     try:
         feed = build_register_feed(session)
     finally:
         session.close()
-    return build_snapshot(feed, now=now)
+    snapshot = build_snapshot(feed, now=now)
+    problems = validate_snapshot_contract(snapshot)
+    if problems:
+        raise ValueError(
+            "snapshot_contract_failed: %s" % ",".join(problems[:10]))
+    return snapshot
 
 
 def write_snapshot(snapshot, out_path):

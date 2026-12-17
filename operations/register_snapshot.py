@@ -42,7 +42,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
-SNAPSHOT_SCHEMA = 1
+SNAPSHOT_SCHEMA = 2
 
 #: The publisher runs every 5 minutes; three missed runs is stale.
 STALE_AFTER_SECONDS = 900
@@ -196,9 +196,11 @@ def sanitize_card(entry: Dict[str, Any],
                 card["account_alias"] = aliases[login]
                 break
     reason = payload.get("reason")
-    if isinstance(reason, dict) and reason.get("decision"):
-        card["clearance_decision"] = _scrub_text(
-            str(reason["decision"]), aliases)
+    decision = reason.get("decision") if isinstance(reason, dict) else None
+    # Always named: a missing source decision is "unknown", never
+    # an absent field the reader must guess at.
+    card["clearance_decision"] = _scrub_text(
+        str(decision or "unknown"), aliases)
     outcome = payload.get("outcome")
     if isinstance(outcome, dict):
         card["outcome"] = _allow(outcome, OUTCOME_FIELDS, aliases)
@@ -222,6 +224,10 @@ def sanitize_card(entry: Dict[str, Any],
                 (readiness.get("reasons") or {}).items()
             },
         }
+        for code, state in card["readiness"]["conditions"].items():
+            if state == "unknown" and not card["readiness"]["reasons"].get(code):
+                card["readiness"]["reasons"][code] = (
+                    "readiness_reason_unavailable")
     countdown = entry.get("countdown") if isinstance(entry, dict) else None
     if isinstance(countdown, dict):
         card["countdown"] = {
@@ -320,3 +326,55 @@ def snapshot_is_stale(snapshot: Dict[str, Any], *,
     budget = float((snapshot or {}).get("stale_after_seconds")
                    or STALE_AFTER_SECONDS)
     return (moment - published.timestamp()) > budget
+
+
+#: Keys that must never appear on a public snapshot card.
+FORBIDDEN_CARD_KEYS = ("account", "login", "lots", "risk_usd",
+                       "server", "alert_id")
+
+
+def validate_snapshot_contract(snapshot: Dict[str, Any]) -> list:
+    """Named contract problems; empty means publishable.
+
+    The publisher runs on the cloud host on its own deploy cadence,
+    so a stale cloud copy once kept emitting pre-fix cards while
+    device+site were current. This contract makes that class of
+    drift fail loudly at publish time instead of silently serving
+    cards with missing account/clearance/readiness fields.
+    """
+    problems = []
+    if not isinstance(snapshot, dict):
+        return ["snapshot_not_an_object"]
+    if snapshot.get("snapshot_schema") != SNAPSHOT_SCHEMA:
+        problems.append("snapshot_schema_mismatch")
+    accounts = snapshot.get("accounts")
+    if not isinstance(accounts, dict):
+        return problems + ["accounts_missing"]
+    for alias, group in accounts.items():
+        if not isinstance(group, dict):
+            problems.append("group_not_an_object:%s" % alias)
+            continue
+        for section in ("new", "finished"):
+            for card in group.get(section) or []:
+                if not isinstance(card, dict):
+                    problems.append("card_not_an_object:%s" % alias)
+                    continue
+                if card.get("account_alias") != alias:
+                    problems.append("account_alias_missing:%s" % alias)
+                if not card.get("clearance_decision"):
+                    problems.append(
+                        "clearance_decision_missing:%s" % alias)
+                for key in FORBIDDEN_CARD_KEYS:
+                    if key in card:
+                        problems.append(
+                            "forbidden_field:%s:%s" % (alias, key))
+                readiness = card.get("readiness")
+                if section == "new" and isinstance(readiness, dict):
+                    reasons = readiness.get("reasons") or {}
+                    for code, state in (
+                            readiness.get("conditions") or {}).items():
+                        if state == "unknown" and not reasons.get(code):
+                            problems.append(
+                                "readiness_reason_missing:%s:%s"
+                                % (alias, code))
+    return problems

@@ -10,6 +10,7 @@ from operations.register_snapshot import (
     build_snapshot,
     sanitize_card,
     snapshot_is_stale,
+    validate_snapshot_contract,
 )
 
 BASE = 1796000000.0
@@ -230,3 +231,32 @@ def test_card_carries_alias_clearance_and_readiness_reasons():
     # Lots/risk stay in the device record, never the public bucket.
     assert "lots" not in card and "risk_usd" not in card
     assert "1848210" not in json.dumps(snapshot, ensure_ascii=False)
+
+
+def test_missing_clearance_and_reason_are_named_not_absent():
+    entry = _entry("1848210")
+    entry["readiness"] = {
+        "overall": "unknown",
+        "conditions": {"risk_lines_green": "unknown"},
+        "reasons": {},
+    }
+    feed = _feed()
+    feed["accounts"]["1848210"]["new"] = [entry]
+    snapshot = build_snapshot(feed, now=BASE)
+    card = snapshot["accounts"]["حساب-ب"]["new"][0]
+    assert card["clearance_decision"] == "unknown"
+    assert card["readiness"]["reasons"]["risk_lines_green"] == \
+        "readiness_reason_unavailable"
+    assert validate_snapshot_contract(snapshot) == []
+
+
+def test_contract_names_stale_publisher_cards():
+    snapshot = build_snapshot(_feed(), now=BASE)
+    card = snapshot["accounts"]["حساب-أ"]["finished"][0]
+    del card["account_alias"]
+    del card["clearance_decision"]
+    card["lots"] = 1.0
+    problems = validate_snapshot_contract(snapshot)
+    assert "account_alias_missing:حساب-أ" in problems
+    assert "clearance_decision_missing:حساب-أ" in problems
+    assert "forbidden_field:حساب-أ:lots" in problems

@@ -3708,3 +3708,26 @@ def test_operator_surface_is_bilingual_with_named_states():
     assert not missing, "; ".join(missing)
     for state in ("LoadingState", "EmptyState", "ErrorState"):
         assert state in body
+
+def test_account_action_messages_are_scoped_to_one_account():
+    """A verify/save/delete message renders only on its own card.
+
+    Regression (2026-12-17): rowError/rowNote were single page-level
+    strings rendered inside every account card, so verifying one
+    account showed its message on all registered accounts. Messages
+    are now keyed by account_id at write and at render.
+    """
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "AccountsPage.tsx"))
+    assert "useState<Record<string, string>>" in page
+    assert "rowErrors[row.account_id]" in page
+    assert "rowNotes[row.account_id]" in page
+    # Every write names the account it belongs to.
+    assert "setRowError(row.account_id," in page
+    assert "setRowNote(row.account_id," in page
+    # The unscoped page-level message state must not return.
+    assert "useState<string | null>(null)" not in page.split(
+        "const [busy")[1].split("const sourceLabel")[0]
+    assert "{rowError &&" not in page
+    assert "{rowNote &&" not in page
+

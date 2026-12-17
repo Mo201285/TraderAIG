@@ -474,8 +474,25 @@ export default function AccountsPage({
   const [deskOpenId, setDeskOpenId] = useState<string | null>(null);
   const [draft, setDraft] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
-  const [rowError, setRowError] = useState<string | null>(null);
-  const [rowNote, setRowNote] = useState<string | null>(null);
+  // Per-account action messages, keyed by account_id: a message from
+  // verifying/saving/deleting one account renders only on that
+  // account's card, never on every registered account.
+  const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
+  const [rowNotes, setRowNotes] = useState<Record<string, string>>({});
+  const setRowError = (accountId: string, text: string | null) =>
+    setRowErrors((prev) => {
+      const next = { ...prev };
+      if (text === null) delete next[accountId];
+      else next[accountId] = text;
+      return next;
+    });
+  const setRowNote = (accountId: string, text: string | null) =>
+    setRowNotes((prev) => {
+      const next = { ...prev };
+      if (text === null) delete next[accountId];
+      else next[accountId] = text;
+      return next;
+    });
 
   const sourceLabel = accounts.source;
   const rows = accounts.data ?? [];
@@ -1392,15 +1409,15 @@ export default function AccountsPage({
     }
     setOpenId(row.account_id);
     setDraft({});
-    setRowError(null);
-    setRowNote(null);
+    setRowError(row.account_id, null);
+    setRowNote(row.account_id, null);
   };
 
   const saveCredentials = async (row: AccountRow) => {
-    setRowError(null);
-    setRowNote(null);
+    setRowError(row.account_id, null);
+    setRowNote(row.account_id, null);
     if (venueKey(row.venue) === "mt5" && mt5ProbeDisabled) {
-      setRowError(
+      setRowError(row.account_id,
         en
           ? "MT5 credential verification is disabled on this deployment; credentials were not sent."
           : "التحقق من بيانات MT5 معطّل في هذا النشر؛ لم تُرسل بيانات الاعتماد.",
@@ -1414,7 +1431,7 @@ export default function AccountsPage({
       if (val !== undefined && val.trim() !== "") payload[f.key] = val.trim();
     }
     if (Object.keys(payload).length === 0) {
-      setRowError(en ? "Enter at least one field" : "أدخل حقلاً واحداً على الأقل");
+      setRowError(row.account_id, en ? "Enter at least one field" : "أدخل حقلاً واحداً على الأقل");
       return;
     }
     setBusy(true);
@@ -1423,11 +1440,11 @@ export default function AccountsPage({
     if (!res.ok) {
       // The backend refuses a partial submission whole, so the message it sends
       // (e.g. "password is required") is the most honest thing to show.
-      setRowError(res.error ?? (en ? "Credentials refused" : "رُفضت البيانات"));
+      setRowError(row.account_id, res.error ?? (en ? "Credentials refused" : "رُفضت البيانات"));
       return;
     }
     setDraft({});
-    setRowNote(
+    setRowNote(row.account_id,
       res.data?.complete
         ? en ? "All credentials set" : "اكتملت جميع البيانات"
         : en ? `Saved — still missing: ${(res.data?.missing ?? []).join(", ")}` : `حُفظ — الناقص: ${(res.data?.missing ?? []).join(", ")}`,
@@ -1436,13 +1453,13 @@ export default function AccountsPage({
   };
 
   const removeAccount = async (row: AccountRow) => {
-    setRowError(null);
-    setRowNote(null);
+    setRowError(row.account_id, null);
+    setRowNote(row.account_id, null);
     setBusy(true);
     const res = await api.deleteAccount(row.account_id);
     setBusy(false);
     if (!res.ok) {
-      setRowError(res.error ?? (en ? "Delete refused" : "رُفض الحذف"));
+      setRowError(row.account_id, res.error ?? (en ? "Delete refused" : "رُفض الحذف"));
       return;
     }
     setOpenId(null);
@@ -1453,14 +1470,14 @@ export default function AccountsPage({
   // the exit path from the declared state. Grants no consent and
   // starts no worker; the list re-reads the flipped state.
   const reverifyAccount = async (row: AccountRow) => {
-    setRowError(null);
-    setRowNote(null);
+    setRowError(row.account_id, null);
+    setRowNote(row.account_id, null);
     setBusy(true);
     const res = await api.verifyAccountIdentity(row.account_id);
     setBusy(false);
     if (!res.ok) {
       const reentry = (res.error ?? "").includes("re-link the account");
-      setRowError(
+      setRowError(row.account_id,
         reentry
           ? en
             ? "No stored credential for device verification — re-link the account through the MT5 form above (same login, password and server); it will queue device verification automatically"
@@ -1475,7 +1492,7 @@ export default function AccountsPage({
     const queued =
       (res.data as { link_sync?: { state?: string } }).link_sync?.state ===
       "pending_device_verification";
-    setRowNote(
+    setRowNote(row.account_id,
       queued
         ? en
           ? "Queued for device verification; the account stays unverified until the device confirms"
@@ -3014,11 +3031,11 @@ export default function AccountsPage({
                   {en ? `Missing: ${creds.missing.join(", ")}` : `الناقص: ${creds.missing.join(", ")}`}
                 </div>
               )}
-              {rowError && (
-                <div style={{ marginTop: 8, fontSize: "0.72rem", color: "#f87171", fontFamily: ff(lang) }}>{rowError}</div>
+              {rowErrors[row.account_id] && (
+                <div style={{ marginTop: 8, fontSize: "0.72rem", color: "#f87171", fontFamily: ff(lang) }}>{rowErrors[row.account_id]}</div>
               )}
-              {rowNote && (
-                <div style={{ marginTop: 8, fontSize: "0.72rem", color: "#22c55e", fontFamily: ff(lang) }}>{rowNote}</div>
+              {rowNotes[row.account_id] && (
+                <div style={{ marginTop: 8, fontSize: "0.72rem", color: "#22c55e", fontFamily: ff(lang) }}>{rowNotes[row.account_id]}</div>
               )}
 
               {open && (
@@ -3061,12 +3078,6 @@ export default function AccountsPage({
                       {en ? "Delete account" : "حذف الحساب"}
                     </Btn>
                   </div>
-                  {rowError && (
-                    <div style={{ marginTop: 8, fontSize: "0.72rem", color: "#f87171", fontFamily: ff(lang) }}>{rowError}</div>
-                  )}
-                  {rowNote && (
-                    <div style={{ marginTop: 8, fontSize: "0.72rem", color: "#22c55e", fontFamily: ff(lang) }}>{rowNote}</div>
-                  )}
                 </div>
               )}
             </Card>

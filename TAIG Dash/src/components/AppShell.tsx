@@ -14,6 +14,7 @@ const RecommendedResearchPage = lazy(() => import("./pages/RecommendedResearchPa
 const ResearchPage = lazy(() => import("./pages/ResearchPage"));
 const IntelligencePage = lazy(() => import("./pages/IntelligencePage"));
 const StrategyLabPage = lazy(() => import("./pages/StrategyLabPage"));
+const StrategiesPipelinePage = lazy(() => import("./pages/StrategiesPipelinePage"));
 const StrategyBuilderPage = lazy(() => import("./pages/StrategyBuilderPage"));
 const RiskCenterPage = lazy(() => import("./pages/RiskCenterPage"));
 const LearningPage = lazy(() => import("./pages/LearningPage"));
@@ -36,7 +37,7 @@ interface Props {
   onLogout: () => void;
 }
 
-type Page = "dashboard" | "chart" | "alerts" | "register" | "recommended-research" | "research" | "intelligence" | "strategy-lab" | "builder" | "risk" | "learning" | "subscriber" | "governance" | "ops" | "system" | "developer" | "economy" | "accounts" | "services" | "offers" | "referrals" | "rea";
+type Page = "dashboard" | "chart" | "alerts" | "register" | "recommended-research" | "research" | "intelligence" | "strategies-pipeline" | "strategy-lab" | "builder" | "risk" | "learning" | "subscriber" | "governance" | "ops" | "system" | "developer" | "economy" | "accounts" | "services" | "offers" | "referrals" | "rea";
 
 const NAV_EN = [
   { id: "dashboard", label: "Command Center", icon: GridIcon },
@@ -46,6 +47,7 @@ const NAV_EN = [
   { id: "recommended-research", label: "Recommended Research", icon: SearchIcon },
   { id: "research", label: "Research", icon: SearchIcon },
   { id: "intelligence", label: "Intelligence", icon: RadarIcon },
+  { id: "strategies-pipeline", label: "Stage Pipeline", icon: FlaskIcon },
   { id: "strategy-lab", label: "Strategy Lab", icon: FlaskIcon },
   { id: "builder", label: "Strategy Builder", icon: WandIcon },
   { id: "risk", label: "Risk Center", icon: ShieldIcon },
@@ -71,6 +73,7 @@ const NAV_AR = [
   { id: "recommended-research", label: "البحث الموصى به" },
   { id: "research", label: "البحث" },
   { id: "intelligence", label: "الذكاء" },
+  { id: "strategies-pipeline", label: "خط المراحل" },
   { id: "strategy-lab", label: "مختبر الاستراتيجيات" },
   { id: "builder", label: "منشئ الاستراتيجيات" },
   { id: "risk", label: "مركز المخاطر" },
@@ -104,7 +107,7 @@ const SECTIONS = [
   { id: "recommendations", labelEn: "Recommendations", labelAr: "التوصيات",
     items: ["alerts", "register", "recommended-research"] },
   { id: "strategies", labelEn: "Strategies", labelAr: "الاستراتيجيات",
-    items: ["strategy-lab", "builder", "research", "intelligence", "learning"] },
+    items: ["strategies-pipeline", "strategy-lab", "builder", "research", "intelligence", "learning"] },
   { id: "risk-governance", labelEn: "Risk & Governance", labelAr: "المخاطر والحوكمة",
     items: ["risk", "governance", "system", "ops"] },
   { id: "services-section", labelEn: "Services", labelAr: "الخدمات",
@@ -121,6 +124,7 @@ const PAGE_STATUS: Record<string, SurfaceStatus> = {
   alerts: "working",
   register: "monitoring_only",
   "recommended-research": "propose_only",
+  "strategies-pipeline": "propose_only",
   "strategy-lab": "propose_only",
   builder: "propose_only",
   research: "propose_only",
@@ -721,6 +725,9 @@ export default function AppShell({ user, lang, onLangToggle, onLogout }: Props) 
             {page === "recommended-research" && <RecommendedResearchPage lang={lang} />}
             {page === "research" && <ResearchPage lang={lang} />}
             {page === "intelligence" && <IntelligencePage lang={lang} />}
+            {page === "strategies-pipeline" && (
+              <StrategiesPipelinePage lang={lang} onNavigate={(p) => setPage(p as Page)} />
+            )}
             {page === "strategy-lab" && <StrategyLabPage lang={lang} />}
             {page === "builder" && <StrategyBuilderPage lang={lang} />}
             {page === "risk" && <RiskCenterPage lang={lang} />}

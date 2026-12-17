@@ -3865,3 +3865,43 @@ def test_execution_paper_inside_account_page_per_trade_table():
     assert '"executor": ("system_engine"' in server
     assert '"management": ("governed_desk"' in server
     assert "manual_or_unattributed" in server
+
+
+def test_strategies_one_stage_pipeline_real_counts_named_unavailable():
+    """Site completion (2026-12-17): الاستراتيجيات as one stage pipeline
+    فرضية ← توليد ← محاكاة ← تصريح ← ورق ← تعلّم, landing tab of the
+    section, counts from real sources, unavailable named -- and no
+    promotion/clearance logic change (read-only, propose-only)."""
+    shell = _strip_comments(_read(DASH / "components" / "AppShell.tsx"))
+    assert 'items: ["strategies-pipeline", "strategy-lab"' in shell
+    assert '"strategies-pipeline": "propose_only"' in shell
+    assert "خط المراحل" in shell and "Stage Pipeline" in shell
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "StrategiesPipelinePage.tsx"))
+    # Six stages in order, Arabic + English.
+    for label in ("فرضية", "توليد", "محاكاة", "تصريح", "ورق", "تعلّم",
+                  "Hypothesis", "Generation", "Simulation", "Clearance",
+                  "Paper", "Learning"):
+        assert label in page, f"pipeline stage {label} missing"
+    # Real count sources, existing loaders only.
+    for loader in ("api.getLabSummary()", "api.getResearchQueueSummary()",
+                   "api.getEdgeBreadth()", "api.getLearningStats()"):
+        assert loader in page, f"count source {loader} missing"
+    # Registry stage counts derive from the mirror payload.
+    assert "labPayload?.registry.stages" in page
+    assert 'stageCount("research")' in page
+    assert 'stageCount("candidate")' in page
+    assert 'stageCount("validated")' in page
+    assert 'stageCount("paper")' in page
+    assert 'stageCount("production")' in page
+    # Unavailable is named with its source, never a silent zero.
+    assert "غير متاح" in page and "Unavailable" in page
+    assert "/mirror/lab-summary" in page
+    assert "count === null" in page
+    # Gates + governance boundary stated; no write path from the page.
+    assert "التعلّم يقترح والحوكمة" in page
+    assert "postJson" not in page
+    assert "api.promote(" not in page and "api.quarantine(" not in page
+    # Known strategies derive from the paper payload, not literals.
+    assert "labPayload.paper.map" in page
+    assert "لا إنتاج بعد" in page

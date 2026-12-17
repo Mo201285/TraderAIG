@@ -20,6 +20,13 @@ interface Outcome {
 
 interface RegisterCard {
   card_id?: string;
+  account_alias?: string;
+  clearance_decision?: string;
+  readiness?: {
+    overall?: string;
+    conditions?: Record<string, string>;
+    reasons?: Record<string, string>;
+  };
   strategy_id?: string;
   symbol?: string;
   direction?: string;
@@ -70,6 +77,13 @@ const UI: Record<string, Record<string, string>> = {
     result: "Result",
     long: "Long",
     short: "Short",
+    account: "Account",
+    lots: "Lots",
+    risk: "Risk",
+    clearance: "Clearance",
+    deviceOnly: "on device only",
+    readiness: "Readiness",
+    unknown: "Unknown",
   },
   ar: {
     page: "سجل التوصيات",
@@ -93,7 +107,27 @@ const UI: Record<string, Record<string, string>> = {
     result: "النتيجة",
     long: "شراء",
     short: "بيع",
+    account: "الحساب",
+    lots: "الحجم",
+    risk: "المخاطرة",
+    clearance: "التصريح",
+    deviceOnly: "على الجهاز فقط",
+    readiness: "الجاهزية",
+    unknown: "غير معروف",
   },
+};
+
+const REASON_LABEL: Record<string, [string, string]> = {
+  entry_range_missing: ["entry range missing", "نطاق الدخول غير موجود"],
+  no_bars_after_issue: ["no bars after issue yet", "لا شموع بعد الإصدار بعد"],
+  expiry_missing: ["expiry missing", "وقت الانتهاء غير موجود"],
+  stop_or_direction_missing: ["stop or direction missing", "الوقف أو الاتجاه غير موجود"],
+  account_not_covered_by_live_read: [
+    "account not covered by the live device read",
+    "الحساب غير مشمول بالقراءة الحية من الجهاز",
+  ],
+  risk_read_unavailable: ["risk read unavailable", "قراءة المخاطر غير متاحة"],
+  position_read_unavailable: ["position read unavailable", "قراءة المراكز غير متاحة"],
 };
 
 const STATUS_COLOR: Record<string, string> = {
@@ -125,20 +159,33 @@ function fmtCairo(iso?: string): string {
   }).format(d);
 }
 
-function RecommendationCard({ card, lang }: { card: RegisterCard; lang: Language }) {
+function RecommendationCard({ card, alias, lang }: { card: RegisterCard; alias?: string; lang: Language }) {
   const t = UI[lang];
   const rtl = isRtl(lang);
   const status = card.outcome?.status ?? card.status ?? "";
   const color = STATUS_COLOR[status] ?? "var(--muted-foreground)";
   const r = card.outcome?.realised_r ?? card.outcome?.r;
+  const accountAlias = card.account_alias ?? alias;
   const rows: Array<[string, string]> = [
+    [t.account, accountAlias ?? t.unknown],
     [t.entry, fmtNum(card.entry)],
     [t.stop, fmtNum(card.stop_loss)],
     [t.target1, fmtNum(card.take_profit_1)],
     [t.target2, fmtNum(card.take_profit_2)],
     [t.issued, fmtCairo(card.issued_at)],
     [t.expires, fmtCairo(card.expires_at)],
+    // Lots/risk live in the device record and never enter the
+    // public snapshot; name that instead of a silent blank.
+    [t.lots, t.deviceOnly],
+    [t.risk, t.deviceOnly],
+    [t.clearance, card.clearance_decision ?? t.unknown],
   ];
+  const unknownReasons = Object.entries(card.readiness?.conditions ?? {})
+    .filter(([, state]) => state === "unknown")
+    .map(([code]) => {
+      const reason = card.readiness?.reasons?.[code];
+      return reason ? REASON_LABEL[reason]?.[rtl ? 1 : 0] ?? reason : code;
+    });
   return (
     <Card style={{ borderTop: "2px solid #c9a227", padding: "0.9rem 1rem" }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 8 }}>
@@ -150,7 +197,10 @@ function RecommendationCard({ card, lang }: { card: RegisterCard; lang: Language
             {card.venue ? ` · ${card.venue}` : ""}
           </span>
         </div>
-        {status && <StateChip label={status} color={color} />}
+        <span style={{ display: "flex", gap: 6 }}>
+          {accountAlias && <StateChip label={accountAlias} color="#c9a227" />}
+          {status && <StateChip label={status} color={color} />}
+        </span>
       </div>
       {card.strategy_id && (
         <div style={{ fontSize: "0.68rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)", marginBottom: 8, direction: "ltr", textAlign: rtl ? "right" : "left" }}>
@@ -165,6 +215,12 @@ function RecommendationCard({ card, lang }: { card: RegisterCard; lang: Language
           </div>
         ))}
       </div>
+      {card.readiness?.overall && (
+        <div style={{ marginTop: 8, fontSize: "0.75rem", color: "var(--muted-foreground)" }}>
+          {t.readiness}: {card.readiness.overall === "unknown" ? t.unknown : card.readiness.overall}
+          {unknownReasons.length > 0 && ` — ${[...new Set(unknownReasons)].join("؛ ")}`}
+        </div>
+      )}
       {typeof r === "number" && (
         <div style={{ marginTop: 8, fontSize: "0.8rem", fontWeight: 700, color: r >= 0 ? "#22c55e" : "#ef4444" }}>
           {t.result}: {r >= 0 ? "+" : ""}{r.toFixed(2)}R
@@ -256,7 +312,7 @@ export default function RegisterPage({ lang }: { lang: Language }) {
                 ) : (
                   <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(300px, 1fr))", gap: 12 }}>
                     {cards.map((card, i) => (
-                      <RecommendationCard key={card.card_id ?? `${alias}-${tab}-${i}`} card={card} lang={lang} />
+                      <RecommendationCard key={card.card_id ?? `${alias}-${tab}-${i}`} card={card} alias={alias} lang={lang} />
                     ))}
                   </div>
                 )}

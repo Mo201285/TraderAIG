@@ -209,3 +209,24 @@ def test_sanitize_card_direct_call_hides_own_login():
     card = sanitize_card(entry)
     assert "1556265" not in json.dumps(card, ensure_ascii=False)
     assert card["condition"] == "login حساب-أ thin margin"
+
+
+def test_card_carries_alias_clearance_and_readiness_reasons():
+    entry = _entry("1848210", reason={"decision": "cleared"})
+    entry["readiness"] = {
+        "overall": "unknown",
+        "conditions": {"risk_lines_green": "unknown"},
+        "reasons": {
+            "risk_lines_green": "account_not_covered_by_live_read"},
+    }
+    feed = _feed()
+    feed["accounts"]["1848210"]["new"] = [entry]
+    snapshot = build_snapshot(feed, now=BASE)
+    card = snapshot["accounts"]["حساب-ب"]["new"][0]
+    assert card["account_alias"] == "حساب-ب"
+    assert card["clearance_decision"] == "cleared"
+    assert card["readiness"]["reasons"]["risk_lines_green"] == \
+        "account_not_covered_by_live_read"
+    # Lots/risk stay in the device record, never the public bucket.
+    assert "lots" not in card and "risk_usd" not in card
+    assert "1848210" not in json.dumps(snapshot, ensure_ascii=False)

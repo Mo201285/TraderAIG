@@ -72,6 +72,33 @@ export type ReadinessCondition = (typeof READINESS_CONDITIONS)[number];
 export interface ReadinessResult {
   conditions: Record<ReadinessCondition, ConditionState>;
   overall: ReadinessOverall;
+  /** Named reason code for every unknown condition. */
+  reasons: Partial<Record<ReadinessCondition, string>>;
+}
+
+const ALIAS_LETTERS = "أبجدهوزحطيكلمنسعفصقرشتثخذضظغ";
+
+/**
+ * Deterministic display alias per account (حساب-أ, حساب-ب, ... in
+ * sorted-login order — the same rule the public snapshot uses), so
+ * every card can name its account without relying on a heading.
+ */
+export function accountAliases(
+  entries: readonly AlertRegisterEntry[],
+): Record<string, string> {
+  const logins = Array.from(
+    new Set(
+      (entries ?? [])
+        .map((e) => String(e?.payload?.account ?? "").trim())
+        .filter(Boolean),
+    ),
+  ).sort();
+  const out: Record<string, string> = {};
+  logins.forEach((login, i) => {
+    out[login] =
+      i < ALIAS_LETTERS.length ? `حساب-${ALIAS_LETTERS[i]}` : `حساب-${i + 1}`;
+  });
+  return out;
 }
 
 export interface ChartLine {
@@ -248,11 +275,14 @@ export function computeDisplayReadiness(
   const low = numOf(entryRange[0]);
   const high = numOf(entryRange[1]);
   const rangeOk = low !== null && high !== null && low < high;
+  const reasons: Partial<Record<ReadinessCondition, string>> = {};
   let entryState: ConditionState;
   if (!rangeOk) {
     entryState = CONDITION_UNKNOWN;
+    reasons.entry_untouched = "entry_range_missing";
   } else if (!after.length) {
     entryState = CONDITION_UNKNOWN;
+    reasons.entry_untouched = "no_bars_after_issue";
   } else {
     const touched = after.some((bar) => bar.low <= (high as number) && bar.high >= (low as number));
     entryState = touched ? CONDITION_FAIL : CONDITION_PASS;
@@ -262,6 +292,7 @@ export function computeDisplayReadiness(
   let expiryState: ConditionState;
   if (expires === null) {
     expiryState = CONDITION_UNKNOWN;
+    reasons.expiry_alive = "expiry_missing";
   } else {
     expiryState = input.now >= expires ? CONDITION_FAIL : CONDITION_PASS;
   }
@@ -273,8 +304,10 @@ export function computeDisplayReadiness(
   let invalidatedState: ConditionState;
   if (stop === null || (direction !== "long" && direction !== "short")) {
     invalidatedState = CONDITION_UNKNOWN;
+    reasons.not_invalidated = "stop_or_direction_missing";
   } else if (!after.length) {
     invalidatedState = CONDITION_UNKNOWN;
+    reasons.not_invalidated = "no_bars_after_issue";
   } else {
     const closedBeyond =
       direction === "long"
@@ -291,8 +324,10 @@ export function computeDisplayReadiness(
   let riskState: ConditionState;
   if (!input.accountCovered) {
     riskState = CONDITION_UNKNOWN;
+    reasons.risk_lines_green = "account_not_covered_by_live_read";
   } else if (input.riskBreaches === null || input.riskBreaches === undefined) {
     riskState = CONDITION_UNKNOWN;
+    reasons.risk_lines_green = "risk_read_unavailable";
   } else {
     riskState = input.riskBreaches > 0 ? CONDITION_FAIL : CONDITION_PASS;
   }
@@ -301,8 +336,10 @@ export function computeDisplayReadiness(
   let positionState: ConditionState;
   if (!input.accountCovered) {
     positionState = CONDITION_UNKNOWN;
+    reasons.no_open_position = "account_not_covered_by_live_read";
   } else if (input.positionOpen === null || input.positionOpen === undefined) {
     positionState = CONDITION_UNKNOWN;
+    reasons.no_open_position = "position_read_unavailable";
   } else {
     positionState = input.positionOpen ? CONDITION_FAIL : CONDITION_PASS;
   }
@@ -323,7 +360,7 @@ export function computeDisplayReadiness(
   } else {
     overall = READINESS_READY;
   }
-  return { conditions, overall };
+  return { conditions, overall, reasons };
 }
 
 /**

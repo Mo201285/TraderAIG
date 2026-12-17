@@ -233,6 +233,8 @@ export interface DeviceRoundTrip {
   symbol: string;
   side: string;
   strategy_id: string | null;
+  executor?: string;
+  management?: string;
   quantity: number | null;
   entry_price: number | null;
   exit_price: number | null;

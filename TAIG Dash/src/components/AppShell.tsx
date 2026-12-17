@@ -15,9 +15,7 @@ const ResearchPage = lazy(() => import("./pages/ResearchPage"));
 const IntelligencePage = lazy(() => import("./pages/IntelligencePage"));
 const StrategyLabPage = lazy(() => import("./pages/StrategyLabPage"));
 const StrategyBuilderPage = lazy(() => import("./pages/StrategyBuilderPage"));
-const PaperWorkflowPage = lazy(() => import("./pages/PaperWorkflowPage"));
 const RiskCenterPage = lazy(() => import("./pages/RiskCenterPage"));
-const ExecutionCenterPage = lazy(() => import("./pages/ExecutionCenterPage"));
 const LearningPage = lazy(() => import("./pages/LearningPage"));
 const SubscriberPage = lazy(() => import("./pages/SubscriberPage"));
 const SystemHealthPage = lazy(() => import("./pages/SystemHealthPage"));
@@ -38,7 +36,7 @@ interface Props {
   onLogout: () => void;
 }
 
-type Page = "dashboard" | "chart" | "alerts" | "register" | "recommended-research" | "research" | "intelligence" | "strategy-lab" | "builder" | "paper" | "risk" | "execution" | "learning" | "subscriber" | "governance" | "ops" | "system" | "developer" | "economy" | "accounts" | "services" | "offers" | "referrals" | "rea";
+type Page = "dashboard" | "chart" | "alerts" | "register" | "recommended-research" | "research" | "intelligence" | "strategy-lab" | "builder" | "risk" | "learning" | "subscriber" | "governance" | "ops" | "system" | "developer" | "economy" | "accounts" | "services" | "offers" | "referrals" | "rea";
 
 const NAV_EN = [
   { id: "dashboard", label: "Command Center", icon: GridIcon },
@@ -50,9 +48,7 @@ const NAV_EN = [
   { id: "intelligence", label: "Intelligence", icon: RadarIcon },
   { id: "strategy-lab", label: "Strategy Lab", icon: FlaskIcon },
   { id: "builder", label: "Strategy Builder", icon: WandIcon },
-  { id: "paper", label: "Paper Workflow", icon: FileIcon },
   { id: "risk", label: "Risk Center", icon: ShieldIcon },
-  { id: "execution", label: "Execution Center", icon: SendIcon },
   { id: "learning", label: "Learning Center", icon: BookIcon },
   { id: "subscriber", label: "Subscriber", icon: StarIcon },
   { id: "accounts", label: "My Accounts", icon: PlugIcon },
@@ -77,9 +73,7 @@ const NAV_AR = [
   { id: "intelligence", label: "الذكاء" },
   { id: "strategy-lab", label: "مختبر الاستراتيجيات" },
   { id: "builder", label: "منشئ الاستراتيجيات" },
-  { id: "paper", label: "سير عمل الورق" },
   { id: "risk", label: "مركز المخاطر" },
-  { id: "execution", label: "مركز التنفيذ" },
   { id: "learning", label: "مركز التعلم" },
   { id: "subscriber", label: "المشترك" },
   { id: "accounts", label: "حساباتي" },
@@ -106,7 +100,7 @@ const SECTIONS = [
   { id: "command", labelEn: "Command", labelAr: "القيادة",
     items: ["dashboard", "chart"] },
   { id: "my-accounts", labelEn: "My Accounts", labelAr: "حساباتي",
-    items: ["accounts", "execution", "paper"] },
+    items: ["accounts"] },
   { id: "recommendations", labelEn: "Recommendations", labelAr: "التوصيات",
     items: ["alerts", "register", "recommended-research"] },
   { id: "strategies", labelEn: "Strategies", labelAr: "الاستراتيجيات",
@@ -124,8 +118,6 @@ const PAGE_STATUS: Record<string, SurfaceStatus> = {
   dashboard: "working",
   chart: "working",
   accounts: "working",
-  execution: "monitoring_only",
-  paper: "propose_only",
   alerts: "working",
   register: "monitoring_only",
   "recommended-research": "propose_only",
@@ -731,9 +723,7 @@ export default function AppShell({ user, lang, onLangToggle, onLogout }: Props) 
             {page === "intelligence" && <IntelligencePage lang={lang} />}
             {page === "strategy-lab" && <StrategyLabPage lang={lang} />}
             {page === "builder" && <StrategyBuilderPage lang={lang} />}
-            {page === "paper" && <PaperWorkflowPage lang={lang} />}
             {page === "risk" && <RiskCenterPage lang={lang} />}
-            {page === "execution" && <ExecutionCenterPage lang={lang} />}
             {page === "learning" && <LearningPage lang={lang} />}
             {page === "subscriber" && <SubscriberPage lang={lang} user={user} />}
             {page === "accounts" && (

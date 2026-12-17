@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import type {
   AccountRow,
   Mt5RegistrationResult,
@@ -34,6 +34,11 @@ import {
 } from "../ui/shared";
 import { ErrorState } from "../../design";
 import ChallengeManager from "./ChallengeManager";
+// Site completion: execution + paper live INSIDE the account page
+// (trades tab / desk tab), scoped to the selected account -- no
+// separate nav tabs, no logic change in either surface.
+const ExecutionCenterPage = lazy(() => import("./ExecutionCenterPage"));
+const PaperWorkflowPage = lazy(() => import("./PaperWorkflowPage"));
 import { toneColors } from "../../design/tokens";
 import { useData, api } from "../../lib/useData";
 import {
@@ -290,6 +295,85 @@ const PERMISSION_VALUE_LABEL: Record<string, { en: string; ar: string }> = {
   unknown: { en: "unknown", ar: "غير معروفة" },
   unverified: { en: "unverified", ar: "غير مُتحقَّقة" },
 };
+
+// Per-trade execution table (Mohamed's standing review requirement):
+// for each closed trip of THIS account -- who executed it, which
+// strategy, and which management manages it. Attribution comes from
+// the device round-trips read; a trip without a strategy is named
+// manual/unattributed, never claimed as system execution.
+function AccountExecutionTable({ lang, accountId }: { lang: Language; accountId: string }) {
+  const en = lang === "en";
+  const [trips, setTrips] = useState<{ loading: boolean; rows: import("../../lib/api").DeviceRoundTrip[] }>(
+    { loading: true, rows: [] },
+  );
+  useEffect(() => {
+    let cancelled = false;
+    setTrips({ loading: true, rows: [] });
+    void api.getDeviceRoundTrips(accountId, 50).then((res) => {
+      if (!cancelled) setTrips({ loading: false, rows: res.data?.round_trips ?? [] });
+    });
+    return () => { cancelled = true; };
+  }, [accountId]);
+  const rows = trips.rows;
+  const executorLabel = (code?: string) =>
+    code === "system_engine"
+      ? en ? "System — account engine" : "النظام — محرك الحساب"
+      : en ? "Manual / unattributed" : "يدوي / غير منسوب";
+  const managementLabel = (code?: string) =>
+    code === "governed_desk"
+      ? en ? "Governed desk (risk + governance)" : "المكتب المحوكم (مخاطر وحوكمة)"
+      : en ? "Manual management" : "إدارة يدوية";
+  return (
+    <Card className="glass-panel" style={{ marginBottom: "1rem" }}>
+      <SectionLabel lang={lang}>
+        {en ? "PER-TRADE EXECUTION — THIS ACCOUNT ONLY" : "جدول تنفيذ كل صفقة — هذا الحساب فقط"}
+      </SectionLabel>
+      {trips.loading ? (
+        <LoadingState lang={lang} label={en ? "Loading trades…" : "جارٍ تحميل الصفقات…"} />
+      ) : rows.length === 0 ? (
+        <EmptyState
+          lang={lang}
+          title={en ? "No closed trades read for this account" : "لا صفقات مغلقة مقروءة لهذا الحساب"}
+          hint={en
+            ? "Trades are read live from the device per account and never combined; nothing is fabricated when the device cannot be reached."
+            : "تُقرأ الصفقات مباشرة من الجهاز لكل حساب على حدة دون جمع؛ ولا يُختلق شيء عند تعذر الوصول إلى الجهاز."}
+        />
+      ) : (
+        <div style={{ overflowX: "auto", marginTop: 10 }}>
+          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.76rem", fontFamily: ff(lang) }}>
+            <thead>
+              <tr>
+                {(en
+                  ? ["Trade", "Symbol", "Side", "Qty", "Net", "Executor", "Strategy", "Management", "Closed"]
+                  : ["الصفقة", "الرمز", "الاتجاه", "الحجم", "الصافي", "المنفذ", "الاستراتيجية", "الإدارة", "الإغلاق"]
+                ).map((h) => (
+                  <th key={h} style={{ textAlign: "start", padding: "6px 8px", borderBottom: "1px solid var(--border)", color: "var(--muted-foreground)", whiteSpace: "nowrap" }}>{h}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((trip) => (
+                <tr key={trip.round_trip_id}>
+                  <td style={{ padding: "6px 8px", borderBottom: "1px solid var(--border)" }}>#{trip.trip_number}</td>
+                  <td style={{ padding: "6px 8px", borderBottom: "1px solid var(--border)" }}>{trip.symbol}</td>
+                  <td style={{ padding: "6px 8px", borderBottom: "1px solid var(--border)" }}>{trip.side}</td>
+                  <td style={{ padding: "6px 8px", borderBottom: "1px solid var(--border)" }}>{trip.quantity ?? "—"}</td>
+                  <td style={{ padding: "6px 8px", borderBottom: "1px solid var(--border)", color: (trip.net_true ?? 0) < 0 ? "#ef4444" : "#22c55e" }}>
+                    {trip.net_true == null ? "—" : `${trip.net_true >= 0 ? "+" : ""}${trip.net_true.toFixed(2)}`}
+                  </td>
+                  <td style={{ padding: "6px 8px", borderBottom: "1px solid var(--border)", whiteSpace: "nowrap" }}>{executorLabel(trip.executor)}</td>
+                  <td style={{ padding: "6px 8px", borderBottom: "1px solid var(--border)", whiteSpace: "nowrap" }}>{trip.strategy_id ?? (en ? "none — manual" : "لا استراتيجية — يدوية")}</td>
+                  <td style={{ padding: "6px 8px", borderBottom: "1px solid var(--border)", whiteSpace: "nowrap" }}>{managementLabel(trip.management)}</td>
+                  <td style={{ padding: "6px 8px", borderBottom: "1px solid var(--border)", whiteSpace: "nowrap" }}>{trip.closed_at ?? "—"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Card>
+  );
+}
 
 export default function AccountsPage({
   lang,
@@ -1668,15 +1752,17 @@ export default function AccountsPage({
           </div>
           {accountTab === "trades" && (
             <div style={{ marginTop: 12 }}>
-              <EmptyState
-                lang={lang}
-                title={en ? "Recommendations & trades live in the Recommendations section" : "التوصيات والصفقات في قسم التوصيات"}
-                hint={
-                  en
-                    ? "This account's recommendation cards and settled trades are read in the Recommendations section and register, per account and never combined."
-                    : "بطاقات توصيات هذا الحساب وصفقاته المسوّاة تُقرأ في قسم التوصيات وسجلها، لكل حساب على حدة دون جمع."
-                }
-              />
+              <AccountExecutionTable lang={lang} accountId={selectedRow.account_id} />
+              <Suspense fallback={<LoadingState lang={lang} label={en ? "Loading execution…" : "جارٍ تحميل التنفيذ…"} />}>
+                <ExecutionCenterPage lang={lang} embedded accountLogin={selectedRow.venue_login} />
+              </Suspense>
+            </div>
+          )}
+          {accountTab === "desk" && (
+            <div style={{ marginTop: 12 }}>
+              <Suspense fallback={<LoadingState lang={lang} label={en ? "Loading paper desk…" : "جارٍ تحميل مكتب الورق…"} />}>
+                <PaperWorkflowPage lang={lang} embedded />
+              </Suspense>
             </div>
           )}
         </div>

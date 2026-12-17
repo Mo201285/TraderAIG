@@ -14555,6 +14555,14 @@ def device_account_round_trips(account_id: str, limit: int = 50) -> Dict:
             "symbol": row.get("symbol"),
             "side": row.get("side"),
             "strategy_id": row.get("strategy_id") or None,
+            # Per-trade execution attribution (site completion): a trip
+            # carrying a strategy was executed by the account engine and
+            # managed by the governed desk; a trip without one is named
+            # manual_or_unattributed -- never silently claimed as system.
+            "executor": ("system_engine" if row.get("strategy_id")
+                         else "manual_or_unattributed"),
+            "management": ("governed_desk" if row.get("strategy_id")
+                           else "manual_or_unattributed"),
             "quantity": row.get("quantity"),
             "entry_price": row.get("entry_price"),
             "exit_price": row.get("exit_price"),

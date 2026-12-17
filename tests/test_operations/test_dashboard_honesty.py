@@ -2597,11 +2597,15 @@ def test_execution_center_reads_the_registered_execution_truth_route_end_to_end(
         "the Execution Center skips the getExecutionTruth loader")
     assert "postJson(" not in page, (
         "the Execution Center posts outside the service layer")
+    # Site completion: execution lives inside the account page
+    # (trades tab, scoped to the selected account), not a nav tab.
     shell = _strip_comments(_read(EXEC_SHELL))
-    assert 'lazy(() => import("./pages/ExecutionCenterPage"))' in shell, (
-        "the shell no longer lazy-loads the Execution Center")
-    assert 'page === "execution" && <ExecutionCenterPage' in shell, (
-        "the Execution Center is imported but never rendered")
+    assert 'items: ["accounts"]' in shell
+    assert 'page === "execution"' not in shell
+    accounts = _strip_comments(
+        _read(DASH / "components" / "pages" / "AccountsPage.tsx"))
+    assert 'lazy(() => import("./ExecutionCenterPage"))' in accounts
+    assert "<ExecutionCenterPage lang={lang} embedded" in accounts
 
 
 def test_execution_center_pipeline_derives_every_stage_from_the_payload():
@@ -3834,3 +3838,30 @@ def test_accounts_page_rearrangement_compact_list_wizard_six_tabs():
     for handler in ("saveCredentials", "removeAccount", "reverifyAccount"):
         assert handler in page
     assert "api.startAccountRuntime(" not in page
+
+
+def test_execution_paper_inside_account_page_per_trade_table():
+    """Site completion (2026-12-17): execution + paper merged into the
+    account page, separate nav tabs removed, per-trade table names
+    executor / strategy / management for this account only."""
+    shell = _strip_comments(_read(DASH / "components" / "AppShell.tsx"))
+    assert 'items: ["accounts"]' in shell
+    assert 'page === "execution"' not in shell
+    assert 'page === "paper"' not in shell
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "AccountsPage.tsx"))
+    assert "AccountExecutionTable" in page
+    assert "api.getDeviceRoundTrips(accountId, 50)" in page
+    for label in ("المنفذ", "الاستراتيجية", "الإدارة",
+                  "جدول تنفيذ كل صفقة"):
+        assert label in page, f"per-trade table label {label} missing"
+    assert "<ExecutionCenterPage lang={lang} embedded" in page
+    assert "accountLogin={selectedRow.venue_login}" in page
+    assert "<PaperWorkflowPage lang={lang} embedded" in page
+    assert 'accountTab === "desk"' in page
+    # Backend attribution: strategy trip = system/governed, else named
+    # manual_or_unattributed -- never silently claimed as system.
+    server = _read(REPO / "operations" / "api.py")
+    assert '"executor": ("system_engine"' in server
+    assert '"management": ("governed_desk"' in server
+    assert "manual_or_unattributed" in server

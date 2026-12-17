@@ -168,7 +168,7 @@ const dirMeta = (d: string, rtl: boolean) =>
     ? { label: rtl ? DIR_META[d].ar : DIR_META[d].en, color: DIR_META[d].color }
     : { label: d.toUpperCase(), color: "#94a3b8" };
 
-export default function PaperWorkflowPage({ lang }: { lang: Language }) {
+export default function PaperWorkflowPage({ lang, embedded }: { lang: Language; embedded?: boolean }) {
   const rtl = isRtl(lang);
   const t = UI[lang];
   const [tab, setTab] = useState("queue");
@@ -285,6 +285,7 @@ export default function PaperWorkflowPage({ lang }: { lang: Language }) {
 
   return (
     <div>
+      {!embedded && (
       <PageHeader
         title={t.title}
         subtitle={t.subtitle}
@@ -296,6 +297,7 @@ export default function PaperWorkflowPage({ lang }: { lang: Language }) {
           />
         }
       />
+      )}
 
       <Card style={{ marginBottom: "1rem", background: "rgba(59,130,246,0.04)", borderColor: "rgba(59,130,246,0.22)" }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>

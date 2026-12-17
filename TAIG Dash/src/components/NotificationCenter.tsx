@@ -90,7 +90,7 @@ export default function NotificationCenter({
   if (recon.source === "live" && recon.data && recon.data.mismatch_count > 0) {
     alerts.push({
       id: "recon",
-      page: "execution",
+      page: "accounts", // execution lives inside the account page
       severity: "critical",
       title: `${recon.data.mismatch_count} ${t.recon}`,
       detail: t.reconDetail,

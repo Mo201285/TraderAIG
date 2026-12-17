@@ -522,10 +522,11 @@ const KNOWN_ACCOUNTS = [
   { login: "1848210", venue: "For Traders · FTTrading-Server", program: "December Clash" },
 ];
 
-export default function ExecutionCenterPage({ lang }: { lang: Language }) {
+export default function ExecutionCenterPage({ lang, accountLogin, embedded }: { lang: Language; accountLogin?: string; embedded?: boolean }) {
   const [tab, setTab] = useState("overview");
   const [version, setVersion] = useState(0);
-  const [selectedLogin, setSelectedLogin] = useState("1556265");
+  const [selectedLogin, setSelectedLogin] = useState(accountLogin ?? "1556265");
+  useEffect(() => { if (accountLogin) setSelectedLogin(accountLogin); }, [accountLogin]);
   const [expandedTrip, setExpandedTrip] = useState<number | null>(null);
   // Device read-proxy state — one DeviceResult per call, per selected account.
   // Null = not fetched (account list not live); data null = device unreachable
@@ -662,6 +663,7 @@ export default function ExecutionCenterPage({ lang }: { lang: Language }) {
 
   return (
     <div>
+      {!embedded && (
       <PageHeader
         title={rtl ? "مركز التنفيذ" : "Execution Center"}
         subtitle={
@@ -671,8 +673,10 @@ export default function ExecutionCenterPage({ lang }: { lang: Language }) {
         }
         lang={lang}
       />
+      )}
 
       {/* Unified account model — one switcher for the whole view */}
+      {!embedded && (
       <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", marginBottom: "0.75rem" }}>
         <span style={{ fontSize: "0.72rem", fontFamily: ff(lang), color: "var(--muted-foreground)" }}>{t.accountSwitcherLabel}:</span>
         {switcherAccounts.map((a) => (
@@ -695,6 +699,7 @@ export default function ExecutionCenterPage({ lang }: { lang: Language }) {
           {accounts.source === "live" ? `/accounts · ${t.liveTag}` : `${t.staleTag} · ${rtl ? "حسابات معروفة" : "known accounts"}`}
         </span>
       </div>
+      )}
 
       <Tab tabs={tabs} active={tab} onChange={setTab} lang={lang} />
 

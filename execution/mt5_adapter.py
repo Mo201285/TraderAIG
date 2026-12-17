@@ -346,6 +346,87 @@ class MT5Adapter:
         server = str(getattr(info, "server", "") or "")
         return login == expected_login and server == expected_server
 
+    # ------------------------------------------------------------------
+    # Per-sync identity gate
+    # ------------------------------------------------------------------
+    # connect() verifies the attached account once, but the terminal
+    # session can switch afterwards (2026-12-17: worker :8100's session
+    # moved to a foreign account and its manual deals were booked under
+    # the scoped December account, because _scoped_account_id() trusts
+    # the worker's injected scope). Every ingestion path therefore
+    # re-verifies the live (login, server) against the expected pair
+    # before writing anything: a mismatch -- or an identity that cannot
+    # be read at all -- quarantines the sync by name in
+    # sync_stats/last_error and writes no canonical state, ledger,
+    # durable row, or seen-deal mark, so the correct session can still
+    # ingest the same window later. With no expected identity
+    # configured the pre-existing behaviour is preserved exactly
+    # (bind/ingest whatever the terminal holds, no extra read).
+    def _identity_gate_verdict(self, source: str, live_login: Any,
+                               live_server: Any,
+                               readable: bool) -> bool:
+        """Record one gate verdict; True means ingestion may proceed."""
+        expected_login = int(self.login or 0)
+        expected_server = str(self.server or "")
+        if expected_login <= 0 and not expected_server:
+            self._sync_stats["identity_gate"] = "not_configured"
+            return True
+        try:
+            login = int(live_login or 0)
+        except (TypeError, ValueError):
+            login = 0
+        server = str(live_server or "")
+        if not readable or login <= 0 or not server:
+            state_name = "quarantined_unreadable"
+            live_label = "unreadable"
+        elif login != expected_login or server != expected_server:
+            state_name = "quarantined_mismatch"
+            live_label = f"{login}@{server}"
+        else:
+            self._sync_stats["identity_gate"] = "ok"
+            self._sync_stats["identity_gate_source"] = source
+            self._sync_stats["identity_live_login"] = login
+            self._sync_stats["identity_live_server"] = server
+            if str(self._last_error or "").startswith(
+                    "MT5_IDENTITY_QUARANTINE"):
+                self._last_error = ""
+            return True
+        self._sync_stats["identity_gate"] = state_name
+        self._sync_stats["identity_gate_source"] = source
+        self._sync_stats["identity_expected_login"] = expected_login
+        self._sync_stats["identity_expected_server"] = expected_server
+        self._sync_stats["identity_live_login"] = login or None
+        self._sync_stats["identity_live_server"] = server or None
+        self._sync_stats["identity_gate_refusals"] = (
+            self._sync_stats.get("identity_gate_refusals", 0) + 1)
+        self._last_error = (
+            f"MT5_IDENTITY_QUARANTINE: {source} ingestion refused; "
+            f"expected {expected_login}@{expected_server}, "
+            f"live {live_label}")
+        log.warning(self._last_error)
+        return False
+
+    def _gate_sync_identity(self, mt5, source: str) -> bool:
+        """Gate one sync path on a fresh live-identity read.
+
+        No expected identity -> allowed without touching the terminal
+        (legacy). Otherwise account_info() must be readable and match
+        the expected (login, server) pair exactly; anything else is
+        quarantined by `_identity_gate_verdict`.
+        """
+        if int(self.login or 0) <= 0 and not str(self.server or ""):
+            self._sync_stats["identity_gate"] = "not_configured"
+            return True
+        try:
+            info = mt5.account_info()
+        except Exception:  # noqa: BLE001 - unreadable identity quarantines
+            info = None
+        if info is None:
+            return self._identity_gate_verdict(source, None, None, False)
+        return self._identity_gate_verdict(
+            source, getattr(info, "login", None),
+            getattr(info, "server", None), True)
+
     def connect(self) -> bool:
         """Connect to the terminal, preferring its own authorized session.
 
@@ -457,10 +538,25 @@ class MT5Adapter:
     def sync_account(self) -> Optional[AccountState]:
         """Mirror broker account into canonical account state."""
         mt5 = _mt5()
-        ai = mt5.account_info()
+        try:
+            ai = mt5.account_info()
+        except Exception:  # noqa: BLE001 - unreadable identity quarantines
+            ai = None
         if ai is None:
-            self._last_error = str(mt5.last_error())
-            log.warning(f"account_info failed: {self._last_error}")
+            if int(self.login or 0) > 0 or str(self.server or ""):
+                # Expected identity configured but unreadable: refuse by
+                # name and write nothing (canonical account/peak stay).
+                self._identity_gate_verdict(
+                    "sync_account", None, None, False)
+            else:
+                self._last_error = str(mt5.last_error())
+                log.warning(f"account_info failed: {self._last_error}")
+            return None
+        # The same read that would be ingested is the one verified, so
+        # a session switch cannot slip between gate and write.
+        if not self._identity_gate_verdict(
+                "sync_account", getattr(ai, "login", None),
+                getattr(ai, "server", None), True):
             return None
 
         account = AccountState(
@@ -488,6 +584,8 @@ class MT5Adapter:
     def sync_symbols(self) -> List[str]:
         """Refresh the list of tradeable symbols."""
         mt5 = _mt5()
+        if not self._gate_sync_identity(mt5, "sync_symbols"):
+            return []
         symbols = mt5.symbols_get()
         names = sorted({s.name for s in symbols}) if symbols else []
         self._sync_stats["symbols"] = len(names)
@@ -496,6 +594,10 @@ class MT5Adapter:
     def sync_market(self, symbol: str) -> Optional[MarketState]:
         """Mirror current tick/spread into canonical market state."""
         mt5 = _mt5()
+        # A foreign session's quotes are another venue's prices; never
+        # publish them under this account's scope.
+        if not self._gate_sync_identity(mt5, "sync_market"):
+            return None
         mt5.symbol_select(symbol, True)  # subscribe to the feed
         tick = mt5.symbol_info_tick(symbol)
         si = mt5.symbol_info(symbol)
@@ -575,6 +677,8 @@ class MT5Adapter:
         startup means the first decision cycle reads history that is already
         there instead of paying a terminal round-trip inside the cycle.
         """
+        if not self._gate_sync_identity(_mt5(), "sync_candles"):
+            return []
         candles = self.fetch_candles(symbol, timeframe, count)
         market_plane.publish_candles(symbol, timeframe, candles, source="mt5")
         return candles
@@ -638,6 +742,11 @@ class MT5Adapter:
     def sync_positions(self) -> List[PositionState]:
         """Mirror broker positions into canonical store."""
         mt5 = _mt5()
+        if not self._gate_sync_identity(mt5, "sync_positions"):
+            # Raise, like a positions_get failure: returning [] would
+            # read as "flat" and let a mirroring caller close this
+            # account's local positions. Nothing is written or closed.
+            raise RuntimeError(self._last_error)
         acct = self.account_id()
         rows = mt5.positions_get()
         if rows is None:
@@ -1105,6 +1214,14 @@ class MT5Adapter:
     def sync_history(self, days: int = 7) -> List[Dict[str, Any]]:
         """Pull closed deals and commit them into the Experience Ledger."""
         mt5 = _mt5()
+        # Gate before the ledger hydrate and before any history query:
+        # a foreign session's deals/orders must not be booked under the
+        # scoped account, and no deal id may be marked seen, so the
+        # correct session can still ingest this window later. This
+        # covers the deals path, the filled-orders fallback, and the
+        # recent-closed position-keyed fallback below.
+        if not self._gate_sync_identity(mt5, "sync_history"):
+            return []
         self._last_error = ""
 
         # history_*_get interprets timestamps in the *server's local zone*,
@@ -1432,6 +1549,10 @@ class MT5Adapter:
             raise ValueError("start_pos must be non-negative")
         tf_name = canonical_timeframe(timeframe)
         mt5 = _mt5()
+        # Venue bars from a foreign session are another broker's
+        # history; refuse them under this account's scope.
+        if not self._gate_sync_identity(mt5, "fetch_candles"):
+            return []
         tf = getattr(mt5, f"TIMEFRAME_{tf_name}", mt5.TIMEFRAME_M15)
         rates = mt5.copy_rates_from_pos(symbol, tf, start_pos, count)
         if rates is None or len(rates) == 0:
@@ -1462,6 +1583,14 @@ class MT5Adapter:
         account -> symbols -> market -> positions -> history -> experience."""
         if not self._lazy_connect_if_possible():
             return {"connected": False, "last_error": self._last_error}
+        # Whole-cycle quarantine: a foreign/unreadable session ingests
+        # nothing this cycle -- no account, baseline, symbols, market,
+        # positions, history, or durable write. Each step below also
+        # re-gates on its own read, so a mid-cycle switch is caught at
+        # the next ingestion path.
+        if not self._gate_sync_identity(_mt5(), "run_sync_cycle"):
+            return {**self._sync_stats, "connected": True,
+                    "last_error": self._last_error}
         account = self.sync_account()
         if account is not None:
             # The polling path observes: one venue reading folds into the
@@ -1515,6 +1644,15 @@ class MT5Adapter:
             return
         if login <= 0:
             return
+        # The baseline is keyed by login and folds equity into durable
+        # peak/day marks: a foreign reading must never move this
+        # account's reference points. Verified from the reading itself;
+        # in the sync cycle sync_account has already gated the same
+        # terminal read.
+        if not self._identity_gate_verdict(
+                "observe_challenge_baseline", login,
+                getattr(account, "server", None), True):
+            return
         equity = float(getattr(account, "equity", 0.0) or 0.0)
         balance = float(getattr(account, "balance", 0.0) or 0.0)
         if equity <= 0 and balance <= 0:
@@ -1561,6 +1699,12 @@ class MT5Adapter:
         part of the execution-truth gap by ensuring orders/positions/deals have a
         durable footprint and recomputable performance artifacts.
         """
+        # Durable writes are ingestion too: persisting canonical state
+        # or rebuilding round trips/cycles for the scoped account while
+        # the terminal holds a foreign session would cement the wrong
+        # attribution. Refuse before any persist/rebuild.
+        if not self._gate_sync_identity(_mt5(), "durable_sync"):
+            return
         acct = self._scoped_account_id()
         if not acct:
             return
@@ -1633,6 +1777,7 @@ class MT5Adapter:
             "last_rejection": (self._last_rejection.as_dict()
                                if self._last_rejection else None),
             "connected_at": self._connected_at,
+            "identity_gate": self._sync_stats.get("identity_gate"),
             "sync_stats": self._sync_stats,
         }
 

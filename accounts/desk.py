@@ -593,8 +593,14 @@ class AccountDecisionDeskManager:
                 and persistence_enabled() else initial_days)
         try:
             adapter.sync_history(days=days)
-            self._history_initial_synced.add(account_id)
-            sync_error = None
+            # A refused sync (e.g. identity quarantine on a foreign
+            # terminal session) returns [] with last_error set instead
+            # of raising: surface it and do not mark the initial
+            # window synced, or the next read would shrink to 7 days
+            # and the un-ingested history would never be pulled.
+            sync_error = getattr(adapter, "_last_error", None) or None
+            if sync_error is None:
+                self._history_initial_synced.add(account_id)
         except WorkerError as exc:
             sync_error = str(exc)
 

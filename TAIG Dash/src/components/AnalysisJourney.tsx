@@ -1,6 +1,6 @@
 import type { Language } from "../types";
 
-// The analysis journey shown under the chart in القيادة (approved
+// The analysis journey shown in the single chart tab of القيادة (approved
 // prototype, 2026-12-17): one signal's path, stage by stage, each
 // stage named with what decides it. This strip explains the pipeline;
 // the per-trade truth lives in the register and the scorecards, and

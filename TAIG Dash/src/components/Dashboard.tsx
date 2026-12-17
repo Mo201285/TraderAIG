@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState } from "react";
+import { useState } from "react";
 import type { Language, User } from "../types";
 import { useData, api } from "../lib/useData";
 import { EmptyState, LoadingState } from "../design";
@@ -6,13 +6,11 @@ import { Card, SourceBadge, type ProvenanceState } from "./ui/shared";
 import ProvenanceChip from "./ProvenanceChip";
 import InvestmentIntelligence from "./InvestmentIntelligence";
 import ResearchLoopStrip from "./ResearchLoopStrip";
-import AnalysisJourney from "./AnalysisJourney";
-
-const ChartPage = lazy(() => import("./pages/ChartPage"));
 
 interface Props {
   lang: Language;
   user: User;
+  onOpenChart?: () => void;
 }
 
 const STATE_COLORS: Record<string, string> = {
@@ -44,7 +42,7 @@ const HEALTH_COLORS: Record<string, string> = {
   degraded: "#f59e0b",
 };
 
-export default function Dashboard({ lang, user }: Props) {
+export default function Dashboard({ lang, user, onOpenChart }: Props) {
   const isRtl = lang === "ar";
   const ff = isRtl ? "var(--font-arabic)" : "var(--font-body)";
   const fd = isRtl ? "var(--font-arabic)" : "var(--font-display)";
@@ -192,33 +190,46 @@ export default function Dashboard({ lang, user }: Props) {
         </div>
       </div>
 
-      {/* الشارت ببيانات التحليل ورحلته -- inside القيادة, as approved.
-          The chart reads venue data through ChartPage; the journey
-          strip names each stage and what decides it. */}
-      <section
-        aria-label={isRtl ? "الشارت وبيانات التحليل ورحلته" : "Chart, analysis data and its journey"}
-        style={{ marginBottom: "1rem" }}
-      >
-        <h2 style={{ fontFamily: fd, fontSize: "1.05rem", margin: "0 0 4px" }}>
-          {isRtl ? "الشارت ببيانات التحليل ورحلته" : "Chart with analysis data and its journey"}
-        </h2>
-        <p style={{ fontFamily: ff, fontSize: "0.78rem", color: "var(--muted-foreground)", margin: 0 }}>
-          {isRtl
-            ? "شموع المنصة والاتجاه والبنية ومستويات الدخول والوقف والهدف، ثم رحلة الإشارة حتى التعلم."
-            : "Venue candles, trend, structure and entry/stop/target levels, then the signal journey through to learning."}
+      {/* Executive summary only: the full chart, its analysis data and
+          the signal journey live in the single chart tab of القيادة.
+          This card is words only -- no chart, no indicator values and
+          no levels -- and names its real source or its absence. */}
+      <Card style={{ marginBottom: "1rem" }}>
+        <CardLabel ff={ff}>
+          {isRtl ? "الملخّص التنفيذي — خلاصة الشارت بالكلمات" : "Executive summary — chart in words"}
+        </CardLabel>
+        <p style={{ fontSize: "0.82rem", lineHeight: 1.7, color: "var(--muted-foreground)", fontFamily: ff, margin: 0 }}>
+          {regimes.source === "loading"
+            ? isRtl
+              ? "جارٍ قراءة حالة السوق من /regime/state…"
+              : "Reading market state from /regime/state…"
+            : reg
+              ? isRtl
+                ? `آخر حالة سوق مسجلة على ${reg.symbol}: الاتجاه ${reg.trend} والتقلب ${reg.volatility} (المصدر /regime/state). الرسم الكامل وبيانات التحليل ورحلة الإشارة في تبويب واحد فقط.`
+                : `Latest recorded market state on ${reg.symbol}: trend ${reg.trend}, volatility ${reg.volatility} (source /regime/state). The full chart, analysis data and signal journey live in one tab only.`
+              : isRtl
+                ? "حالة السوق غير متاحة الآن من /regime/state؛ لا تُعرض خلاصة بديلة. الرسم الكامل وبيانات التحليل ورحلة الإشارة في تبويب واحد فقط."
+                : "Market state is unavailable from /regime/state; no substitute summary is shown. The full chart, analysis data and signal journey live in one tab only."}
         </p>
-        <AnalysisJourney lang={lang} />
-        <Suspense
-          fallback={
-            <LoadingState
-              label={isRtl ? "جارٍ تحميل الشارت…" : "Loading chart…"}
-              lang={lang}
-            />
-          }
+        <button
+          type="button"
+          onClick={onOpenChart}
+          style={{
+            marginTop: 12,
+            padding: "7px 14px",
+            background: "rgba(201,162,39,0.12)",
+            border: "1px solid rgba(201,162,39,0.45)",
+            borderRadius: 5,
+            color: "#c9a227",
+            fontSize: "0.78rem",
+            fontFamily: ff,
+            cursor: "pointer",
+            fontWeight: 600,
+          }}
         >
-          <ChartPage lang={lang} />
-        </Suspense>
-      </section>
+          {isRtl ? "افتح الشارت والتحليل والرحلة" : "Open the chart, analysis and journey"}
+        </button>
+      </Card>
 
       <div
         style={{

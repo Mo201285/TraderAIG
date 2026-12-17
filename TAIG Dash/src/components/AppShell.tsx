@@ -5,6 +5,7 @@ import type { Language, User } from "../types";
 import { SourceBadge, StatusBadge, SURFACE_STATUS, type SurfaceStatus } from "./ui/shared";
 import NotificationCenter from "./NotificationCenter";
 import Dashboard from "./Dashboard";
+import AnalysisJourney from "./AnalysisJourney";
 import { LoadingState } from "../design";
 
 const ChartPage = lazy(() => import("./pages/ChartPage"));
@@ -42,8 +43,8 @@ interface Props {
 type Page = "dashboard" | "chart" | "alerts" | "register" | "recommended-research" | "research" | "intelligence" | "strategies-pipeline" | "strategy-lab" | "builder" | "risk-governance" | "risk" | "learning" | "subscriber" | "governance" | "ops" | "system" | "developer" | "economy" | "accounts" | "services-launch" | "services" | "offers" | "referrals" | "rea";
 
 const NAV_EN = [
-  { id: "dashboard", label: "Command Center", icon: GridIcon },
-  { id: "chart", label: "Chart", icon: ChartIcon },
+  { id: "dashboard", label: "Executive Summary", icon: GridIcon },
+  { id: "chart", label: "Chart, Analysis & Journey", icon: ChartIcon },
   { id: "alerts", label: "Recommendations", icon: BellIcon },
   { id: "register", label: "Recommendations Register", icon: FileIcon },
   { id: "recommended-research", label: "Recommended Research", icon: SearchIcon },
@@ -70,8 +71,8 @@ const NAV_EN = [
 ] as const;
 
 const NAV_AR = [
-  { id: "dashboard", label: "مركز القيادة" },
-  { id: "chart", label: "الشارت" },
+  { id: "dashboard", label: "الملخّص التنفيذي" },
+  { id: "chart", label: "الشارت والتحليل ورحلة الإشارة" },
   { id: "alerts", label: "التوصيات" },
   { id: "register", label: "سجل التوصيات" },
   { id: "recommended-research", label: "البحث الموصى به" },
@@ -726,8 +727,33 @@ export default function AppShell({ user, lang, onLangToggle, onLogout }: Props) 
               />
             }
           >
-            {page === "dashboard" && <Dashboard lang={lang} user={user} />}
-            {page === "chart" && <ChartPage lang={lang} />}
+            {page === "dashboard" && (
+              <Dashboard lang={lang} user={user} onOpenChart={() => setPage("chart")} />
+            )}
+            {page === "chart" && (
+              <div style={{ padding: "0 20px 20px" }}>
+                <button
+                  type="button"
+                  onClick={() => setPage("dashboard")}
+                  style={{
+                    margin: "14px 0 4px",
+                    padding: "7px 14px",
+                    background: "rgba(201,162,39,0.12)",
+                    border: "1px solid rgba(201,162,39,0.45)",
+                    borderRadius: 5,
+                    color: "#c9a227",
+                    fontSize: "0.78rem",
+                    fontFamily: isRtl ? "var(--font-arabic)" : "var(--font-body)",
+                    cursor: "pointer",
+                    fontWeight: 600,
+                  }}
+                >
+                  {isRtl ? "عودة إلى الملخّص التنفيذي" : "Back to the executive summary"}
+                </button>
+                <AnalysisJourney lang={lang} />
+                <ChartPage lang={lang} />
+              </div>
+            )}
             {page === "alerts" && <AlertsPage lang={lang} />}
             {page === "register" && <RegisterPage lang={lang} />}
             {page === "recommended-research" && <RecommendedResearchPage lang={lang} />}

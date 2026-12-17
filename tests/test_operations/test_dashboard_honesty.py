@@ -3795,11 +3795,16 @@ def test_site_rearrangement_six_sections_operator_hidden_in_development():
         assert label in shared
     assert "ExplainedEmptyState" in shared
     assert "20 ديسمبر" in shared  # explained empty names next measurement
-    # Chart + analysis journey inside القيادة (the Dashboard).
+    # Chart + analysis journey inside القيادة, in its single chart
+    # tab only -- never duplicated in the executive summary.
+    assert 'items: ["dashboard", "chart"]' in shell
+    assert "الملخّص التنفيذي" in shell
+    assert "الشارت والتحليل ورحلة الإشارة" in shell
     dashboard = _strip_comments(_read(DASH / "components" / "Dashboard.tsx"))
-    assert "الشارت ببيانات التحليل ورحلته" in dashboard
-    assert "AnalysisJourney" in dashboard
-    assert "ChartPage" in dashboard
+    assert "ChartPage" not in dashboard
+    assert "AnalysisJourney" not in dashboard
+    assert shell.count("<ChartPage") == 1
+    assert shell.count("<AnalysisJourney") == 1
     journey = _read(DASH / "components" / "AnalysisJourney.tsx")
     for stage in ("إشارة", "بوابات", "توصية", "تنفيذ", "إدارة",
                   "خروج", "تسوية", "تعلّم"):
@@ -4013,3 +4018,34 @@ def test_services_launch_pending_honest_surface():
         body = _strip_comments(_read(DASH / "components" / "pages" / rel))
         assert "priceMonthly" not in body, (
             f"{rel} still displays an unannounced plan price")
+
+
+def test_command_chart_dedup_summary_words_only_one_chart_tab():
+    """Site completion (2026-12-18): القيادة is two tabs -- the
+    executive summary by default (words only, no chart, no indicator
+    values, no levels) and the single chart/analysis/journey tab --
+    linked both ways, real source named or unavailable named."""
+    shell = _strip_comments(_read(DASH / "components" / "AppShell.tsx"))
+    dashboard = _strip_comments(_read(DASH / "components" / "Dashboard.tsx"))
+    # Default landing is the executive summary.
+    assert 'useState<Page>("dashboard")' in shell
+    assert "Executive Summary" in shell and "الملخّص التنفيذي" in shell
+    assert "Chart, Analysis & Journey" in shell
+    assert "الشارت والتحليل ورحلة الإشارة" in shell
+    # Summary carries no chart/journey/indicator surface.
+    for banned in ("ChartPage", "AnalysisJourney", "technical_indicators",
+                   "support_zones", "resistance_zones"):
+        assert banned not in dashboard, f"summary still carries {banned}"
+    # Words-only summary from the real regime source, absence named.
+    assert "خلاصة الشارت بالكلمات" in dashboard
+    assert "/regime/state" in dashboard
+    assert "غير متاحة" in dashboard and "unavailable" in dashboard
+    assert "reg.trend" in dashboard and "reg.volatility" in dashboard
+    # Links both ways between the two tabs.
+    assert "افتح الشارت والتحليل والرحلة" in dashboard
+    assert 'onOpenChart={() => setPage("chart")}' in shell
+    assert "عودة إلى الملخّص التنفيذي" in shell
+    assert 'onClick={() => setPage("dashboard")}' in shell
+    # Exactly one full chart + journey rendering in the shell.
+    assert shell.count("<ChartPage") == 1
+    assert shell.count("<AnalysisJourney") == 1

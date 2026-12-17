@@ -1504,6 +1504,51 @@ export default function AccountsPage({
     setVersion((v) => v + 1);
   };
 
+  // -- Accounts rearrangement (approved prototype) -----------------------
+  // Compact list first; the linking wizard is an independent view opened
+  // by its button; one account opens its own page with six tabs over the
+  // existing panels. No linking/verification/consent logic changes: the
+  // tabs only open the same editor/learning/desk panels as before.
+  const [accountsView, setAccountsView] =
+    useState<"list" | "wizard" | "account">("list");
+  const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
+  const [accountTab, setAccountTab] = useState<
+    "overview" | "trades" | "desk" | "risk" | "learning" | "settings"
+  >("overview");
+  // Competitions timeline/management are operator work: same local
+  // operator-mode flag the shell toggle writes, read at mount.
+  const operatorMode =
+    typeof window !== "undefined" &&
+    window.localStorage.getItem("taig-operator-mode") === "1";
+  const selectedRow = rows.find((row) => row.account_id === selectedAccountId) ?? null;
+  const applyAccountTab = (
+    row: AccountRow,
+    tab: "overview" | "trades" | "desk" | "risk" | "learning" | "settings",
+  ) => {
+    setAccountTab(tab);
+    setLearningOpenId(tab === "learning" ? row.account_id : null);
+    setDeskOpenId(tab === "desk" || tab === "risk" ? row.account_id : null);
+    if (tab === "settings") {
+      setOpenId(row.account_id);
+      setDraft({});
+    } else {
+      setOpenId(null);
+    }
+  };
+  const openAccount = (row: AccountRow) => {
+    setSelectedAccountId(row.account_id);
+    setAccountsView("account");
+    applyAccountTab(row, "overview");
+  };
+  const ACCOUNT_TABS = [
+    { id: "overview", ar: "نظرة عامة", en: "Overview" },
+    { id: "trades", ar: "التوصيات والصفقات", en: "Recommendations & trades" },
+    { id: "desk", ar: "الاستراتيجية والمكتب", en: "Strategy & desk" },
+    { id: "risk", ar: "المخاطر والتفويض", en: "Risk & authorization" },
+    { id: "learning", ar: "التعلم", en: "Learning" },
+    { id: "settings", ar: "الإعدادات", en: "Settings" },
+  ] as const;
+
   return (
     <div>
       <PageHeader
@@ -1522,8 +1567,123 @@ export default function AccountsPage({
         }
       />
 
-      {/* Unified registry — accounts and competitions on one page; no toggle. */}
-      {/* Smart Account Onboarding wizard */}
+      {/* Rearranged accounts: compact list first, wizard independent,
+          one account page with six tabs. */}
+      {accountsView === "list" && (
+        <div>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap", marginBottom: "1rem" }}>
+            <SectionLabel lang={lang}>{en ? "MY ACCOUNTS" : "حساباتي"}</SectionLabel>
+            <Btn variant="primary" onClick={() => setAccountsView("wizard")}>
+              {en ? "Link a new account" : "ربط حساب جديد"}
+            </Btn>
+          </div>
+          {sourceLabel !== "live" && (
+            <Card>
+              {sourceLabel === "loading" ? (
+                <LoadingState lang={lang} label={en ? "Loading accounts…" : "جارٍ تحميل الحسابات…"} />
+              ) : (
+                <UnreachableState
+                  lang={lang}
+                  hint={
+                    en
+                      ? "Your accounts are read live. The API could not be reached, so none are shown — nothing is fabricated."
+                      : "تُقرأ حساباتك مباشرةً. تعذّر الوصول إلى الواجهة، لذا لا يُعرض أي منها — لا يُختلق شيء."
+                  }
+                />
+              )}
+            </Card>
+          )}
+          {sourceLabel === "live" && rows.length === 0 && (
+            <EmptyState
+              lang={lang}
+              title={en ? "No accounts yet" : "لا حسابات بعد"}
+              hint={en ? "Use Link a new account to add your first account." : "استخدم ربط حساب جديد لإضافة أول حساب."}
+            />
+          )}
+          {sourceLabel === "live" && rows.length > 0 && (
+            <Card className="glass-panel" style={{ marginBottom: "1.25rem" }}>
+              {rows.map((row) => (
+                <button
+                  key={row.account_id}
+                  type="button"
+                  onClick={() => openAccount(row)}
+                  style={{
+                    display: "flex", justifyContent: "space-between", alignItems: "center",
+                    gap: 12, flexWrap: "wrap", width: "100%", textAlign: "start",
+                    background: "transparent", border: "none",
+                    borderBottom: "1px solid var(--border)", padding: "10px 4px",
+                    cursor: "pointer", color: "inherit", fontFamily: ff(lang),
+                  }}
+                >
+                  <span>
+                    <strong style={{ fontFamily: fd(lang), fontSize: "0.92rem" }}>
+                      {row.display_name || `${VENUE_LABEL[venueKey(row.venue)] ?? row.venue} ${row.venue_login}`}
+                    </strong>
+                    <span style={{ display: "block", fontFamily: "var(--font-mono)", fontSize: "0.68rem", color: "var(--muted-foreground)", marginTop: 2 }}>
+                      {row.venue_server || VENUE_LABEL[venueKey(row.venue)] || row.venue}
+                      {" · "}{en ? "Owner: " : "المالك: "}{ownerLabelFor(row)}
+                    </span>
+                  </span>
+                  <span style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                    <span style={{ fontSize: "0.74rem", color: "var(--muted-foreground)" }}>{balanceLabelFor(row)}</span>
+                    <StateChip
+                      label={
+                        row.liveAuthorization?.authorized
+                          ? en ? "LIVE-AUTHORIZED" : "مخوّل حياً"
+                          : row.verification?.status === "stored_unverified"
+                            ? en ? "UNVERIFIED" : "غير متحقق منه"
+                            : en ? "MONITORING ONLY" : "مراقبة فقط"
+                      }
+                      color={row.liveAuthorization?.authorized ? "#22c55e" : "#f59e0b"}
+                    />
+                  </span>
+                </button>
+              ))}
+            </Card>
+          )}
+        </div>
+      )}
+      {accountsView === "wizard" && (
+        <div style={{ marginBottom: "0.75rem" }}>
+          <Btn variant="ghost" onClick={() => setAccountsView("list")}>
+            {en ? "← Back to my accounts" : "عودة إلى حساباتي ←"}
+          </Btn>
+        </div>
+      )}
+      {accountsView === "account" && selectedRow && (
+        <div style={{ marginBottom: "1rem" }}>
+          <Btn variant="ghost" onClick={() => setAccountsView("list")}>
+            {en ? "← Back to my accounts" : "عودة إلى حساباتي ←"}
+          </Btn>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 12 }} role="tablist">
+            {ACCOUNT_TABS.map((tab) => (
+              <Btn
+                key={tab.id}
+                variant={accountTab === tab.id ? "primary" : "ghost"}
+                onClick={() => applyAccountTab(selectedRow, tab.id)}
+              >
+                {en ? tab.en : tab.ar}
+              </Btn>
+            ))}
+          </div>
+          {accountTab === "trades" && (
+            <div style={{ marginTop: 12 }}>
+              <EmptyState
+                lang={lang}
+                title={en ? "Recommendations & trades live in the Recommendations section" : "التوصيات والصفقات في قسم التوصيات"}
+                hint={
+                  en
+                    ? "This account's recommendation cards and settled trades are read in the Recommendations section and register, per account and never combined."
+                    : "بطاقات توصيات هذا الحساب وصفقاته المسوّاة تُقرأ في قسم التوصيات وسجلها، لكل حساب على حدة دون جمع."
+                }
+              />
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Smart Account Onboarding wizard — independent view */}
+      {accountsView === "wizard" && (
       <Card className="glass-panel" style={{ marginBottom: "1.25rem" }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
           <SectionLabel lang={lang}>{en ? "LINK A NEW ACCOUNT" : "ربط حساب جديد"}</SectionLabel>
@@ -2674,8 +2834,10 @@ export default function AccountsPage({
           </div>
         )}
       </Card>
+      )}
 
-      {/* Registry — grouped by program/cycle, then owner (bundle S3) */}
+      {/* Registry — the selected account's page (detail view only) */}
+      {accountsView === "account" && (<>
       <div style={{ marginTop: "0.5rem" }}>
         <SectionLabel lang={lang}>{en ? "ACCOUNTS REGISTRY" : "سجل الحسابات"}</SectionLabel>
         <div className="registry-gold-rule" />
@@ -2709,13 +2871,21 @@ export default function AccountsPage({
           lang={lang}
           title={en ? "No accounts yet" : "لا حسابات بعد"}
           hint={
-            en ? "Use the form above to add your first account." : "استخدم النموذج أعلاه لإضافة أول حساب."
+            en ? "Use Link a new account to add your first account." : "استخدم ربط حساب جديد لإضافة أول حساب."
           }
         />
       )}
 
       {sourceLabel === "live" &&
-        programGroups.map((group) => (
+        programGroups
+          .map((group) => ({
+            ...group,
+            accounts: group.accounts.filter(
+              (row) => row.account_id === selectedAccountId,
+            ),
+          }))
+          .filter((group) => group.accounts.length > 0)
+          .map((group) => (
           <div key={group.key} style={{ marginBottom: "1.5rem" }}>
             <div style={{ display: "flex", alignItems: "baseline", gap: 10, flexWrap: "wrap" }}>
               <h2 style={{ fontFamily: fd(lang), fontSize: "1.05rem", fontWeight: 600, margin: 0 }}>
@@ -2930,6 +3100,7 @@ export default function AccountsPage({
                       color="#f59e0b"
                     />
                   )}
+                  {accountsView !== "account" && (<>
                   <Btn onClick={() => openEditor(row)}>
                     {open ? (en ? "Close" : "إغلاق") : en ? "Manage" : "إدارة"}
                   </Btn>
@@ -2959,6 +3130,7 @@ export default function AccountsPage({
                         : en ? "Strategy & desk" : "الاستراتيجية والمكتب"}
                     </Btn>
                   )}
+                  </>)}
                 </div>
               </div>
 
@@ -3086,8 +3258,10 @@ export default function AccountsPage({
           </div>
         ))}
 
-      {/* Competitions timeline — statuses and windows come from the
-          registered policies, never hardcoded. */}
+      </>)}
+
+      {/* Competitions timeline/management — operator mode only */}
+      {operatorMode && accountsView === "list" && (<>
       <div style={{ marginTop: "0.5rem" }}>
         <SectionLabel lang={lang}>{en ? "COMPETITIONS TIMELINE" : "الخط الزمني للمسابقات"}</SectionLabel>
         <div className="registry-gold-rule" />
@@ -3178,6 +3352,7 @@ export default function AccountsPage({
           onChanged={() => setVersion((current) => current + 1)}
         />
       </div>
+      </>)}
 
     </div>
   );

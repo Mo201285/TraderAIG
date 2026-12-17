@@ -3905,3 +3905,46 @@ def test_strategies_one_stage_pipeline_real_counts_named_unavailable():
     # Known strategies derive from the paper payload, not literals.
     assert "labPayload.paper.map" in page
     assert "لا إنتاج بعد" in page
+
+
+def test_risk_governance_health_ops_one_unified_surface():
+    """Site completion (2026-12-17): المخاطر والحوكمة as one surface --
+    حدود الحساب | الفيتو | الحوكمة والقرارات | صحة الجهاز والخدمات --
+    landing tab of the section, every indicator once from its named
+    real source, unavailable named, per account never combined, and
+    no governance/logic change (read-only; existing surfaces stay
+    behind it unchanged)."""
+    shell = _strip_comments(_read(DASH / "components" / "AppShell.tsx"))
+    assert 'items: ["risk-governance", "risk", "governance", "system", "ops"]' in shell
+    assert '"risk-governance": "monitoring_only"' in shell
+    assert "المخاطر والحوكمة الموحدة" in shell
+    assert "Unified Risk & Governance" in shell
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "RiskGovernancePage.tsx"))
+    # Four tabs in order, Arabic + English.
+    for label in ("حدود الحساب", "الفيتو", "الحوكمة والقرارات",
+                  "صحة الجهاز والخدمات", "Account Limits", "Veto",
+                  "Governance & Decisions", "Device & Service Health"):
+        assert label in page, f"unified tab {label} missing"
+    # Real sources, existing loaders only.
+    for loader in ("api.getAccounts()", "api.getAccountRiskPolicy(",
+                   "api.getRiskLimits()", "api.getRiskState()",
+                   "api.getVetoes()", "api.getChallengeStatus()",
+                   "api.getAllocationBoard()", "api.getChangeRequests()",
+                   "api.getAudit()", "api.getAgenticShadow()",
+                   "api.getSystemHealth()", "api.getLaunchReadiness()",
+                   "api.getOpsEvents(0)", "api.getAutonomousOpsStatus()"):
+        assert loader in page, f"indicator source {loader} missing"
+    # Unavailable is named with its source, never a silent zero; the
+    # per-account consumption gap and scheduled-task gap are named.
+    assert "غير متاح" in page and "Unavailable" in page
+    assert "consumptionUnavailable" in page
+    assert "scheduledUnavailable" in page
+    assert "never combined" in page or "لا جمع بين الحسابات" in page
+    # Governance boundary stated; no write path from the page.
+    assert "التعلّم يقترح والحوكمة" in page
+    assert "postJson" not in page
+    assert "api.approveChangeRequest(" not in page
+    assert "api.denyChangeRequest(" not in page
+    assert "api.updateAccountRiskPolicy(" not in page
+    assert "api.startAccountRuntime(" not in page

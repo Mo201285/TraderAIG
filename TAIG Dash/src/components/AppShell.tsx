@@ -16,6 +16,7 @@ const IntelligencePage = lazy(() => import("./pages/IntelligencePage"));
 const StrategyLabPage = lazy(() => import("./pages/StrategyLabPage"));
 const StrategiesPipelinePage = lazy(() => import("./pages/StrategiesPipelinePage"));
 const StrategyBuilderPage = lazy(() => import("./pages/StrategyBuilderPage"));
+const RiskGovernancePage = lazy(() => import("./pages/RiskGovernancePage"));
 const RiskCenterPage = lazy(() => import("./pages/RiskCenterPage"));
 const LearningPage = lazy(() => import("./pages/LearningPage"));
 const SubscriberPage = lazy(() => import("./pages/SubscriberPage"));
@@ -37,7 +38,7 @@ interface Props {
   onLogout: () => void;
 }
 
-type Page = "dashboard" | "chart" | "alerts" | "register" | "recommended-research" | "research" | "intelligence" | "strategies-pipeline" | "strategy-lab" | "builder" | "risk" | "learning" | "subscriber" | "governance" | "ops" | "system" | "developer" | "economy" | "accounts" | "services" | "offers" | "referrals" | "rea";
+type Page = "dashboard" | "chart" | "alerts" | "register" | "recommended-research" | "research" | "intelligence" | "strategies-pipeline" | "strategy-lab" | "builder" | "risk-governance" | "risk" | "learning" | "subscriber" | "governance" | "ops" | "system" | "developer" | "economy" | "accounts" | "services" | "offers" | "referrals" | "rea";
 
 const NAV_EN = [
   { id: "dashboard", label: "Command Center", icon: GridIcon },
@@ -50,6 +51,7 @@ const NAV_EN = [
   { id: "strategies-pipeline", label: "Stage Pipeline", icon: FlaskIcon },
   { id: "strategy-lab", label: "Strategy Lab", icon: FlaskIcon },
   { id: "builder", label: "Strategy Builder", icon: WandIcon },
+  { id: "risk-governance", label: "Unified Risk & Governance", icon: ShieldIcon },
   { id: "risk", label: "Risk Center", icon: ShieldIcon },
   { id: "learning", label: "Learning Center", icon: BookIcon },
   { id: "subscriber", label: "Subscriber", icon: StarIcon },
@@ -76,6 +78,7 @@ const NAV_AR = [
   { id: "strategies-pipeline", label: "خط المراحل" },
   { id: "strategy-lab", label: "مختبر الاستراتيجيات" },
   { id: "builder", label: "منشئ الاستراتيجيات" },
+  { id: "risk-governance", label: "المخاطر والحوكمة الموحدة" },
   { id: "risk", label: "مركز المخاطر" },
   { id: "learning", label: "مركز التعلم" },
   { id: "subscriber", label: "المشترك" },
@@ -109,7 +112,7 @@ const SECTIONS = [
   { id: "strategies", labelEn: "Strategies", labelAr: "الاستراتيجيات",
     items: ["strategies-pipeline", "strategy-lab", "builder", "research", "intelligence", "learning"] },
   { id: "risk-governance", labelEn: "Risk & Governance", labelAr: "المخاطر والحوكمة",
-    items: ["risk", "governance", "system", "ops"] },
+    items: ["risk-governance", "risk", "governance", "system", "ops"] },
   { id: "services-section", labelEn: "Services", labelAr: "الخدمات",
     items: ["subscriber", "services", "offers", "referrals"] },
 ] as const;
@@ -130,6 +133,7 @@ const PAGE_STATUS: Record<string, SurfaceStatus> = {
   research: "propose_only",
   intelligence: "propose_only",
   learning: "on_device",
+  "risk-governance": "monitoring_only",
   risk: "monitoring_only",
   governance: "propose_only",
   system: "monitoring_only",
@@ -730,6 +734,9 @@ export default function AppShell({ user, lang, onLangToggle, onLogout }: Props) 
             )}
             {page === "strategy-lab" && <StrategyLabPage lang={lang} />}
             {page === "builder" && <StrategyBuilderPage lang={lang} />}
+            {page === "risk-governance" && (
+              <RiskGovernancePage lang={lang} onNavigate={(p) => setPage(p as Page)} />
+            )}
             {page === "risk" && <RiskCenterPage lang={lang} />}
             {page === "learning" && <LearningPage lang={lang} />}
             {page === "subscriber" && <SubscriberPage lang={lang} user={user} />}

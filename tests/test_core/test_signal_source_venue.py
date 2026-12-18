@@ -134,7 +134,7 @@ class _FakeAdapter:
     def sync_history(self, days=None):
         self.history_days.append(days)
 
-    def place_position(self, candidate, decision_kind):
+    def place_position(self, candidate, decision_kind, **kwargs):
         return self.result
 
 

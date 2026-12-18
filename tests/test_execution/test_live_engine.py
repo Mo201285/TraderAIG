@@ -111,7 +111,7 @@ class FakeAdapter:
     def sync_history(self, days=None):
         self.history_days.append(days)
 
-    def place_position(self, candidate, decision_kind):
+    def place_position(self, candidate, decision_kind, **kwargs):
         if self.result is None:
             self._last_error = "AutoTrading disabled by client"
         return self.result

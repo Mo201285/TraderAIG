@@ -721,7 +721,14 @@ class WorkerState:
                 priority=frame["priority"],
                 strategy_id=frame["strategy_id"],
             )
-            pos = adapter.place_position(candidate, RiskDecisionKind.APPROVED)
+            # The canonical Truth Chain order_id travels in the frame
+            # from the main process; the deterministic fallback is the
+            # same id this worker persists below. Either way the
+            # executor stamps key on it, never on candidate_id alone.
+            order_id = str(payload.get("order_id") or "").strip() \
+                or f"wk:{self.account_id}:{candidate_id}"
+            pos = adapter.place_position(
+                candidate, RiskDecisionKind.APPROVED, order_id=order_id)
             if pos is None:
                 err = (adapter.status() or {}).get("last_error") or "order rejected"
                 self.last_error = err
@@ -729,6 +736,7 @@ class WorkerState:
                         "duplicate": False}
 
             pos.account_id = self.account_id
+            pos.order_id = order_id
             pos.venue = "mt5"
             pos.venue_position_ref = str(pos.position_id)
             if not getattr(pos, "strategy_id", None) and frame.get("strategy_id"):
@@ -741,7 +749,21 @@ class WorkerState:
                 from types import SimpleNamespace
                 from execution.trade_persistence import persist_order, persist_position
                 now_ts = time.time()
-                order_id = str(payload.get("order_id") or "").strip() or f"wk:{self.account_id}:{candidate_id}"
+                # Persist submitted_at as the stamped venue submit
+                # when telemetry captured it; otherwise the fill-time
+                # approximation this path has always used.
+                submitted_ts = now_ts
+                bundle = getattr(adapter, "_last_execution_stamps", None)
+                if isinstance(bundle, dict) \
+                        and bundle.get("order_id") == order_id \
+                        and bundle.get("submit_time"):
+                    try:
+                        from datetime import datetime
+                        submitted_ts = datetime.fromisoformat(
+                            str(bundle["submit_time"]).replace(
+                                "Z", "+00:00")).timestamp()
+                    except ValueError:
+                        submitted_ts = now_ts
                 order = SimpleNamespace(
                     order_id=order_id,
                     account_id=self.account_id,
@@ -761,12 +783,11 @@ class WorkerState:
                     thesis_id=frame.get("thesis_id") or candidate_id,
                     strategy_id=frame.get("strategy_id") or "",
                     risk_decision_id=str(payload.get("risk_decision_id") or ""),
-                    created_at=now_ts,
+                    created_at=submitted_ts,
                     updated_at=now_ts,
                 )
                 persist_order(order, account_id=self.account_id, venue="mt5")
-                if not getattr(pos, "order_id", None):
-                    setattr(pos, "order_id", order.order_id)
+                setattr(pos, "order_id", order.order_id)
                 persist_position(pos, account_id=self.account_id, venue="mt5")
             except Exception:  # noqa: BLE001
                 pass

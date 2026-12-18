@@ -48,6 +48,7 @@ class FakeAdapter:
 
     def __init__(self, *, fail: bool = False) -> None:
         self.calls = []
+        self.order_ids = []
         self.candle_calls = []
         self.quote_calls = []
         self.fail = fail
@@ -58,8 +59,9 @@ class FakeAdapter:
     def connect(self) -> bool:
         return True
 
-    def place_position(self, candidate, decision_kind):
+    def place_position(self, candidate, decision_kind, **kwargs):
         self.calls.append((candidate, decision_kind))
+        self.order_ids.append(kwargs.get("order_id"))
         if self.fail:
             self._last_error = "no money"
             return None
@@ -208,6 +210,16 @@ def test_place_tags_the_returned_position_with_its_account():
     result = state.place(_frame())
     assert result["position"]["account_id"] == ACCOUNT_A
     assert result["position"]["venue"] == "mt5"
+
+
+def test_place_passes_truth_chain_order_id_to_executor():
+    adapter = FakeAdapter()
+    state = WorkerState(ACCOUNT_A)
+    state.attach(adapter)
+    result = state.place(_frame(order_id="order-truth-9"))
+    assert result["ok"] is True
+    assert adapter.order_ids == ["order-truth-9"]
+    assert result["position"]["order_id"] == "order-truth-9"
 
 
 def test_place_refuses_when_no_terminal_is_attached():
@@ -426,7 +438,7 @@ def test_executor_routes_to_the_worker_and_never_touches_the_local_terminal(
     endpoint = WorkerEndpoint(ACCOUNT_B, port)
 
     class LocalMustNotTrade(FakeAdapter):
-        def place_position(self, candidate, decision_kind):  # pragma: no cover
+        def place_position(self, candidate, decision_kind, **kwargs):  # pragma: no cover
             raise AssertionError("local terminal must not trade for ACCOUNT_B")
 
         def _lazy_connect_if_possible(self):
@@ -451,7 +463,7 @@ def test_worker_failure_is_an_error_not_a_fallback(
     port = worker_server(worker)
 
     class LocalMustNotTrade(FakeAdapter):
-        def place_position(self, candidate, decision_kind):  # pragma: no cover
+        def place_position(self, candidate, decision_kind, **kwargs):  # pragma: no cover
             raise AssertionError("must not fall back to the local terminal")
 
         def _lazy_connect_if_possible(self):
@@ -625,7 +637,7 @@ def test_stale_worker_never_falls_back_to_local_terminal(
             "pid": 4242, "process_alive": False})
 
     class LocalMustNotTrade(FakeAdapter):
-        def place_position(self, candidate, decision_kind):  # pragma: no cover
+        def place_position(self, candidate, decision_kind, **kwargs):  # pragma: no cover
             raise AssertionError("a dead worker must not route locally")
 
         def _lazy_connect_if_possible(self):  # pragma: no cover
@@ -643,7 +655,7 @@ def test_stale_worker_never_falls_back_to_local_terminal(
 
 def test_worker_lookup_failure_never_falls_back_to_local_terminal(fresh_state):
     class LocalMustNotTrade(FakeAdapter):
-        def place_position(self, candidate, decision_kind):  # pragma: no cover
+        def place_position(self, candidate, decision_kind, **kwargs):  # pragma: no cover
             raise AssertionError("lookup failure must not route to local terminal")
 
         def _lazy_connect_if_possible(self):
@@ -761,7 +773,7 @@ def test_executor_recovers_a_fill_whose_reply_was_lost(
     monkeypatch.setattr(mt5_module.time, "sleep", lambda *_a: None)
 
     class LocalMustNotTrade(FakeAdapter):
-        def place_position(self, candidate, decision_kind):  # pragma: no cover
+        def place_position(self, candidate, decision_kind, **kwargs):  # pragma: no cover
             raise AssertionError("local terminal must not trade for ACCOUNT_B")
 
         def _lazy_connect_if_possible(self):  # pragma: no cover
@@ -797,7 +809,7 @@ def test_executor_still_fails_closed_when_the_worker_is_truly_down(
     monkeypatch.setattr(mt5_module.time, "sleep", lambda *_a: None)
 
     class LocalMustNotTrade(FakeAdapter):
-        def place_position(self, candidate, decision_kind):  # pragma: no cover
+        def place_position(self, candidate, decision_kind, **kwargs):  # pragma: no cover
             raise AssertionError("local terminal must not trade for ACCOUNT_B")
 
         def _lazy_connect_if_possible(self):  # pragma: no cover

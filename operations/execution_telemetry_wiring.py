@@ -159,30 +159,58 @@ def attempt_from_truth_chain(
     if quantity is None or quantity <= 0:
         raise TelemetryError("telemetry_quantity_required",
                              "requested quantity must be positive")
+    stamp_submit = None
     if stamps:
+        # A stamp bundle is evidence for exactly one durable order.
+        # Candidate lineage alone is not the join: retries can share a
+        # candidate, so the canonical order_id must be present and
+        # every identity field the bundle carries must agree.
+        if not str(stamps.get("order_id") or "").strip():
+            raise TelemetryError(
+                "telemetry_stamp_order_id_required",
+                "stamp bundle is not linked to a Truth Chain order_id")
+        expected = {
+            "account_id": account_id,
+            "venue": venue,
+            "order_id": order_id,
+            "candidate_id": str(order.get("candidate_id") or "").strip(),
+            "symbol": symbol,
+            "side": side,
+        }
+        for field, want in expected.items():
+            got = str(stamps.get(field) or "").strip()
+            if field == "side":
+                got = _SIDE.get(got.lower(), got)
+            if got and want and got != want:
+                raise TelemetryError(
+                    "telemetry_stamp_identity_mismatch:%s" % field,
+                    "stamp bundle belongs to another attempt; "
+                    "never merged")
         decision_quote = decision_quote or stamps.get("decision_quote")
         decision_time = decision_time or stamps.get("decision_time")
         ack_time = ack_time or stamps.get("ack_time")
         if risk_distance is None:
             risk_distance = stamps.get("risk_distance")
         stamp_submit = _ts(stamps.get("submit_time"))
-        order_submit = _ts(order.get("submitted_at",
-                                     order.get("created_at")))
-        if stamp_submit is not None and order_submit is not None \
-                and stamp_submit != order_submit:
-            raise TelemetryError(
-                "telemetry_stamp_submit_mismatch",
-                "submit stamp disagrees with the durable order")
         stamp_ref = str(stamps.get("venue_order_ref") or "").strip()
         order_ref = str(order.get("venue_order_ref") or "").strip()
         if stamp_ref and order_ref and stamp_ref != order_ref:
             raise TelemetryError(
                 "telemetry_stamp_order_mismatch",
                 "ack stamp belongs to another venue order")
-    submitted = _ts(order.get("submitted_at", order.get("created_at")))
-    if submitted is None:
+    order_submitted = _ts(order.get("submitted_at",
+                                    order.get("created_at")))
+    if order_submitted is None:
         raise TelemetryError("telemetry_submit_time_required",
                              "submitted_at must be epoch or tz-aware")
+    if stamp_submit is not None and stamp_submit < order_submitted:
+        raise TelemetryError(
+            "telemetry_stamp_submit_before_order",
+            "submit stamp predates the durable order; never merged")
+    # The durable row is created as order intent before dispatch;
+    # the stamp is the actual venue submit. Use the stamp for
+    # submit-relative latency/fill chronology when linked.
+    submitted = stamp_submit or order_submitted
 
     venue_ref = str(order.get("venue_order_ref") or "").strip()
     fills: List[Dict[str, Any]] = []
@@ -254,6 +282,8 @@ def attempt_from_truth_chain(
 
     return {
         "attempt_id": order_id,
+        "order_id": order_id,
+        "candidate_id": str(order.get("candidate_id") or ""),
         "account_id": account_id,
         "venue": venue,
         "symbol": symbol,

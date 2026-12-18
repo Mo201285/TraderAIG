@@ -44,9 +44,8 @@ them when known. They are never reconstructed after the fact.
 ## Activation gates (separate decisions)
 
 1. Merge + deploy (Mohamed's tap).
-2. Executor evidence stamps for quote/decision/ack.
-3. Flag `TRADERAIG_EXECUTION_TELEMETRY=1` activation.
-4. Any surface or learning consumer — propose-only, governance
+2. Flag `TRADERAIG_EXECUTION_TELEMETRY=1` activation.
+3. Any surface or learning consumer — propose-only, governance
    decides; December accounts monitor-only.
 
 ## Executor evidence stamps (prepared 2026-12-18)
@@ -63,7 +62,18 @@ before dispatch, ack when the venue result returns. The bundle is
 held in memory as `_last_execution_stamps` only; no store or surface
 is wired. Flag off returns before importing telemetry code, reading
 the clock, or resolving identity, and stamp failures never block or
-alter execution. Stamps key on `candidate_id` because the adapter
-does not receive the durable `order_id`; joining to the Truth Chain
-order remains a named gap. Close/modify and CEX executors are not
-wired. Merge, deploy and flag activation remain separate decisions.
+alter execution.
+
+Stamps now key on the durable Truth Chain `order_id` (candidate_id
+is carried as lineage only): `LiveMT5Executor` passes the order it
+created and persisted before local dispatch, and the worker rail
+passes the frame's `order_id` (or the same deterministic fallback id
+it persists). The bundle carries account/venue/order/candidate/
+symbol/side, and `attempt_from_truth_chain(stamps=...)` refuses an
+unlinked bundle or one whose identity disagrees with the durable
+order, by name, never merged. The durable row is order intent
+created before dispatch, so submit-relative metrics use the stamped
+venue-submit time; a stamp predating the durable order is refused.
+Without an `order_id` no stamp is taken. Close/modify and CEX
+executors are not wired, and no store/surface consumes the bundle
+yet. Merge, deploy and flag activation remain separate decisions.

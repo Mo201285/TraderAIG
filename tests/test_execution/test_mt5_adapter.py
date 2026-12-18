@@ -788,12 +788,15 @@ def test_telemetry_caller_flag_on_stamps_decision_submit_ack(
     monkeypatch.setenv("TRADERAIG_EXECUTION_TELEMETRY", "1")
     _telemetry_fill_setup(monkeypatch, adapter)
     adapter._account_id_override = "acct-1"
+    candidate = _candidate(strategy_id="xauusd:loop:v1",
+                           strategy_stage="production")
     pos = adapter.place_position(
-        _candidate(strategy_id="xauusd:loop:v1",
-                   strategy_stage="production"),
-        RiskDecisionKind.APPROVED)
+        candidate, RiskDecisionKind.APPROVED,
+        order_id="order-truth-1")
     assert pos is not None
     bundle = adapter._last_execution_stamps
+    assert bundle["order_id"] == "order-truth-1"
+    assert bundle["candidate_id"] == candidate.candidate_id
     assert bundle["decision_quote"] == {
         "bid": 1999.9, "ask": 2000.1,
         "quote_time": bundle["decision_time"]}
@@ -802,6 +805,19 @@ def test_telemetry_caller_flag_on_stamps_decision_submit_ack(
     assert bundle["venue_order_ref"] == "777"
     assert bundle["risk_distance"] == 10.0
     assert bundle["live_effect"] == "none"
+
+
+def test_telemetry_without_order_id_never_keys_on_candidate(
+        monkeypatch, adapter):
+    monkeypatch.setenv("TRADERAIG_EXECUTION_TELEMETRY", "1")
+    _telemetry_fill_setup(monkeypatch, adapter)
+    adapter._account_id_override = "acct-1"
+    pos = adapter.place_position(
+        _candidate(strategy_id="xauusd:loop:v1",
+                   strategy_stage="production"),
+        RiskDecisionKind.APPROVED)
+    assert pos is not None and pos.position_id == "777"
+    assert adapter._last_execution_stamps is None
 
 
 def test_telemetry_stamp_failure_never_blocks_fill(monkeypatch, adapter):

@@ -11,7 +11,7 @@ from operations.execution_telemetry_wiring import (  # noqa: E402
     TelemetryError, attempt_from_truth_chain, measure_attempt)
 
 ID = dict(account_id="a1", venue="mt5", order_id="o1",
-          symbol="EURUSD", side="buy")
+          candidate_id="c1", symbol="EURUSD", side="buy")
 
 
 def _stamps():
@@ -35,9 +35,11 @@ def test_flag_off_refuses(monkeypatch):
 
 def test_bundle_measures_spread_slippage_latency():
     bundle = stamp_bundle(*_stamps(), enabled=True)
+    # Durable intent predates the stamped venue submit; linkage is
+    # by order_id, and submit-relative metrics use the stamp.
     order = {**ID, "requested_qty": 1.0, "status": "filled",
              "venue_order_ref": "v1",
-             "submitted_at": "2026-12-18T10:00:02Z"}
+             "submitted_at": "2026-12-18T10:00:00Z"}
     deal = {"account_id": "a1", "venue": "mt5",
             "venue_order_ref": "v1", "deal_kind": "entry",
             "price": 1.1004, "qty": 1.0, "fee": 0.0,
@@ -84,3 +86,33 @@ def test_stamp_disagreeing_with_order_refused():
         attempt_from_truth_chain(order, [], stamps=bundle,
                                  enabled=True)
     assert exc.value.code == "telemetry_stamp_order_mismatch"
+
+
+def test_bundle_carries_truth_chain_identity():
+    bundle = stamp_bundle(*_stamps(), enabled=True)
+    assert bundle["order_id"] == "o1"
+    assert bundle["candidate_id"] == "c1"
+    assert bundle["account_id"] == "a1"
+
+
+def test_bundle_for_another_order_refused():
+    bundle = stamp_bundle(*_stamps(), enabled=True)
+    order = {**ID, "order_id": "o2", "requested_qty": 1.0,
+             "venue_order_ref": "v1",
+             "submitted_at": "2026-12-18T10:00:00Z"}
+    with pytest.raises(TelemetryError) as exc:
+        attempt_from_truth_chain(order, [], stamps=bundle,
+                                 enabled=True)
+    assert exc.value.code == \
+        "telemetry_stamp_identity_mismatch:order_id"
+
+
+def test_unlinked_bundle_refused():
+    bundle = stamp_bundle(*_stamps(), enabled=True)
+    bundle.pop("order_id")
+    order = {**ID, "requested_qty": 1.0, "venue_order_ref": "v1",
+             "submitted_at": "2026-12-18T10:00:00Z"}
+    with pytest.raises(TelemetryError) as exc:
+        attempt_from_truth_chain(order, [], stamps=bundle,
+                                 enabled=True)
+    assert exc.value.code == "telemetry_stamp_order_id_required"

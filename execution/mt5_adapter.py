@@ -883,7 +883,8 @@ class MT5Adapter:
         return os.getenv("TRADERAIG_EXECUTION_TELEMETRY", "0").strip().lower() in (
             "1", "true", "yes", "on")
 
-    def _stamp_decision(self, candidate: TradeCandidate, tick: Any):
+    def _stamp_decision(self, candidate: TradeCandidate, tick: Any,
+                        order_id: Optional[str] = None):
         """Record decision quote evidence; never alter execution.
 
         Flag off returns before importing telemetry code, reading the
@@ -892,6 +893,13 @@ class MT5Adapter:
         """
         self._last_execution_stamps = None
         if not self._execution_telemetry_enabled():
+            return None
+        if not str(order_id or "").strip():
+            # Candidate lineage is not a Truth Chain join. Without
+            # the durable order_id, measurement stays absent rather
+            # than keying evidence to the wrong attempt.
+            log.warning("execution telemetry decision stamp skipped: %s",
+                        "telemetry_stamp_order_id_required")
             return None
         try:
             from datetime import datetime, timezone
@@ -902,7 +910,8 @@ class MT5Adapter:
             risk = abs(entry - stop) if entry and stop else None
             return decision_stamp(
                 account_id=self._scoped_account_id(), venue="mt5",
-                order_id=candidate.candidate_id, symbol=candidate.symbol,
+                order_id=str(order_id), candidate_id=candidate.candidate_id,
+                symbol=candidate.symbol,
                 side=candidate.direction.value, bid=tick.bid, ask=tick.ask,
                 quote_time=now.isoformat(), decision_time=now.isoformat(),
                 strategy_id=candidate.strategy_id or "",
@@ -922,7 +931,9 @@ class MT5Adapter:
                 ack_stamp, stamp_bundle, submit_stamp)
             identity = dict(
                 account_id=decision["account_id"], venue="mt5",
-                order_id=candidate.candidate_id, symbol=candidate.symbol,
+                order_id=decision["order_id"],
+                candidate_id=candidate.candidate_id,
+                symbol=candidate.symbol,
                 side=candidate.direction.value)
             submit = submit_stamp(**identity, submit_time=submit_time,
                                   enabled=True)
@@ -940,7 +951,8 @@ class MT5Adapter:
 
     def place_position(self, candidate: TradeCandidate,
                        decision_kind: RiskDecisionKind,
-                       policy: Optional[RiskPolicy] = None) -> Optional[PositionState]:
+                       policy: Optional[RiskPolicy] = None,
+                       order_id: Optional[str] = None) -> Optional[PositionState]:
         """Execute an approved candidate on the live terminal."""
         mt5 = _mt5()
         # Each attempt speaks for itself: a refusal from an earlier attempt
@@ -1004,7 +1016,7 @@ class MT5Adapter:
         if candidate.take_profit and candidate.take_profit > 0:
             request["tp"] = float(candidate.take_profit)
 
-        evidence_decision = self._stamp_decision(candidate, tick)
+        evidence_decision = self._stamp_decision(candidate, tick, order_id)
         submit_time = None
         if evidence_decision is not None:
             from datetime import datetime, timezone
@@ -2118,7 +2130,8 @@ class LiveMT5Executor:
                                  "MT5 terminal not reachable")
             return ticket
 
-        pos = self._adapter.place_position(candidate, decision.kind)
+        pos = self._adapter.place_position(candidate, decision.kind,
+                                           order_id=order.order_id)
         if pos is None:
             # The adapter knows why it refused: governance gate, transport
             # problem, or a broker refusal. Carrying that class forward is
@@ -2152,8 +2165,7 @@ class LiveMT5Executor:
             if pos is not None:
                 if not getattr(pos, "account_id", "") and acct:
                     pos.account_id = acct
-                if not getattr(pos, "order_id", None):
-                    pos.order_id = order.order_id
+                pos.order_id = order.order_id
                 if not getattr(pos, "strategy_id", None):
                     pos.strategy_id = getattr(order, "strategy_id", None)
                 _persist_position(pos, account_id=acct, venue="mt5")
@@ -2370,7 +2382,7 @@ class LiveMT5Executor:
             current_price=float(row.get("current_price") or entry),
             sl=(float(row["sl"]) if row.get("sl") else None),
             tp=(float(row["tp"]) if row.get("tp") else None),
-            order_id=(candidate.candidate_id if candidate else row.get("order_id")),
+            order_id=(row.get("order_id") or None),
             strategy_id=(row.get("strategy_id")
                          or (candidate.strategy_id if candidate else None)),
             account_id=account_id,

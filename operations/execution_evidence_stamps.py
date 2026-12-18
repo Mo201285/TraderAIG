@@ -37,15 +37,18 @@ def _gate(enabled: Optional[bool]) -> None:
 
 
 def _identity(account_id: Any, venue: Any, order_id: Any,
-              symbol: Any, side: Any) -> Dict[str, str]:
+              symbol: Any, side: Any,
+              candidate_id: Any = "") -> Dict[str, str]:
     ident = {
         "account_id": str(account_id or "").strip(),
         "venue": str(venue or "").strip(),
         "order_id": str(order_id or "").strip(),
+        "candidate_id": str(candidate_id or "").strip(),
         "symbol": str(symbol or "").strip(),
         "side": _SIDE.get(str(side or "").strip().lower(), ""),
     }
-    if not all(ident.values()):
+    if not all(ident[field] for field in
+               ("account_id", "venue", "order_id", "symbol", "side")):
         raise TelemetryError(
             "stamp_identity_required",
             "a stamp needs account_id, venue, order_id, symbol, side")
@@ -53,13 +56,15 @@ def _identity(account_id: Any, venue: Any, order_id: Any,
 
 
 def decision_stamp(*, account_id: Any, venue: Any, order_id: Any,
-                   symbol: Any, side: Any, bid: Any, ask: Any,
+                   symbol: Any, side: Any, candidate_id: Any = "",
+                   bid: Any, ask: Any,
                    quote_time: Any, decision_time: Any,
                    strategy_id: Any = "", risk_distance: Any = None,
                    enabled: Optional[bool] = None) -> Dict[str, Any]:
     """Decision moment with the bid/ask known at that moment."""
     _gate(enabled)
-    ident = _identity(account_id, venue, order_id, symbol, side)
+    ident = _identity(account_id, venue, order_id, symbol, side,
+                      candidate_id)
     bid_n, ask_n = _num(bid), _num(ask)
     quote_t, decision_t = _ts(quote_time), _ts(decision_time)
     if bid_n is None or ask_n is None or bid_n <= 0 or ask_n < bid_n \
@@ -88,10 +93,12 @@ def decision_stamp(*, account_id: Any, venue: Any, order_id: Any,
 
 
 def submit_stamp(*, account_id: Any, venue: Any, order_id: Any,
-                 symbol: Any, side: Any, submit_time: Any,
+                 symbol: Any, side: Any, candidate_id: Any = "",
+                 submit_time: Any,
                  enabled: Optional[bool] = None) -> Dict[str, Any]:
     _gate(enabled)
-    ident = _identity(account_id, venue, order_id, symbol, side)
+    ident = _identity(account_id, venue, order_id, symbol, side,
+                      candidate_id)
     submit_t = _ts(submit_time)
     if submit_t is None:
         raise TelemetryError("stamp_submit_time_required",
@@ -101,11 +108,13 @@ def submit_stamp(*, account_id: Any, venue: Any, order_id: Any,
 
 
 def ack_stamp(*, account_id: Any, venue: Any, order_id: Any,
-              symbol: Any, side: Any, ack_time: Any,
+              symbol: Any, side: Any, candidate_id: Any = "",
+              ack_time: Any,
               venue_order_ref: Any = "",
               enabled: Optional[bool] = None) -> Dict[str, Any]:
     _gate(enabled)
-    ident = _identity(account_id, venue, order_id, symbol, side)
+    ident = _identity(account_id, venue, order_id, symbol, side,
+                      candidate_id)
     ack_t = _ts(ack_time)
     if ack_t is None:
         raise TelemetryError("stamp_ack_time_required",
@@ -137,8 +146,8 @@ def stamp_bundle(decision: Optional[Dict[str, Any]] = None,
                              "one stamp per kind, in order")
     first = stamps[0]
     for stamp in stamps[1:]:
-        for field in ("account_id", "venue", "order_id", "symbol",
-                      "side"):
+        for field in ("account_id", "venue", "order_id",
+                      "candidate_id", "symbol", "side"):
             if stamp.get(field) != first.get(field):
                 raise TelemetryError(
                     "stamp_identity_mismatch:%s" % field,
@@ -156,6 +165,12 @@ def stamp_bundle(decision: Optional[Dict[str, Any]] = None,
         raise TelemetryError("stamp_ack_before_decision",
                              "chronology violation is refused")
     return {
+        "account_id": first.get("account_id", ""),
+        "venue": first.get("venue", ""),
+        "order_id": first.get("order_id", ""),
+        "candidate_id": first.get("candidate_id", ""),
+        "symbol": first.get("symbol", ""),
+        "side": first.get("side", ""),
         "decision_quote": decision.get("quote") if decision else None,
         "decision_time": decision.get("decision_time")
         if decision else None,

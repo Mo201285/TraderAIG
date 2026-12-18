@@ -113,7 +113,7 @@ class _RefusingAdapter:
     def _lazy_connect_if_possible(self) -> bool:
         return True
 
-    def place_position(self, candidate, decision_kind):
+    def place_position(self, candidate, decision_kind, **kwargs):
         self._last_rejection = RejectionReason.venue_send(self.reason)
         return None
 
@@ -370,7 +370,7 @@ class _CountingAdapter(_RefusingAdapter):
         super().__init__(reason)
         self.place_calls = 0
 
-    def place_position(self, candidate, decision_kind):
+    def place_position(self, candidate, decision_kind, **kwargs):
         self.place_calls += 1
         return super().place_position(candidate, decision_kind)
 

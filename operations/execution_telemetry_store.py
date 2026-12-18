@@ -13,9 +13,10 @@ same attempt is refused by name and never overwrites the first
 measurement. The operator snapshot groups strictly per account
 (alias only) and never combines totals across accounts. Nothing
 here submits, cancels, sizes, promotes, clears, consents or
-changes risk; ``live_effect`` is always ``"none"``. No executor
-writer caller is wired by this module: merge, deploy, flag
-activation and any writer remain separate decisions.
+changes risk; ``live_effect`` is always ``"none"``. The writer in
+``operations.execution_telemetry_writer`` is prepared behind the
+same flag; merge, deploy and flag activation remain separate
+decisions.
 """
 from __future__ import annotations
 

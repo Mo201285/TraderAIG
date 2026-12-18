@@ -832,6 +832,63 @@ def test_telemetry_stamp_failure_never_blocks_fill(monkeypatch, adapter):
     assert adapter._last_execution_stamps is None
 
 
+def test_telemetry_writer_flag_off_never_called(monkeypatch, adapter):
+    monkeypatch.delenv("TRADERAIG_EXECUTION_TELEMETRY", raising=False)
+    _telemetry_fill_setup(monkeypatch, adapter)
+    monkeypatch.setattr(
+        "operations.execution_telemetry_writer."
+        "write_execution_telemetry_best_effort",
+        lambda **kw: (_ for _ in ()).throw(AssertionError("called")))
+    pos = adapter.place_position(
+        _candidate(strategy_id="xauusd:loop:v1",
+                   strategy_stage="production"),
+        RiskDecisionKind.APPROVED, order_id="order-truth-1")
+    assert pos is not None and pos.position_id == "777"
+    assert adapter._pending_execution_stamps == {}
+
+
+def test_telemetry_writer_failure_never_blocks_fill(monkeypatch, adapter):
+    monkeypatch.setenv("TRADERAIG_EXECUTION_TELEMETRY", "1")
+    _telemetry_fill_setup(monkeypatch, adapter)
+    adapter._account_id_override = "acct-1"
+    monkeypatch.setattr(
+        "operations.execution_telemetry_writer."
+        "write_execution_telemetry_best_effort",
+        lambda **kw: (_ for _ in ()).throw(RuntimeError("store down")))
+    pos = adapter.place_position(
+        _candidate(strategy_id="xauusd:loop:v1",
+                   strategy_stage="production"),
+        RiskDecisionKind.APPROVED, order_id="order-truth-1")
+    assert pos is not None and pos.position_id == "777"
+    pending = adapter._pending_execution_stamps["order-truth-1"]
+    assert pending["attempts"] == 1
+
+
+def test_telemetry_pending_bundle_retries_until_written(
+        monkeypatch, adapter):
+    monkeypatch.setenv("TRADERAIG_EXECUTION_TELEMETRY", "1")
+    adapter._pending_execution_stamps = {
+        "order-1": {
+            "stamps": {"account_id": "acct-1", "order_id": "order-1"},
+            "terminal_reason": "", "attempts": 0}}
+    outcomes = iter([
+        {"state": "deferred", "code": "telemetry_deals_not_ingested",
+         "written": False, "live_effect": "none"},
+        {"state": "written", "code": "telemetry_recorded",
+         "written": True, "live_effect": "none"},
+    ])
+    monkeypatch.setattr(
+        "operations.execution_telemetry_writer."
+        "write_execution_telemetry_best_effort",
+        lambda **kw: next(outcomes))
+    first = adapter._write_execution_telemetry("order-1")
+    assert first["state"] == "deferred"
+    assert "order-1" in adapter._pending_execution_stamps
+    second = adapter._write_execution_telemetry()
+    assert second["state"] == "written"
+    assert adapter._pending_execution_stamps == {}
+
+
 def test_the_fill_log_reports_the_booked_price_not_zero(monkeypatch, adapter):
     """`OrderSendResult.price` reads 0.0 for market sends on this build, so the
     audit line said every live trade filled at 0.0. Log the price the terminal

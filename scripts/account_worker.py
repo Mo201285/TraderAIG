@@ -732,6 +732,13 @@ class WorkerState:
             if pos is None:
                 err = (adapter.status() or {}).get("last_error") or "order rejected"
                 self.last_error = err
+                try:
+                    writer = getattr(
+                        adapter, "_write_execution_telemetry", None)
+                    if writer is not None:
+                        writer(order_id)
+                except Exception:  # noqa: BLE001 - measurement only
+                    pass
                 return {"ok": False, "status": 502, "error": err,
                         "duplicate": False}
 
@@ -790,6 +797,13 @@ class WorkerState:
                 setattr(pos, "order_id", order.order_id)
                 persist_position(pos, account_id=self.account_id, venue="mt5")
             except Exception:  # noqa: BLE001
+                pass
+            try:
+                writer = getattr(
+                    adapter, "_write_execution_telemetry", None)
+                if writer is not None:
+                    writer(order_id)
+            except Exception:  # noqa: BLE001 - measurement only
                 pass
 
             result = {

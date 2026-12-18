@@ -131,6 +131,10 @@ class MT5Adapter:
         # problem is never recorded as a broken idea.
         self._last_rejection: Optional[RejectionReason] = None
         self._last_execution_stamps: Optional[Dict[str, Any]] = None
+        # Stamp bundles awaiting a terminal Truth Chain state (order
+        # row persisted + entry deals ingested) before the telemetry
+        # writer may store them. Bounded; measurement only.
+        self._pending_execution_stamps: Dict[str, Dict[str, Any]] = {}
         self._connected_at: Optional[float] = None
         self._sync_stats: Dict[str, Any] = {}
         self._stop = threading.Event()
@@ -943,11 +947,78 @@ class MT5Adapter:
                     **identity, ack_time=datetime.now(timezone.utc).isoformat(),
                     venue_order_ref=getattr(result, "order", "") or "",
                     enabled=True)
-            self._last_execution_stamps = stamp_bundle(
-                decision, submit, ack, enabled=True)
+            bundle = stamp_bundle(decision, submit, ack, enabled=True)
+            self._last_execution_stamps = bundle
+            pending = getattr(self, "_pending_execution_stamps", None)
+            if pending is None:
+                pending = self._pending_execution_stamps = {}
+            pending[str(bundle.get("order_id") or "")] = {
+                "stamps": bundle, "terminal_reason": "", "attempts": 0}
+            while len(pending) > 256:
+                pending.pop(next(iter(pending)))
         except Exception as exc:  # noqa: BLE001 - measurement only
             log.warning("execution telemetry submit/ack stamp skipped: %s",
                         getattr(exc, "code", type(exc).__name__))
+
+    def _note_telemetry_terminal(self, order_id: Optional[str],
+                                 reason: str) -> None:
+        pending = getattr(self, "_pending_execution_stamps", None) or {}
+        entry = pending.get(str(order_id or ""))
+        if entry is not None and reason:
+            entry["terminal_reason"] = str(reason)
+
+    def _write_execution_telemetry(
+            self, order_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Best-effort telemetry write for pending stamp bundles.
+
+        Flag off returns before importing writer/persistence code.
+        A deferred bundle (order row or entry deals not yet in the
+        Truth Chain) stays pending for the next history sync; a
+        written or permanently refused bundle leaves the queue.
+        Failure is logged by code and swallowed: measurement can
+        never block or alter execution.
+        """
+        if not self._execution_telemetry_enabled():
+            return None
+        pending = getattr(self, "_pending_execution_stamps", None) or {}
+        if not pending:
+            return None
+        order_ids = ([str(order_id)] if order_id
+                     else list(pending.keys()))
+        last = None
+        for oid in order_ids:
+            entry = pending.get(oid)
+            if entry is None:
+                continue
+            try:
+                from operations.execution_telemetry_writer import (
+                    write_execution_telemetry_best_effort)
+                stamps = entry.get("stamps") or {}
+                last = write_execution_telemetry_best_effort(
+                    account_id=str(stamps.get("account_id") or ""),
+                    order_id=oid, stamps=stamps,
+                    terminal_reason=str(
+                        entry.get("terminal_reason") or ""),
+                    enabled=True)
+            except Exception as exc:  # noqa: BLE001 - measurement only
+                last = {"state": "failed",
+                        "code": "telemetry_writer_failed:%s"
+                                % type(exc).__name__,
+                        "written": False, "live_effect": "none"}
+                log.warning("execution telemetry writer skipped: %s",
+                            last["code"])
+            state = str((last or {}).get("state") or "")
+            if state in ("written", "refused", "disabled"):
+                pending.pop(oid, None)
+            else:
+                entry["attempts"] = int(entry.get("attempts") or 0) + 1
+                if entry["attempts"] >= 20:
+                    log.warning(
+                        "execution telemetry bundle dropped after "
+                        "20 deferred attempts: %s",
+                        (last or {}).get("code"))
+                    pending.pop(oid, None)
+        return last
 
     def place_position(self, candidate: TradeCandidate,
                        decision_kind: RiskDecisionKind,
@@ -1036,6 +1107,9 @@ class MT5Adapter:
                              "error": self._last_rejection.reason,
                              "rejection": self._last_rejection.as_dict()},
                 ))
+                self._note_telemetry_terminal(
+                    order_id, self._last_rejection.reason)
+                self._write_execution_telemetry(order_id)
                 return None
             err = mt5.last_error() if result is None else result.comment
             log.error(f"order_send failed: {err}")
@@ -1054,6 +1128,8 @@ class MT5Adapter:
                          "rejection": self._last_rejection.as_dict()},
             ))
             self._last_error = f"order_send: {err}"
+            self._note_telemetry_terminal(order_id, str(err))
+            self._write_execution_telemetry(order_id)
             return None
 
         self._record_execution(candidate, None, result)
@@ -1077,6 +1153,9 @@ class MT5Adapter:
         )
         log.info(f"MT5 FILLED {candidate.symbol} {candidate.direction.value} "
                  f"vol={candidate.size} @ {fill_price} (ticket={result.order})")
+        # Usually deferred here (entry deals not ingested yet); the
+        # bundle stays pending for history sync. Never blocks fill.
+        self._write_execution_telemetry(order_id)
         return position
 
     def _dispatch(self, request: Dict[str, Any]) -> Any:
@@ -1334,6 +1413,7 @@ class MT5Adapter:
             orders = _orders_of_from_window()
             if orders is None:
                 self._last_error = str(err)
+                self._write_execution_telemetry()
                 return []
             self._last_error = None
             records: List[Dict[str, Any]] = []
@@ -1342,6 +1422,7 @@ class MT5Adapter:
                     continue
                 records.append(self._order_to_record(o))
             self._sync_stats["history"] = len(records)
+            self._write_execution_telemetry()
             return records
 
         records: List[Dict[str, Any]] = []
@@ -1374,6 +1455,10 @@ class MT5Adapter:
             self._recent_closed_ids = []
 
         self._sync_stats["history"] = len(records)
+        # Entry deals were persisted by _deal_to_record above; a
+        # pending stamp bundle may now be measurable. Flag off is a
+        # no-op before any writer/persistence import.
+        self._write_execution_telemetry()
         return records
 
     def _classify_origin(self, magic: Any = None, comment: Any = None) -> str:
@@ -2022,6 +2107,17 @@ class LiveMT5Executor:
             log.exception("veto row write failed for refused candidate "
                           f"{candidate.candidate_id[:8]}")
 
+    def _write_telemetry(self, order_id: str) -> None:
+        """Measurement only; a writer failure never alters a ticket."""
+        try:
+            writer = getattr(
+                self._adapter, "_write_execution_telemetry", None)
+            if writer is not None:
+                writer(order_id)
+        except Exception:  # noqa: BLE001 - measurement only
+            log.warning("execution telemetry writer skipped: %s",
+                        "telemetry_writer_failed")
+
     def execute(self, candidate: TradeCandidate,
                 decision: RiskDecision) -> Optional[Any]:
         from execution.engine import ExecutionStatus, OrderTicket
@@ -2148,6 +2244,7 @@ class LiveMT5Executor:
                 note=f"{rejection.rejection_class.value}: {note}",
             )
             self._finish(order, ticket, filled=False, rejection=rejection)
+            self._write_telemetry(order.order_id)
             return ticket
 
         # Broker opened a real position: re-sync canonical positions so the
@@ -2171,6 +2268,7 @@ class LiveMT5Executor:
                 _persist_position(pos, account_id=acct, venue="mt5")
         except Exception:  # noqa: BLE001
             pass
+        self._write_telemetry(order.order_id)
         bus.emit(Event(
             type=EventType.POSITION_OPENED,
             source="execution.mt5",

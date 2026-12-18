@@ -2,8 +2,9 @@
 
 Status: wiring/stamps merged to main at `a773159` with the flag
 off. Store/surface prepared on branch
-`feat/execution-telemetry-store-surface`, local only. Not merged,
-not deployed, not activated. Measurement only;
+`feat/execution-telemetry-store-surface`; writer prepared on branch
+`feat/execution-telemetry-writer`, local only. Not merged, not
+deployed, not activated. Measurement only;
 `live_effect: none` everywhere.
 
 ## Purpose
@@ -18,7 +19,7 @@ named, never zero).
 
 | Seam | Today | Prepared |
 |---|---|---|
-| Caller | none | future read-only derivation per account, or executor evidence stamps |
+| Caller | executor stamps in memory | writer from stamps + durable order/deals, flag off |
 | Transport | in-process dicts | sanitized export only if it ever crosses |
 | Receiver | — | `operations/execution_telemetry_wiring.py`, identity verified first |
 | Stored state | orders/deals | sanitized `execution_telemetry_records`, immutable/idempotent |
@@ -61,14 +62,36 @@ alias, reports metric means with sample counts and named-gap
 counts, and never combines totals across accounts. The Risk &
 Governance page gains a bilingual قياس التنفيذ / Execution
 Telemetry tab with the same disabled/empty/unavailable honesty.
-No executor writer caller consumes the store yet.
+
+## Writer (prepared 2026-12-18)
+
+`operations/execution_telemetry_writer.py` consumes a stamp bundle
+plus the durable order and its linked entry deals, measures the
+attempt, and stores only the sanitized export. The MT5 adapter
+keeps stamp bundles in a bounded pending queue (256) and attempts
+the write after the execution outcome, after the local/worker
+order row is persisted, and again after history sync ingests
+deals. A filled attempt whose entry deals are not yet ingested —
+or do not yet cover the requested quantity — is deferred by name
+and stays pending (max 20 attempts); it is never stored as
+fill_ratio zero, because the immutable store would then conflict
+with the complete measurement forever. A non-terminal attempt
+defers; a rejected attempt writes with its named terminal reason.
+Identity resolves from the managed account list (same sorted
+alias as the trips mirror) or the durable registry; unresolved
+identity defers, never guesses. Flag off returns before importing
+writer/persistence code, opening a session, or resolving identity.
+Every writer failure is logged by code and swallowed — measurement
+never blocks, resizes or alters a trade. Close/modify and CEX
+executors are not wired; stamp bundles are in-memory only, so a
+process restart loses pending bundles (named gap, not repaired by
+reconstruction).
 
 ## Activation gates (separate decisions)
 
-1. Merge + deploy store/surface (Mohamed's tap).
+1. Merge + deploy store/surface/writer (Mohamed's tap).
 2. Flag `TRADERAIG_EXECUTION_TELEMETRY=1` activation.
-3. Executor writer wiring from stamps/Truth Chain into the store.
-4. Any learning consumer — propose-only, governance decides;
+3. Any learning consumer — propose-only, governance decides;
    December accounts monitor-only.
 
 ## Executor evidence stamps (prepared 2026-12-18)
@@ -82,10 +105,10 @@ disagrees with the durable order's submit time or venue ref.
 The MT5 entry executor now calls the stamps in `place_position`:
 decision quote at the tick used to build the request, submit just
 before dispatch, ack when the venue result returns. The bundle is
-held in memory as `_last_execution_stamps` only; the prepared
-store/surface above has no writer caller yet. Flag off returns before importing telemetry code, reading
-the clock, or resolving identity, and stamp failures never block or
-alter execution.
+held in memory as `_last_execution_stamps` and in the bounded
+pending queue the writer above consumes. Flag off returns before
+importing telemetry code, reading the clock, or resolving
+identity, and stamp failures never block or alter execution.
 
 Stamps now key on the durable Truth Chain `order_id` (candidate_id
 is carried as lineage only): `LiveMT5Executor` passes the order it
@@ -98,6 +121,5 @@ order, by name, never merged. The durable row is order intent
 created before dispatch, so submit-relative metrics use the stamped
 venue-submit time; a stamp predating the durable order is refused.
 Without an `order_id` no stamp is taken. Close/modify and CEX
-executors are not wired, and no writer consumes the bundle into
-the prepared store yet. Merge, deploy, flag activation and writer
-wiring remain separate decisions.
+executors are not wired. Merge, deploy and flag activation remain
+separate decisions.

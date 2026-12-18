@@ -48,3 +48,14 @@ them when known. They are never reconstructed after the fact.
 3. Flag `TRADERAIG_EXECUTION_TELEMETRY=1` activation.
 4. Any surface or learning consumer — propose-only, governance
    decides; December accounts monitor-only.
+
+## Executor evidence stamps (prepared 2026-12-18)
+
+`operations/execution_evidence_stamps.py` builds decision
+(bid/ask + quote/decision times), submit and ack stamps behind
+the same default-off flag. Identity must agree across stamps,
+chronology quote <= decision <= submit <= ack is enforced, and
+`attempt_from_truth_chain(stamps=...)` refuses a stamp that
+disagrees with the durable order's submit time or venue ref.
+No executor calls the stamps yet; caller wiring, merge, deploy
+and flag activation remain separate decisions.

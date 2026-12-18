@@ -127,6 +127,7 @@ def attempt_from_truth_chain(
         decision_time: Any = None,
         ack_time: Any = None,
         risk_distance: Any = None,
+        stamps: Optional[Dict[str, Any]] = None,
         enabled: Optional[bool] = None) -> Dict[str, Any]:
     """One order + its deals -> one telemetry attempt (pure).
 
@@ -158,6 +159,26 @@ def attempt_from_truth_chain(
     if quantity is None or quantity <= 0:
         raise TelemetryError("telemetry_quantity_required",
                              "requested quantity must be positive")
+    if stamps:
+        decision_quote = decision_quote or stamps.get("decision_quote")
+        decision_time = decision_time or stamps.get("decision_time")
+        ack_time = ack_time or stamps.get("ack_time")
+        if risk_distance is None:
+            risk_distance = stamps.get("risk_distance")
+        stamp_submit = _ts(stamps.get("submit_time"))
+        order_submit = _ts(order.get("submitted_at",
+                                     order.get("created_at")))
+        if stamp_submit is not None and order_submit is not None \
+                and stamp_submit != order_submit:
+            raise TelemetryError(
+                "telemetry_stamp_submit_mismatch",
+                "submit stamp disagrees with the durable order")
+        stamp_ref = str(stamps.get("venue_order_ref") or "").strip()
+        order_ref = str(order.get("venue_order_ref") or "").strip()
+        if stamp_ref and order_ref and stamp_ref != order_ref:
+            raise TelemetryError(
+                "telemetry_stamp_order_mismatch",
+                "ack stamp belongs to another venue order")
     submitted = _ts(order.get("submitted_at", order.get("created_at")))
     if submitted is None:
         raise TelemetryError("telemetry_submit_time_required",

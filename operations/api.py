@@ -1651,7 +1651,14 @@ def list_accounts() -> Dict:
 
     principal = _tenant_filter() or identity.principal_user_id()
     registry = AccountRegistryRepository()
-    owned = isolation.visible_accounts(principal, registry.list_all())
+    # Operator list visibility (TRADERAIG_OPERATOR_EMAILS, default empty):
+    # an allowlisted operator with a proven session also sees other owners'
+    # rows, annotated operator_read_only. This is list visibility only --
+    # own_record_access and every single-account route stay owner-only, so
+    # consent, worker, credential and trading authority do not move.
+    owned, operator_view = isolation.list_visible_accounts(
+        current_caller(), principal, registry.list_all(),
+        identity_service=identity)
     # Step 5: the newest cloud->device link-sync row per account, so
     # a stored-unverified badge can say whether device verification
     # is pending, refused (named reason), or done. Best-effort: a
@@ -1682,6 +1689,7 @@ def list_accounts() -> Dict:
     except Exception:  # noqa: BLE001 - sync state never breaks the list
         pass
     return {"ok": True, "accounts": owned,
+            "operator_view": operator_view,
             "owner_user_id": principal,
             "principal_resolved": bool(principal),
             "no_principal_note": (

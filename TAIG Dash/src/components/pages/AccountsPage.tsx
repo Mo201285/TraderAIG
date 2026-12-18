@@ -905,7 +905,8 @@ export default function AccountsPage({
     if (actorId !== null && row.owner_user_id === actorId) {
       return actorEmail ? `You (${actorEmail})` : "You";
     }
-    return row.owner_user_id || "—";
+    // Operator read-only rows name the owner by display name, never email.
+    return row.owner_display_name || row.owner_user_id || "—";
   };
 
   // Timeline status for one grouped competition policy, from the
@@ -3186,7 +3187,14 @@ export default function AccountsPage({
                       color="#f59e0b"
                     />
                   )}
-                  {accountsView !== "account" && (<>
+                  {row.visibility === "operator_read_only" && (
+                    <StateChip
+                      label={en ? "OPERATOR — READ ONLY" : "مشغّل — قراءة فقط"}
+                      color="#c9a227"
+                    />
+                  )}
+                  {accountsView !== "account" &&
+                    row.visibility !== "operator_read_only" && (<>
                   <Btn onClick={() => openEditor(row)}>
                     {open ? (en ? "Close" : "إغلاق") : en ? "Manage" : "إدارة"}
                   </Btn>

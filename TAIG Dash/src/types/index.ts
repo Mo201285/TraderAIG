@@ -2579,6 +2579,12 @@ export interface LiveGrantRequest {
 }
 
 export interface AccountRow extends TradingAccount {
+  // List visibility: "owner" for the caller's own accounts;
+  // "operator_read_only" for another owner's account shown to an
+  // allowlisted operator. Read-only rows carry no manage/consent actions.
+  visibility?: "owner" | "operator_read_only";
+  owned_by_caller?: boolean;
+  owner_display_name?: string | null;
   // Cloud->device link-sync state (entry unification step 5): a
   // stored-unverified cloud link pending device verification, or
   // its terminal outcome. Absent = no sync row for this account.

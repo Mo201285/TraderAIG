@@ -24,7 +24,8 @@ not whether the current request has a user session.
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+import os
+from typing import Any, Dict, Optional, Tuple
 
 from governance.auth import AuthService
 from governance.identity import IdentityService
@@ -227,6 +228,85 @@ def visible_accounts(principal_user_id: str, accounts: Any, *,
         return []
     return [row for row in (accounts or [])
             if str(row.get(owner_key, "")) == principal_user_id]
+
+
+#: Explicit operator allowlist for the account *list* only. Empty (the
+#: default) means no operator view anywhere: every caller sees exactly the
+#: accounts they own, as before. Naming an operator here grants list
+#: visibility of other owners' accounts, marked read-only; it never grants
+#: ownership, consent, worker, credential or trading authority --
+#: `own_record_access` and every single-account route are unchanged.
+OPERATOR_EMAILS_ENV = "TRADERAIG_OPERATOR_EMAILS"
+
+
+def operator_emails() -> set:
+    """The configured operator emails, lower-cased; empty when unset."""
+    raw = os.environ.get(OPERATOR_EMAILS_ENV, "")
+    return {part.strip().lower()
+            for part in raw.replace(";", ",").split(",")
+            if part.strip()}
+
+
+def is_operator(caller_user_id: Optional[str],
+                identity_service: Any = None) -> bool:
+    """True only for an authenticated caller on the operator allowlist.
+
+    `caller_user_id` must come from a proven session (`current_caller()`),
+    never from the server-selected principal fallback: on a deployment with
+    auth enforcement off nobody has proved who they are, so nobody gets the
+    operator view. Fail-closed on every uncertainty.
+    """
+    if not caller_user_id:
+        return False
+    allowed = operator_emails()
+    if not allowed:
+        return False
+    service = identity_service or identity
+    try:
+        user = service.get_user(caller_user_id)
+    except Exception:
+        return False
+    return bool(user) and str(getattr(user, "email", "")).strip().lower() \
+        in allowed
+
+
+def list_visible_accounts(caller_user_id: Optional[str],
+                          principal_user_id: str, accounts: Any, *,
+                          identity_service: Any = None
+                          ) -> Tuple[list, bool]:
+    """Rows for `GET /accounts`, plus whether the operator view applied.
+
+    Own rows are annotated ``visibility: "owner"``. An allowlisted operator
+    with a proven session additionally sees other owners' rows annotated
+    ``visibility: "operator_read_only"`` with the owner's display name (never
+    their email). Unowned rows are shown to nobody. Rows are copies; the
+    registry's own dicts are never mutated.
+    """
+    rows = []
+    for row in visible_accounts(principal_user_id, accounts):
+        annotated = dict(row)
+        annotated["visibility"] = "owner"
+        annotated["owned_by_caller"] = True
+        rows.append(annotated)
+    if not is_operator(caller_user_id, identity_service):
+        return rows, False
+    service = identity_service or identity
+    for row in (accounts or []):
+        owner = str(row.get("owner_user_id") or "")
+        if not owner or owner == principal_user_id:
+            continue
+        annotated = dict(row)
+        annotated["visibility"] = "operator_read_only"
+        annotated["owned_by_caller"] = False
+        owner_user = None
+        try:
+            owner_user = service.get_user(owner)
+        except Exception:
+            owner_user = None
+        annotated["owner_display_name"] = (
+            str(getattr(owner_user, "display_name", "") or "") or None)
+        rows.append(annotated)
+    return rows, True
 
 
 def isolation_report(repo: Optional[AccountRegistryRepository] = None

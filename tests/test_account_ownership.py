@@ -234,3 +234,90 @@ def test_the_report_names_the_wired_routes_without_claiming_a_guard(repo,
     assert report["guard_account_called_by_any_route"] is False
     assert report["auth_enforced"] is False
     assert "caller" in report["note"]
+
+
+# -- operator list visibility (read-only, allowlist, session-proven) -------
+
+
+class _FakeUser:
+    def __init__(self, email, display_name):
+        self.email = email
+        self.display_name = display_name
+
+
+class _FakeIdentity:
+    def __init__(self):
+        self._users = {
+            OPERATOR: _FakeUser("operator@test.local", "Operator"),
+            OTHER_USER: _FakeUser("other@test.local", "Other Owner"),
+        }
+
+    def get_user(self, user_id):
+        return self._users.get(user_id)
+
+
+def test_operator_view_is_off_by_default(repo, monkeypatch):
+    """No allowlist configured: the list is exactly the caller's own rows."""
+    monkeypatch.delenv(isolation.OPERATOR_EMAILS_ENV, raising=False)
+    mine = _account(repo, "1", OPERATOR)
+    _account(repo, "2", OTHER_USER)
+    rows, operator_view = isolation.list_visible_accounts(
+        OPERATOR, OPERATOR, repo.list_all(),
+        identity_service=_FakeIdentity())
+    assert operator_view is False
+    assert [r["account_id"] for r in rows] == [mine["account_id"]]
+    assert rows[0]["visibility"] == "owner"
+    assert rows[0]["owned_by_caller"] is True
+
+
+def test_allowlisted_operator_sees_other_owner_read_only(repo, monkeypatch):
+    monkeypatch.setenv(isolation.OPERATOR_EMAILS_ENV,
+                       "Operator@Test.local, second@test.local")
+    mine = _account(repo, "1", OPERATOR)
+    theirs = _account(repo, "2", OTHER_USER)
+    rows, operator_view = isolation.list_visible_accounts(
+        OPERATOR, OPERATOR, repo.list_all(),
+        identity_service=_FakeIdentity())
+    assert operator_view is True
+    by_id = {r["account_id"]: r for r in rows}
+    assert by_id[mine["account_id"]]["visibility"] == "owner"
+    extra = by_id[theirs["account_id"]]
+    assert extra["visibility"] == "operator_read_only"
+    assert extra["owned_by_caller"] is False
+    assert extra["owner_display_name"] == "Other Owner"
+    # The owner's email is never carried into the operator row.
+    assert "other@test.local" not in str(extra.values())
+
+
+def test_operator_view_needs_a_proven_session(repo, monkeypatch):
+    """The principal fallback alone never unlocks the operator view."""
+    monkeypatch.setenv(isolation.OPERATOR_EMAILS_ENV, "operator@test.local")
+    _account(repo, "1", OPERATOR)
+    _account(repo, "2", OTHER_USER)
+    rows, operator_view = isolation.list_visible_accounts(
+        None, OPERATOR, repo.list_all(), identity_service=_FakeIdentity())
+    assert operator_view is False
+    assert len(rows) == 1
+
+
+def test_non_operator_session_sees_only_own(repo, monkeypatch):
+    monkeypatch.setenv(isolation.OPERATOR_EMAILS_ENV, "operator@test.local")
+    _account(repo, "1", OPERATOR)
+    theirs = _account(repo, "2", OTHER_USER)
+    rows, operator_view = isolation.list_visible_accounts(
+        OTHER_USER, OTHER_USER, repo.list_all(),
+        identity_service=_FakeIdentity())
+    assert operator_view is False
+    assert [r["account_id"] for r in rows] == [theirs["account_id"]]
+
+
+def test_operator_visibility_grants_no_single_account_access(repo,
+                                                              monkeypatch):
+    """List visibility is not ownership: the single-account guard still
+    refuses the operator on another owner's account, so consent, worker,
+    credential and trading routes keep refusing by name."""
+    monkeypatch.setenv(isolation.OPERATOR_EMAILS_ENV, "operator@test.local")
+    theirs = _account(repo, "2", OTHER_USER)
+    access = own_record_access(OPERATOR, theirs["account_id"], repo=repo)
+    assert access["allowed"] is False
+    assert access["reason"] == "not_owner"

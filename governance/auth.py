@@ -158,6 +158,7 @@ LIVE_STATE_DEVICE_ROUTES = frozenset({
     ("GET", "/market/candles"),
     ("POST", "/mirror/lab-summary"),
     ("POST", "/mirror/venue-candles"),
+    ("POST", "/mirror/account-trips"),
     ("POST", "/mirror/alert-window"),
     ("POST", "/mirror/alert-window/append"),
     ("POST", "/mirror/alert"),

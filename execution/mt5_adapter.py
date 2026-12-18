@@ -130,6 +130,7 @@ class MT5Adapter:
         # *who* refused (governance / venue / transport) so an execution
         # problem is never recorded as a broken idea.
         self._last_rejection: Optional[RejectionReason] = None
+        self._last_execution_stamps: Optional[Dict[str, Any]] = None
         self._connected_at: Optional[float] = None
         self._sync_stats: Dict[str, Any] = {}
         self._stop = threading.Event()
@@ -874,6 +875,69 @@ class MT5Adapter:
             log.exception("veto row write failed for refused candidate "
                           f"{candidate.candidate_id[:8]}")
 
+    # ------------------------------------------------------------------
+    # Execution telemetry evidence stamps (measurement only)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _execution_telemetry_enabled() -> bool:
+        return os.getenv("TRADERAIG_EXECUTION_TELEMETRY", "0").strip().lower() in (
+            "1", "true", "yes", "on")
+
+    def _stamp_decision(self, candidate: TradeCandidate, tick: Any):
+        """Record decision quote evidence; never alter execution.
+
+        Flag off returns before importing telemetry code, reading the
+        clock, or resolving account identity. Flag on failures are
+        logged by name and swallowed: measurement cannot veto a trade.
+        """
+        self._last_execution_stamps = None
+        if not self._execution_telemetry_enabled():
+            return None
+        try:
+            from datetime import datetime, timezone
+            from operations.execution_evidence_stamps import decision_stamp
+            now = datetime.now(timezone.utc)
+            entry = float(candidate.entry or tick.ask or tick.bid or 0.0)
+            stop = float(candidate.stop_loss or 0.0)
+            risk = abs(entry - stop) if entry and stop else None
+            return decision_stamp(
+                account_id=self._scoped_account_id(), venue="mt5",
+                order_id=candidate.candidate_id, symbol=candidate.symbol,
+                side=candidate.direction.value, bid=tick.bid, ask=tick.ask,
+                quote_time=now.isoformat(), decision_time=now.isoformat(),
+                strategy_id=candidate.strategy_id or "",
+                risk_distance=risk or None, enabled=True)
+        except Exception as exc:  # noqa: BLE001 - measurement only
+            log.warning("execution telemetry decision stamp skipped: %s",
+                        getattr(exc, "code", type(exc).__name__))
+            return None
+
+    def _stamp_submit_ack(self, candidate: TradeCandidate, decision,
+                          submit_time, result) -> None:
+        if decision is None or not self._execution_telemetry_enabled():
+            return
+        try:
+            from datetime import datetime, timezone
+            from operations.execution_evidence_stamps import (
+                ack_stamp, stamp_bundle, submit_stamp)
+            identity = dict(
+                account_id=decision["account_id"], venue="mt5",
+                order_id=candidate.candidate_id, symbol=candidate.symbol,
+                side=candidate.direction.value)
+            submit = submit_stamp(**identity, submit_time=submit_time,
+                                  enabled=True)
+            ack = None
+            if result is not None:
+                ack = ack_stamp(
+                    **identity, ack_time=datetime.now(timezone.utc).isoformat(),
+                    venue_order_ref=getattr(result, "order", "") or "",
+                    enabled=True)
+            self._last_execution_stamps = stamp_bundle(
+                decision, submit, ack, enabled=True)
+        except Exception as exc:  # noqa: BLE001 - measurement only
+            log.warning("execution telemetry submit/ack stamp skipped: %s",
+                        getattr(exc, "code", type(exc).__name__))
+
     def place_position(self, candidate: TradeCandidate,
                        decision_kind: RiskDecisionKind,
                        policy: Optional[RiskPolicy] = None) -> Optional[PositionState]:
@@ -940,7 +1004,13 @@ class MT5Adapter:
         if candidate.take_profit and candidate.take_profit > 0:
             request["tp"] = float(candidate.take_profit)
 
+        evidence_decision = self._stamp_decision(candidate, tick)
+        submit_time = None
+        if evidence_decision is not None:
+            from datetime import datetime, timezone
+            submit_time = datetime.now(timezone.utc).isoformat()
         result = self._dispatch(request)
+        self._stamp_submit_ack(candidate, evidence_decision, submit_time, result)
         if result is None or result.retcode != mt5.TRADE_RETCODE_DONE:
             if (result is None and self._last_rejection
                     and self._last_rejection.rejection_class

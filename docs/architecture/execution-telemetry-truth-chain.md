@@ -57,5 +57,13 @@ the same default-off flag. Identity must agree across stamps,
 chronology quote <= decision <= submit <= ack is enforced, and
 `attempt_from_truth_chain(stamps=...)` refuses a stamp that
 disagrees with the durable order's submit time or venue ref.
-No executor calls the stamps yet; caller wiring, merge, deploy
-and flag activation remain separate decisions.
+The MT5 entry executor now calls the stamps in `place_position`:
+decision quote at the tick used to build the request, submit just
+before dispatch, ack when the venue result returns. The bundle is
+held in memory as `_last_execution_stamps` only; no store or surface
+is wired. Flag off returns before importing telemetry code, reading
+the clock, or resolving identity, and stamp failures never block or
+alter execution. Stamps key on `candidate_id` because the adapter
+does not receive the durable `order_id`; joining to the Truth Chain
+order remains a named gap. Close/modify and CEX executors are not
+wired. Merge, deploy and flag activation remain separate decisions.

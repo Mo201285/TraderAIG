@@ -746,6 +746,76 @@ def test_place_position_fills_when_approved_and_connected(monkeypatch, adapter):
     assert state.get_position("777") is not None
 
 
+def _telemetry_fill_setup(monkeypatch, adapter):
+    _live_creds(monkeypatch)
+    fake = _make_fake_mt5()
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    _authorize_live_orders(monkeypatch, fake)
+    adapter._initialized = True
+    fake.symbol_info = lambda sym: SimpleNamespace(name=sym)
+    fake.symbol_info_tick = lambda sym: SimpleNamespace(
+        bid=1999.9, ask=2000.1, last=2000.0, time=1000)
+    from core.state import AccountState
+    state.set_account(AccountState(login=123, balance=10_000.0,
+                                   equity=10_000.0, leverage=100))
+    state.risk.daily_pnl = 0.0
+    _publish_market()
+    fake.order_send = lambda req: SimpleNamespace(
+        retcode=10009, order=777, price=2000.1, comment="done")
+    fake.positions_get = lambda: [SimpleNamespace(
+        ticket=777, symbol="XAUUSD", type=0, volume=0.1,
+        price_open=2000.1, price_current=2000.1, sl=1990.0, tp=2020.0,
+        time=1000, profit=0.0, swap=0.0)]
+    return fake
+
+
+def test_telemetry_caller_flag_off_changes_nothing(monkeypatch, adapter):
+    monkeypatch.delenv("TRADERAIG_EXECUTION_TELEMETRY", raising=False)
+    _telemetry_fill_setup(monkeypatch, adapter)
+    monkeypatch.setattr(
+        "operations.execution_evidence_stamps.decision_stamp",
+        lambda **kw: (_ for _ in ()).throw(AssertionError("called")))
+    pos = adapter.place_position(
+        _candidate(strategy_id="xauusd:loop:v1",
+                   strategy_stage="production"),
+        RiskDecisionKind.APPROVED)
+    assert pos is not None and pos.position_id == "777"
+    assert adapter._last_execution_stamps is None
+
+
+def test_telemetry_caller_flag_on_stamps_decision_submit_ack(
+        monkeypatch, adapter):
+    monkeypatch.setenv("TRADERAIG_EXECUTION_TELEMETRY", "1")
+    _telemetry_fill_setup(monkeypatch, adapter)
+    adapter._account_id_override = "acct-1"
+    pos = adapter.place_position(
+        _candidate(strategy_id="xauusd:loop:v1",
+                   strategy_stage="production"),
+        RiskDecisionKind.APPROVED)
+    assert pos is not None
+    bundle = adapter._last_execution_stamps
+    assert bundle["decision_quote"] == {
+        "bid": 1999.9, "ask": 2000.1,
+        "quote_time": bundle["decision_time"]}
+    assert bundle["submit_time"] >= bundle["decision_time"]
+    assert bundle["ack_time"] >= bundle["submit_time"]
+    assert bundle["venue_order_ref"] == "777"
+    assert bundle["risk_distance"] == 10.0
+    assert bundle["live_effect"] == "none"
+
+
+def test_telemetry_stamp_failure_never_blocks_fill(monkeypatch, adapter):
+    monkeypatch.setenv("TRADERAIG_EXECUTION_TELEMETRY", "1")
+    _telemetry_fill_setup(monkeypatch, adapter)
+    monkeypatch.setattr(adapter, "_scoped_account_id", lambda: "")
+    pos = adapter.place_position(
+        _candidate(strategy_id="xauusd:loop:v1",
+                   strategy_stage="production"),
+        RiskDecisionKind.APPROVED)
+    assert pos is not None and pos.position_id == "777"
+    assert adapter._last_execution_stamps is None
+
+
 def test_the_fill_log_reports_the_booked_price_not_zero(monkeypatch, adapter):
     """`OrderSendResult.price` reads 0.0 for market sends on this build, so the
     audit line said every live trade filled at 0.0. Log the price the terminal

@@ -599,6 +599,71 @@ export interface DeviceIdentitySurface {
   note?: string;
 }
 
+export interface GovernanceGateView {
+  gate: string;
+  state: string;
+  approve_enabled: boolean;
+  reason: string | null;
+  checks: Array<Record<string, unknown>>;
+}
+
+export interface GovernanceDecisionView {
+  decision_id: string;
+  proposal_source: string;
+  proposal_id: string;
+  decision: string;
+  reason: string;
+  decided_by: string;
+  gate_state: string;
+  created_at: number;
+  live_effect: string;
+}
+
+export interface GovernanceProposalView {
+  source: string;
+  proposal_id: string;
+  family: string;
+  symbol: string;
+  timeframe: string;
+  strategy_id: string;
+  status: string;
+  next_gate: string;
+  created_at: number;
+  evidence: {
+    trades: number | null;
+    ev_r: number | null;
+    pf: number | null;
+    oos_ev_r: number | null;
+    oos_trades: number | null;
+    max_drawdown_pct: number | null;
+    multiple_testing: unknown;
+    cost_model: unknown;
+    selection: unknown;
+    unavailable: string[];
+  };
+  gate: GovernanceGateView;
+  risk: {
+    risk_per_trade_pct: number;
+    daily_loss_pct: number;
+    trailing_drawdown_pct: number;
+    note: string;
+  };
+  decision: GovernanceDecisionView | null;
+  decisions: GovernanceDecisionView[];
+  live_effect: string;
+}
+
+export interface GovernanceBoardSurface {
+  ok: boolean;
+  authority: string;
+  live_effect: string;
+  state: string;
+  queue: GovernanceProposalView[];
+  audit: GovernanceDecisionView[];
+  counts: Record<string, number>;
+  note?: string;
+}
+
 export type DeviceResult<T> = {
   data: T | null;
   stale: boolean;
@@ -4069,6 +4134,24 @@ export const api = {
     } catch (e) {
       return { ok: false, data: null, source: "mock", error: String(e) };
     }
+  },
+  async getGovernanceBoard(): Promise<Envelope<GovernanceBoardSurface | null>> {
+    if (!health.live) return { ok: false, data: null, source: "mock" };
+    try {
+      const res = await authorizedFetch("/ops/governance/board");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: (await res.json()) as GovernanceBoardSurface, source: "live" };
+    } catch (e) {
+      return { ok: false, data: null, source: "mock", error: String(e) };
+    }
+  },
+  async recordGovernanceDecision(body: {
+    source: string;
+    proposal_id: string;
+    decision: string;
+    reason: string;
+  }): Promise<Envelope<{ ok: boolean; decision: GovernanceDecisionView; live_effect: string }>> {
+    return postJson("/ops/governance/decisions", body);
   },
   // --- merged from repo (alerts/referrals/runtime) ---
   async startAccountRuntime(

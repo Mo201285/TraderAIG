@@ -1453,3 +1453,40 @@ class DeviceIdentityAuditDB(Base):
     detail_json: Mapped[str] = mapped_column(
         Text, default="{}")
     created_at: Mapped[float] = mapped_column(Float, default=0.0)
+
+
+class GovernanceDecisionDB(Base):
+    """One recorded governance decision on one proposal (2026-12-18).
+
+    The approval board is a decision register only: a row records
+    that governance approved / rejected / deferred a named proposal
+    with a written reason, the gate state and the evidence snapshot
+    seen at decision time. Recording an approval promotes nothing,
+    opens no clearance, grants no live consent and executes
+    nothing -- promotion, clearance, consent and execution each
+    remain their own separate governed step. Approval is only
+    recordable when the proposal's mandatory live-stream
+    simulation gate evidence has passed; reject/defer are always
+    recordable. Rows are append-only audit: a later decision on
+    the same proposal supersedes the earlier one by time, never
+    by rewriting it.
+    """
+
+    __tablename__ = "governance_decisions"
+
+    decision_id: Mapped[str] = mapped_column(
+        String(64), primary_key=True)
+    proposal_source: Mapped[str] = mapped_column(
+        String(48), index=True)
+    proposal_id: Mapped[str] = mapped_column(
+        String(64), index=True)
+    decision: Mapped[str] = mapped_column(
+        String(16), index=True)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    decided_by: Mapped[str] = mapped_column(
+        String(128), default="")
+    gate_state: Mapped[str] = mapped_column(
+        String(48), default="")
+    evidence_json: Mapped[str] = mapped_column(
+        Text, default="{}")
+    created_at: Mapped[float] = mapped_column(Float, default=0.0)

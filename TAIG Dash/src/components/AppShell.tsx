@@ -24,6 +24,7 @@ const SubscriberPage = lazy(() => import("./pages/SubscriberPage"));
 const SystemHealthPage = lazy(() => import("./pages/SystemHealthPage"));
 const DeveloperHubPage = lazy(() => import("./pages/DeveloperHubPage"));
 const GovernancePage = lazy(() => import("./pages/GovernancePage"));
+const GovernanceApprovalPage = lazy(() => import("./pages/GovernanceApprovalPage"));
 const LiveOpsPage = lazy(() => import("./pages/LiveOpsPage"));
 const EconomyPage = lazy(() => import("./pages/EconomyPage"));
 const AccountsPage = lazy(() => import("./pages/AccountsPage"));
@@ -40,7 +41,7 @@ interface Props {
   onLogout: () => void;
 }
 
-type Page = "dashboard" | "chart" | "alerts" | "register" | "recommended-research" | "research" | "intelligence" | "strategies-pipeline" | "strategy-lab" | "builder" | "risk-governance" | "risk" | "learning" | "subscriber" | "governance" | "ops" | "system" | "developer" | "economy" | "accounts" | "services-launch" | "services" | "offers" | "referrals" | "rea";
+type Page = "dashboard" | "chart" | "alerts" | "register" | "recommended-research" | "research" | "intelligence" | "strategies-pipeline" | "strategy-lab" | "builder" | "risk-governance" | "governance-approval" | "risk" | "learning" | "subscriber" | "governance" | "ops" | "system" | "developer" | "economy" | "accounts" | "services-launch" | "services" | "offers" | "referrals" | "rea";
 
 const NAV_EN = [
   { id: "dashboard", label: "Executive Summary", icon: GridIcon },
@@ -54,6 +55,7 @@ const NAV_EN = [
   { id: "strategy-lab", label: "Strategy Lab", icon: FlaskIcon },
   { id: "builder", label: "Strategy Builder", icon: WandIcon },
   { id: "risk-governance", label: "Unified Risk & Governance", icon: ShieldIcon },
+  { id: "governance-approval", label: "Governance Approval Board", icon: LockIcon },
   { id: "risk", label: "Risk Center", icon: ShieldIcon },
   { id: "learning", label: "Learning Center", icon: BookIcon },
   { id: "subscriber", label: "Subscriber", icon: StarIcon },
@@ -82,6 +84,7 @@ const NAV_AR = [
   { id: "strategy-lab", label: "مختبر الاستراتيجيات" },
   { id: "builder", label: "منشئ الاستراتيجيات" },
   { id: "risk-governance", label: "المخاطر والحوكمة الموحدة" },
+  { id: "governance-approval", label: "لوحة موافقة الحوكمة" },
   { id: "risk", label: "مركز المخاطر" },
   { id: "learning", label: "مركز التعلم" },
   { id: "subscriber", label: "المشترك" },
@@ -116,7 +119,7 @@ const SECTIONS = [
   { id: "strategies", labelEn: "Strategies", labelAr: "الاستراتيجيات",
     items: ["strategies-pipeline", "strategy-lab", "builder", "research", "intelligence", "learning"] },
   { id: "risk-governance", labelEn: "Risk & Governance", labelAr: "المخاطر والحوكمة",
-    items: ["risk-governance", "risk", "governance", "system", "ops"] },
+    items: ["risk-governance", "governance-approval", "risk", "governance", "system", "ops"] },
   { id: "services-section", labelEn: "Services", labelAr: "الخدمات",
     items: ["services-launch", "subscriber", "services"] },
 ] as const;
@@ -138,6 +141,7 @@ const PAGE_STATUS: Record<string, SurfaceStatus> = {
   intelligence: "propose_only",
   learning: "on_device",
   "risk-governance": "monitoring_only",
+  "governance-approval": "propose_only",
   risk: "monitoring_only",
   governance: "propose_only",
   system: "monitoring_only",
@@ -767,6 +771,7 @@ export default function AppShell({ user, lang, onLangToggle, onLogout }: Props) 
             {page === "risk-governance" && (
               <RiskGovernancePage lang={lang} onNavigate={(p) => setPage(p as Page)} />
             )}
+            {page === "governance-approval" && <GovernanceApprovalPage lang={lang} />}
             {page === "risk" && <RiskCenterPage lang={lang} />}
             {page === "learning" && <LearningPage lang={lang} />}
             {page === "subscriber" && <SubscriberPage lang={lang} user={user} />}

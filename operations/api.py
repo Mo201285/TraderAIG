@@ -15021,6 +15021,71 @@ def device_identity_operator(limit: int = 100) -> Dict:
         session.close()
 
 
+@app.get("/ops/governance/board")
+def governance_board(limit: int = 100) -> Dict:
+    """Governance approval board (adopted 2026-12-18).
+
+    Every proposal awaiting governance -- edge-breadth simulation
+    proposals and evidence-triggered generation proposals -- with
+    its recorded evidence, mandatory live-stream simulation gate
+    state, standing risk frame and decision audit. Read-only here;
+    decisions are recorded through the guarded POST below and a
+    recorded approval promotes nothing, opens no clearance,
+    grants no live consent and executes nothing.
+    """
+    from operations.governance_board import (  # noqa: PLC0415
+        board_snapshot)
+    from persistence.db import make_live_session  # noqa: PLC0415
+
+    session = make_live_session()
+    try:
+        return board_snapshot(session, limit=limit)
+    finally:
+        session.close()
+
+
+@app.post("/ops/governance/decisions")
+def governance_decision_record(
+        payload: Optional[Dict] = None) -> Dict:
+    """Record one governance decision (register only).
+
+    Approve / reject / defer with a written reason, guarded by the
+    risk-management entitlement. Approval is refused by name
+    unless the proposal carries passed live-stream simulation
+    gate evidence. The record itself promotes nothing, opens no
+    clearance, grants no live consent and executes nothing.
+    """
+    guard = _guard(Entitlement.CAN_MANAGE_RISK)
+    from operations.governance_board import (  # noqa: PLC0415
+        GovernanceBoardError, record_decision)
+    from persistence.db import make_live_session  # noqa: PLC0415
+
+    body = dict(payload or {})
+    actor = guard.get("actor")
+    decided_by = ""
+    if actor:
+        user = identity.get_user(actor)
+        decided_by = (
+            getattr(user, "display_name", "") or "owner")
+    session = make_live_session()
+    try:
+        try:
+            recorded = record_decision(
+                session,
+                source=str(body.get("source") or ""),
+                proposal_id=str(body.get("proposal_id") or ""),
+                decision=str(body.get("decision") or ""),
+                reason=str(body.get("reason") or ""),
+                decided_by=decided_by)
+        except GovernanceBoardError as exc:
+            raise HTTPException(
+                status_code=409, detail=exc.code) from exc
+    finally:
+        session.close()
+    return {"ok": True, "decision": recorded,
+            "live_effect": "none"}
+
+
 @app.post("/ops/agentic/shadow/messages")
 def agentic_shadow_record(payload: Optional[Dict] = None) -> Dict:
     """Record one documented shadow message/task (audit log only).

@@ -3920,7 +3920,7 @@ def test_risk_governance_health_ops_one_unified_surface():
     no governance/logic change (read-only; existing surfaces stay
     behind it unchanged)."""
     shell = _strip_comments(_read(DASH / "components" / "AppShell.tsx"))
-    assert 'items: ["risk-governance", "risk", "governance", "system", "ops"]' in shell
+    assert 'items: ["risk-governance", "governance-approval", "risk", "governance", "system", "ops"]' in shell
     assert '"risk-governance": "monitoring_only"' in shell
     assert "المخاطر والحوكمة الموحدة" in shell
     assert "Unified Risk & Governance" in shell
@@ -4049,3 +4049,46 @@ def test_command_chart_dedup_summary_words_only_one_chart_tab():
     # Exactly one full chart + journey rendering in the shell.
     assert shell.count("<ChartPage") == 1
     assert shell.count("<AnalysisJourney") == 1
+
+
+def test_governance_approval_board_decision_register_only():
+    """Governance approval board (2026-12-18): queue/evidence/gate/
+    risk from the real board route, approve disabled until the
+    simulation gate passes, written reason required, audit
+    register -- and a recorded approval promotes nothing, opens
+    no clearance, grants no consent, executes nothing."""
+    shell = _strip_comments(_read(DASH / "components" / "AppShell.tsx"))
+    assert 'items: ["risk-governance", "governance-approval", "risk", "governance", "system", "ops"]' in shell
+    assert '"governance-approval": "propose_only"' in shell
+    assert "لوحة موافقة الحوكمة" in shell
+    assert "Governance Approval Board" in shell
+    assert 'page === "governance-approval"' in shell
+
+    api = _strip_comments(_read(DASH / "lib" / "api.ts"))
+    assert '"/ops/governance/board"' in api
+    assert '"/ops/governance/decisions"' in api
+    assert "getGovernanceBoard" in api
+    assert "recordGovernanceDecision" in api
+
+    page = _strip_comments(
+        _read(DASH / "components" / "pages"
+              / "GovernanceApprovalPage.tsx"))
+    assert "api.getGovernanceBoard()" in page
+    assert "api.recordGovernanceDecision" in page
+    for phrase in ("لوحة موافقة الحوكمة", "قائمة الموافقة",
+                   "سجل التدقيق", "بوابة محاكاة البث الحي",
+                   "الاعتماد معطّل حتى تجتاز بوابة المحاكاة",
+                   "سبب مكتوب إلزامي",
+                   "لا يرقّي ولا يفتح تصريحاً ولا يمنح موافقة حية",
+                   "Governance Approval Board", "Approval queue",
+                   "Audit register",
+                   "Approval is disabled until the simulation gate",
+                   "promotes nothing, opens no clearance"):
+        assert phrase in page, f"board copy missing: {phrase}"
+    # Approve button is gate-disabled in the render, not just copy.
+    assert "selected.gate.approve_enabled" in page
+    assert "disabled={" in page
+    # No fabricated queue rows and no live-action affordance.
+    for banned in ("GOV-2026", "illustrative", "توضيحي",
+                   "activate", "تفعيل الزر"):
+        assert banned not in page, f"board fabrication: {banned}"

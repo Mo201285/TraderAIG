@@ -213,7 +213,7 @@ const C = {
     heroTitleSuffix: ", not intuition.",
     heroSub:
       "An institutional multi-layer investment operating system — research proposes, governance decides, disciplined execution, clear entitlements — turning decisions from intuition into documented evidence.",
-    heroCta: "Start now",
+    heroCta: "Discover the platform",
     heroSecondary: "Explore the platform",
     stats: [
       { value: "6", label: "Truth Chain links", count: 6 },
@@ -252,13 +252,13 @@ const C = {
       "Every promotion, veto, handoff, and execution is written to an append-only audit trail. Strategy Lab maps each validation to its trade observations, regimes, and sessions — so results are provable, not vibes.",
     teaserTitle: "Strategy Lab preview",
     teaserBody:
-      "20 setup families run every bar. Each observation is scored, gated by trigger confirmations, grouped by regime and session, and promoted only when the numbers clear. Subscribers see the full pipeline.",
+      "20 setup families run every bar. Each observation is scored, gated by trigger confirmations, grouped by regime and session, and promoted only when the numbers clear. Platform members see the full pipeline.",
     pricingTitle: "Plans & entitlements — launch pending",
     tiers: [
-      { name: "FREE", price: "Price unannounced", desc: "Launch pending — not available for purchase yet. No payment, no activation, no return promise.", features: ["Read-only view"], cta: "Create an account to follow", featured: false },
-      { name: "STARTER", price: "Price unannounced", desc: "Launch pending — not available for purchase yet. No payment, no activation, no return promise.", features: ["Governed trading"], cta: "Create an account to follow", featured: false },
-      { name: "PRO", price: "Price unannounced", desc: "Launch pending — not available for purchase yet. No payment, no activation, no return promise.", features: ["Governed trading", "Strategy copying", "Multi-account"], cta: "Create an account to follow", featured: false },
-      { name: "INSTITUTIONAL", price: "Price unannounced", desc: "Launch pending — not available for purchase yet. No payment, no activation, no return promise.", features: ["Read-only view", "Governed trading", "Strategy copying", "Multi-account", "Risk policy management", "API access", "Challenge management"], cta: "Create an account to follow", featured: true },
+      { name: "FREE", price: "Free", desc: "Opens at launch — not available for purchase yet. No payment, no activation, no return promise.", features: ["Read-only view"], cta: "Create an account to follow", featured: false },
+      { name: "STARTER", price: "Price announced at launch", desc: "Opens at launch — not available for purchase yet. No payment, no activation, no return promise.", features: ["Governed trading"], cta: "Create an account to follow", featured: false },
+      { name: "PRO", price: "Price announced at launch", desc: "Opens at launch — not available for purchase yet. No payment, no activation, no return promise.", features: ["Governed trading", "Strategy copying", "Multi-account"], cta: "Create an account to follow", featured: false },
+      { name: "INSTITUTIONAL", price: "Price announced at launch", desc: "Opens at launch — not available for purchase yet. No payment, no activation, no return promise.", features: ["Read-only view", "Governed trading", "Strategy copying", "Multi-account", "Risk policy management", "API access", "Challenge management"], cta: "Create an account to follow", featured: true },
     ],
     faq: [
       { q: "Is this a brokerage or a signal service?", a: "Neither. It is an operating core: research, validation, paper execution, and learning live in one governed workflow. You keep your own execution venue." },
@@ -287,7 +287,7 @@ const C = {
     heroTitleGold: "على دليل",
     heroTitleSuffix: "، لا على حدس.",
     heroSub: "نظام تشغيل استثماري مؤسسي متعدد الطبقات — بحث يقترح، حوكمة تقرّر، تنفيذ منضبط، واستحقاقات واضحة — يحوّل القرار من حدس إلى دليل موثّق.",
-    heroCta: "ابدأ الآن",
+    heroCta: "تعرّف على المنصة",
     heroSecondary: "استكشف المنصة",
     stats: [
       { value: "6", label: "حلقات سلسلة الحقيقة", count: 6 },
@@ -326,13 +326,13 @@ const C = {
       "كل ترقية أو رفض أو تسليم أو تنفيذ يُكتب في سجل تدقيق لا يُستبدل. مختبر الاستراتيجيات يربط كل تحقق بمشاهداته وأنظمته وجلساته — نتائج قابلة للإثبات.",
     teaserTitle: "معاينة مختبر الاستراتيجيات",
     teaserBody:
-      "20 عائلة إعدادات تعمل كل شمعة. كل مشاهدة تُقيّم، وتُمَر عبر تأكيدات الإشارات، وتُجمّع حسب النظام والجلسة، ولا تُرقّى إلا إذا اجتازت الأرقام. المشتركون يرون خط الإنتاج كاملاً.",
+      "20 عائلة إعدادات تعمل كل شمعة. كل مشاهدة تُقيّم، وتُمَر عبر تأكيدات الإشارات، وتُجمّع حسب النظام والجلسة، ولا تُرقّى إلا إذا اجتازت الأرقام. أعضاء المنصة يرون خط الإنتاج كاملاً.",
     pricingTitle: "الخطط والحقوق — قيد الإطلاق",
     tiers: [
-      { name: "المجانية", price: "السعر غير معلن", desc: "قيد الإطلاق — غير متاحة للشراء بعد. لا دفع ولا تفعيل ولا وعد بعائد.", features: ["عرض للقراءة فقط"], cta: "أنشئ حساباً للمتابعة", featured: false },
-      { name: "الابتدائية", price: "السعر غير معلن", desc: "قيد الإطلاق — غير متاحة للشراء بعد. لا دفع ولا تفعيل ولا وعد بعائد.", features: ["تداول محكوم بالمخاطر"], cta: "أنشئ حساباً للمتابعة", featured: false },
-      { name: "الاحترافية", price: "السعر غير معلن", desc: "قيد الإطلاق — غير متاحة للشراء بعد. لا دفع ولا تفعيل ولا وعد بعائد.", features: ["تداول محكوم بالمخاطر", "نسخ الاستراتيجيات", "تعدد الحسابات"], cta: "أنشئ حساباً للمتابعة", featured: false },
-      { name: "المؤسسية", price: "السعر غير معلن", desc: "قيد الإطلاق — غير متاحة للشراء بعد. لا دفع ولا تفعيل ولا وعد بعائد.", features: ["عرض للقراءة فقط", "تداول محكوم بالمخاطر", "نسخ الاستراتيجيات", "تعدد الحسابات", "إدارة سياسة المخاطر", "الوصول البرمجي", "إدارة حسابات المسابقات"], cta: "أنشئ حساباً للمتابعة", featured: true },
+      { name: "المجانية", price: "مجانية", desc: "تُتاح عند الإطلاق — غير متاحة للشراء بعد. لا دفع ولا تفعيل ولا وعد بعائد.", features: ["عرض للقراءة فقط"], cta: "أنشئ حساباً للمتابعة", featured: false },
+      { name: "الابتدائية", price: "يُعلن السعر عند الإطلاق", desc: "تُتاح عند الإطلاق — غير متاحة للشراء بعد. لا دفع ولا تفعيل ولا وعد بعائد.", features: ["تداول محكوم بالمخاطر"], cta: "أنشئ حساباً للمتابعة", featured: false },
+      { name: "الاحترافية", price: "يُعلن السعر عند الإطلاق", desc: "تُتاح عند الإطلاق — غير متاحة للشراء بعد. لا دفع ولا تفعيل ولا وعد بعائد.", features: ["تداول محكوم بالمخاطر", "نسخ الاستراتيجيات", "تعدد الحسابات"], cta: "أنشئ حساباً للمتابعة", featured: false },
+      { name: "المؤسسية", price: "يُعلن السعر عند الإطلاق", desc: "تُتاح عند الإطلاق — غير متاحة للشراء بعد. لا دفع ولا تفعيل ولا وعد بعائد.", features: ["عرض للقراءة فقط", "تداول محكوم بالمخاطر", "نسخ الاستراتيجيات", "تعدد الحسابات", "إدارة سياسة المخاطر", "الوصول البرمجي", "إدارة حسابات المسابقات"], cta: "أنشئ حساباً للمتابعة", featured: true },
     ],
     faq: [
       { q: "هل هذا وسيط أو خدمة إشارات؟", a: "لا شيء منهما. إنه نظام تشغيل: البحث والتحقق والتنفيذ الورقي والتعلم في سير عمل واحد محكوم. وتبقي على منصة تنفيذك الخاصة." },

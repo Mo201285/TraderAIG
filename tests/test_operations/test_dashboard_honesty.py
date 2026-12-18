@@ -4011,11 +4011,17 @@ def test_services_launch_pending_honest_surface():
         assert banned not in page, f"commercial claim on launch surface: {banned}"
 
     landing = _strip_comments(_read(LANDING))
-    for phrase in ("قيد الإطلاق", "السعر غير معلن", "Price unannounced",
+    for phrase in ("قيد الإطلاق", "تعرّف على المنصة", "أعضاء المنصة",
+                   'price: "مجانية"', "يُعلن السعر عند الإطلاق",
+                   "تُتاح عند الإطلاق", "Discover the platform",
+                   "Platform members", 'price: "Free"',
+                   "Price announced at launch", "Opens at launch",
                    "not available for purchase yet", "no return promise"):
         assert phrase in landing, f"landing launch copy missing: {phrase}"
     # Ban the sales-button CTA only; governance "promotion" copy is legitimate.
-    for banned in ("$129/mo", "$399/mo", "Go Pro", 'cta: "ترقية"'):
+    for banned in ("$129/mo", "$399/mo", "Go Pro", 'cta: "ترقية"',
+                   "ابدأ الآن", "المشتركون يرون", "السعر غير معلن",
+                   "Start now", "Subscribers see", "Price unannounced"):
         assert banned not in landing, f"landing still sells a plan: {banned}"
 
     for rel in ("SubscriberPage.tsx", "ServicesCenterPage.tsx"):

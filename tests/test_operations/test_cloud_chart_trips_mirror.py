@@ -187,6 +187,115 @@ def test_mirror_account_trips_two_accounts_link_by_identity(monkeypatch):
     assert _mirror_account_trips("cloud-uuid-unknown", 50) is None
 
 
+def test_alias_order_is_sorted_login_never_account_uuid():
+    """UUID sort inverted حساب-أ/حساب-ب in the live mirror.
+
+    The register contract assigns aliases in sorted-login order;
+    a producer keyed by opaque account ids must sort by the
+    resolved login. Here the uuid order is the exact reverse of
+    the login order, which is what the device held live.
+    """
+    from operations.register_snapshot import alias_by_sorted_login
+
+    aliases = alias_by_sorted_login([
+        ("zzzz-device-uuid", "1556265"),
+        ("aaaa-device-uuid", "1848210"),
+    ])
+    assert aliases["zzzz-device-uuid"] == "حساب-أ"
+    assert aliases["aaaa-device-uuid"] == "حساب-ب"
+
+
+def test_mirror_consumer_slices_the_newest_trips(monkeypatch):
+    """A chronological window + limit means the newest rows."""
+    import persistence.db as db
+    import persistence.repositories as repos
+    from operations.api import _mirror_account_trips
+
+    payload = build_account_trips(
+        "mt5", "1556265", "FTTrading-Server", "حساب-أ",
+        [_trip(trip_number=i + 1) for i in range(10)],
+        published_by="test", collected_at=time.time(),
+        totals={"round_trips": 10, "window_trips": 10})
+
+    class FakeRecord:
+        venue = "mt5"
+        venue_login = "1556265"
+        venue_server = "FTTrading-Server"
+
+    class FakeSession:
+        def get(self, _model, account_id):
+            return FakeRecord()
+
+        def close(self):
+            pass
+
+    class FakeRepo:
+        def __init__(self, session=None):
+            pass
+
+        def get_latest_account_trips(self, account_key):
+            return {"payload": payload, "received_at": time.time()}
+
+    monkeypatch.setattr(db, "persistence_enabled", lambda: True)
+    monkeypatch.setattr(db, "make_live_session", lambda: FakeSession())
+    monkeypatch.setattr(repos, "MirrorRepository", FakeRepo)
+
+    result = _mirror_account_trips("cloud-uuid-a", 3)
+    assert [t["trip_number"] for t in result["round_trips"]] == [8, 9, 10]
+
+
+def test_trips_producer_alias_and_latest_window(monkeypatch):
+    """Producer proof: login-ordered alias, latest window, true numbers."""
+    import persistence.repositories_trades as trades
+    import scripts.live_state_sync as sync
+
+    # Device uuid order is the reverse of login order (live shape).
+    identities = {
+        "zzzz-device-uuid": ("mt5", "1556265", "FTTrading-Server"),
+        "aaaa-device-uuid": ("mt5", "1848210", "FTTrading-Server"),
+    }
+    pushed = []
+
+    class FakeClient:
+        def push_account_trips(self, payload):
+            pushed.append(payload)
+            return {"received_at": time.time()}
+
+    class FakeRepo:
+        def list_round_trips(self, account_id, limit=200, latest=False):
+            assert latest is True
+            return [{
+                "symbol": "BTCUSD", "side": "long", "quantity": 0.1,
+                "net_pnl": 1.0, "strategy_id": "btcusd-v3",
+                "opened_at": 1700000000.0, "closed_at": 1700003600.0,
+                "outcome": "win",
+            }]
+
+        def count_round_trips(self, account_id):
+            return 364
+
+    monkeypatch.setattr(sync, "_client", lambda: FakeClient())
+    monkeypatch.setattr(
+        sync, "_all_push_account_ids", lambda: list(identities))
+    monkeypatch.setattr(
+        sync, "_account_venue_identity", lambda aid: identities[aid])
+    monkeypatch.setattr(
+        sync, "_record_mirror_outcome", lambda **kw: None)
+    monkeypatch.setattr(trades, "RoundTripRepository", FakeRepo)
+
+    assert sync._cmd_push_account_trips(None) == 0
+    by_alias = {p["account_alias"]: p for p in pushed}
+    assert by_alias["حساب-أ"]["account_key"] == account_mirror_key(
+        "mt5", "1556265", "FTTrading-Server")
+    assert by_alias["حساب-ب"]["account_key"] == account_mirror_key(
+        "mt5", "1848210", "FTTrading-Server")
+    for payload in pushed:
+        assert validate_account_trips(payload) is None
+        assert payload["trips"][0]["trip_number"] == 364
+        assert payload["totals"] == {"round_trips": 364,
+                                      "window_trips": 1}
+
+
 def test_producer_resolves_venue_identity_from_managed_entry(
         monkeypatch, tmp_path):
     """The device producer keys by venue identity, not its uuid."""

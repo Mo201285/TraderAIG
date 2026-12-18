@@ -61,6 +61,24 @@ def _alias_map(logins) -> Dict[str, str]:
     return {str(login): account_alias(i)
             for i, login in enumerate(logins)}
 
+
+def alias_by_sorted_login(pairs) -> Dict[str, str]:
+    """{key: alias} with aliases assigned in sorted-login order.
+
+    ``pairs`` is an iterable of ``(key, login)``. The alias order
+    is defined over logins (the register snapshot contract), so a
+    producer keyed by an opaque account id must sort by the login
+    it resolved, never by the id itself: device account ids are
+    uuids whose sort order is arbitrary against the logins, which
+    inverted حساب-أ/حساب-ب in the trips mirror (proven live
+    2026-12-18). Ties break on the key for determinism.
+    """
+    ordered = sorted(
+        {(str(key), str(login)) for key, login in pairs if key},
+        key=lambda pair: (pair[1], pair[0]))
+    return {key: account_alias(i) for i, (key, _login)
+            in enumerate(ordered)}
+
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _PATH_RE = re.compile(r"(?:[A-Za-z]:\\|/)[^\s\"']*")
 

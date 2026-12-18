@@ -287,10 +287,17 @@ def write_execution_telemetry(
         return _result("failed", code)
 
 
-def _alias_for(account_id: str, account_ids: Sequence[str]) -> str:
-    from operations.register_snapshot import _alias_map
+def _alias_for(account_id: str, pairs: Sequence[Any]) -> str:
+    """Alias in sorted-LOGIN order, like the register/trips mirror.
 
-    aliases = _alias_map(sorted({str(a) for a in account_ids if a}))
+    ``pairs`` is ``(account_id, login)`` for the account set.
+    Sorting the opaque account uuids instead inverted
+    حساب-أ/حساب-ب against the register (proven live 2026-12-18
+    in the trips mirror, same derivation here).
+    """
+    from operations.register_snapshot import alias_by_sorted_login
+
+    aliases = alias_by_sorted_login(pairs)
     return aliases.get(str(account_id), "حساب")
 
 
@@ -300,7 +307,7 @@ def _resolve_identity(
     """Canonical (venue, login, server, alias), or None unresolved.
 
     Managed accounts resolve from competitions.json with the same
-    sorted-account alias the trips mirror uses. Other accounts
+    sorted-login alias the trips mirror uses. Other accounts
     resolve from the durable registry record. An unresolved or
     venue-disagreeing identity is never guessed.
     """
@@ -323,7 +330,8 @@ def _resolve_identity(
                 "login": _text(entry.get("login")),
                 "server": _text(entry.get("server")),
                 "account_alias": _alias_for(
-                    full, [e.get("account_id") for e in managed]),
+                    full, [(e.get("account_id"), e.get("login"))
+                           for e in managed]),
             }
     try:
         from persistence.repositories_accounts import (
@@ -342,7 +350,8 @@ def _resolve_identity(
             "server": _text(row.get("venue_server")),
             "account_alias": _alias_for(
                 wanted,
-                [r.get("account_id") for r in repo.list_all()]),
+                [(r.get("account_id"), r.get("venue_login"))
+                 for r in repo.list_all()]),
         }
     except Exception:  # noqa: BLE001 - unresolved, named by caller
         return None

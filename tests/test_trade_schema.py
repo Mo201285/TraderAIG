@@ -752,6 +752,20 @@ def _trip(repo, rid, net, closed_at, *, strategy="s1"):
         duration_seconds=60.0))
 
 
+def test_latest_window_is_the_newest_trips_chronologically(round_trips):
+    # Display callers ask for the newest trips; ascending order
+    # with a bare limit served the OLDEST window instead (the
+    # cloud table mirror ended days behind the live accounts).
+    for i in range(5):
+        _trip(round_trips, "t%d" % i, 1.0, 100.0 * (i + 1))
+    oldest = round_trips.list_round_trips(ACCOUNT, limit=2)
+    assert [r["round_trip_id"] for r in oldest] == ["t0", "t1"]
+    latest = round_trips.list_round_trips(ACCOUNT, limit=2, latest=True)
+    assert [r["round_trip_id"] for r in latest] == ["t3", "t4"]
+    assert round_trips.count_round_trips(ACCOUNT) == 5
+    assert round_trips.count_round_trips(OTHER) == 0
+
+
 def test_cycle_counts_wins_and_losses(round_trips):
     _trip(round_trips, "a", 50.0, 100.0)
     _trip(round_trips, "b", -20.0, 200.0)

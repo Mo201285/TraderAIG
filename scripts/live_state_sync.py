@@ -389,29 +389,48 @@ def _cmd_push_account_trips(_args: argparse.Namespace) -> int:
     fields; the login never crosses. Best-effort per account,
     never aborts the cycle; an unresolved identity is a named
     per-account failure, never a push under a guessed key.
+
+    The alias is assigned in sorted-LOGIN order (the register
+    contract), resolved before any push: sorting the opaque
+    device account uuids inverted حساب-أ/حساب-ب live. The window
+    is the LATEST 200 trips in chronological order with their
+    true trip numbers, not the oldest 200.
     """
     import time as _time
 
     from operations.mirror import build_account_trips
-    from operations.register_snapshot import _alias_map
+    from operations.register_snapshot import alias_by_sorted_login
     from persistence.repositories_trades import RoundTripRepository
 
     client = _client()
     account_ids = _all_push_account_ids()
     if not account_ids:
         return 1
-    aliases = _alias_map(sorted(str(a) for a in account_ids))
+    identities = {}
+    for account_id in account_ids:
+        try:
+            identities[account_id] = _account_venue_identity(account_id)
+        except Exception:  # noqa: BLE001 - named per account below
+            identities[account_id] = None
+    aliases = alias_by_sorted_login(
+        (account_id, identity[1])
+        for account_id, identity in identities.items()
+        if identity is not None)
     failures = 0
     for account_id in account_ids:
         try:
-            identity = _account_venue_identity(account_id)
+            identity = identities.get(account_id)
             if identity is None:
                 raise ValueError(
                     "account mirror identity unresolved for %s"
                     % account_id)
-            rows = RoundTripRepository().list_round_trips(account_id, limit=200)
+            repo = RoundTripRepository()
+            rows = repo.list_round_trips(
+                account_id, limit=200, latest=True)
+            total = repo.count_round_trips(account_id)
+            first_number = max(1, total - len(rows) + 1)
             trips = []
-            for index, row in enumerate(rows, start=1):
+            for index, row in enumerate(rows, start=first_number):
                 strategy = row.get("strategy_id") or None
                 trips.append({
                     "trip_number": index,
@@ -433,7 +452,8 @@ def _cmd_push_account_trips(_args: argparse.Namespace) -> int:
                 aliases.get(str(account_id), "حساب"),
                 trips, published_by="TAIG-LiveState-Push-Trips",
                 collected_at=_time.time(),
-                totals={"round_trips": len(trips)})
+                totals={"round_trips": total,
+                        "window_trips": len(trips)})
             result = client.push_account_trips(payload)
         except Exception as exc:  # noqa: BLE001 - best-effort
             print(f"account trips push failed for {account_id}: {exc}",

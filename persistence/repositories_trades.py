@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -784,12 +784,22 @@ class RoundTripRepository(_ScopedRepository):
                          closed_only: bool = False,
                          period_start: Optional[float] = None,
                          period_end: Optional[float] = None,
-                         limit: int = 1000) -> List[Dict[str, Any]]:
+                         limit: int = 1000,
+                         latest: bool = False) -> List[Dict[str, Any]]:
         """Closed round-trips in close-time order.
 
         Chronological order is not cosmetic: `cycle_from_round_trips` walks this
         sequence to compute drawdown and consecutive losses, and both are
         meaningless against an arbitrary order.
+
+        The default window is the OLDEST ``limit`` trips (the
+        sequence walkers want the full history from the start).
+        Display callers must pass ``latest=True``: the newest
+        ``limit`` trips, still returned in chronological order.
+        Ascending order plus a bare limit silently served the
+        oldest 200 trips to the cloud table (proven live
+        2026-12-18: mirror window ended 13-14 December while the
+        accounts stood at 364/371 closed trips).
         """
         with self._db() as session:
             query = select(RoundTripRecord).where(
@@ -802,11 +812,28 @@ class RoundTripRepository(_ScopedRepository):
                 query = query.where(RoundTripRecord.closed_at >= float(period_start))
             if period_end is not None:
                 query = query.where(RoundTripRecord.closed_at <= float(period_end))
-            rows = session.execute(
-                query.order_by(RoundTripRecord.closed_at, RoundTripRecord.round_trip_id)
-                .limit(limit)
-            ).scalars().all()
+            if latest:
+                rows = session.execute(
+                    query.order_by(
+                        RoundTripRecord.closed_at.desc(),
+                        RoundTripRecord.round_trip_id.desc())
+                    .limit(limit)
+                ).scalars().all()
+                rows.reverse()
+            else:
+                rows = session.execute(
+                    query.order_by(RoundTripRecord.closed_at, RoundTripRecord.round_trip_id)
+                    .limit(limit)
+                ).scalars().all()
         return [self._row_to_dict(r) for r in rows]
+
+    def count_round_trips(self, account_id: str) -> int:
+        """Total stored round-trips for one account (never combined)."""
+        with self._db() as session:
+            return int(session.execute(
+                select(func.count()).select_from(RoundTripRecord).where(
+                    RoundTripRecord.account_id == str(account_id or ""))
+            ).scalar() or 0)
 
     @staticmethod
     def _row_to_dict(row: RoundTripRecord) -> Dict[str, Any]:

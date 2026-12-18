@@ -14702,7 +14702,10 @@ def _mirror_account_trips(account_id: str, limit: int) -> Optional[Dict]:
     if entry is None:
         return None
     payload = entry.get("payload") or {}
-    trips = list(payload.get("trips") or [])[:max(1, min(int(limit), 500))]
+    # The window is chronological; the table asks for the newest
+    # ``limit`` trips, so slice from the end, never the start.
+    window = list(payload.get("trips") or [])
+    trips = window[-max(1, min(int(limit), 500)):]
     age = max(0.0, time.time() - float(entry["received_at"]))
     return {
         "source": "device-mirror",
@@ -14720,14 +14723,17 @@ def device_account_round_trips(account_id: str, limit: int = 50) -> Dict:
     from persistence.repositories_trades import RoundTripRepository  # noqa: PLC0415
 
     context = _device_account_context(account_id)
-    rows = RoundTripRepository().list_round_trips(
-        account_id, limit=max(1, min(int(limit), 500)))
+    repo = RoundTripRepository()
+    rows = repo.list_round_trips(
+        account_id, limit=max(1, min(int(limit), 500)), latest=True)
     if not rows:
         mirrored = _mirror_account_trips(account_id, limit)
         if mirrored is not None:
             return {**context, **mirrored}
+    total = repo.count_round_trips(account_id)
     trips = []
-    for index, row in enumerate(rows, start=1):
+    for index, row in enumerate(
+            rows, start=max(1, total - len(rows) + 1)):
         net = row.get("net_pnl")
         trips.append({
             "trip_number": index,

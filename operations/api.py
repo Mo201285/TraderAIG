@@ -14622,19 +14622,34 @@ def _device_round_trip_totals(trips: List[Dict]) -> Dict:
 def _mirror_account_trips(account_id: str, limit: int) -> Optional[Dict]:
     """Sanitized device-mirrored trips for the cloud table, or None.
 
-    Keyed by the opaque hashed account key; alias only in payload.
-    Freshness named; display only, cloud never governs from it.
+    Keyed by the opaque hash of the canonical venue identity
+    (venue, login, server) resolved from this deployment's account
+    record -- never by account_id, whose device and cloud values
+    are different opaque uuids for the same account (that mismatch
+    rendered the cloud table empty behind a full mirror). Alias
+    only in payload; freshness named; display only, the cloud
+    never governs from it. An unresolved identity returns None:
+    no guessed key, no other account's rows.
     """
     from operations.mirror import account_mirror_key
     from persistence.db import make_live_session, persistence_enabled
+    from persistence.models_accounts import AccountRecord
     from persistence.repositories import MirrorRepository
 
     if not persistence_enabled():
         return None
     session = make_live_session()
     try:
+        record = session.get(AccountRecord, account_id)
+        if record is None:
+            return None
+        try:
+            account_key = account_mirror_key(
+                record.venue, record.venue_login, record.venue_server)
+        except ValueError:
+            return None
         entry = MirrorRepository(session).get_latest_account_trips(
-            account_mirror_key(account_id))
+            account_key)
     finally:
         session.close()
     if entry is None:

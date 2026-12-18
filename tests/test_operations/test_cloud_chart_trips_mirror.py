@@ -36,19 +36,21 @@ def _trip(**over):
 
 def test_account_trips_payload_sanitized_and_valid():
     payload = build_account_trips(
-        "1556265", "حساب-أ", [_trip()], published_by="test",
+        "mt5", "1556265", "FTTrading-Server", "حساب-أ", [_trip()],
+        published_by="test",
         collected_at=time.time(), totals={"round_trips": 1})
     assert validate_account_trips(payload) is None
     assert payload["account_alias"] == "حساب-أ"
-    assert payload["account_key"] == account_mirror_key("1556265")
+    assert payload["account_key"] == account_mirror_key(
+        "mt5", "1556265", "FTTrading-Server")
     assert "1556265" not in str(payload["account_key"])
     assert payload["trips"][0]["executor"] == "system_engine"
 
 
 def test_account_trips_refuses_login_leak():
     payload = build_account_trips(
-        "1556265", "حساب-أ", [_trip()], published_by="test",
-        collected_at=time.time())
+        "mt5", "1556265", "FTTrading-Server", "حساب-أ", [_trip()],
+        published_by="test", collected_at=time.time())
     payload["trips"][0]["login"] = "1556265"
     payload["content_hash"] = content_hash(payload)
     error = validate_account_trips(payload)
@@ -91,29 +93,116 @@ def test_mirror_chart_candles_fallback(monkeypatch):
     assert provenance["freshness"] == "fresh"
 
 
-def test_mirror_account_trips_fallback(monkeypatch):
+def test_mirror_key_is_venue_identity_not_account_uuid():
+    # The device managed account_id and the cloud record id are
+    # different opaque uuids for the same account; the one identity
+    # both sides hold is (venue, login, server). Keying by either
+    # uuid rendered the cloud table empty behind a full mirror.
+    key = account_mirror_key("mt5", "1556265", "FTTrading-Server")
+    assert key == account_mirror_key(" MT5 ", " 1556265 ",
+                                     "FTTrading-Server")
+    assert key != account_mirror_key("mt5", "1848210",
+                                     "FTTrading-Server")
+    assert key != account_mirror_key("mt5", "1556265", "Other-Server")
+    for venue, login in (("", "1556265"), ("mt5", ""), ("", "")):
+        try:
+            account_mirror_key(venue, login, "FTTrading-Server")
+        except ValueError as exc:
+            assert "identity unresolved" in str(exc)
+        else:  # pragma: no cover - refusal is the contract
+            raise AssertionError("unresolved identity must be refused")
+
+
+def test_mirror_account_trips_two_accounts_link_by_identity(monkeypatch):
+    """Producer -> stored -> consumer proof for two accounts.
+
+    The producer builds each payload from the device-side venue
+    identity; the consumer is called with the cloud record uuid
+    (a different opaque id) and must resolve the same key through
+    the record's venue identity. Row counts and totals stay per
+    account, never combined; an unknown cloud id reads nothing.
+    """
     import persistence.db as db
     import persistence.repositories as repos
     from operations.api import _mirror_account_trips
 
-    payload = build_account_trips(
-        "1556265", "حساب-أ", [_trip()], published_by="test",
-        collected_at=time.time(), totals={"round_trips": 1})
+    payloads = {}
+    for login, alias, count in (("1556265", "حساب-أ", 2),
+                                ("1848210", "حساب-ب", 1)):
+        payload = build_account_trips(
+            "mt5", login, "FTTrading-Server", alias,
+            [_trip(trip_number=i + 1) for i in range(count)],
+            published_by="test", collected_at=time.time(),
+            totals={"round_trips": count})
+        assert validate_account_trips(payload) is None
+        payloads[payload["account_key"]] = payload
+
+    cloud_records = {
+        "cloud-uuid-a": ("mt5", "1556265", "FTTrading-Server"),
+        "cloud-uuid-b": ("mt5", "1848210", "FTTrading-Server"),
+    }
+
+    class FakeRecord:
+        def __init__(self, venue, login, server):
+            self.venue = venue
+            self.venue_login = login
+            self.venue_server = server
+
+    class FakeSession:
+        def get(self, _model, account_id):
+            identity = cloud_records.get(account_id)
+            return FakeRecord(*identity) if identity else None
+
+        def close(self):
+            pass
 
     class FakeRepo:
         def __init__(self, session=None):
             pass
 
         def get_latest_account_trips(self, account_key):
-            assert account_key == account_mirror_key("1556265")
+            payload = payloads.get(account_key)
+            if payload is None:
+                return None
             return {"payload": payload, "received_at": time.time()}
 
     monkeypatch.setattr(db, "persistence_enabled", lambda: True)
-    monkeypatch.setattr(db, "make_live_session",
-                        lambda: type("S", (), {"close": lambda self: None})())
+    monkeypatch.setattr(db, "make_live_session", lambda: FakeSession())
     monkeypatch.setattr(repos, "MirrorRepository", FakeRepo)
-    result = _mirror_account_trips("1556265", 50)
-    assert result["source"] == "device-mirror"
-    assert result["account_alias"] == "حساب-أ"
-    assert result["round_trips"][0]["management"] == "governed_desk"
-    assert result["mirror_state"] == "fresh"
+
+    first = _mirror_account_trips("cloud-uuid-a", 50)
+    assert first["source"] == "device-mirror"
+    assert first["account_alias"] == "حساب-أ"
+    assert len(first["round_trips"]) == 2
+    assert first["totals"] == {"round_trips": 2}
+    assert first["round_trips"][0]["management"] == "governed_desk"
+    assert first["mirror_state"] == "fresh"
+
+    second = _mirror_account_trips("cloud-uuid-b", 50)
+    assert second["account_alias"] == "حساب-ب"
+    assert len(second["round_trips"]) == 1
+    assert second["totals"] == {"round_trips": 1}
+
+    # Unresolved identity: no guessed key, no other account's rows.
+    assert _mirror_account_trips("cloud-uuid-unknown", 50) is None
+
+
+def test_producer_resolves_venue_identity_from_managed_entry(
+        monkeypatch, tmp_path):
+    """The device producer keys by venue identity, not its uuid."""
+    import json
+
+    competitions = tmp_path / "competitions.json"
+    competitions.write_text(json.dumps({"accounts": [
+        {"account_id": "device-uuid-a", "login": "1556265",
+         "server": "FTTrading-Server"},
+        {"account_id": "device-uuid-b", "login": "1848210",
+         "server": "FTTrading-Server"},
+    ]}), encoding="utf-8")
+    monkeypatch.setenv("TRADERAIG_COMPETITIONS_FILE", str(competitions))
+    from scripts.live_state_sync import _account_venue_identity
+
+    assert _account_venue_identity("device-uuid-a") == (
+        "mt5", "1556265", "FTTrading-Server")
+    assert _account_venue_identity("device-uuid-b") == (
+        "mt5", "1848210", "FTTrading-Server")

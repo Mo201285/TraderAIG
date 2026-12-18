@@ -1021,12 +1021,29 @@ _TRIP_FORBIDDEN_KEYS = frozenset({
 TRIP_MIRROR_MAX = 200
 
 
-def account_mirror_key(account_id: str) -> str:
-    """Opaque stream key: sha256 of the account id, never the id itself."""
-    return hashlib.sha256(str(account_id).encode("utf-8")).hexdigest()
+def account_mirror_key(venue: str, login: str, server: str = "") -> str:
+    """Opaque stream key over the canonical venue identity.
+
+    The link key is (venue, login, server) -- the one identity both
+    sides hold. The device's managed account_id and the cloud's
+    account record id are different opaque uuids for the same
+    account, so keying the mirror by either id renders an empty
+    table while the mirrored rows sit present and correct (proven
+    live 2026-12-18: 200 trips per account mirrored, table empty).
+    Only the hash crosses; the login/server themselves never do.
+    """
+    venue = str(venue or "").strip().lower()
+    login = str(login or "").strip()
+    server = str(server or "").strip()
+    if not venue or not login:
+        raise ValueError(
+            "account mirror identity unresolved: venue and login required")
+    canonical = "%s|%s|%s" % (venue, login, server)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def build_account_trips(account_id: str, account_alias: str, trips,
+def build_account_trips(venue: str, login: str, server: str,
+                        account_alias: str, trips,
                         *, published_by: str,
                         collected_at: Optional[float] = None,
                         totals: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -1041,7 +1058,7 @@ def build_account_trips(account_id: str, account_alias: str, trips,
         "published_by": published_by,
         "collected_at": collected,
         "content_hash": "",
-        "account_key": account_mirror_key(account_id),
+        "account_key": account_mirror_key(venue, login, server),
         "account_alias": str(account_alias or ""),
         "trips": rows,
         "totals": dict(totals or {}),

@@ -347,11 +347,44 @@ def _iso_or_none(value) -> object:
         return None
 
 
+def _account_venue_identity(account_id: str):
+    """(venue, login, server) for one device account id, or None.
+
+    The trips mirror is keyed by this canonical venue identity --
+    the one identity the cloud account record also holds. The
+    device account_id itself is a different opaque uuid from the
+    cloud record's, so it must never be the mirror link key.
+    Managed entries carry login/server; the configured account
+    resolves through the device registry record.
+    """
+    from operations.managed_accounts import managed_account_entry
+
+    entry = managed_account_entry(account_id)
+    if entry is not None:
+        return ("mt5", str(entry.get("login") or ""),
+                str(entry.get("server") or ""))
+    try:
+        from persistence.repositories_accounts import (
+            AccountRegistryRepository,
+        )
+
+        row = AccountRegistryRepository().get(account_id)
+    except Exception:  # noqa: BLE001 - unresolved identity, named below
+        row = None
+    if row:
+        return (str(row.get("venue") or ""),
+                str(row.get("venue_login") or ""),
+                str(row.get("venue_server") or ""))
+    return None
+
+
 def _cmd_push_account_trips(_args: argparse.Namespace) -> int:
     """Push sanitized per-account trips windows (cloud table mirror).
 
-    Alias only + opaque hashed key + whitelisted fields; the login
-    never crosses. Best-effort per account, never aborts the cycle.
+    Alias only + opaque hashed venue-identity key + whitelisted
+    fields; the login never crosses. Best-effort per account,
+    never aborts the cycle; an unresolved identity is a named
+    per-account failure, never a push under a guessed key.
     """
     import time as _time
 
@@ -367,6 +400,11 @@ def _cmd_push_account_trips(_args: argparse.Namespace) -> int:
     failures = 0
     for account_id in account_ids:
         try:
+            identity = _account_venue_identity(account_id)
+            if identity is None:
+                raise ValueError(
+                    "account mirror identity unresolved for %s"
+                    % account_id)
             rows = RoundTripRepository().list_round_trips(account_id, limit=200)
             trips = []
             for index, row in enumerate(rows, start=1):
@@ -387,7 +425,8 @@ def _cmd_push_account_trips(_args: argparse.Namespace) -> int:
                     "outcome": row.get("outcome") or "",
                 })
             payload = build_account_trips(
-                account_id, aliases.get(str(account_id), "حساب"),
+                identity[0], identity[1], identity[2],
+                aliases.get(str(account_id), "حساب"),
                 trips, published_by="TAIG-LiveState-Push-Trips",
                 collected_at=_time.time(),
                 totals={"round_trips": len(trips)})

@@ -340,6 +340,14 @@ class LiveStateClient:
             "source": "device",
         })
 
+    def push_account_trips(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Push a sanitized per-account trips window to the mirror."""
+        return self._request("POST", "/mirror/account-trips", {
+            "payload": payload,
+            "received_at": payload.get("collected_at"),
+            "source": "device",
+        })
+
     def push_alert_window(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Push one alert's evaluation bar window to the cloud mirror
         (chart-alerts §2.2, step (b)). The window is the alert's own

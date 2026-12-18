@@ -844,6 +844,27 @@ class MirrorVenueCandlesDB(Base):
     published_by: Mapped[str] = mapped_column(String(64), default="")
 
 
+class MirrorAccountTripsDB(Base):
+    """Latest sanitized per-account round-trips window (cloud mirror).
+
+    Display-only: alias + opaque hashed account key + whitelisted trip
+    fields for the per-trade execution table. No login/server ever
+    stored; the cloud never governs from this table.
+    """
+
+    __tablename__ = "mirror_account_trips"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    account_key: Mapped[str] = mapped_column(String(64), default="")
+    account_alias: Mapped[str] = mapped_column(String(64), default="")
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    content_hash: Mapped[str] = mapped_column(String(64), default="")
+    collected_at: Mapped[float] = mapped_column(Float, default=0.0)
+    received_at: Mapped[float] = mapped_column(Float, default=0.0)
+    source: Mapped[str] = mapped_column(String(32), default="device")
+    published_by: Mapped[str] = mapped_column(String(64), default="")
+
+
 class MirrorAlertWindowDB(Base):
     """One alert's evaluation bar window (chart-alerts design §2.2).
 

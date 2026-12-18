@@ -43,6 +43,12 @@ PAPER_VALIDATION_KEYS = (
 MIRROR_VENUE_SYMBOLS = ("BTCUSD", "USDCAD")
 MIRROR_VENUE_TIMEFRAME = "M15"
 MIRROR_VENUE_COUNT = 300
+# Chart display stream: the cloud has no MT5 terminal, so its chart
+# reads device-mirrored venue bars. Symbols mirror CHART_SYMBOLS plus
+# the December pair; M15/H1 are the site's chart timeframes in use.
+CHART_MIRROR_SYMBOLS = ("EURUSD", "GBPUSD", "ETHUSD", "BTCUSD",
+                        "XAUUSD", "USDCAD")
+CHART_MIRROR_TIMEFRAMES = ("M15", "H1")
 # Venue keys for the venue-candles stream (chart-alerts design §2):
 # the stream key is (venue, symbol, timeframe). "mt5" is the December
 # FTTrading terminals; "match-trader" is FundingPips (Match-Trader);
@@ -991,3 +997,82 @@ def validate_revoked_alert_record(payload, *, stored_status,
             if payload.get(key) != stored.get(key):
                 return "revocation must not change %s" % key
     return _validate_envelope(payload, "alert")
+
+
+# ---------------------------------------------------------------------------
+# Account round-trips mirror (per-trade execution table on the cloud)
+# ---------------------------------------------------------------------------
+# The cloud's own persistence holds no device trips, so the account
+# page table read 0 closed trades there. The device pushes a sanitized
+# per-account window: alias only, opaque hashed account key, whitelisted
+# trip fields. No login/server/credential ever crosses; display only,
+# the cloud never governs from it.
+
+TRIP_MIRROR_KEYS = (
+    "trip_number", "symbol", "side", "quantity", "net_true",
+    "executor", "strategy_id", "management", "opened_at", "closed_at",
+    "outcome",
+)
+_TRIP_FORBIDDEN_KEYS = frozenset({
+    "account", "account_id", "login", "venue_login", "server",
+    "password", "credential", "email", "owner", "exit_deal_id",
+    "round_trip_id",
+})
+TRIP_MIRROR_MAX = 200
+
+
+def account_mirror_key(account_id: str) -> str:
+    """Opaque stream key: sha256 of the account id, never the id itself."""
+    return hashlib.sha256(str(account_id).encode("utf-8")).hexdigest()
+
+
+def build_account_trips(account_id: str, account_alias: str, trips,
+                        *, published_by: str,
+                        collected_at: Optional[float] = None,
+                        totals: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    collected = time.time() if collected_at is None else float(collected_at)
+    rows = []
+    for trip in list(trips or [])[:TRIP_MIRROR_MAX]:
+        rows.append({k: trip.get(k) for k in TRIP_MIRROR_KEYS})
+    payload: Dict[str, Any] = {
+        "schema": MIRROR_SCHEMA,
+        "kind": "account-trips",
+        "source": "device",
+        "published_by": published_by,
+        "collected_at": collected,
+        "content_hash": "",
+        "account_key": account_mirror_key(account_id),
+        "account_alias": str(account_alias or ""),
+        "trips": rows,
+        "totals": dict(totals or {}),
+    }
+    payload["content_hash"] = content_hash(payload)
+    return payload
+
+
+def validate_account_trips(payload: Any) -> Optional[str]:
+    error = _validate_envelope(payload, "account-trips")
+    if error is not None:
+        return error
+    if not str(payload.get("account_key") or ""):
+        return "account_key is required"
+    if not str(payload.get("account_alias") or ""):
+        return "account_alias is required"
+    trips = payload.get("trips")
+    if not isinstance(trips, list):
+        return "trips must be a list"
+    if len(trips) > TRIP_MIRROR_MAX:
+        return "trips exceeds mirror max"
+    for trip in trips:
+        if not isinstance(trip, dict):
+            return "trip must be an object"
+        leaked = _TRIP_FORBIDDEN_KEYS & set(trip)
+        if leaked:
+            return "trip carries forbidden field: %s" % sorted(leaked)[0]
+        unknown = set(trip) - set(TRIP_MIRROR_KEYS)
+        if unknown:
+            return "trip carries unknown field: %s" % sorted(unknown)[0]
+    leaked = _TRIP_FORBIDDEN_KEYS & set(payload)
+    if leaked:
+        return "payload carries forbidden field: %s" % sorted(leaked)[0]
+    return None

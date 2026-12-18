@@ -353,7 +353,7 @@ function AccountExecutionTable({ lang, accountId }: { lang: Language; accountId:
             </thead>
             <tbody>
               {rows.map((trip) => (
-                <tr key={trip.round_trip_id}>
+                <tr key={trip.round_trip_id ?? trip.trip_number}>
                   <td style={{ padding: "6px 8px", borderBottom: "1px solid var(--border)" }}>#{trip.trip_number}</td>
                   <td style={{ padding: "6px 8px", borderBottom: "1px solid var(--border)" }}>{trip.symbol}</td>
                   <td style={{ padding: "6px 8px", borderBottom: "1px solid var(--border)" }}>{trip.side}</td>

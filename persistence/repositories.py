@@ -47,6 +47,7 @@ from persistence.models import (
     MirrorAlertDB,
     MirrorAlertWindowDB,
     MirrorLabSummaryDB,
+    MirrorAccountTripsDB,
     MirrorVenueCandlesDB,
     Mt5LinkSyncRequestDB,
     OpsRunRecordDB,
@@ -2043,6 +2044,30 @@ class MirrorRepository:
             .order_by(MirrorVenueCandlesDB.id.desc())).scalars().first()
         return self._row_to_entry(row) if row is not None else None
 
+    def save_account_trips(self, payload: Dict[str, Any], *,
+                           received_at: float) -> Dict[str, Any]:
+        row = MirrorAccountTripsDB(
+            account_key=str(payload.get("account_key") or ""),
+            account_alias=str(payload.get("account_alias") or ""),
+            payload_json=dumps(payload),
+            content_hash=str(payload.get("content_hash") or ""),
+            collected_at=float(payload.get("collected_at") or 0.0),
+            received_at=float(received_at),
+            source=str(payload.get("source") or "device"),
+            published_by=str(payload.get("published_by") or ""),
+        )
+        self._session.add(row)
+        self._session.commit()
+        self._prune(MirrorAccountTripsDB, account_key=row.account_key)
+        return self._row_to_entry(row)
+
+    def get_latest_account_trips(self, account_key: str) -> Optional[Dict[str, Any]]:
+        row = self._session.execute(
+            select(MirrorAccountTripsDB)
+            .where(MirrorAccountTripsDB.account_key == str(account_key))
+            .order_by(MirrorAccountTripsDB.id.desc())).scalars().first()
+        return self._row_to_entry(row) if row is not None else None
+
     def save_alert_window(self, alert_id: str, payload: Dict[str, Any], *,
                           received_at: float) -> Dict[str, Any]:
         """Upsert one alert's evaluation window, keyed by alert_id.
@@ -2167,7 +2192,8 @@ class MirrorRepository:
 
     def _prune(self, model, *, venue: Optional[str] = None,
                symbol: Optional[str] = None,
-               timeframe: Optional[str] = None) -> None:
+               timeframe: Optional[str] = None,
+               account_key: Optional[str] = None) -> None:
         """Keep only the newest MIRROR_MAX_SNAPSHOTS rows per stream."""
         from operations.mirror import MIRROR_MAX_SNAPSHOTS
 
@@ -2178,6 +2204,8 @@ class MirrorRepository:
             stmt = stmt.where(model.symbol == symbol)
         if timeframe is not None:
             stmt = stmt.where(model.timeframe == timeframe)
+        if account_key is not None:
+            stmt = stmt.where(model.account_key == account_key)
         stale_ids = self._session.execute(
             stmt.offset(MIRROR_MAX_SNAPSHOTS)).scalars().all()
         if stale_ids:
@@ -2199,6 +2227,9 @@ class MirrorRepository:
             entry["venue"] = row.venue
             entry["symbol"] = row.symbol
             entry["timeframe"] = row.timeframe
+        if isinstance(row, MirrorAccountTripsDB):
+            entry["account_key"] = row.account_key
+            entry["account_alias"] = row.account_alias
         if isinstance(row, MirrorAlertWindowDB):
             entry["alert_id"] = row.alert_id
             entry["venue"] = row.venue

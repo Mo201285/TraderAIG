@@ -547,7 +547,7 @@ def test_mirror_has_no_write_back_to_the_device(api_client):
     The route table carries no mirror route that accepts a command,
     a grant, a start/stop, or any payload the device would act on.
     The only mirror POSTs are device-pushed snapshots (lab-summary,
-    venue-candles, the alert window with its bar append, the alert
+    venue-candles, the sanitized account-trips window, the alert window with its bar append, the alert
     record, the alert outcome -- a settled record, never a command --
     and the alert revocation -- a revoked record, never a command),
     and there is no GET that mutates (the register feed is a read).
@@ -564,6 +564,7 @@ def test_mirror_has_no_write_back_to_the_device(api_client):
         ("POST", "/mirror/lab-summary"),
         ("GET", "/mirror/lab-summary"),
         ("POST", "/mirror/venue-candles"),
+        ("POST", "/mirror/account-trips"),
         ("GET", "/mirror/venue-candles"),
         ("POST", "/mirror/alert-window"),
         ("POST", "/mirror/alert-window/append"),

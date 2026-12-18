@@ -9467,6 +9467,35 @@ def receive_mirror_venue_candles(request: Request, payload: Dict) -> Dict:
             "received_at": envelope["received_at"]}
 
 
+@app.post("/mirror/account-trips")
+def receive_mirror_account_trips(request: Request, payload: Dict) -> Dict:
+    """Store a sanitized per-account trips window (device auth only).
+
+    Alias + opaque hashed key + whitelisted fields; validate refuses
+    any login/server/credential field. Display only.
+    """
+    from operations.mirror import validate_account_trips
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import MirrorRepository
+
+    envelope = _mirror_envelope(request, payload)
+    inner = envelope["payload"]
+    error = validate_account_trips(inner)
+    if error is not None:
+        raise HTTPException(status_code=400, detail=error)
+    if not persistence_enabled():
+        raise HTTPException(status_code=503,
+                            detail="persistence is unavailable")
+    session = make_live_session()
+    try:
+        MirrorRepository(session).save_account_trips(
+            inner, received_at=envelope["received_at"])
+    finally:
+        session.close()
+    return {"ok": True, "state": envelope["state"],
+            "received_at": envelope["received_at"]}
+
+
 @app.get("/mirror/venue-candles")
 def get_mirror_venue_candles(symbol: str = "",
                              timeframe: str = "M15",
@@ -12788,6 +12817,53 @@ def chart_timeframes() -> Dict:
     return {"symbols": list(CHART_SYMBOLS), "timeframes": list(CHART_TIMEFRAMES)}
 
 
+def _mirror_chart_candles(symbol: str, timeframe: str, bars: int):
+    """Device-mirrored venue bars for the cloud chart (no MT5 there).
+
+    Returns (candles, provenance) or ([], provenance). Provenance names
+    the mirror source and freshness; bars never enter the plane.
+    """
+    from core.contracts import Candle
+    from operations.mirror import timeframe_seconds
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import MirrorRepository
+
+    missing = {"source": "device_mirror", "freshness": "missing",
+               "detail": "no venue candles published yet"}
+    if not persistence_enabled():
+        return [], missing
+    session = make_live_session()
+    try:
+        entry = MirrorRepository(session).get_latest_venue_candles(
+            symbol, timeframe, venue="mt5")
+    finally:
+        session.close()
+    if entry is None:
+        return [], missing
+    raw = (entry.get("payload") or {}).get("bars") or []
+    candles = []
+    for bar in raw[-bars:]:
+        try:
+            candles.append(Candle(
+                symbol=symbol, timeframe=timeframe,
+                time=float(bar["time"]), open=float(bar["open"]),
+                high=float(bar["high"]), low=float(bar["low"]),
+                close=float(bar["close"]),
+                volume=float(bar.get("volume") or 0.0),
+                tick_volume=float(bar.get("tick_volume") or 0.0)))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not candles:
+        return [], missing
+    age = max(0.0, time.time() - float(entry["received_at"]))
+    freshness = "fresh" if age <= 2 * timeframe_seconds(timeframe) else "stale"
+    return candles, {
+        "source": "device_mirror", "freshness": freshness,
+        "received_at": entry["received_at"], "age_seconds": round(age, 1),
+        "detail": "device-mirrored MT5 venue bars (cloud has no terminal)",
+    }
+
+
 @app.get("/chart/context")
 def chart_context(symbol: str = "XAUUSD", timeframe: str = "M5",
                   bars: int = 300) -> Dict:
@@ -12803,6 +12879,10 @@ def chart_context(symbol: str = "XAUUSD", timeframe: str = "M5",
     bars = max(50, min(int(bars), 5000))
 
     candles, provenance = _plane_candles_bounded(symbol, timeframe, bars)
+    if not candles:
+        # Cloud has no MT5 terminal: fall back to device-mirrored venue
+        # bars, provenance named, never mixed into the plane.
+        candles, provenance = _mirror_chart_candles(symbol, timeframe, bars)
     if not candles:
         return {"ok": False, "error": "no_candles",
                 "mt5_status": mt5_adapter.status(), "candles": [],
@@ -14539,6 +14619,40 @@ def _device_round_trip_totals(trips: List[Dict]) -> Dict:
     }
 
 
+def _mirror_account_trips(account_id: str, limit: int) -> Optional[Dict]:
+    """Sanitized device-mirrored trips for the cloud table, or None.
+
+    Keyed by the opaque hashed account key; alias only in payload.
+    Freshness named; display only, cloud never governs from it.
+    """
+    from operations.mirror import account_mirror_key
+    from persistence.db import make_live_session, persistence_enabled
+    from persistence.repositories import MirrorRepository
+
+    if not persistence_enabled():
+        return None
+    session = make_live_session()
+    try:
+        entry = MirrorRepository(session).get_latest_account_trips(
+            account_mirror_key(account_id))
+    finally:
+        session.close()
+    if entry is None:
+        return None
+    payload = entry.get("payload") or {}
+    trips = list(payload.get("trips") or [])[:max(1, min(int(limit), 500))]
+    age = max(0.0, time.time() - float(entry["received_at"]))
+    return {
+        "source": "device-mirror",
+        "account_alias": payload.get("account_alias") or "",
+        "mirror_state": "fresh" if age <= 900 else "stale",
+        "mirror_received_at": entry["received_at"],
+        "round_trips": trips,
+        "totals": payload.get("totals") or {},
+        "abstentions": 0,
+    }
+
+
 @app.get("/device/accounts/{account_id}/round-trips")
 def device_account_round_trips(account_id: str, limit: int = 50) -> Dict:
     from persistence.repositories_trades import RoundTripRepository  # noqa: PLC0415
@@ -14546,6 +14660,10 @@ def device_account_round_trips(account_id: str, limit: int = 50) -> Dict:
     context = _device_account_context(account_id)
     rows = RoundTripRepository().list_round_trips(
         account_id, limit=max(1, min(int(limit), 500)))
+    if not rows:
+        mirrored = _mirror_account_trips(account_id, limit)
+        if mirrored is not None:
+            return {**context, **mirrored}
     trips = []
     for index, row in enumerate(rows, start=1):
         net = row.get("net_pnl")

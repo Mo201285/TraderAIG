@@ -211,6 +211,8 @@ def _cmd_push_all(_args: argparse.Namespace) -> int:
         failures += 1
     if _cmd_push_venue_candles(_args) != 0:
         failures += 1
+    if _cmd_push_account_trips(_args) != 0:
+        failures += 1
     return 1 if failures else 0
 
 
@@ -261,18 +263,20 @@ def _cmd_push_lab_summary(_args: argparse.Namespace) -> int:
 
 
 def _cmd_push_venue_candles(_args: argparse.Namespace) -> int:
-    """Push venue windows for the December symbols (design §3.2b).
+    """Push venue windows for December + chart symbols (M15/H1).
 
-    Reads the running December workers' /worker/candles endpoints --
-    the workers hold the terminal-ownership lock, so a pusher-side MT5
-    attach would fail closed. A worker that is down or stale is skipped
-    (recorded failed); it never aborts the other symbol.
+    Reads the running workers' /worker/candles endpoints -- the workers
+    hold the terminal-ownership lock. Each (symbol, timeframe) window
+    is pushed once per cycle; a down worker/window is skipped by name
+    and never aborts the rest. The cloud chart reads these mirrored
+    bars because it has no MT5 terminal.
     """
     import time as _time
 
     from execution.worker_client import WorkerClient, endpoint_for
-    from operations.mirror import (MIRROR_VENUE_COUNT, MIRROR_VENUE_SYMBOLS,
-                                   MIRROR_VENUE_TIMEFRAME,
+    from operations.mirror import (CHART_MIRROR_SYMBOLS,
+                                   CHART_MIRROR_TIMEFRAMES,
+                                   MIRROR_VENUE_COUNT,
                                    build_venue_candles)
 
     client = _client()
@@ -281,74 +285,126 @@ def _cmd_push_venue_candles(_args: argparse.Namespace) -> int:
         print("no accounts to push venue candles for", file=sys.stderr)
         return 1
     failures = 0
+    pushed_windows = set()
     for account_id in account_ids:
         endpoint = endpoint_for(account_id)
         if endpoint is None:
             print(f"venue candles skipped for {account_id}: "
                   "no worker recorded", file=sys.stderr)
             _record_mirror_outcome(account_id=f"venue-{account_id}",
-                                outcome="failed",
-                                error="no worker recorded")
+                                   outcome="failed",
+                                   error="no worker recorded")
             failures += 1
             continue
-        for symbol in MIRROR_VENUE_SYMBOLS:
-            try:
-                response = WorkerClient(endpoint).candles(
-                    symbol, MIRROR_VENUE_TIMEFRAME, MIRROR_VENUE_COUNT)
-            except Exception as exc:  # noqa: BLE001 - worker down, skip
-                print(f"venue candles skipped for {account_id} {symbol}: "
-                      f"{exc}", file=sys.stderr)
+        for symbol in CHART_MIRROR_SYMBOLS:
+            for timeframe in CHART_MIRROR_TIMEFRAMES:
+                if (symbol, timeframe) in pushed_windows:
+                    continue
+                try:
+                    response = WorkerClient(endpoint).candles(
+                        symbol, timeframe, MIRROR_VENUE_COUNT)
+                    if not isinstance(response, dict) or not response.get("ok"):
+                        raise ValueError(
+                            str(response.get("error") or "worker refused")
+                            if isinstance(response, dict) else "bad response")
+                    candles = response.get("candles") or []
+                    if not candles:
+                        raise ValueError("no candles")
+                    payload = build_venue_candles(
+                        symbol, timeframe, candles,
+                        published_by="TAIG-LiveState-Push-Venue",
+                        collected_at=_time.time(),
+                        fetched_at=response.get("fetched_at"),
+                        served_from=str(response.get("served_from")
+                                        or "mt5-cache"),
+                        venue="mt5")
+                    result = client.push_venue_candles(payload)
+                except Exception as exc:  # noqa: BLE001 - skip window
+                    print(f"venue candles skipped for {account_id} "
+                          f"{symbol} {timeframe}: {exc}", file=sys.stderr)
+                    _record_mirror_outcome(
+                        account_id=f"venue-{account_id}", outcome="failed",
+                        error=f"{symbol} {timeframe}: {exc}")
+                    failures += 1
+                    continue
+                pushed_windows.add((symbol, timeframe))
                 _record_mirror_outcome(account_id=f"venue-{account_id}",
-                                    outcome="failed", error=str(exc))
-                failures += 1
-                continue
-            if not isinstance(response, dict) or not response.get("ok"):
-                error = (str(response.get("error") or "worker refused")
-                         if isinstance(response, dict) else "bad response")
-                print(f"venue candles skipped for {account_id} {symbol}: "
-                      f"{error}", file=sys.stderr)
-                _record_mirror_outcome(account_id=f"venue-{account_id}",
-                                    outcome="failed", error=error)
-                failures += 1
-                continue
-            candles = response.get("candles") or []
-            if not candles:
-                print(f"venue candles skipped for {account_id} {symbol}: "
-                      "no candles", file=sys.stderr)
-                _record_mirror_outcome(account_id=f"venue-{account_id}",
-                                    outcome="failed", error="no candles")
-                failures += 1
-                continue
-            try:
-                payload = build_venue_candles(
-                    symbol, MIRROR_VENUE_TIMEFRAME, candles,
-                    published_by="TAIG-LiveState-Push-Venue",
-                    collected_at=_time.time(),
-                    fetched_at=response.get("fetched_at"),
-                    served_from=str(response.get("served_from") or "mt5-cache"),
-                    venue="mt5")
-            except Exception as exc:  # noqa: BLE001 - bad bars, skip
-                print(f"venue candles skipped for {account_id} {symbol}: "
-                      f"{exc}", file=sys.stderr)
-                _record_mirror_outcome(account_id=f"venue-{account_id}",
-                                    outcome="failed", error=str(exc))
-                failures += 1
-                continue
-            try:
-                result = client.push_venue_candles(payload)
-            except Exception as exc:  # noqa: BLE001 - best-effort, never aborts
-                print(f"venue candles push failed for {account_id} {symbol}: "
-                      f"{exc}", file=sys.stderr)
-                _record_mirror_outcome(account_id=f"venue-{account_id}",
-                                       outcome="failed", error=str(exc))
-                failures += 1
-                continue
-            _record_mirror_outcome(account_id=f"venue-{account_id}",
-                                outcome="ok",
-                                received_at=result.get("received_at"))
-            print(f"pushed venue candles for {account_id} {symbol} "
-                  f"({len(candles)} bars, "
-                  f"received_at={result.get('received_at')})")
+                                       outcome="ok",
+                                       received_at=result.get("received_at"))
+                print(f"pushed venue candles for {account_id} {symbol} "
+                      f"{timeframe} ({len(candles)} bars, "
+                      f"received_at={result.get('received_at')})")
+    return 1 if failures else 0
+
+
+def _iso_or_none(value) -> object:
+    if value is None or isinstance(value, str):
+        return value
+    try:
+        import time as _t
+        return _t.strftime("%Y-%m-%dT%H:%M:%SZ", _t.gmtime(float(value)))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _cmd_push_account_trips(_args: argparse.Namespace) -> int:
+    """Push sanitized per-account trips windows (cloud table mirror).
+
+    Alias only + opaque hashed key + whitelisted fields; the login
+    never crosses. Best-effort per account, never aborts the cycle.
+    """
+    import time as _time
+
+    from operations.mirror import build_account_trips
+    from operations.register_snapshot import _alias_map
+    from persistence.repositories_trades import RoundTripRepository
+
+    client = _client()
+    account_ids = _all_push_account_ids()
+    if not account_ids:
+        return 1
+    aliases = _alias_map(sorted(str(a) for a in account_ids))
+    failures = 0
+    for account_id in account_ids:
+        try:
+            rows = RoundTripRepository().list_round_trips(account_id, limit=200)
+            trips = []
+            for index, row in enumerate(rows, start=1):
+                strategy = row.get("strategy_id") or None
+                trips.append({
+                    "trip_number": index,
+                    "symbol": row.get("symbol"),
+                    "side": row.get("side"),
+                    "quantity": row.get("quantity"),
+                    "net_true": row.get("net_pnl"),
+                    "executor": ("system_engine" if strategy
+                                 else "manual_or_unattributed"),
+                    "strategy_id": strategy,
+                    "management": ("governed_desk" if strategy
+                                   else "manual_or_unattributed"),
+                    "opened_at": _iso_or_none(row.get("opened_at")),
+                    "closed_at": _iso_or_none(row.get("closed_at")),
+                    "outcome": row.get("outcome") or "",
+                })
+            payload = build_account_trips(
+                account_id, aliases.get(str(account_id), "حساب"),
+                trips, published_by="TAIG-LiveState-Push-Trips",
+                collected_at=_time.time(),
+                totals={"round_trips": len(trips)})
+            result = client.push_account_trips(payload)
+        except Exception as exc:  # noqa: BLE001 - best-effort
+            print(f"account trips push failed for {account_id}: {exc}",
+                  file=sys.stderr)
+            _record_mirror_outcome(account_id=f"trips-{account_id}",
+                                   outcome="failed", error=str(exc))
+            failures += 1
+            continue
+        _record_mirror_outcome(account_id=f"trips-{account_id}",
+                               outcome="ok",
+                               received_at=result.get("received_at"))
+        print(f"pushed account trips for {account_id} "
+              f"({len(trips)} trips, "
+              f"received_at={result.get('received_at')})")
     return 1 if failures else 0
 
 

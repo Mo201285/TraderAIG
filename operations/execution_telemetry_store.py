@@ -32,6 +32,8 @@ from operations.execution_telemetry_wiring import (
 
 __all__ = [
     "record_execution_telemetry",
+    "record_execution_telemetry_batch",
+    "validate_execution_telemetry_export",
     "execution_telemetry_snapshot",
 ]
 
@@ -193,6 +195,12 @@ def _validate_export(export: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def validate_execution_telemetry_export(
+        export: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate one sanitized export; returns the normalized form."""
+    return _validate_export(export)
+
+
 def _canonical(payload: Dict[str, Any]) -> str:
     return json.dumps(
         payload, sort_keys=True, separators=(",", ":"),
@@ -280,6 +288,84 @@ def record_execution_telemetry(
     session.add(row)
     session.commit()
     return _record_view(row, created=True)
+
+
+def record_execution_telemetry_batch(
+        session, items, *,
+        enabled: Optional[bool] = None) -> Dict[str, Any]:
+    """Store a validated batch atomically by pre-check.
+
+    Every item is ``{"export": ..., "recorded_at": ...}``. All
+    exports are validated and conflict-checked (against the store
+    and within the batch) before any row is written, so a refused
+    batch stores nothing. Identical repeats are idempotent.
+    """
+    if not _enabled(enabled):
+        raise TelemetryError(
+            "execution_telemetry_disabled",
+            "execution telemetry is behind a flag and not activated")
+    from persistence.models import ExecutionTelemetryRecordDB
+
+    prepared = []
+    seen: Dict[Any, str] = {}
+    for item in items or []:
+        if not isinstance(item, dict) \
+                or set(item) - {"export", "recorded_at"}:
+            raise TelemetryError(
+                "telemetry_batch_item_invalid",
+                "batch items carry export and recorded_at only")
+        payload = _validate_export(item.get("export"))
+        canonical = _canonical(payload)
+        stamp = item.get("recorded_at")
+        if isinstance(stamp, bool) \
+                or not isinstance(stamp, (int, float)) \
+                or not math.isfinite(float(stamp)) \
+                or float(stamp) <= 0:
+            raise TelemetryError(
+                "telemetry_recorded_at_invalid",
+                "recorded_at must be a positive epoch timestamp")
+        key = (payload["account_key"], payload["attempt_ref"])
+        if key in seen and seen[key] != canonical:
+            raise TelemetryError(
+                "telemetry_record_conflict_never_overwritten",
+                "the same attempt already has a different "
+                "measurement; the first record stands")
+        seen[key] = canonical
+        prepared.append((payload, canonical, float(stamp)))
+
+    for payload, canonical, _stamp in prepared:
+        existing = (
+            session.query(ExecutionTelemetryRecordDB)
+            .filter(
+                ExecutionTelemetryRecordDB.account_key
+                == payload["account_key"],
+                ExecutionTelemetryRecordDB.attempt_ref
+                == payload["attempt_ref"])
+            .first())
+        if existing is not None \
+                and existing.payload_json != canonical:
+            raise TelemetryError(
+                "telemetry_record_conflict_never_overwritten",
+                "the same attempt already has a different "
+                "measurement; the first record stands")
+
+    created = 0
+    existing_count = 0
+    written = set()
+    for payload, _canonical_payload, stamp in prepared:
+        key = (payload["account_key"], payload["attempt_ref"])
+        if key in written:
+            existing_count += 1
+            continue
+        written.add(key)
+        view = record_execution_telemetry(
+            session, payload, recorded_at=stamp, enabled=True)
+        if view["created"]:
+            created += 1
+        else:
+            existing_count += 1
+    return {"created": created, "existing": existing_count,
+            "live_effect": "none"}
 
 
 def _limit(limit: int) -> int:

@@ -1134,6 +1134,7 @@ def test_device_poll_routes_are_session_exempt_but_token_gated(
         ("POST", "/mirror/lab-summary"),
         ("POST", "/mirror/venue-candles"),
         ("POST", "/mirror/account-trips"),
+        ("POST", "/mirror/execution-telemetry"),
         ("POST", "/mirror/alert-window"),
         ("POST", "/mirror/alert-window/append"),
         ("POST", "/mirror/alert"),

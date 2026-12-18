@@ -348,6 +348,19 @@ class LiveStateClient:
             "source": "device",
         })
 
+    def push_execution_telemetry(
+            self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Push sanitized execution telemetry records to the mirror.
+
+        Alias + opaque hashes + allowlisted metrics only; the
+        cloud receiver refuses anything else by name.
+        """
+        return self._request("POST", "/mirror/execution-telemetry", {
+            "payload": payload,
+            "received_at": payload.get("collected_at"),
+            "source": "device",
+        })
+
     def push_alert_window(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Push one alert's evaluation bar window to the cloud mirror
         (chart-alerts §2.2, step (b)). The window is the alert's own

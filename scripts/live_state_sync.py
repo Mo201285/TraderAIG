@@ -134,6 +134,8 @@ def _cmd_push(args: argparse.Namespace) -> int:
         return _cmd_push_lab_summary(args)
     if getattr(args, "venue_candles", False):
         return _cmd_push_venue_candles(args)
+    if getattr(args, "execution_telemetry", False):
+        return _cmd_push_execution_telemetry(args)
     if getattr(args, "all_managed", False):
         return _cmd_push_all(args)
     if not str(getattr(args, "account_id", "") or "").strip():
@@ -212,6 +214,8 @@ def _cmd_push_all(_args: argparse.Namespace) -> int:
     if _cmd_push_venue_candles(_args) != 0:
         failures += 1
     if _cmd_push_account_trips(_args) != 0:
+        failures += 1
+    if _cmd_push_execution_telemetry(_args) != 0:
         failures += 1
     return 1 if failures else 0
 
@@ -447,6 +451,71 @@ def _cmd_push_account_trips(_args: argparse.Namespace) -> int:
     return 1 if failures else 0
 
 
+def _cmd_push_execution_telemetry(_args: argparse.Namespace) -> int:
+    """Push sanitized execution telemetry records to the cloud mirror.
+
+    Behind TRADERAIG_EXECUTION_TELEMETRY (default off): flag off
+    is a named inactive state -- the device store is not read,
+    nothing is sent, and the cycle does not fail. Alias + opaque
+    hashes only; best-effort, never aborts the cycle.
+    """
+    # .env before the flag read and any persistence binding: a
+    # fresh CLI process must see the operator flag and must not
+    # bind SQLite instead of PostgreSQL.
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv(REPO_ROOT / ".env", override=False)
+    except Exception:  # noqa: BLE001
+        pass
+    from operations.execution_telemetry_wiring import (
+        telemetry_enabled_by_env)
+
+    if not telemetry_enabled_by_env():
+        print("execution telemetry mirror inactive: "
+              "execution_telemetry_disabled")
+        return 0
+    from operations.execution_telemetry_mirror import (
+        build_execution_telemetry_mirror)
+    from persistence.db import make_live_session
+
+    session = make_live_session()
+    try:
+        payload = build_execution_telemetry_mirror(
+            session, enabled=True)
+    except Exception as exc:  # noqa: BLE001 - best-effort
+        print(f"execution telemetry build failed: {exc}",
+              file=sys.stderr)
+        _record_mirror_outcome(
+            account_id="execution-telemetry", outcome="failed",
+            error=str(exc))
+        return 1
+    finally:
+        session.close()
+    if not payload["records"]:
+        print("execution telemetry mirror: store_empty, "
+              "nothing to push")
+        return 0
+    try:
+        result = _client().push_execution_telemetry(payload)
+    except Exception as exc:  # noqa: BLE001 - best-effort
+        print(f"execution telemetry push failed: {exc}",
+              file=sys.stderr)
+        _record_mirror_outcome(
+            account_id="execution-telemetry", outcome="failed",
+            error=str(exc))
+        return 1
+    _record_mirror_outcome(
+        account_id="execution-telemetry", outcome="ok",
+        received_at=result.get("received_at"))
+    print(f"pushed execution telemetry "
+          f"({result.get('records')} records, "
+          f"created={result.get('created')}, "
+          f"existing={result.get('existing')}, "
+          f"received_at={result.get('received_at')})")
+    return 0
+
+
 def _report_poll_outcomes(outcomes) -> None:
     for outcome in outcomes:
         print(f"{outcome['kind']} {outcome['request_id']} "
@@ -553,6 +622,9 @@ def main(argv=None) -> int:
                       help="push the lab summary once (mirror, design §3.1)")
     push.add_argument("--venue-candles", action="store_true",
                       help="push venue candle windows (mirror, design §3.2b)")
+    push.add_argument("--execution-telemetry", action="store_true",
+                      help="push sanitized execution telemetry "
+                           "(mirror, flag-gated)")
     push.set_defaults(func=_cmd_push)
 
     poll = sub.add_parser(

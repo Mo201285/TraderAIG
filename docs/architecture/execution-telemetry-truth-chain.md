@@ -123,3 +123,24 @@ venue-submit time; a stamp predating the durable order is refused.
 Without an `order_id` no stamp is taken. Close/modify and CEX
 executors are not wired. Merge, deploy and flag activation remain
 separate decisions.
+
+## Cloud mirror (prepared 2026-12-18)
+
+`operations/execution_telemetry_mirror.py` carries recent sanitized
+device records to the cloud store so the operator tab can read
+them: the LiveState push cycle (`push --all-managed`, or
+`push --execution-telemetry`) builds one batch from the device
+store and POSTs it to `/mirror/execution-telemetry` with the
+bridge token (session-exempt like the other mirror POSTs; the
+handler authenticates the device token itself). Only the
+sanitized export shape crosses -- alias plus opaque hashes;
+login/server/account/order/venue references are refused by name
+on both sides. The cloud stores into the same immutable,
+idempotent store, preserving device `recorded_at`; a conflicting
+batch is refused whole and stores nothing. The flag gates both
+sides: device flag off reads nothing and sends nothing (named
+inactive, cycle does not fail); cloud flag off refuses by name
+and stores nothing. Activation therefore needs the flag on
+device and cloud plus a worker/backend restart to reach the
+executors -- separate decisions. The cloud never governs from
+mirrored telemetry; `live_effect` stays `none`.

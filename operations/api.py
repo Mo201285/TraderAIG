@@ -9496,6 +9496,53 @@ def receive_mirror_account_trips(request: Request, payload: Dict) -> Dict:
             "received_at": envelope["received_at"]}
 
 
+@app.post("/mirror/execution-telemetry")
+def receive_mirror_execution_telemetry(
+        request: Request, payload: Dict) -> Dict:
+    """Store device-pushed sanitized execution telemetry (device auth).
+
+    Alias + opaque hashes + allowlisted metrics only; the store
+    validator refuses login/server/credential/order fields by
+    name. Behind TRADERAIG_EXECUTION_TELEMETRY on the cloud too:
+    flag off refuses by name and stores nothing. Display only --
+    the cloud never governs from mirrored telemetry.
+    """
+    from operations.execution_telemetry_mirror import (
+        receive_execution_telemetry_mirror,
+        validate_execution_telemetry_mirror)
+    from operations.execution_telemetry_wiring import (
+        TelemetryError, telemetry_enabled_by_env)
+    from persistence.db import make_live_session, persistence_enabled
+
+    envelope = _mirror_envelope(request, payload)
+    if not telemetry_enabled_by_env():
+        raise HTTPException(
+            status_code=409,
+            detail="execution_telemetry_disabled")
+    inner = envelope["payload"]
+    error = validate_execution_telemetry_mirror(inner)
+    if error is not None:
+        raise HTTPException(status_code=400, detail=error)
+    if not persistence_enabled():
+        raise HTTPException(status_code=503,
+                            detail="persistence is unavailable")
+    session = make_live_session()
+    try:
+        result = receive_execution_telemetry_mirror(
+            session, inner, enabled=True)
+    except TelemetryError as exc:
+        raise HTTPException(
+            status_code=409, detail=exc.code) from exc
+    finally:
+        session.close()
+    return {"ok": True, "state": envelope["state"],
+            "received_at": envelope["received_at"],
+            "created": result["created"],
+            "existing": result["existing"],
+            "records": result["records"],
+            "live_effect": "none"}
+
+
 @app.get("/mirror/venue-candles")
 def get_mirror_venue_candles(symbol: str = "",
                              timeframe: str = "M15",

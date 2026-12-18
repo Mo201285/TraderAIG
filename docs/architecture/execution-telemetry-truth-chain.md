@@ -1,0 +1,50 @@
+# Execution telemetry ↔ Truth Chain wiring (design, 2026-12-18)
+
+Status: prepared on branch `feat/execution-telemetry-truth-chain`,
+local only. Not merged, not deployed, not activated. Measurement
+only; `live_effect: none` everywhere.
+
+## Purpose
+
+Measure spread, slippage, fill ratio and stage latencies from the
+durable Truth Chain (`orders` + append-only `deals`) so execution
+cost is evidence, not assumption — the same contract proven in the
+strategy-pipeline telemetry module (point-in-time, unmeasurable
+named, never zero).
+
+## Seam map
+
+| Seam | Today | Prepared |
+|---|---|---|
+| Caller | none | future read-only derivation per account, or executor evidence stamps |
+| Transport | in-process dicts | sanitized export only if it ever crosses |
+| Receiver | — | `operations/execution_telemetry_wiring.py`, identity verified first |
+| Stored state | orders/deals | no new writes; a store would be its own append-only table |
+| Surface | none | future read-only, source named, gaps named |
+
+## Identity and privacy
+
+- Internal measurement keys on `account_id` + `order_id`; every
+  deal must match account, venue and venue order ref, else the
+  attempt is refused by name and never merged.
+- Totals are per account, never combined across accounts/users.
+- Anything crossing to the cloud uses `sanitized_export`: alias +
+  opaque `account_mirror_key` (canonical venue/login/server hash,
+  proven by the trips mirror 2026-12-18). Login, server,
+  account_id and venue refs never cross.
+
+## Honest gaps
+
+The Truth Chain does not yet record the decision-time bid/ask
+quote, a distinct decision timestamp, an ack timestamp, or
+complete per-fill fee currency. Those metrics are
+`unmeasurable_named` until an executor-side evidence stamp records
+them when known. They are never reconstructed after the fact.
+
+## Activation gates (separate decisions)
+
+1. Merge + deploy (Mohamed's tap).
+2. Executor evidence stamps for quote/decision/ack.
+3. Flag `TRADERAIG_EXECUTION_TELEMETRY=1` activation.
+4. Any surface or learning consumer — propose-only, governance
+   decides; December accounts monitor-only.

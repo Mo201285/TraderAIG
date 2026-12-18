@@ -664,6 +664,47 @@ export interface GovernanceBoardSurface {
   note?: string;
 }
 
+export interface ExecutionTelemetryMetricSummary {
+  mean: number;
+  sample_count: number;
+}
+
+export interface ExecutionTelemetryAttemptView {
+  account_alias: string;
+  venue: string;
+  symbol: string;
+  side: string;
+  strategy_id: string;
+  metrics: Record<string, number>;
+  unmeasurable: string[];
+  recorded_at: number;
+  live_effect: string;
+}
+
+export interface ExecutionTelemetryAccountView {
+  account_alias: string;
+  window_attempts: number;
+  latest_recorded_at: number;
+  venues: string[];
+  symbols: string[];
+  metrics: Record<string, ExecutionTelemetryMetricSummary>;
+  unmeasurable_counts: Record<string, number>;
+  recent_attempts: ExecutionTelemetryAttemptView[];
+  live_effect: string;
+}
+
+export interface ExecutionTelemetrySurface {
+  ok: boolean;
+  enabled: boolean;
+  authority: string;
+  live_effect: string;
+  state: string;
+  source: string;
+  window_limit: number;
+  accounts: ExecutionTelemetryAccountView[];
+  note?: string;
+}
+
 export type DeviceResult<T> = {
   data: T | null;
   stale: boolean;
@@ -4141,6 +4182,16 @@ export const api = {
       const res = await authorizedFetch("/ops/governance/board");
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return { ok: true, data: (await res.json()) as GovernanceBoardSurface, source: "live" };
+    } catch (e) {
+      return { ok: false, data: null, source: "mock", error: String(e) };
+    }
+  },
+  async getExecutionTelemetry(): Promise<Envelope<ExecutionTelemetrySurface | null>> {
+    if (!health.live) return { ok: false, data: null, source: "mock" };
+    try {
+      const res = await authorizedFetch("/ops/execution-telemetry");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: (await res.json()) as ExecutionTelemetrySurface, source: "live" };
     } catch (e) {
       return { ok: false, data: null, source: "mock", error: String(e) };
     }

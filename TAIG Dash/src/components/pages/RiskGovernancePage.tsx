@@ -18,9 +18,10 @@ import {
 import { EmptyState, LoadingState } from "../../design";
 import { api, useData } from "../../lib/useData";
 
-// Unified risk / governance / health / ops (approved prototype,
-// 2026-12-17): حدود الحساب | الفيتو | الحوكمة والقرارات | صحة الجهاز
-// والخدمات. This page is the section landing over the existing Risk
+// Unified risk / governance / execution telemetry / health / ops
+// (approved prototype, 2026-12-17; telemetry tab prepared
+// 2026-12-18): حدود الحساب | الفيتو | الحوكمة والقرارات |
+// قياس التنفيذ | صحة الجهاز والخدمات. This page is the section landing over the existing Risk
 // Center, Governance Center, System Health and Live Ops surfaces,
 // which stay behind it unchanged. Every indicator appears exactly
 // once, read live from its named source; a source that cannot be
@@ -30,7 +31,7 @@ import { api, useData } from "../../lib/useData";
 // change, promotes, clears, or trades -- learning proposes,
 // governance alone decides, and the cloud never governs.
 
-type TabId = "limits" | "veto" | "governance" | "health";
+type TabId = "limits" | "veto" | "governance" | "execution" | "health";
 
 interface AccountBundle {
   accounts: AccountRow[];
@@ -41,11 +42,12 @@ const UI = {
   ar: {
     title: "المخاطر والحوكمة — سطح موحّد",
     subtitle:
-      "حدود الحساب والفيتو والحوكمة والقرارات وصحة الجهاز والخدمات في مكان واحد. كل مؤشر مرة واحدة ومن مصدره المسمّى، وغير المتاح مسمّى بسببه — لا أصفار صامتة ولا جمع بين الحسابات.",
+      "حدود الحساب والفيتو والحوكمة والقرارات وقياس التنفيذ وصحة الجهاز والخدمات في مكان واحد. كل مؤشر مرة واحدة ومن مصدره المسمّى، وغير المتاح مسمّى بسببه — لا أصفار صامتة ولا جمع بين الحسابات.",
     tabs: {
       limits: "حدود الحساب",
       veto: "الفيتو",
       governance: "الحوكمة والقرارات",
+      execution: "قياس التنفيذ",
       health: "صحة الجهاز والخدمات",
     },
     loading: "جارٍ قراءة المصادر…",
@@ -154,6 +156,27 @@ const UI = {
     scheduledTitle: "مهام الأحد والنسخ الاحتياطي ولقطة السجل",
     scheduledUnavailable:
       "لا مصدر في واجهة الموقع لمهام الأحد المجدولة أو النسخ الاحتياطي أو حداثة لقطة السجل؛ تُتحقق من الجهاز والسحابة مباشرة ولا تُعرض هنا كحالة مخترعة",
+    telemetryTitle: "قياس تنفيذ Spread وSlippage وFill",
+    telemetryNote:
+      "قياس فقط لكل حساب باسمه المستعار؛ لا جمع بين الحسابات ولا تغيير تنفيذ أو خطر أو تصريح أو موافقة.",
+    telemetryDisabled:
+      "قياس التنفيذ مغلق بالعلم على هذا النشر؛ المخزن لا يُقرأ ولا تُعرض أصفار كأنها قياس.",
+    telemetryUnavailable:
+      "سطح قياس التنفيذ غير متاح (/ops/execution-telemetry)",
+    telemetryEmpty: "لا قياسات تنفيذ مسجلة بعد",
+    telemetryEmptyHint:
+      "تظهر القياسات هنا بعد تفعيل العلم وتوصيل كاتب القياس؛ التفعيل والتوصيل قراران منفصلان.",
+    telemetryAttempts: "محاولات في النافذة",
+    telemetryLatest: "أحدث قياس",
+    telemetryAvgSpread: "متوسط الانتشار",
+    telemetryAvgSlippage: "متوسط الانزلاق مقابل اللمس",
+    telemetryAvgFill: "متوسط نسبة الملء",
+    telemetryAvgAckLatency: "متوسط زمن الإرسال←الإقرار",
+    telemetrySample: "عينة",
+    telemetryMetricUnavailable: "غير قابل للقياس في النافذة",
+    telemetryUnmeasurable: "فجوات مسماة",
+    telemetryNoUnmeasurable: "لا فجوات مسماة في النافذة",
+    telemetryRecent: "أحدث المحاولات",
     boundaryTitle: "حد الحوكمة",
     boundary:
       "التعلّم يقترح والحوكمة وحدها تقرّر. السحابة تعرض وتدير فقط ولا تحكم أبداً؛ قرارات الحوكمة على الجهاز، والموافقة الحية وزر Algo Trading بيد محمد وحده.",
@@ -161,11 +184,12 @@ const UI = {
   en: {
     title: "Risk & Governance — Unified Surface",
     subtitle:
-      "Account limits, vetoes, governance and decisions, and device/service health in one place. Every indicator once, from its named source; unavailable is named — no silent zeros, no combining accounts.",
+      "Account limits, vetoes, governance and decisions, execution telemetry, and device/service health in one place. Every indicator once, from its named source; unavailable is named — no silent zeros, no combining accounts.",
     tabs: {
       limits: "Account Limits",
       veto: "Veto",
       governance: "Governance & Decisions",
+      execution: "Execution Telemetry",
       health: "Device & Service Health",
     },
     loading: "Reading sources…",
@@ -274,6 +298,27 @@ const UI = {
     scheduledTitle: "Sunday tasks, backup & register snapshot",
     scheduledUnavailable:
       "the site API has no source for scheduled Sunday tasks, backup, or register-snapshot freshness; they are verified on device/cloud directly, never shown here as invented state",
+    telemetryTitle: "Spread, Slippage & Fill Telemetry",
+    telemetryNote:
+      "Measurement only, per account alias; never combined across accounts and no execution, risk, clearance or consent change.",
+    telemetryDisabled:
+      "Execution telemetry is flag-off on this deployment; the store is not read and no zeros are shown as measurement.",
+    telemetryUnavailable:
+      "execution telemetry surface unavailable (/ops/execution-telemetry)",
+    telemetryEmpty: "No execution measurements recorded yet",
+    telemetryEmptyHint:
+      "Measurements appear here after flag activation and writer wiring; activation and wiring are separate decisions.",
+    telemetryAttempts: "attempts in window",
+    telemetryLatest: "latest measurement",
+    telemetryAvgSpread: "mean spread",
+    telemetryAvgSlippage: "mean slippage vs touch",
+    telemetryAvgFill: "mean fill ratio",
+    telemetryAvgAckLatency: "mean submit→ack latency",
+    telemetrySample: "sample",
+    telemetryMetricUnavailable: "unmeasurable in window",
+    telemetryUnmeasurable: "named gaps",
+    telemetryNoUnmeasurable: "no named gaps in window",
+    telemetryRecent: "recent attempts",
     boundaryTitle: "Governance boundary",
     boundary:
       "Learning proposes, governance alone decides. The cloud displays and manages only and never governs; governance decisions happen on the device, and live consent plus the Algo Trading toggle are Mohamed's alone.",
@@ -331,6 +376,7 @@ export default function RiskGovernancePage({
   const launch = useData(() => api.getLaunchReadiness(), 0);
   const ops = useData(() => api.getOpsEvents(0), 0);
   const autonomous = useData(() => api.getAutonomousOpsStatus(), 0);
+  const telemetry = useData(() => api.getExecutionTelemetry(), 0);
 
   const accounts = bundle.source === "live" ? bundle.data?.accounts ?? [] : null;
   const policies = bundle.data?.policies ?? {};
@@ -346,9 +392,10 @@ export default function RiskGovernancePage({
   const launchLive = launch.source === "live" ? launch.data : null;
   const opsLive = ops.source === "live" ? ops.data : null;
   const autonomousLive = autonomous.source === "live" ? autonomous.data : null;
+  const telemetryLive = telemetry.source === "live" ? telemetry.data : null;
   const anyLoading = [
     bundle, limits, riskState, vetoes, challenge, allocation, changes,
-    audit, agentic, health, launch, ops, autonomous,
+    audit, agentic, health, launch, ops, autonomous, telemetry,
   ].some((s) => s.source === "loading");
 
   const accountName = (a: AccountRow) =>
@@ -413,6 +460,22 @@ export default function RiskGovernancePage({
       </Btn>
     ) : null;
 
+  const telemetryMetric = (
+    account: NonNullable<typeof telemetryLive>["accounts"][number],
+    name: string,
+    digits = 2,
+    suffix = "",
+  ) => {
+    const metric = account.metrics[name];
+    return metric
+      ? `${metric.mean.toFixed(digits)}${suffix} · ${t.telemetrySample} ${metric.sample_count}`
+      : t.telemetryMetricUnavailable;
+  };
+  const telemetryValue = (
+    value: number | undefined,
+    digits = 2,
+    suffix = "",
+  ) => (value === undefined ? "—" : `${value.toFixed(digits)}${suffix}`);
   return (
     <div style={{ fontFamily: ff(lang) }}>
       <PageHeader
@@ -826,6 +889,128 @@ export default function RiskGovernancePage({
             unavailableCard(t.auditTitle, t.auditUnavailable, "/audit?limit=100")
           )}
           <div>{openBtn("governance")}</div>
+        </div>
+      )}
+
+      {tab === "execution" && (
+        <div style={{ display: "grid", gap: 14 }}>
+          {!telemetryLive ? (
+            unavailableCard(
+              t.telemetryTitle,
+              t.telemetryUnavailable,
+              "/ops/execution-telemetry",
+            )
+          ) : !telemetryLive.enabled ? (
+            <Card>
+              <SectionLabel lang={lang}>{t.telemetryTitle}</SectionLabel>
+              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <StateChip label={telemetryLive.state} color="#f59e0b" />
+                <span style={{ fontSize: "0.8rem", fontFamily: ff(lang) }}>
+                  {t.telemetryDisabled}
+                </span>
+              </div>
+              <p style={{ fontSize: "0.78rem", color: "var(--muted-foreground)" }}>
+                {t.telemetryNote}
+              </p>
+              {sourceLine("/ops/execution-telemetry")}
+            </Card>
+          ) : telemetryLive.accounts.length === 0 ? (
+            <EmptyState
+              title={t.telemetryEmpty}
+              hint={t.telemetryEmptyHint}
+              lang={lang}
+            />
+          ) : (
+            telemetryLive.accounts.map((account, index) => (
+              <Card key={`${account.account_alias}-${index}`}>
+                <SectionLabel lang={lang}>
+                  {account.account_alias}
+                </SectionLabel>
+                <p style={{ fontSize: "0.78rem", color: "var(--muted-foreground)", margin: "0 0 8px" }}>
+                  {t.telemetryNote}
+                </p>
+                {kv(t.telemetryAttempts, String(account.window_attempts))}
+                {kv(
+                  t.telemetryLatest,
+                  new Date(account.latest_recorded_at * 1000)
+                    .toISOString()
+                    .slice(0, 16)
+                    .replace("T", " "),
+                )}
+                {kv(
+                  t.telemetryAvgSpread,
+                  telemetryMetric(account, "spread_bps", 2, " bps"),
+                )}
+                {kv(
+                  t.telemetryAvgSlippage,
+                  telemetryMetric(
+                    account,
+                    "slippage_vs_touch_bps",
+                    2,
+                    " bps",
+                  ),
+                )}
+                {kv(
+                  t.telemetryAvgFill,
+                  telemetryMetric(account, "fill_ratio", 3),
+                )}
+                {kv(
+                  t.telemetryAvgAckLatency,
+                  telemetryMetric(
+                    account,
+                    "latency_submit_ack_ms",
+                    0,
+                    " ms",
+                  ),
+                )}
+                <div style={{ marginTop: 10 }}>
+                  <SectionLabel lang={lang}>
+                    {t.telemetryUnmeasurable}
+                  </SectionLabel>
+                  {Object.keys(account.unmeasurable_counts).length === 0 ? (
+                    <p style={{ fontSize: "0.8rem", color: "var(--muted-foreground)" }}>
+                      {t.telemetryNoUnmeasurable}
+                    </p>
+                  ) : (
+                    Object.entries(account.unmeasurable_counts).map(
+                      ([name, count]) => kv(name, String(count)),
+                    )
+                  )}
+                </div>
+                <div style={{ marginTop: 10 }}>
+                  <SectionLabel lang={lang}>{t.telemetryRecent}</SectionLabel>
+                  {account.recent_attempts.map((attempt, attemptIndex) => (
+                    <div
+                      key={`${attempt.recorded_at}-${attemptIndex}`}
+                      style={{
+                        padding: "6px 0",
+                        borderBottom: "1px solid var(--border)",
+                        fontSize: "0.8rem",
+                        fontFamily: ff(lang),
+                      }}
+                    >
+                      <span style={{ fontFamily: "var(--font-mono)" }}>
+                        {attempt.symbol} · {attempt.side}
+                      </span>
+                      <span style={{ color: "var(--muted-foreground)" }}>
+                        {" "}— {attempt.strategy_id || "—"} · spread{" "}
+                        {telemetryValue(attempt.metrics.spread_bps, 2, " bps")}
+                        {" "}· slippage{" "}
+                        {telemetryValue(
+                          attempt.metrics.slippage_vs_touch_bps,
+                          2,
+                          " bps",
+                        )}
+                        {" "}· fill{" "}
+                        {telemetryValue(attempt.metrics.fill_ratio, 3)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+                {sourceLine("/ops/execution-telemetry")}
+              </Card>
+            ))
+          )}
         </div>
       )}
 

@@ -3914,7 +3914,8 @@ def test_strategies_one_stage_pipeline_real_counts_named_unavailable():
 
 def test_risk_governance_health_ops_one_unified_surface():
     """Site completion (2026-12-17): المخاطر والحوكمة as one surface --
-    حدود الحساب | الفيتو | الحوكمة والقرارات | صحة الجهاز والخدمات --
+    حدود الحساب | الفيتو | الحوكمة والقرارات | قياس التنفيذ |
+    صحة الجهاز والخدمات --
     landing tab of the section, every indicator once from its named
     real source, unavailable named, per account never combined, and
     no governance/logic change (read-only; existing surfaces stay
@@ -3926,10 +3927,12 @@ def test_risk_governance_health_ops_one_unified_surface():
     assert "Unified Risk & Governance" in shell
     page = _strip_comments(
         _read(DASH / "components" / "pages" / "RiskGovernancePage.tsx"))
-    # Four tabs in order, Arabic + English.
+    # Five tabs in order, Arabic + English.
     for label in ("حدود الحساب", "الفيتو", "الحوكمة والقرارات",
-                  "صحة الجهاز والخدمات", "Account Limits", "Veto",
-                  "Governance & Decisions", "Device & Service Health"):
+                  "قياس التنفيذ", "صحة الجهاز والخدمات",
+                  "Account Limits", "Veto",
+                  "Governance & Decisions", "Execution Telemetry",
+                  "Device & Service Health"):
         assert label in page, f"unified tab {label} missing"
     # Real sources, existing loaders only.
     for loader in ("api.getAccounts()", "api.getAccountRiskPolicy(",
@@ -3938,7 +3941,8 @@ def test_risk_governance_health_ops_one_unified_surface():
                    "api.getAllocationBoard()", "api.getChangeRequests()",
                    "api.getAudit()", "api.getAgenticShadow()",
                    "api.getSystemHealth()", "api.getLaunchReadiness()",
-                   "api.getOpsEvents(0)", "api.getAutonomousOpsStatus()"):
+                   "api.getOpsEvents(0)", "api.getAutonomousOpsStatus()",
+                   "api.getExecutionTelemetry()"):
         assert loader in page, f"indicator source {loader} missing"
     # Unavailable is named with its source, never a silent zero; the
     # per-account consumption gap and scheduled-task gap are named.
@@ -4092,3 +4096,51 @@ def test_governance_approval_board_decision_register_only():
     for banned in ("GOV-2026", "illustrative", "توضيحي",
                    "activate", "تفعيل الزر"):
         assert banned not in page, f"board fabrication: {banned}"
+
+
+def test_execution_telemetry_store_surface_flag_off_alias_only():
+    """Execution telemetry store/surface (2026-12-18): sanitized
+    records only, per-account alias, flag-off named, read-only
+    operator tab, no combined totals and no writer activation."""
+    api = _strip_comments(_read(DASH / "lib" / "api.ts"))
+    assert '"/ops/execution-telemetry"' in api
+    assert "getExecutionTelemetry" in api
+    assert "ExecutionTelemetrySurface" in api
+
+    page = _strip_comments(
+        _read(DASH / "components" / "pages"
+              / "RiskGovernancePage.tsx"))
+    assert "api.getExecutionTelemetry()" in page
+    for phrase in ("قياس التنفيذ",
+                   "قياس تنفيذ Spread وSlippage وFill",
+                   "قياس فقط لكل حساب باسمه المستعار",
+                   "لا جمع بين الحسابات",
+                   "قياس التنفيذ مغلق بالعلم",
+                   "لا قياسات تنفيذ مسجلة بعد",
+                   "Execution Telemetry",
+                   "Spread, Slippage & Fill Telemetry",
+                   "Measurement only, per account alias",
+                   "never combined across accounts",
+                   "Execution telemetry is flag-off",
+                   "No execution measurements recorded yet"):
+        assert phrase in page, f"telemetry copy missing: {phrase}"
+    assert "account.account_alias" in page
+    assert "account.window_attempts" in page
+    assert "telemetryLive.enabled" in page
+    assert "postJson" not in page
+
+    server = _strip_comments(_read(REPO / "operations" / "api.py"))
+    assert '@app.get("/ops/execution-telemetry")' in server
+    assert '@app.post("/ops/execution-telemetry")' not in server
+    assert "execution_telemetry_snapshot(None" in server
+
+    store = _strip_comments(
+        _read(REPO / "operations"
+              / "execution_telemetry_store.py"))
+    assert "telemetry_record_conflict_never_overwritten" in store
+    assert "telemetry_export_unknown_field" in store
+    assert "execution_telemetry_disabled" in store
+    for forbidden in ("account_id", "login", "server",
+                      "venue_order_ref"):
+        assert forbidden not in store.split(
+            "_ALLOWED_FIELDS", 1)[1].split("})", 1)[0]

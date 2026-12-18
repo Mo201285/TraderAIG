@@ -15101,6 +15101,33 @@ def governance_decision_record(
             "live_effect": "none"}
 
 
+@app.get("/ops/execution-telemetry")
+def execution_telemetry_operator(limit: int = 100) -> Dict:
+    """Read-only execution telemetry operator surface (2026-12-18).
+
+    Spread / slippage / fill / latency measurements from the
+    sanitized telemetry store, grouped per account alias and
+    never combined across accounts. Measurement only: no record
+    changes execution, risk, clearance, consent or strategy
+    state. With TRADERAIG_EXECUTION_TELEMETRY off the disabled
+    state is named and the store is not read.
+    """
+    from operations.execution_telemetry_store import (  # noqa: PLC0415
+        execution_telemetry_snapshot)
+    from operations.execution_telemetry_wiring import (  # noqa: PLC0415
+        telemetry_enabled_by_env)
+
+    if not telemetry_enabled_by_env():
+        return execution_telemetry_snapshot(None, limit=limit)
+    from persistence.db import make_live_session  # noqa: PLC0415
+
+    session = make_live_session()
+    try:
+        return execution_telemetry_snapshot(session, limit=limit)
+    finally:
+        session.close()
+
+
 @app.post("/ops/agentic/shadow/messages")
 def agentic_shadow_record(payload: Optional[Dict] = None) -> Dict:
     """Record one documented shadow message/task (audit log only).

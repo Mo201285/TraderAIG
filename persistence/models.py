@@ -1490,3 +1490,51 @@ class GovernanceDecisionDB(Base):
     evidence_json: Mapped[str] = mapped_column(
         Text, default="{}")
     created_at: Mapped[float] = mapped_column(Float, default=0.0)
+
+
+class ExecutionTelemetryRecordDB(Base):
+    """One sanitized execution-telemetry measurement (2026-12-18).
+
+    Prepared behind TRADERAIG_EXECUTION_TELEMETRY (default off).
+    The store accepts only the sanitized export shape: account
+    alias plus opaque canonical-identity and attempt hashes. It
+    deliberately has no account_id, login, server, credential or
+    venue-reference column, so the operator surface cannot leak
+    what was never stored. Rows are immutable measurement records:
+    re-recording the same attempt with the same payload is the
+    same row, while a conflicting payload is refused by name and
+    never overwrites the first measurement. Totals are read per
+    account and never combined. A row changes no execution,
+    risk, clearance, consent or strategy state.
+    """
+
+    __tablename__ = "execution_telemetry_records"
+
+    record_id: Mapped[str] = mapped_column(
+        String(64), primary_key=True)
+    account_key: Mapped[str] = mapped_column(
+        String(64), index=True)
+    account_alias: Mapped[str] = mapped_column(
+        String(64), index=True)
+    attempt_ref: Mapped[str] = mapped_column(
+        String(64), index=True)
+    venue: Mapped[str] = mapped_column(String(32), index=True)
+    symbol: Mapped[str] = mapped_column(String(64), index=True)
+    side: Mapped[str] = mapped_column(String(8))
+    strategy_id: Mapped[str] = mapped_column(
+        String(128), default="", index=True)
+    metrics_json: Mapped[str] = mapped_column(
+        Text, default="{}")
+    unmeasurable_json: Mapped[str] = mapped_column(
+        Text, default="[]")
+    payload_json: Mapped[str] = mapped_column(
+        Text, default="{}")
+    recorded_at: Mapped[float] = mapped_column(
+        Float, default=0.0, index=True)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "account_key", "attempt_ref",
+            name="uq_execution_telemetry_account_attempt",
+        ),
+    )

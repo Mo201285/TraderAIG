@@ -491,13 +491,26 @@ def persist_venue_deal(payload: Dict[str, Any], *, account_id: str = "",
 
 
 def persist_mt5_deal(deal: Any, *, account_id: str = "",
-                     strategy_id: str = "") -> bool:
+                     strategy_id: str = "",
+                     server_utc_offset_seconds: float = 0.0) -> bool:
     """Append a canonical deal/fill row from an MT5 history deal object.
 
     Idempotent by `(account_id, venue_deal_ref)` when the venue deal id is
     available. Unknown/unobserved measurements are preserved as NULL.
     Best-effort lineage enrichment: if `strategy_id` is not provided, attempts to
     resolve it from an existing durable order sharing the venue order ref.
+
+    `deal.time` is a server-local epoch (the broker clock, e.g. UTC+1 on
+    FTTrading), while canonical `executed_at` is a UTC epoch like every
+    other durable timestamp. The caller passes its measured
+    server-minus-UTC offset (`MT5Adapter._server_utc_offset_seconds`,
+    itself read from the broker's own tick clock) and the correction is
+    applied here, at ingestion, so no consumer re-derives it. The
+    default 0.0 is the unmeasurable/UTC-broker case and preserves the
+    old behaviour; it is never a guessed constant. Rows already stored
+    are not rewritten by re-ingestion (`append_deal` is idempotent and
+    returns the existing row unchanged), so historical rows keep the
+    server-local value until a deliberate backfill decision.
     """
     try:
         from persistence.repositories_trades import TradeDealRepository, TradeOrderRepository
@@ -542,7 +555,9 @@ def persist_mt5_deal(deal: Any, *, account_id: str = "",
             position_ref = getattr(deal, "position", None)
         venue_order_ref = _s(order_ref) if order_ref else ""
         venue_position_ref = _s(position_ref) if position_ref else ""
-        executed_at = _safe_float(getattr(deal, "time", None))
+        raw_executed_at = _safe_float(getattr(deal, "time", None))
+        executed_at = (raw_executed_at - float(server_utc_offset_seconds)
+                       if raw_executed_at is not None else None)
         # The venue's own reason for the close (MT5 TradeDeal.reason):
         # 2 = SL, 4 = SO, 3 = TP, 0 = expert, 1 = manual. Captured
         # here so the proof-of-fire reader can count stop-loss hits

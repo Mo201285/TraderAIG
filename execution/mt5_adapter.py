@@ -693,13 +693,15 @@ class MT5Adapter:
     # ------------------------------------------------------------------
     def _server_utc_offset_seconds(self) -> float:
         """Broker server clock minus UTC, in seconds (cached, hourly)."""
-        # MT5 position timestamps (`p.time`) are server-local; canonical
-        # state keeps UTC epochs (the field default is `time.time()`).
-        # Without the correction every server-time timestamp reads ~1h
-        # late on this broker, which is exactly how the position
-        # manager's time-stop was delayed by an hour on top of the
-        # attribution miss. Unmeasurable -> 0.0 (the old behaviour)
-        # and never raises.
+        # MT5 timestamps (`p.time`, deal `d.time`, order
+        # `time_done`/`time_setup`) are server-local; canonical state
+        # and durable rows keep UTC epochs (the field default is
+        # `time.time()`). Without the correction every server-time
+        # timestamp reads ~1h late on this broker, which is exactly how
+        # the position manager's time-stop was delayed by an hour on
+        # top of the attribution miss, and how execution telemetry's
+        # submit->first-fill latency read ~1h. Unmeasurable -> 0.0
+        # (the old behaviour) and never raises.
         now = time.time()
         if now - self._server_offset_measured_at < 3600.0:
             return self._server_offset_s
@@ -1599,11 +1601,15 @@ class MT5Adapter:
             metadata["account"] = str(account_ref)
         if self._account_scope_id:
             metadata["account_id"] = self._account_scope_id
+        # `d.time` is a server-local epoch; canonical timestamps are UTC.
+        # Same measured correction as position open_time, applied at
+        # ingestion so the ledger and the durable deal row agree.
+        offset_s = self._server_utc_offset_seconds()
         record = ExperienceRecord(
             record_id=(f"mt5:{self._account_scope_id}:{deal_id}"
                        if self._account_scope_id else f"mt5:{deal_id}"),
             decision_id=f"mt5-deal:{deal_id}",
-            timestamp=d.time,
+            timestamp=d.time - offset_s,
             actual_result={
                 "pnl": round(pnl, 2),
                 "filled": True,
@@ -1632,7 +1638,9 @@ class MT5Adapter:
             acct = self._scoped_account_id()
             if acct:
                 from execution.trade_persistence import persist_mt5_deal
-                persist_mt5_deal(d, account_id=acct, strategy_id=str(sid or ""))
+                persist_mt5_deal(
+                    d, account_id=acct, strategy_id=str(sid or ""),
+                    server_utc_offset_seconds=offset_s)
         except Exception:  # noqa: BLE001
             pass
         return record.as_dict()
@@ -1654,11 +1662,15 @@ class MT5Adapter:
             metadata["account"] = str(account_ref)
         if self._account_scope_id:
             metadata["account_id"] = self._account_scope_id
+        # time_done/time_setup are server-local epochs, like deal.time.
+        # A missing time stays 0 (unknown), never a negative epoch.
+        raw_ts = getattr(o, "time_done", 0) or getattr(o, "time_setup", 0)
         record = ExperienceRecord(
             record_id=(f"mt5o:{self._account_scope_id}:{o.ticket}"
                        if self._account_scope_id else f"mt5o:{o.ticket}"),
             decision_id=f"mt5-order:{o.ticket}",
-            timestamp=getattr(o, "time_done", 0) or getattr(o, "time_setup", 0),
+            timestamp=(raw_ts - self._server_utc_offset_seconds()
+                       if raw_ts else 0),
             actual_result={
                 "pnl": None,
                 "filled": True,

@@ -1200,6 +1200,61 @@ def test_persist_mt5_deal_is_idempotent_and_rebuilds_round_trip():
         db.close()
 
 
+def test_persist_mt5_deal_stores_executed_at_in_utc():
+    """`deal.time` is a server-local epoch; canonical `executed_at` is
+    UTC. The measured offset is applied at ingestion, the default 0.0
+    preserves the old value, and re-ingesting an already-stored deal
+    never rewrites its row (historical rows need a deliberate
+    backfill, not a silent correction on replay)."""
+    from types import SimpleNamespace
+
+    from execution.trade_persistence import persist_mt5_deal
+    from persistence.db import make_live_session
+
+    acct = "acct-live-offset"
+    db = make_live_session()
+    try:
+        _clean_live_trade_tables(db)
+        deal = SimpleNamespace(
+            ticket=2001, deal=2001, type=0, entry=0, order=6001,
+            position=8001, symbol="BTCUSD", volume=0.10, price=50000.0,
+            commission=0.0, swap=0.0, profit=0.0, time=4600.0,
+            currency="USD",
+        )
+        assert persist_mt5_deal(
+            deal, account_id=acct,
+            server_utc_offset_seconds=3600.0) is True
+        rows = TradeDealRepository(db).list_deals(acct, limit=10)
+        assert len(rows) == 1
+        assert rows[0]["executed_at"] == 1000.0
+
+        # Replay with a different offset must not rewrite history.
+        assert persist_mt5_deal(
+            deal, account_id=acct,
+            server_utc_offset_seconds=0.0) is True
+        rows = TradeDealRepository(db).list_deals(acct, limit=10)
+        assert len(rows) == 1
+        assert rows[0]["executed_at"] == 1000.0
+
+        # Unmeasurable offset (default) stores the venue value as-is.
+        deal2 = SimpleNamespace(
+            ticket=2002, deal=2002, type=1, entry=1, order=6002,
+            position=8001, symbol="BTCUSD", volume=0.10, price=50100.0,
+            commission=0.0, swap=0.0, profit=10.0, time=4660.0,
+            currency="USD",
+        )
+        assert persist_mt5_deal(deal2, account_id=acct) is True
+        rows = TradeDealRepository(db).list_deals(acct, limit=10)
+        by_ref = {r["venue_deal_ref"]: r for r in rows}
+        assert by_ref["2002"]["executed_at"] == 4660.0
+    finally:
+        try:
+            _clean_live_trade_tables(db)
+        except Exception:  # noqa: BLE001
+            pass
+        db.close()
+
+
 def test_rebuild_round_trips_handles_partial_closes_and_is_deterministic():
     """Partial exits against one entry produce deterministic, recomputable round trips."""
     from types import SimpleNamespace

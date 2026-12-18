@@ -466,6 +466,57 @@ def test_positions_sync_keeps_open_time_when_offset_unmeasurable(
     assert state.get_position("9004").open_time == 4600.0
 
 
+def test_deal_record_and_persistence_convert_server_time_to_utc(monkeypatch):
+    """Deal `time` is server-local (UTC+1 here); the experience record
+    and the durable deal row must both carry the UTC epoch, or every
+    consumer (telemetry first-fill latency, UTC day windows, round-trip
+    times) reads the fill an hour late."""
+    adapter = MT5Adapter()
+    adapter._account_scope_id = "account-worker"
+    monkeypatch.setattr(adapter, "_server_utc_offset_seconds",
+                        lambda: 3600.0)
+    seen = []
+    monkeypatch.setattr("learning.experience.ledger.record",
+                        lambda rec: seen.append(rec) or True,
+                        raising=False)
+    persisted = []
+    monkeypatch.setattr(
+        "execution.trade_persistence.persist_mt5_deal",
+        lambda deal, account_id="", strategy_id="",
+        server_utc_offset_seconds=0.0: persisted.append(
+            (deal.ticket, account_id, server_utc_offset_seconds))
+        or True)
+    deal = SimpleNamespace(
+        deal=91, ticket=91, time=4600, symbol="BTCUSD", volume=0.1,
+        price=60000.0, type=0, entry=0, profit=0.0, commission=0.0,
+        swap=0.0, magic=0, comment="", position=99)
+    adapter._deal_to_record(deal)
+    assert seen[-1].timestamp == 1000.0
+    assert persisted == [(91, "account-worker", 3600.0)]
+
+
+def test_order_record_converts_server_time_to_utc(monkeypatch):
+    """The filled-orders fallback carries the same server-local clock;
+    a missing time stays 0 (unknown), never a negative epoch."""
+    adapter = MT5Adapter()
+    monkeypatch.setattr(adapter, "_server_utc_offset_seconds",
+                        lambda: 3600.0)
+    seen = []
+    monkeypatch.setattr("learning.experience.ledger.record",
+                        lambda rec: seen.append(rec) or True,
+                        raising=False)
+    order = SimpleNamespace(
+        ticket=92, type=0, symbol="BTCUSD", volume=0.1,
+        price_open=60000.0, magic=0, comment="",
+        time_setup=4000, time_done=4600)
+    adapter._order_to_record(order)
+    assert seen[-1].timestamp == 1000.0
+    order.time_done = 0
+    order.time_setup = 0
+    adapter._order_to_record(order)
+    assert seen[-1].timestamp == 0
+
+
 def test_positions_sync_preserves_canonical_rows_when_terminal_read_fails(
         monkeypatch, adapter):
     _live_creds(monkeypatch)
@@ -1094,7 +1145,8 @@ def test_deal_persistence_uses_registry_identity_when_unscoped(monkeypatch):
     persisted = []
     monkeypatch.setattr(
         "execution.trade_persistence.persist_mt5_deal",
-        lambda deal, account_id="", strategy_id="": persisted.append(
+        lambda deal, account_id="", strategy_id="",
+        server_utc_offset_seconds=0.0: persisted.append(
             (deal.ticket, account_id)) or True)
     deal = SimpleNamespace(
         deal=88, ticket=88, time=1500, symbol="BTCUSD", volume=0.1,
@@ -1115,7 +1167,8 @@ def test_deal_persistence_skipped_when_identity_unknown(monkeypatch):
     persisted = []
     monkeypatch.setattr(
         "execution.trade_persistence.persist_mt5_deal",
-        lambda deal, account_id="", strategy_id="": persisted.append(1)
+        lambda deal, account_id="", strategy_id="",
+        server_utc_offset_seconds=0.0: persisted.append(1)
         or True)
     deal = SimpleNamespace(
         deal=89, ticket=89, time=1500, symbol="BTCUSD", volume=0.1,
@@ -1135,7 +1188,8 @@ def test_injected_scope_wins_over_registry_identity(monkeypatch):
     persisted = []
     monkeypatch.setattr(
         "execution.trade_persistence.persist_mt5_deal",
-        lambda deal, account_id="", strategy_id="": persisted.append(
+        lambda deal, account_id="", strategy_id="",
+        server_utc_offset_seconds=0.0: persisted.append(
             account_id) or True)
     deal = SimpleNamespace(
         deal=90, ticket=90, time=1500, symbol="BTCUSD", volume=0.1,

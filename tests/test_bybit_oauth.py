@@ -12,7 +12,7 @@ from operations import bybit_live_enrolment as live  # noqa: E402
 from operations import bybit_oauth as oauth  # noqa: E402
 from operations import bybit_testnet_enrolment as testnet  # noqa: E402
 
-CALLBACK = "https://api.example.test/operator/bybit-live/oauth/callback"
+CALLBACK = oauth.OFFICIAL_REDIRECT_URI
 
 
 class FakeVault:
@@ -112,6 +112,29 @@ def test_callback_selects_only_chosen_subaccount_and_erases_candidates():
     assert "fake-ai-secret-0001" not in str(vault.entries)
 
 
+def test_cloud_access_token_used_once_and_never_stored():
+    vault = FakeVault()
+    _start(vault)
+    calls = []
+    status = oauth.submit_access_token(
+        vault, "fake-access-token",
+        transport=_transport(calls), now=110.0)
+    assert status["awaiting_selection"] is True
+    assert [c[1] for c in calls] == [oauth.AI_ACCOUNTS_URL]
+    assert "fake-access-token" not in str(vault.entries)
+    assert "fake-access-token" not in str(status)
+    assert oauth.FLOW_SLOT not in vault.entries
+
+
+def test_cloud_access_token_malformed_refused_without_call():
+    vault = FakeVault()
+    with pytest.raises(oauth.EnrolmentError) as caught:
+        oauth.submit_access_token(
+            vault, "short token", transport=_transport([]), now=110.0)
+    assert caught.value.code == "bybit_oauth_access_token_invalid"
+    assert vault.entries == {}
+
+
 def test_callback_state_mismatch_and_replay_refused():
     vault = FakeVault()
     _result, query = _start(vault)
@@ -180,6 +203,11 @@ def test_oauth_routes_operator_start_and_no_manual_live_submit(
     assert "code_challenge_method=S256" in started.json()[
         "authorization_url"]
     assert "code_verifier" not in started.text
+    assert "redirect_uri=http%3A%2F%2F127.0.0.1%3A9876%2Fcallback" in (
+        started.json()["authorization_url"])
+    assert client.post(
+        "/operator/bybit-live/oauth/token",
+        json={"access_token": "short"}).status_code == 400
 
     # Manual live-key submission was pivoted away entirely.
     manual = client.post("/operator/bybit-live/credentials", json={

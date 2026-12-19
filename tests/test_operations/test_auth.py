@@ -1181,6 +1181,8 @@ def test_device_poll_routes_are_session_exempt_but_token_gated(
             ("POST", "/operator/bybit-live/oauth/start"),
             ("POST", "/operator/bybit-live/oauth/callback"),
             ("POST", "/operator/bybit-live/oauth/select"),
+            ("POST", "/operator/bybit-live/oauth/token"),
+            ("POST", "/operator/bybit-live/oauth/cancel"),
             ("GET", "/operator/bybit-live/credentials/status"),
             ("GET", "/live-state/device-identity"),
             ("POST", "/live-state/device-identity/req-1/resolve/extra"),

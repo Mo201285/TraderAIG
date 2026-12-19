@@ -8156,14 +8156,14 @@ def bybit_live_credentials_status() -> Dict:
 def bybit_live_oauth_start(request: Request) -> Dict:
     """Start Bybit AI-subaccount OAuth PKCE; operator session only."""
     caller = _require_operator()
-    import os
-
     from core.secrets_vault import vault
     from operations import bybit_oauth
 
-    public_base = os.getenv("TRADERAIG_PUBLIC_API_URL", "").rstrip("/")
-    redirect_uri = (public_base or str(request.base_url).rstrip("/")) + \
-        "/operator/bybit-live/oauth/callback"
+    # Bybit's ai-agent client allowlists only its local callback.
+    # An arbitrary cloud redirect is ignored and Bybit displays a
+    # one-time token instead; that token enters only the masked
+    # operator form below, never chat or logs.
+    redirect_uri = bybit_oauth.OFFICIAL_REDIRECT_URI
     try:
         result = bybit_oauth.start(vault, redirect_uri)
     except bybit_oauth.EnrolmentError as exc:
@@ -8204,6 +8204,35 @@ def bybit_live_oauth_callback(
     return RedirectResponse(
         url=f"{site}/?bybit_oauth={outcome}", status_code=303)
 
+
+@app.post("/operator/bybit-live/oauth/token")
+def bybit_live_oauth_token(payload: Dict) -> Dict:
+    """Use displayed cloud OAuth token once; operator session only.
+
+    The token is never stored, returned, audited or logged.
+    """
+    caller = _require_operator()
+    from core.secrets_vault import vault
+    from operations import bybit_oauth
+
+    body = payload or {}
+    try:
+        result = bybit_oauth.submit_access_token(
+            vault, body.get("access_token"))
+    except bybit_oauth.EnrolmentError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    try:
+        identity.record_audit(
+            caller, "bybit_live.oauth_token_used", "Secret", "cex.bybit",
+            {"account_type": "ai_subaccount",
+             "candidate_count": len(result.get("candidates") or []),
+             "clearance_granted": False,
+             "consent_granted": False,
+             "execution_locked": True})
+    except Exception:  # noqa: BLE001
+        pass
+    return result
 
 @app.post("/operator/bybit-live/oauth/select")
 def bybit_live_oauth_select(payload: Dict) -> Dict:

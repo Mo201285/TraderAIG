@@ -1235,6 +1235,11 @@ export const api = {
   > {
     return postJson("/operator/bybit-live/oauth/start", {});
   },
+  async submitBybitLiveOAuthToken(input: {
+    access_token: string;
+  }): Promise<Envelope<BybitLiveEnrolmentStatus>> {
+    return postJson("/operator/bybit-live/oauth/token", input);
+  },
   async selectBybitLiveOAuth(input: {
     selection_id: string;
     acknowledgement: boolean;

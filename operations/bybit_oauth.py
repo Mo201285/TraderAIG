@@ -9,6 +9,10 @@ Security shape:
 - Operator starts the flow from an authenticated session.
 - State is stored only as SHA-256; verifier/candidates live encrypted
   in the cloud vault for at most ten minutes.
+- Bybit only allowlists the local callback for this client; cloud
+  authorization therefore displays a one-time access token. The
+  operator may paste it only into TraderAIG's masked operator form:
+  it is used once server-side and never stored, returned or logged.
 - Callback validates one-time state, exchanges code server-side, and
   never returns/logs code, access token, key or secret.
 - User explicitly selects one AI subaccount; only that pair is queued
@@ -37,6 +41,7 @@ AI_ACCOUNTS_URL = (
     "https://api2.bybit.com/oauth/v1/resource/restrict/ai_accounts")
 CLIENT_ID = "ai-agent"
 SCOPE = "ai-account"
+OFFICIAL_REDIRECT_URI = "http://127.0.0.1:9876/callback"
 FLOW_SLOT = "cex.bybit.oauth_flow"
 CANDIDATES_SLOT = "cex.bybit.oauth_candidates"
 FLOW_TTL_SECONDS = 600
@@ -255,6 +260,10 @@ def callback(vault, code: Any, state: Any, *,
         raise EnrolmentError(
             "bybit_oauth_token_refused",
             "Bybit OAuth token exchange was refused", status_code=502)
+    return _store_candidates(vault, access_token, call, current)
+
+
+def _store_candidates(vault, access_token, call, current):
     accounts_payload = call(
         "GET", AI_ACCOUNTS_URL,
         {"Authorization": f"Bearer {access_token}",
@@ -271,6 +280,25 @@ def callback(vault, code: Any, state: Any, *,
     }))
     return status(vault, now=current)
 
+
+def submit_access_token(vault, access_token: Any, *,
+                        transport: Optional[Transport] = None,
+                        now: Optional[float] = None) -> Dict[str, Any]:
+    """Cloud path: use displayed token once; never persist or return it."""
+    if not vault.is_persistable():
+        raise EnrolmentError(
+            "vault_not_persistable",
+            "the secrets vault cannot persist on this deployment",
+            status_code=503)
+    token = str(access_token or "").strip()
+    if not 16 <= len(token) <= 4096 or any(c.isspace() for c in token):
+        raise EnrolmentError(
+            "bybit_oauth_access_token_invalid",
+            "Bybit access token is missing or malformed", status_code=400)
+    current = float(now if now is not None else time.time())
+    vault.delete(FLOW_SLOT)
+    return _store_candidates(
+        vault, token, transport or _default_transport, current)
 
 def status(vault, *, now: Optional[float] = None) -> Dict[str, Any]:
     current = float(now if now is not None else time.time())

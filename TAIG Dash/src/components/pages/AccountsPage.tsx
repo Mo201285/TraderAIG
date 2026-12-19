@@ -490,6 +490,7 @@ function BybitLiveEnrolmentForm({ lang }: { lang: Language }) {
   const [selectionId, setSelectionId] = useState("");
   const [acknowledgement, setAcknowledgement] = useState(false);
   const [oauthBusy, setOauthBusy] = useState(false);
+  const [accessToken, setAccessToken] = useState("");
   const [note, setNote] = useState<string | null>(null);
 
   const load = async () => {
@@ -504,14 +505,46 @@ function BybitLiveEnrolmentForm({ lang }: { lang: Language }) {
   const candidates = status.oauth?.candidates ?? [];
 
   const start = async () => {
+    const popup = window.open("about:blank", "_blank");
     setOauthBusy(true);
     setNote(null);
     const res = await api.startBybitLiveOAuth();
     setOauthBusy(false);
     if (res.ok && res.data.authorization_url) {
-      window.location.assign(res.data.authorization_url);
+      if (popup) popup.location.assign(res.data.authorization_url);
+      else window.location.assign(res.data.authorization_url);
+      setNote(
+        en
+          ? "Confirm on Bybit, then paste the displayed access token only into the masked field below. Never send it in chat."
+          : "أكّد في Bybit، ثم الصق رمز الوصول الظاهر في الحقل المقنع أدناه فقط. لا ترسله في المحادثة أبداً.",
+      );
     } else {
+      popup?.close();
       setNote(en ? "OAuth start was refused." : "رُفض بدء OAuth.");
+    }
+  };
+  const submitToken = async () => {
+    const token = accessToken;
+    setAccessToken("");
+    setOauthBusy(true);
+    setNote(null);
+    const res = await api.submitBybitLiveOAuthToken({
+      access_token: token,
+    });
+    setOauthBusy(false);
+    if (res.ok) {
+      await load();
+      setNote(
+        en
+          ? "Token used once and not stored. Select the AI subaccount below."
+          : "استُخدم الرمز مرة واحدة ولم يُحفظ. اختر الحساب الفرعي أدناه.",
+      );
+    } else {
+      setNote(
+        en
+          ? "Token was refused or expired. Start again; do not send it in chat."
+          : "رُفض الرمز أو انتهى. ابدأ من جديد ولا ترسله في المحادثة.",
+      );
     }
   };
   const select = async () => {
@@ -563,8 +596,8 @@ function BybitLiveEnrolmentForm({ lang }: { lang: Language }) {
       </div>
       <p style={{ fontSize: "0.74rem", color: "#f59e0b", fontFamily: ff(lang), marginTop: 8 }}>
         {en
-          ? "OAuth PKCE to an isolated AI subaccount. No key or token is entered here. Enrolment grants no clearance or live consent; execution remains triple-locked."
-          : "OAuth PKCE إلى حساب AI فرعي معزول. لا يُدخل مفتاح أو رمز هنا. التسجيل لا يمنح تصريحاً ولا موافقة حية والتنفيذ مقفل ثلاثياً."}
+          ? "OAuth PKCE to an isolated AI subaccount. Bybit shows a one-time access token for cloud use: paste it only in the masked field below; it is used once and never stored. Enrolment grants no clearance or live consent; execution remains triple-locked."
+          : "OAuth PKCE إلى حساب AI فرعي معزول. يعرض Bybit رمز وصول لمرة واحدة للاستخدام السحابي: الصقه في الحقل المقنع أدناه فقط؛ يُستخدم مرة ولا يُحفظ. التسجيل لا يمنح تصريحاً ولا موافقة حية والتنفيذ مقفل ثلاثياً."}
       </p>
       {candidates.length > 0 ? (
         <div style={{ marginTop: 10 }}>
@@ -604,9 +637,26 @@ function BybitLiveEnrolmentForm({ lang }: { lang: Language }) {
         <div style={{ marginTop: 10 }}>
           <Btn variant="primary" onClick={() => void start()} disabled={oauthBusy}>
             {oauthBusy
-              ? en ? "Starting…" : "جارٍ البدء…"
+              ? en ? "Working…" : "جارٍ العمل…"
               : en ? "Connect Bybit AI subaccount" : "ربط حساب Bybit AI الفرعي"}
           </Btn>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10 }}>
+            <input
+              type="password"
+              autoComplete="off"
+              value={accessToken}
+              onChange={(event) => setAccessToken(event.target.value)}
+              placeholder={en ? "One-time Bybit access token" : "رمز وصول Bybit لمرة واحدة"}
+              style={{ flex: "1 1 260px", minWidth: 0 }}
+            />
+            <Btn
+              variant="primary"
+              onClick={() => void submitToken()}
+              disabled={oauthBusy || accessToken.trim().length < 16}
+            >
+              {en ? "Use token once" : "استخدام الرمز مرة واحدة"}
+            </Btn>
+          </div>
         </div>
       )}
       {note && (

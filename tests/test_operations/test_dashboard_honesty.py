@@ -4255,16 +4255,21 @@ def test_bybit_operator_cards_stack_fields_for_mobile_rtl():
 def test_unified_okx_10usdt_model_card_is_plan_scoped_and_shadow():
     """Unified OKX 10-USDT model (2026-12-20, corrected): one model in
     the site for all OKX users with access by each user's plan
-    entitlements -- not all plans equal -- shadow only, learning
-    propose-only, licence gate named."""
+    entitlements -- not all plans equal -- each user on their own
+    personal OKX account only, demo paper/shadow, learning
+    propose-only, no shared-data licence gate."""
     page = _strip_comments(
         _read(DASH / "components" / "pages" / "StrategiesPipelinePage.tsx"))
     for phrase in ("نموذج OKX الموحد — 10 USDT",
                    "Unified OKX model — 10 USDT",
                    "لكل مستخدمي OKX حسب خطة كل مستخدم",
                    "For every OKX user according to their plan",
-                   "قياس ظلي — لا أوامر",
-                   "Shadow measurement — no orders",
+                   "ورقي/ظلي على حسابك التجريبي — لا أوامر",
+                   "Paper/shadow on your demo account — no orders",
+                   "كل مستخدم على حساب OKX الشخصي الخاص به فقط",
+                   "Each user operates only their own personal OKX account",
+                   "دون بوابة ترخيص بيانات مشتركة",
+                   "no shared-data licence gate",
                    "التعلم اقتراحي فقط",
                    "Learning propose-only",
                    "مقفل بخطتك", "Locked by your plan",
@@ -4272,6 +4277,7 @@ def test_unified_okx_10usdt_model_card_is_plan_scoped_and_shadow():
                    "api.getOkx10UsdtModel()"):
         assert phrase in page, f"unified OKX model copy missing: {phrase}"
     api_ts = _read(DASH / "lib" / "api.ts")
+    assert "licence gate closed" not in page
     assert '"/models/okx-10usdt"' in api_ts
     api_py = _read(REPO / "operations" / "api.py")
     assert '@app.get("/models/okx-10usdt")' in api_py

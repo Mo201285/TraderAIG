@@ -2212,9 +2212,10 @@ export const api = {
       return { ok: false, data: missing, source: "mock", error: String(e) };
     }
   },
-  // Unified 10-USDT OKX model: one shadow model for every OKX user on
-  // every plan (no plan gate). Read-only; learning propose-only and the
-  // perpetual-data licence gate is named in the payload.
+  // Unified 10-USDT OKX model: one model for every OKX user, access by
+  // each user's plan entitlements. Each user operates only their own
+  // personal OKX account and sees only their own summary; read-only,
+  // demo paper/shadow, learning propose-only, no orders.
   async getOkx10UsdtModel(): Promise<Envelope<Okx10UsdtModelView | null>> {
     if (!health.live) return { ok: false, data: null, source: "mock", error: "offline" };
     try {

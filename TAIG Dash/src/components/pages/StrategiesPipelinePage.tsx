@@ -88,12 +88,12 @@ const UI = {
       "الفشل يعيد الاستراتيجية مرحلة أو يحجرها بسبب مسمى — لا حذف صامت ولا قفز فوق بوابة لم تُجتز.",
     okxTitle: "نموذج OKX الموحد — 10 USDT",
     okxAllPlans: "لكل مستخدمي OKX حسب خطة كل مستخدم",
-    okxShadow: "قياس ظلي — لا أوامر",
+    okxShadow: "ورقي/ظلي على حسابك التجريبي — لا أوامر",
     okxUnavailable: "نموذج OKX الموحد غير متاح (/models/okx-10usdt)",
     okxBody:
       "نموذج عقود دائمة واحد للجميع: Donchian-20 + EMA50 على H1، هامش معزول حتى 2x، مخاطرة كلية حتى 1% شاملة الرسوم والتمويل. البدء بالتجريبي، ولا تصريح ولا موافقة حية ولا تنفيذ.",
-    okxLicence:
-      "بوابة ترخيص بيانات العقود الدائمة مغلقة حتى دليل مكتوب؛ أسعار OKX التجريبي ليست دليل سوق.",
+    okxPersonal:
+      "كل مستخدم على حساب OKX الشخصي الخاص به فقط ويرى ملخص حسابه وحده — دون بوابة ترخيص بيانات مشتركة؛ أسعار التجريبي ليست دليل سوق للترقية.",
     okxLearning: "التعلم اقتراحي فقط",
     okxPlan: "خطتك",
     okxLocked: "مقفل بخطتك",
@@ -132,12 +132,12 @@ const UI = {
       "Failure sends a strategy back a stage or quarantines it with a named reason — no silent deletion, no jumping a gate not passed.",
     okxTitle: "Unified OKX model — 10 USDT",
     okxAllPlans: "For every OKX user according to their plan",
-    okxShadow: "Shadow measurement — no orders",
+    okxShadow: "Paper/shadow on your demo account — no orders",
     okxUnavailable: "Unified OKX model unavailable (/models/okx-10usdt)",
     okxBody:
       "One perpetual model for everyone: Donchian-20 + EMA50 on H1, isolated margin up to 2x, total risk up to 1% incl. fees and funding. Demo first; no clearance, live consent or execution.",
-    okxLicence:
-      "Perpetual-data licence gate closed until written evidence; OKX Demo prices are not market evidence.",
+    okxPersonal:
+      "Each user operates only their own personal OKX account and sees only their own summary — no shared-data licence gate; demo prices are not market evidence for promotion.",
     okxLearning: "Learning propose-only",
     okxPlan: "Your plan",
     okxLocked: "Locked by your plan",
@@ -507,9 +507,7 @@ export default function StrategiesPipelinePage({
               {t.okxBody}
             </div>
             <div style={{ fontSize: "0.78rem", fontFamily: ff(lang), color: "var(--muted-foreground)", lineHeight: 1.6, marginTop: 4 }}>
-              {okxLive.licence_gate.state === "blocked"
-                ? `${t.okxLicence} (${okxLive.licence_gate.reason ?? ""})`
-                : t.okxLicence}
+              {t.okxPersonal}
               {" · "}
               {t.okxLearning}: {okxLive.learning.closed_shadow_trades}/
               {okxLive.learning.governance_review_threshold}

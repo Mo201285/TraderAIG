@@ -15420,8 +15420,9 @@ def okx_10usdt_unified_model() -> Dict:
     caller's plan and effective entitlements scope which model
     features are enabled; locked features are named, never hidden.
     Shadow surface only on every plan: no order, clearance, live
-    consent or execution, learning propose-only, and the
-    perpetual-data licence gate stays fail-closed by name.
+    consent or execution, learning propose-only.  Each user operates
+    only their own personal OKX account and sees only their own
+    summary, so no shared-data licence gate applies.
     """
     from operations.okx_10usdt_model import (  # noqa: PLC0415
         okx_10usdt_model_snapshot)

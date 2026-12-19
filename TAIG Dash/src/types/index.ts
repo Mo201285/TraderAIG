@@ -983,6 +983,9 @@ export interface Okx10UsdtModelView {
     unified_model: boolean;
     access_by_plan_entitlements: boolean;
     all_plans_equal: boolean;
+    each_user_own_personal_account_only: boolean;
+    shared_account: boolean;
+    shared_data_service: boolean;
   };
   caller_access: {
     plan: string | null;
@@ -997,16 +1000,28 @@ export interface Okx10UsdtModelView {
   account_size_usdt: number;
   cells: string[];
   rules: Record<string, string | number>;
+  personal_account_summary: {
+    scope: string;
+    environment: string;
+    mode: string;
+    account_size_usdt: number;
+    closed_trades: number;
+    orders: string;
+    other_users_included: boolean;
+  };
   shadow: {
     state: string;
+    mode: string;
     closed_trades: number;
     orders: string;
     okx_demo_prices_are_market_evidence: boolean;
   };
-  licence_gate: {
-    state: string;
-    reason: string | null;
-    requirements: string[];
+  data_use: {
+    scope: string;
+    licence_gate: string;
+    reason: string;
+    shared_data_service: boolean;
+    redistribution: string;
   };
   learning: {
     mode: string;

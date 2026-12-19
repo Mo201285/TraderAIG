@@ -21,11 +21,12 @@ Hard boundaries, stated in the payload itself:
   any plan.  Demo first; any real activation stays behind a qualified
   shadow measurement, the live-stream simulation gate, a governance
   decision and separate live consent.
-* The licence gate is fail-closed: without written perpetual-data
-  licence evidence (storage, commercial multi-user use, derived
-  signals, perpetual OHLCV, mark/index, signed funding) no candle is
-  recorded and the shadow ledger stays empty.  OKX Demo prices are a
-  separate environment and are never labelled market evidence.
+* Each user operates only their own personal OKX account and sees
+  only their own account summary (Mohamed, 2026-12-20): there is no
+  shared account, no shared data service and no shared-data licence
+  gate on the personal demo paper/shadow summary.  OKX Demo prices
+  are a separate environment and are never labelled market evidence
+  for promotion or clearance.
 * Learning proposes only: no governance review is even proposed
   before 30 closed shadow trades without liquidation/risk breach,
   and a proposal promotes, clears and executes nothing.
@@ -33,22 +34,10 @@ Hard boundaries, stated in the payload itself:
 
 from __future__ import annotations
 
-import os
 from typing import Dict, Iterable, Optional
 
 MODEL_ID = "okx-10usdt-perpetual-donchian-h1"
-LICENCE_ENV = "TRADERAIG_OKX_10USDT_LICENCE_REFERENCE"
-
 CELLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT")
-
-LICENCE_REQUIREMENTS = (
-    "storage",
-    "commercial_multi_user_use",
-    "derived_signals",
-    "perpetual_ohlcv",
-    "mark_index",
-    "signed_funding",
-)
 
 # Feature -> entitlement that unlocks it.  The model is one; access is
 # per plan, never plan-equal.
@@ -74,18 +63,14 @@ PLAN_MATRIX = {
 
 
 def okx_10usdt_model_snapshot(
-        licence_reference: Optional[str] = None,
         plan: Optional[str] = None,
         entitlements: Iterable[str] = (),
         subscription_status: Optional[str] = None) -> Dict:
     """The unified model surface, scoped to the caller's plan.
 
-    ``licence_reference`` defaults to the deployment environment; only
-    its presence is reported, never a credential or key.
+    The summary is the caller's own personal OKX account only; no
+    other user's account, data or summary is ever included.
     """
-    if licence_reference is None:
-        licence_reference = os.environ.get(LICENCE_ENV, "").strip()
-    licensed = bool(licence_reference)
     held = set(entitlements)
     # Any active trading entitlement also reads the card: read_only is
     # the free tier's only entitlement, higher plans replace it.
@@ -110,6 +95,9 @@ def okx_10usdt_model_snapshot(
             "unified_model": True,
             "access_by_plan_entitlements": True,
             "all_plans_equal": False,
+            "each_user_own_personal_account_only": True,
+            "shared_account": False,
+            "shared_data_service": False,
         },
         "caller_access": {
             "plan": plan,
@@ -137,18 +125,28 @@ def okx_10usdt_model_snapshot(
             "trailing_drawdown_halt_pct": 10.0,
             "max_funding_settlements": 1,
         },
+        "personal_account_summary": {
+            "scope": "own_personal_okx_account_only",
+            "environment": "demo",
+            "mode": "paper_shadow",
+            "account_size_usdt": 10.0,
+            "closed_trades": 0,
+            "orders": "none",
+            "other_users_included": False,
+        },
         "shadow": {
-            "state": ("ready_licensed_source_required" if not licensed
-                      else "ready_licensed_reference_present"),
+            "state": "ready_personal_demo_paper_shadow",
+            "mode": "paper_shadow",
             "closed_trades": 0,
             "orders": "none",
             "okx_demo_prices_are_market_evidence": False,
         },
-        "licence_gate": {
-            "state": "blocked" if not licensed else "reference_present",
-            "reason": (None if licensed else
-                       "perpetual_data_licence_evidence_missing"),
-            "requirements": list(LICENCE_REQUIREMENTS),
+        "data_use": {
+            "scope": "personal_own_account_summary",
+            "licence_gate": "not_required",
+            "reason": "each_user_operates_only_own_personal_okx_account",
+            "shared_data_service": False,
+            "redistribution": "none",
         },
         "learning": {
             "mode": "propose_only",

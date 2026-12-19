@@ -86,6 +86,17 @@ const UI = {
     returnCardTitle: "العودة دون قفز",
     returnCard:
       "الفشل يعيد الاستراتيجية مرحلة أو يحجرها بسبب مسمى — لا حذف صامت ولا قفز فوق بوابة لم تُجتز.",
+    okxTitle: "نموذج OKX الموحد — 10 USDT",
+    okxAllPlans: "لكل مستخدمي OKX حسب خطة كل مستخدم",
+    okxShadow: "قياس ظلي — لا أوامر",
+    okxUnavailable: "نموذج OKX الموحد غير متاح (/models/okx-10usdt)",
+    okxBody:
+      "نموذج عقود دائمة واحد للجميع: Donchian-20 + EMA50 على H1، هامش معزول حتى 2x، مخاطرة كلية حتى 1% شاملة الرسوم والتمويل. البدء بالتجريبي، ولا تصريح ولا موافقة حية ولا تنفيذ.",
+    okxLicence:
+      "بوابة ترخيص بيانات العقود الدائمة مغلقة حتى دليل مكتوب؛ أسعار OKX التجريبي ليست دليل سوق.",
+    okxLearning: "التعلم اقتراحي فقط",
+    okxPlan: "خطتك",
+    okxLocked: "مقفل بخطتك",
     learningCardTitle: "التعلّم يقترح والحوكمة تقرّر",
     learningCard:
       "بطاقات تقييم التنفيذ واقتراحات التوليد اقتراح فقط؛ الترقية والتصريح قرار حوكمة بنقرة محمد وحدها.",
@@ -119,6 +130,17 @@ const UI = {
     returnCardTitle: "Return without skipping",
     returnCard:
       "Failure sends a strategy back a stage or quarantines it with a named reason — no silent deletion, no jumping a gate not passed.",
+    okxTitle: "Unified OKX model — 10 USDT",
+    okxAllPlans: "For every OKX user according to their plan",
+    okxShadow: "Shadow measurement — no orders",
+    okxUnavailable: "Unified OKX model unavailable (/models/okx-10usdt)",
+    okxBody:
+      "One perpetual model for everyone: Donchian-20 + EMA50 on H1, isolated margin up to 2x, total risk up to 1% incl. fees and funding. Demo first; no clearance, live consent or execution.",
+    okxLicence:
+      "Perpetual-data licence gate closed until written evidence; OKX Demo prices are not market evidence.",
+    okxLearning: "Learning propose-only",
+    okxPlan: "Your plan",
+    okxLocked: "Locked by your plan",
     learningCardTitle: "Learning proposes, governance decides",
     learningCard:
       "Per-execution scorecards and generation proposals are propose-only; promotion and clearance are a governance decision on Mohamed's tap alone.",
@@ -140,6 +162,7 @@ export default function StrategiesPipelinePage({
   const queue = useData(() => api.getResearchQueueSummary(), 0);
   const breadth = useData(() => api.getEdgeBreadth(), 0);
   const learning = useData(() => api.getLearningStats(), 0);
+  const okxModel = useData(() => api.getOkx10UsdtModel(), 0);
 
   const labPayload =
     lab.source === "live" ? (lab.data?.payload ?? null) : null;
@@ -155,6 +178,7 @@ export default function StrategiesPipelinePage({
       )
     : null;
   const learningLive = learning.source === "live" ? learning.data : null;
+  const okxLive = okxModel.source === "live" ? okxModel.data : null;
   const anyLoading = [lab, queue, breadth, learning].some(
     (s) => s.source === "loading",
   );
@@ -453,6 +477,53 @@ export default function StrategiesPipelinePage({
           </div>
         ) : (
           <EmptyState title={t.knownEmptyTitle} hint={t.knownEmptyHint} lang={lang} />
+        )}
+      </Card>
+
+      <Card style={{ marginBottom: "1rem", borderTop: "3px solid #c9a227" }}>
+        <SectionLabel lang={lang}>{t.okxTitle}</SectionLabel>
+        {okxLive ? (
+          <div style={{ marginTop: 8 }}>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+              <StateChip label={t.okxAllPlans} color="#c9a227" />
+              <StateChip label={t.okxShadow} color="#0c2d4d" />
+              <StateChip label={t.okxLearning} color="#c9a227" />
+              {okxLive.cells.map((cell) => (
+                <span
+                  key={cell}
+                  style={{
+                    border: "1px solid var(--border)",
+                    borderRadius: 999,
+                    padding: "0.35rem 0.8rem",
+                    fontSize: "0.76rem",
+                    fontFamily: "var(--font-mono)",
+                  }}
+                >
+                  {cell}
+                </span>
+              ))}
+            </div>
+            <div style={{ fontSize: "0.78rem", fontFamily: ff(lang), color: "var(--muted-foreground)", lineHeight: 1.6 }}>
+              {t.okxBody}
+            </div>
+            <div style={{ fontSize: "0.78rem", fontFamily: ff(lang), color: "var(--muted-foreground)", lineHeight: 1.6, marginTop: 4 }}>
+              {okxLive.licence_gate.state === "blocked"
+                ? `${t.okxLicence} (${okxLive.licence_gate.reason ?? ""})`
+                : t.okxLicence}
+              {" · "}
+              {t.okxLearning}: {okxLive.learning.closed_shadow_trades}/
+              {okxLive.learning.governance_review_threshold}
+            </div>
+            <div style={{ fontSize: "0.78rem", fontFamily: ff(lang), color: "var(--muted-foreground)", lineHeight: 1.6, marginTop: 4 }}>
+              {t.okxPlan}: {okxLive.caller_access.plan ?? "—"}
+              {Object.entries(okxLive.caller_access.features)
+                .filter(([, f]) => !f.enabled)
+                .map(([name]) => ` · ${name}: ${t.okxLocked}`)
+                .join("")}
+            </div>
+          </div>
+        ) : (
+          <EmptyState title={t.okxTitle} hint={t.okxUnavailable} lang={lang} />
         )}
       </Card>
 

@@ -946,6 +946,53 @@ export interface LabSummaryPayload {
   fresh_until: number;
 }
 
+export interface Okx10UsdtModelView {
+  ok: boolean;
+  model_id: string;
+  venue: string;
+  environment: string;
+  availability: {
+    audience: string;
+    unified_model: boolean;
+    access_by_plan_entitlements: boolean;
+    all_plans_equal: boolean;
+  };
+  caller_access: {
+    plan: string | null;
+    subscription_status: string | null;
+    entitlements: string[];
+    features: Record<
+      string,
+      { entitlement: string; enabled: boolean; locked_reason: string | null }
+    >;
+  };
+  plan_matrix: Record<string, string[]>;
+  account_size_usdt: number;
+  cells: string[];
+  rules: Record<string, string | number>;
+  shadow: {
+    state: string;
+    closed_trades: number;
+    orders: string;
+    okx_demo_prices_are_market_evidence: boolean;
+  };
+  licence_gate: {
+    state: string;
+    reason: string | null;
+    requirements: string[];
+  };
+  learning: {
+    mode: string;
+    closed_shadow_trades: number;
+    governance_review_threshold: number;
+    proposal: string | null;
+  };
+  clearance: string;
+  live_consent: string;
+  execution: string;
+  live_effect: string;
+}
+
 export interface VenueBar {
   time: number;
   open: number;

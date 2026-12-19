@@ -21,6 +21,7 @@ import type {
   LiveGrantRequest,
   LiveTradingSnapshotEnvelope,
   LabSummaryPayload,
+  Okx10UsdtModelView,
   MirrorResponse,
   VenueCandlesPayload,
   AccountLearningRecord,
@@ -2209,6 +2210,19 @@ export const api = {
       return { ok: true, data: (await res.json()) as MirrorResponse<LabSummaryPayload>, source: "live" };
     } catch (e) {
       return { ok: false, data: missing, source: "mock", error: String(e) };
+    }
+  },
+  // Unified 10-USDT OKX model: one shadow model for every OKX user on
+  // every plan (no plan gate). Read-only; learning propose-only and the
+  // perpetual-data licence gate is named in the payload.
+  async getOkx10UsdtModel(): Promise<Envelope<Okx10UsdtModelView | null>> {
+    if (!health.live) return { ok: false, data: null, source: "mock", error: "offline" };
+    try {
+      const res = await authorizedFetch("/models/okx-10usdt");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: (await res.json()) as Okx10UsdtModelView, source: "live" };
+    } catch (e) {
+      return { ok: false, data: null, source: "mock", error: String(e) };
     }
   },
   async getVenueCandles(symbol: string, timeframe = "M15"): Promise<Envelope<MirrorResponse<VenueCandlesPayload>>> {

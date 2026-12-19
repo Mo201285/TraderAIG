@@ -15397,6 +15397,34 @@ def agentic_shadow(limit: int = 100) -> Dict:
     return {"ok": True, **snapshot}
 
 
+@app.get("/models/okx-10usdt")
+def okx_10usdt_unified_model() -> Dict:
+    """Unified 10-USDT OKX model, access by each user's plan.
+
+    Mohamed's direction (2026-12-20, corrected): one unified model
+    integrated into the site for all OKX users, with access according
+    to each user's plan entitlements -- plans are not equal.  The
+    caller's plan and effective entitlements scope which model
+    features are enabled; locked features are named, never hidden.
+    Shadow surface only on every plan: no order, clearance, live
+    consent or execution, learning propose-only, and the
+    perpetual-data licence gate stays fail-closed by name.
+    """
+    from operations.okx_10usdt_model import (  # noqa: PLC0415
+        okx_10usdt_model_snapshot)
+
+    actor = _acting_actor()
+    user = identity.get_user(actor) if actor else None
+    entitlements = (
+        sorted(e.value for e in identity.effective_entitlements(actor))
+        if actor and user else [])
+    return okx_10usdt_model_snapshot(
+        plan=user.plan.value if user else None,
+        entitlements=entitlements,
+        subscription_status=(
+            user.subscription_status.value if user else None))
+
+
 @app.get("/ops/edge-breadth")
 def edge_breadth_operator(limit: int = 100) -> Dict:
     """Read-only edge-breadth operator surface (2026-12-16).

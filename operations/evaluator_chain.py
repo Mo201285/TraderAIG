@@ -1508,14 +1508,14 @@ class SpotLongOnlySignalBackend(SignalBackend):
             return None, problem
         if str(getattr(obs, "direction", "")) != "long":
             return None, (
-                "short signal refused: OKX spot has no short side "
-                "(cash mode) -- a short observation is not a "
-                "recommendation on this venue")
+                "short signal refused: CEX spot has no short side "
+                "-- a short observation is not a recommendation "
+                "on this venue")
         return obs, None
 
 
 class CexVenueAdapter(VenueAdapter):
-    """The CEX (OKX spot) venue adapter: public OKX bars, book
+    """The CEX spot venue adapter: public venue bars, book
     spread, marked balances, ad valorem taker fees.
 
     The venue is injected -- a bound venue from the m8 bind
@@ -1525,8 +1525,9 @@ class CexVenueAdapter(VenueAdapter):
     bind (or the re-check of an already-bound venue), and the
     live-consent gate is re-checked there for a live profile
     (the bind enforces it first; this is defence-in-depth).
-    Bars are OKX history candles only -- no Twelve Data, no
-    cloud-bar fallback anywhere. OKX times are real UTC
+    Bars are the bound venue's history candles only (OKX or
+    Bybit) -- no Twelve Data, no cloud-bar fallback anywhere.
+    Venue times are real UTC
     (design §8.4: no MT5 +3600s offset), so the bar offset is
     always 0. The staleness gate is the chain's 900s -- stricter
     than the design's 2h crypto outer bound (§8.3), which it
@@ -1576,15 +1577,24 @@ class CexVenueAdapter(VenueAdapter):
                 "bound venue first")
         return self._venue
 
-    def _inst_for(self, symbol: str) -> str:
-        from research.strategy_lab.contracts import CEX_ASSET_TO_INST
+    def _asset_table(self) -> Dict[str, str]:
+        from research.strategy_lab.contracts import cex_asset_to_inst
 
-        inst = CEX_ASSET_TO_INST.get(str(symbol or "").strip().lower())
+        exchange = ""
+        if self._profile is not None:
+            exchange = str(self._profile.exchange or "")
+        if not exchange:
+            exchange = str(self._account.get("exchange") or "okx")
+        return cex_asset_to_inst(exchange)
+
+    def _inst_for(self, symbol: str) -> str:
+        inst = self._asset_table().get(
+            str(symbol or "").strip().lower())
         if not inst:
             raise ChainError(
                 ChainReasonCode.BARS_UNAVAILABLE,
-                f"{symbol}: no instrument mapping in "
-                f"CEX_ASSET_TO_INST -- the asset is not in the CEX "
+                f"{symbol}: no instrument mapping for this "
+                f"exchange -- the asset is not in the CEX "
                 f"vocabulary")
         return inst
 
@@ -1647,7 +1657,6 @@ class CexVenueAdapter(VenueAdapter):
         on a guessed spec. An empty discovery is a failed read,
         never an empty offered set."""
         from operations.cex_registry_bind import discover_cex_instruments
-        from research.strategy_lab.contracts import CEX_ASSET_TO_INST
 
         venue = self._require_venue()
         instruments = discover_cex_instruments(venue)
@@ -1657,7 +1666,7 @@ class CexVenueAdapter(VenueAdapter):
                 "instrument discovery returned nothing -- the "
                 "exchange read failed or lists no spot instruments")
         reverse = {inst: asset
-                   for asset, inst in CEX_ASSET_TO_INST.items()}
+                   for asset, inst in self._asset_table().items()}
         offered: Dict[str, Any] = {}
         notes: List[str] = []
         for inst, spec in instruments.items():
@@ -1704,7 +1713,7 @@ class CexVenueAdapter(VenueAdapter):
             raise ChainError(
                 ChainReasonCode.BARS_UNAVAILABLE,
                 f"{symbol}: unsupported timeframe {timeframe!r} for "
-                f"OKX bars (supported: M1)")
+                f"CEX bars (supported: M1)")
         venue = self._require_venue()
         inst = self._inst_for(symbol)
         now = time.time() if now_s is None else float(now_s)

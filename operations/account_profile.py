@@ -112,19 +112,17 @@ EXECUTION_MODES = ("auto", "advisory")
 #: allow-list) or "trading".
 SESSION_MODES = ("monitoring-only", "trading")
 
-#: CEX exchanges (design §8.2, step 7b): OKX first by
-#: construction. A second exchange needs its own adapter
-#: (``build_venue`` in execution/cex/venues.py) and a governance
-#: decision — not just a config value. Note the code already holds
-#: a BybitVenue adapter, but it has no fetch_history_candles (the
-#: lab/CEX leg needs 3,000 M1 bars) and a BinanceVenue class that
-#: build_venue does not register — neither is accepted here.
-KNOWN_CEX_EXCHANGES = ("okx",)
+#: CEX exchanges (design §8.2, step 7b): OKX first, Bybit second
+#: (2026-12-19, Mohamed: prepare demo + live). Each accepted
+#: exchange has its own adapter with history candles, instrument
+#: discovery and fee reads. Binance remains unaccepted here.
+KNOWN_CEX_EXCHANGES = ("okx", "bybit")
 
 #: CEX modes (design §8.2; the VenueAdapter.PAPER/TESTNET/LIVE
 #: vocabulary in execution/cex/venues.py): "paper" never touches
-#: the network (the _guard_order gate); "testnet" is the OKX demo
-#: environment (x-simulated-trading, demo keys only); "live" needs
+#: the network (the _guard_order gate); "testnet" is the demo
+#: environment (OKX simulated trading / Bybit testnet, demo keys
+#: only); "live" needs
 #: the live_armed gate plus live consent — a separate user tap.
 CEX_MODES = ("paper", "testnet", "live")
 
@@ -329,21 +327,24 @@ def _is_vault_slot_ref(value: Any) -> bool:
     return bool(_VAULT_SLOT_RE.match(value.strip()))
 
 
-def _slot_is_demo_set(ref: str) -> bool:
-    """True when a slot reference names the OKX demo credential
-    set: exactly "cex.okx.demo" or a sub-slot beneath it
-    ("cex.okx.demo.<...>"). The dot boundary matters: "cex.okx.
-    demolition" is not the demo set."""
-    return ref == "cex.okx.demo" or ref.startswith("cex.okx.demo.")
+def _slot_is_demo_set(ref: str, exchange: str = "okx") -> bool:
+    """True when a slot reference names that exchange's demo
+    credential set: exactly "cex.<exchange>.demo" or a sub-slot
+    beneath it. The dot boundary matters: "cex.okx.demolition"
+    is not the demo set, and another exchange's demo set never
+    backs this exchange's profile."""
+    base = f"cex.{str(exchange or '').strip().lower()}.demo"
+    return ref == base or ref.startswith(base + ".")
 
 
-def _slot_is_live_set(ref: str) -> bool:
-    """True when a slot reference names the OKX live credential
-    set: exactly "cex.okx" or a sub-slot beneath it — and never
-    the demo set."""
-    if _slot_is_demo_set(ref):
+def _slot_is_live_set(ref: str, exchange: str = "okx") -> bool:
+    """True when a slot reference names that exchange's live
+    credential set: exactly "cex.<exchange>" or a sub-slot
+    beneath it — and never the demo set."""
+    if _slot_is_demo_set(ref, exchange):
         return False
-    return ref == "cex.okx" or ref.startswith("cex.okx.")
+    base = f"cex.{str(exchange or '').strip().lower()}"
+    return ref == base or ref.startswith(base + ".")
 
 
 def effective_dd_rule(
@@ -683,15 +684,14 @@ class AccountProfile:
                 refuse(
                     "unknown_exchange",
                     f"exchange {self.exchange!r} is not one of "
-                    f"{list(KNOWN_CEX_EXCHANGES)} — OKX first by "
-                    f"construction; another exchange needs its own "
-                    f"adapter (build_venue) and a governance "
-                    f"decision, not just config")
+                    f"{list(KNOWN_CEX_EXCHANGES)} — another "
+                    f"exchange needs its own adapter (build_venue) "
+                    f"and a governance decision, not just config")
         elif is_cex:
             refuse(
                 "exchange_missing",
                 "exchange is missing — a CEX profile names its "
-                "exchange ('okx')")
+                "exchange ('okx' or 'bybit')")
         if self.mode is not None and (
                 not isinstance(self.mode, str) or self.mode.strip()):
             if not is_cex:
@@ -731,18 +731,22 @@ class AccountProfile:
                         f"— a raw key, secret or passphrase is never "
                         f"written in a profile")
                 elif self.mode == "testnet" and not _slot_is_demo_set(
-                        str(self.credentials_ref)):
+                        str(self.credentials_ref),
+                        str(self.exchange or "")):
                     refuse(
                         "credentials_ref_wrong_mode",
-                        "a testnet CEX profile must reference the "
-                        "demo credential set ('cex.okx.demo...') — "
-                        "live keys must never back a testnet profile")
+                        "a testnet CEX profile must reference its "
+                        "own exchange's demo credential set "
+                        f"('cex.{self.exchange}.demo...') — live "
+                        "keys must never back a testnet profile")
                 elif self.mode == "live" and not _slot_is_live_set(
-                        str(self.credentials_ref)):
+                        str(self.credentials_ref),
+                        str(self.exchange or "")):
                     refuse(
                         "credentials_ref_wrong_mode",
-                        "a live CEX profile must reference the live "
-                        "credential set ('cex.okx...'), never the "
+                        "a live CEX profile must reference its own "
+                        "exchange's live credential set "
+                        f"('cex.{self.exchange}...'), never the "
                         "demo set")
             # Mode missing or unknown: the mode reason already
             # covers the profile — no credentials judgement is
@@ -752,7 +756,7 @@ class AccountProfile:
                 "credentials_ref_required",
                 f"credentials_ref is missing — a {self.mode} CEX "
                 f"profile needs its Secure Vault slot reference "
-                f"(e.g. 'cex.okx.demo' for testnet)")
+                f"(e.g. 'cex.{self.exchange}.demo' for testnet)")
         if self.market_type is not None and (
                 not isinstance(self.market_type, str)
                 or self.market_type.strip()):
@@ -1040,6 +1044,8 @@ class AccountProfile:
             return reasons
         file_venue = data.get("venue")
         file_server = data.get("server")
+        file_exchange = data.get("exchange")
+        file_mode = data.get("mode")
         if file_venue is None and file_server is None:
             reasons.append(Reason(
                 "cleared_file_unscoped",
@@ -1053,6 +1059,19 @@ class AccountProfile:
                 f"cleared_file {self.cleared_file!r} is for venue "
                 f"{file_venue!r}, not {self.venue!r} — cleared files "
                 f"are never shared across venues"))
+        if (file_exchange is not None
+                and file_exchange != self.exchange):
+            reasons.append(Reason(
+                "cleared_file_exchange_mismatch",
+                f"cleared_file {self.cleared_file!r} is for exchange "
+                f"{file_exchange!r}, not {self.exchange!r} — a "
+                f"clearance never transfers across exchanges"))
+        if file_mode is not None and file_mode != self.mode:
+            reasons.append(Reason(
+                "cleared_file_mode_mismatch",
+                f"cleared_file {self.cleared_file!r} is for mode "
+                f"{file_mode!r}, not {self.mode!r} — a demo "
+                f"clearance never transfers to live"))
         if (file_server is not None
                 and _norm_server(file_server) != _norm_server(self.server)):
             reasons.append(Reason(

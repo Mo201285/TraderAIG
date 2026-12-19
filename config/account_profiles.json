@@ -30,6 +30,66 @@
       "symbols": null,
       "fees": null,
       "contract": null
+    },
+    "bybit-demo": {
+      "venue": "cex",
+      "server": null,
+      "login": null,
+      "symbols_offered": null,
+      "execution_mode": "advisory",
+      "limits_provider": null,
+      "limits_owner": {
+        "per_trade_pct": 1.0,
+        "daily_pct": 3.0,
+        "trailing_dd_pct": 10.0
+      },
+      "sizing_base": {
+        "basis": "equity",
+        "risk_per_trade_pct": 1.0,
+        "nominal_cap_pct": 6.0
+      },
+      "cleared_file": "clearance/bybit-demo.json",
+      "session": {
+        "mode": "24/7"
+      },
+      "competition_id": null,
+      "exchange": "bybit",
+      "mode": "testnet",
+      "credentials_ref": "cex.bybit.demo",
+      "market_type": "spot",
+      "symbols": null,
+      "fees": null,
+      "contract": null
+    },
+    "bybit-live": {
+      "venue": "cex",
+      "server": null,
+      "login": null,
+      "symbols_offered": null,
+      "execution_mode": "advisory",
+      "limits_provider": null,
+      "limits_owner": {
+        "per_trade_pct": 1.0,
+        "daily_pct": 3.0,
+        "trailing_dd_pct": 10.0
+      },
+      "sizing_base": {
+        "basis": "equity",
+        "risk_per_trade_pct": 1.0,
+        "nominal_cap_pct": 6.0
+      },
+      "cleared_file": "clearance/bybit-live.json",
+      "session": {
+        "mode": "24/7"
+      },
+      "competition_id": null,
+      "exchange": "bybit",
+      "mode": "live",
+      "credentials_ref": "cex.bybit",
+      "market_type": "spot",
+      "symbols": null,
+      "fees": null,
+      "contract": null
     }
   }
 }

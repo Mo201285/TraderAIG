@@ -1,0 +1,7 @@
+{
+  "venue": "cex",
+  "exchange": "bybit",
+  "mode": "testnet",
+  "cleared": [],
+  "note": "Empty clearance at registration. No strategy is cleared for this account; promotion requires simulation gate and governance."
+}

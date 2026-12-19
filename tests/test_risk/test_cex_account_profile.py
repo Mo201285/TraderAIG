@@ -284,13 +284,11 @@ def test_exchange_missing_refuses():
     assert result.codes() == ("exchange_missing",)
 
 
-@pytest.mark.parametrize("exchange", ["bybit", "binance", "kraken"])
+@pytest.mark.parametrize("exchange", ["binance", "kraken"])
 def test_exchange_unknown_refuses(exchange):
-    # A BybitVenue adapter exists in venues.py but has no
-    # fetch_history_candles, and a BinanceVenue class exists but
-    # build_venue does not register it — neither is accepted here.
-    # OKX first by construction; another exchange is a governance
-    # decision, not just config.
+    # Bybit joined OKX 2026-12-19 with history candles,
+    # discovery and fee reads. Binance/kraken remain unaccepted:
+    # another exchange is a governance decision, not just config.
     result = cex_profile(exchange=exchange).validate()
     assert result.ok is False
     assert result.codes() == ("unknown_exchange",)
@@ -631,7 +629,8 @@ def test_okx_demo_dd_rule_and_watch():
 
 
 def test_list_profiles_names_the_shipped_profile():
-    assert ap.list_profiles(DEFAULT_REGISTRY_PATH) == ["okx-demo"]
+    assert ap.list_profiles(DEFAULT_REGISTRY_PATH) == [
+        "bybit-demo", "bybit-live", "okx-demo"]
 
 
 # ---------------------------------------------------------------------------

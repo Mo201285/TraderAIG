@@ -3,7 +3,7 @@
 One evaluation run for one CEX account, on the step-10 chain
 contract: the CEX profile (7b rules) -> the m8 bind (registry
 clearance + exchange discovery + live gate) -> the chain with
-the CEX venue adapter (OKX history candles only, book spread,
+the CEX venue adapter (venue history candles only, book spread,
 USDT balances, ad valorem taker fees) -> recommendation + alert
 event. Advisory / measure-only: the evaluator never orders,
 never starts or stops an engine, never grants live consent, and
@@ -72,7 +72,7 @@ def build_cex_account(
     return {
         "login": profile.name,
         "server": None,
-        "broker": "okx",
+        "broker": profile.exchange or "cex",
         "venue": "cex",
         "exchange": profile.exchange,
         "mode": profile.mode,

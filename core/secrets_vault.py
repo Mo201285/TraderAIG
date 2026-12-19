@@ -45,6 +45,10 @@ VAULT_SLOTS: Dict[str, str] = {
     "cex.bybit.api_secret": "CEX_BYBIT_API_SECRET",
     "cex.bybit.testnet_key": "CEX_BYBIT_TESTNET_KEY",
     "cex.bybit.testnet_secret": "CEX_BYBIT_TESTNET_SECRET",
+    # Profile credentials_ref "cex.bybit.demo" resolves these two
+    # slots; they alias the testnet env names, never the live ones.
+    "cex.bybit.demo_api_key": "CEX_BYBIT_TESTNET_KEY",
+    "cex.bybit.demo_api_secret": "CEX_BYBIT_TESTNET_SECRET",
     "payments.stripe.secret_key": "PAYMENTS_STRIPE_SECRET_KEY",
     "payments.stripe.webhook_secret": "PAYMENTS_STRIPE_WEBHOOK_SECRET",
     "payments.pi.api_key": "PAYMENTS_PI_API_KEY",

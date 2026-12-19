@@ -359,12 +359,12 @@ def test_discover_fees_okx_negative_sign_becomes_magnitude():
     assert unknown == ()
 
 
-@pytest.mark.parametrize("venue_cls", [BinanceVenue, BybitVenue])
+@pytest.mark.parametrize("venue_cls", [BinanceVenue])
 def test_other_venues_fetch_trade_fee_unchanged_unknown(venue_cls):
-    """The sign interpretation is OKX-only. Binance/Bybit do not
-    implement fetch_trade_fee (base contract refuses), so their
-    fees stay unknown in discovery -- unchanged behaviour, no
-    OKX convention applied to another venue."""
+    """The sign interpretation is OKX-only. Binance does not
+    implement fetch_trade_fee (base contract refuses), so its
+    fees stay unknown in discovery. Bybit implements its own
+    positive-fraction read (test_bybit_registration)."""
     venue = venue_cls(mode="paper", api_key="k", api_secret="s")
     with pytest.raises(NotImplementedError):
         venue.fetch_trade_fee("BTCUSDT")
@@ -465,7 +465,7 @@ def test_build_bound_venue_refuses_a_non_cex_profile():
 
 def test_build_bound_venue_refuses_an_unsupported_exchange():
     with pytest.raises(CexBindingError) as excinfo:
-        build_bound_venue(cex_profile(exchange="bybit"))
+        build_bound_venue(cex_profile(exchange="kraken"))
     assert excinfo.value.code == "exchange_unknown"
 
 

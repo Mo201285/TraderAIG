@@ -36,7 +36,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from operations.account_profile import AccountProfile
 from operations.cex_engine import CexLiveEngine
-from research.strategy_lab.contracts import CEX_ASSET_TO_INST
+from research.strategy_lab.contracts import (
+    CEX_ASSET_TO_INST,
+    cex_asset_to_inst,
+)
 
 log = logging.getLogger(__name__)
 
@@ -265,11 +268,11 @@ def build_bound_venue(profile: AccountProfile, *, resolver=None):
             "profile_not_cex",
             f"profile {profile.name!r} is for venue {profile.venue!r}, "
             f"not 'cex'")
-    if profile.exchange not in ("okx",):
+    if profile.exchange not in ("okx", "bybit"):
         raise CexBindingError(
             "exchange_unknown",
             f"exchange {profile.exchange!r} is not supported by the CEX "
-            f"bind (okx only)")
+            f"bind (okx, bybit)")
     from execution.cex.venues import build_venue
     if profile.credentials_ref:
         creds = resolve_cex_credentials(profile.credentials_ref,
@@ -366,8 +369,9 @@ def bind_cex_engine(profile: AccountProfile, *, timeframe: str = "M15",
         instruments = discover_cex_instruments(venue)
     discovered_ids = (tuple(discovered) if discovered is not None
                       else tuple(instruments.keys()))
-    active = derive_cex_active_symbols(cleared=cleared,
-                                       discovered=discovered_ids)
+    active = derive_cex_active_symbols(
+        cleared=cleared, discovered=discovered_ids,
+        asset_to_inst=cex_asset_to_inst(profile.exchange or ""))
     contracts = {inst: instruments[inst] for inst in active
                  if inst in instruments}
     if fees is None:

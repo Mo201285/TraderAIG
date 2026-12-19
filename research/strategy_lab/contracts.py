@@ -63,6 +63,25 @@ CEX_ASSET_TO_INST = {
     "ethusdt": "ETH-USDT",
 }
 
+#: Exchange-native instrument ids for the same cleared assets.
+#: OKX hyphenates (BTC-USDT); Bybit does not (BTCUSDT). The table
+#: is explicit per exchange -- never string surgery at call sites.
+CEX_ASSET_TO_INST_BY_EXCHANGE = {
+    "okx": dict(CEX_ASSET_TO_INST),
+    "bybit": {
+        "btcusdt": "BTCUSDT",
+        "ethusdt": "ETHUSDT",
+    },
+}
+
+
+def cex_asset_to_inst(exchange: str) -> Dict[str, str]:
+    """The explicit asset->instrument table for one exchange.
+
+    Unknown exchange -> {} (fail-closed: nothing is derivable)."""
+    return dict(CEX_ASSET_TO_INST_BY_EXCHANGE.get(
+        str(exchange or "").strip().lower(), {}))
+
 
 # ISO 4217 alphabetic currency codes. The classifier below is structural: a
 # six-letter symbol made of two of these codes is a forex pair. This is the

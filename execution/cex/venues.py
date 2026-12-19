@@ -890,11 +890,16 @@ class BybitVenue(VenueAdapter):
 
     def __init__(self, mode: Optional[str] = None,
                  api_key: str = "", api_secret: str = "",
+                 passphrase: str = "",
                  account_id: str = "") -> None:
+        # Bybit has no passphrase; accepted and ignored so the
+        # generic bound-venue construction stays uniform.
+        # Testnet reads ONLY the demo slots; live keys never back
+        # a testnet profile (and vice versa).
         key_slot = ("cex.bybit.api_key" if mode == self.LIVE
-                    else "cex.bybit.testnet_key")
+                    else "cex.bybit.demo_api_key")
         secret_slot = ("cex.bybit.api_secret" if mode == self.LIVE
-                       else "cex.bybit.testnet_secret")
+                       else "cex.bybit.demo_api_secret")
         key = api_key or _secret(key_slot, account_id=account_id,
                                  venue=self.name, field="api_key")
         secret = api_secret or _secret(secret_slot, account_id=account_id,
@@ -921,7 +926,114 @@ class BybitVenue(VenueAdapter):
             "Content-Type": "application/json",
         }
 
+    @staticmethod
+    def _native(symbol: str) -> str:
+        """Bybit spot ids are unhyphenated (BTCUSDT). Accept the
+        OKX-style id defensively; the explicit per-exchange table
+        is the normal source."""
+        return str(symbol or "").replace("-", "").upper()
+
+    def fetch_instruments(self) -> list:
+        """Public spot instrument list, normalized to the bind's
+        row shape. Cursor-paged; [] on any error (fail-closed)."""
+        out = []
+        cursor = ""
+        for _ in range(10):
+            query = "category=spot&limit=1000"
+            if cursor:
+                query += f"&cursor={urllib.parse.quote(cursor)}"
+            data = self._request(
+                "GET", f"{self._base}/v5/market/instruments-info?{query}")
+            if "error" in data or data.get("retCode") != 0:
+                return []
+            result = data.get("result") or {}
+            for row in result.get("list") or []:
+                if not isinstance(row, dict) or not row.get("symbol"):
+                    continue
+                if str(row.get("status") or "Trading") != "Trading":
+                    continue
+                lot = row.get("lotSizeFilter") or {}
+                price = row.get("priceFilter") or {}
+                out.append({
+                    "instId": str(row["symbol"]),
+                    "baseCcy": row.get("baseCoin"),
+                    "quoteCcy": row.get("quoteCoin"),
+                    "minSz": lot.get("minOrderQty"),
+                    "tickSz": price.get("tickSize"),
+                    "lotSz": lot.get("basePrecision"),
+                })
+            cursor = str(result.get("nextPageCursor") or "")
+            if not cursor:
+                break
+        return out
+
+    def fetch_trade_fee(self, symbol: str) -> Dict[str, Any]:
+        """Authenticated maker/taker tier; unknown without keys,
+        never defaulted. Bybit reports positive cost fractions."""
+        native = self._native(symbol)
+        if self._mode == self.PAPER or not self._api_key:
+            return {"ok": False,
+                    "error": "bybit fee tier needs account keys",
+                    "symbol": native}
+        query = f"category=spot&symbol={native}"
+        path = f"/v5/account/fee-rate?{query}"
+        data = self._request(
+            "GET", f"{self._base}{path}",
+            headers=self._headers(path, None, query))
+        rows = (data.get("result") or {}).get("list") or []
+        if "error" in data or data.get("retCode") != 0 or not rows:
+            return {"ok": False,
+                    "error": data.get(
+                        "error", f"bybit retCode {data.get('retCode')}"),
+                    "symbol": native}
+        try:
+            maker = float(rows[0]["makerFeeRate"])
+            taker = float(rows[0]["takerFeeRate"])
+        except (KeyError, TypeError, ValueError):
+            return {"ok": False, "error": "bybit fee row unparsable",
+                    "symbol": native}
+        if maker < 0 or taker < 0:
+            return {"ok": False,
+                    "error": "bybit fee row negative -- unknown",
+                    "symbol": native}
+        return {"ok": True, "symbol": native,
+                "maker": maker, "taker": taker}
+
+    def fetch_history_candles(self, symbol: str, timeframe: str = "M1",
+                              count: int = 300,
+                              before_ms: Optional[int] = None) -> list:
+        """Public klines, paged backward with ``end`` so the lab
+        leg can read 3,000 M1 bars (Bybit caps one call at
+        1,000). Oldest first, deduplicated by timestamp."""
+        native = self._native(symbol)
+        want = max(1, int(count))
+        interval = _TF_INTERVAL_BYBIT.get(timeframe, "1")
+        by_ts: Dict[float, tuple] = {}
+        end = int(before_ms) if before_ms is not None else None
+        while len(by_ts) < want:
+            limit = min(1000, want - len(by_ts))
+            path = (f"/v5/market/kline?category=spot&symbol={native}"
+                    f"&interval={interval}&limit={limit}")
+            if end is not None:
+                path += f"&end={end}"
+            data = self._request("GET", f"{self._base}{path}")
+            rows = (data.get("result") or {}).get("list") or []
+            if "error" in data or data.get("retCode") != 0 or not rows:
+                break
+            oldest = None
+            for r in rows:
+                ts = float(r[0]) / 1000.0
+                by_ts[ts] = (ts, r[1], r[2], r[3], r[4], r[5])
+                oldest = ts if oldest is None else min(oldest, ts)
+            if oldest is None or len(rows) < limit:
+                break
+            end = int(oldest * 1000) - 1
+        rows = [by_ts[ts] for ts in sorted(by_ts)][-want:]
+        return self._mk_candles(symbol=native, timeframe=timeframe,
+                                rows=rows)
+
     def fetch_ticker(self, symbol: str) -> Dict[str, Any]:
+        symbol = self._native(symbol)
         path = f"/v5/market/tickers?category=spot&symbol={symbol}"
         data = self._request("GET", f"{self._base}{path}")
         row = (data.get("result") or {}).get("list") or []
@@ -937,6 +1049,7 @@ class BybitVenue(VenueAdapter):
     def place_market_order(self, symbol: str, side: str, qty: float,
                            client_order_id: str = "") -> Dict[str, Any]:
         self._guard_order()
+        symbol = self._native(symbol)
         body = {
             "category": "spot",
             "symbol": symbol,
@@ -969,6 +1082,7 @@ class BybitVenue(VenueAdapter):
 
     def query_order(self, symbol: str, *, order_id: str = "",
                     client_order_id: str = "") -> Dict[str, Any]:
+        symbol = self._native(symbol)
         params: Dict[str, Any] = {"category": "spot", "symbol": symbol}
         if order_id:
             params["orderId"] = order_id
@@ -1015,19 +1129,31 @@ class BybitVenue(VenueAdapter):
         }
 
     def fetch_balances(self) -> Dict[str, Any]:
-        path = "/v5/account/wallet-balance?accountType=UNIFIED"
+        query = "accountType=UNIFIED"
+        path = f"/v5/account/wallet-balance?{query}"
         data = self._request("GET", f"{self._base}{path}",
-                             headers=self._headers(path, None))
+                             headers=self._headers(path, None, query))
+        if "error" in data or data.get("retCode") != 0:
+            return {"ok": False, "error": data.get(
+                "error", f"bybit retCode {data.get('retCode')}")}
         items = {}
         for acct in ((data.get("result") or {}).get("list") or []):
             for coin in acct.get("coin", []):
-                free = float(coin.get("walletBalance", 0.0)) or 0.0
-                if free:
-                    items[coin.get("coin", "")] = {"free": free, "locked": 0.0}
+                try:
+                    total = float(coin.get("walletBalance", 0.0) or 0.0)
+                    free = float(
+                        coin.get("availableToWithdraw", total) or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                locked = max(0.0, total - free)
+                if free or locked:
+                    items[coin.get("coin", "")] = {
+                        "free": free, "locked": locked}
         return {"ok": True, "balances": items}
 
     def fetch_candles(self, symbol: str, timeframe: str = "M15",
                       count: int = 300) -> list:
+        symbol = self._native(symbol)
         count = max(50, min(int(count), 1000))
         interval = _TF_INTERVAL_BYBIT.get(timeframe, "15")
         path = (f"/v5/market/kline?category=spot&symbol={symbol}"

@@ -569,7 +569,8 @@ def _write_registry(tmp_path, profiles, version=1):
 
 
 def test_load_registry_lists_the_shipped_profile():
-    assert ap.list_profiles(DEFAULT_REGISTRY_PATH) == ["okx-demo"]
+    assert ap.list_profiles(DEFAULT_REGISTRY_PATH) == [
+        "bybit-demo", "bybit-live", "okx-demo"]
 
 
 def test_load_unknown_profile_names_the_known_ones():

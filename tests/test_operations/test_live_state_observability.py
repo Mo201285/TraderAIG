@@ -250,6 +250,8 @@ def test_poll_command_logs_one_line_per_resolved_request(
     # Step 5: the link-sync queue rides the same poll cycle.
     monkeypatch.setattr(
         live_state_sync, "_cmd_poll_link_sync", lambda args: 0)
+    monkeypatch.setattr(
+        live_state_sync, "_cmd_poll_bybit_testnet", lambda args: 0)
     monkeypatch.setattr(live_state_sync, "LiveStateClient",
                         lambda *args: object())
 
@@ -273,6 +275,8 @@ def test_poll_command_logs_nothing_when_nothing_is_pending(
         lambda client: [])
     monkeypatch.setattr(
         live_state_sync, "_cmd_poll_link_sync", lambda args: 0)
+    monkeypatch.setattr(
+        live_state_sync, "_cmd_poll_bybit_testnet", lambda args: 0)
     monkeypatch.setattr(live_state_sync, "LiveStateClient",
                         lambda *args: object())
 

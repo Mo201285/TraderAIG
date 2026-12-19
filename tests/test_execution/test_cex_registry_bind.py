@@ -36,7 +36,6 @@ from execution.cex import venues as venues_mod  # noqa: E402
 from execution.cex.gateway import CexGateway  # noqa: E402
 from execution.cex.venues import (  # noqa: E402
     BinanceVenue,
-    BybitVenue,
     OKXVenue,
 )
 from operations.account_profile import AccountProfile  # noqa: E402

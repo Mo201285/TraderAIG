@@ -12919,12 +12919,77 @@ def _mirror_chart_candles(symbol: str, timeframe: str, bars: int):
     }
 
 
+def _chart_candles(symbol: str, timeframe: str, bars: int):
+    """Chart candles: MT5 venue bars primary, TwelveData fallback.
+
+    Selection order, each step named in provenance: (1) fresh
+    device-mirrored MT5 venue bars -- the broker's own candles, so
+    the chart reads the execution venue; (2) the canonical plane
+    (MT5 on the device, TwelveData on the cloud) with the mirror's
+    missing/stale state as the named fallback reason; (3) a stale
+    mirror window as last resort, labelled stale, never as live.
+    Provenance gains ``primary_source``, ``fallback_reason``,
+    ``last_bar_time``, ``last_close`` and bar ``age_seconds`` so the
+    UI can state source and price freshness without guessing.
+    """
+    mirror_candles, mirror_prov = _mirror_chart_candles(
+        symbol, timeframe, bars)
+    if mirror_candles and mirror_prov.get("freshness") == "fresh":
+        candles, provenance = mirror_candles, dict(mirror_prov)
+        provenance["primary_source"] = "mt5_venue"
+        provenance["fallback_reason"] = None
+    else:
+        candles, provenance = _plane_candles_bounded(
+            symbol, timeframe, bars)
+        provenance = dict(provenance)
+        if candles:
+            source = str(provenance.get("source") or "")
+            provenance["primary_source"] = (
+                "mt5_venue" if "mt5" in source else source or "plane")
+            provenance["fallback_reason"] = (
+                None if "mt5" in source else
+                "mt5_mirror_" + str(mirror_prov.get("freshness")
+                                     or "missing"))
+        elif mirror_candles:
+            candles, provenance = mirror_candles, dict(mirror_prov)
+            provenance["primary_source"] = "mt5_venue"
+            provenance["fallback_reason"] = "plane_empty_stale_mirror"
+        else:
+            provenance["primary_source"] = None
+            provenance["fallback_reason"] = "no_candles_any_source"
+    if candles:
+        last = candles[-1]
+        provenance["last_bar_time"] = float(last.time)
+        provenance["last_close"] = round(float(last.close), 5)
+        provenance["bar_age_seconds"] = round(
+            max(0.0, time.time() - float(last.time)), 1)
+    return candles, provenance
+
+
+def _chart_live_price(candles, provenance) -> Optional[Dict]:
+    """Last displayed price with its age and source (not a tick)."""
+    if not candles:
+        return None
+    last = candles[-1]
+    return {
+        "price": round(float(last.close), 5),
+        "bar_time": float(last.time),
+        "age_seconds": round(max(0.0, time.time() - float(last.time)), 1),
+        "source": provenance.get("primary_source")
+        or provenance.get("source"),
+        "freshness": provenance.get("freshness"),
+        "is_tick": False,
+        "label": "last_close",
+    }
+
+
 @app.get("/chart/context")
 def chart_context(symbol: str = "XAUUSD", timeframe: str = "M5",
                   bars: int = 300) -> Dict:
     """Live candles + the system's market read for the Chart page."""
     from datetime import datetime as _dt
     from core.market_plane import canonical_symbol
+    from intelligence.chart_patterns import build_chart_patterns
     from intelligence.market_reader import build_market_context
 
     symbol = canonical_symbol(symbol)
@@ -12933,15 +12998,13 @@ def chart_context(symbol: str = "XAUUSD", timeframe: str = "M5",
     timeframe = timeframe if timeframe in CHART_TIMEFRAMES else "M5"
     bars = max(50, min(int(bars), 5000))
 
-    candles, provenance = _plane_candles_bounded(symbol, timeframe, bars)
-    if not candles:
-        # Cloud has no MT5 terminal: fall back to device-mirrored venue
-        # bars, provenance named, never mixed into the plane.
-        candles, provenance = _mirror_chart_candles(symbol, timeframe, bars)
+    # MT5 venue bars primary; TwelveData (cloud plane) named fallback.
+    candles, provenance = _chart_candles(symbol, timeframe, bars)
     if not candles:
         return {"ok": False, "error": "no_candles",
                 "mt5_status": mt5_adapter.status(), "candles": [],
                 "context": None, "provenance": provenance,
+                "live_price": None, "patterns": None,
                 "cex_status": _cex_status_compact()}
     ctx = build_market_context(list(candles), symbol, timeframe)
     return {
@@ -12958,8 +13021,13 @@ def chart_context(symbol: str = "XAUUSD", timeframe: str = "M5",
             for c in candles
         ],
         "context": ctx.as_dict(),
-        # Where these bars came from: the chart and the decision pipeline read
-        # the same plane, so this is the chart's own provenance (28.6).
+        # Pattern overlays (geometric/harmonic/head-and-shoulders +
+        # last-candle badge), inferred from these exact candles.
+        "patterns": build_chart_patterns(list(candles)),
+        "live_price": _chart_live_price(candles, provenance),
+        # Where these bars came from: MT5 venue primary, TwelveData
+        # fallback named in provenance (28.6 read path unchanged for
+        # decisions; this is the chart's display provenance).
         "provenance": provenance,
         "mt5_status": {k: mt5_adapter.status().get(k)
                        for k in ("connected", "attach_mode", "last_error")},
@@ -13030,7 +13098,7 @@ def chart_events(symbol: str = "XAUUSD", timeframe: str = "M5",
     timeframe = timeframe if timeframe in CHART_TIMEFRAMES else "M5"
     bars = max(50, min(int(bars), 5000))
 
-    candles, provenance = _plane_candles_bounded(symbol, timeframe, bars)
+    candles, provenance = _chart_candles(symbol, timeframe, bars)
     if not candles:
         return {"ok": False, "error": "no_candles", "symbol": symbol,
                 "timeframe": timeframe, "provenance": provenance,

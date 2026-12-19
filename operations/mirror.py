@@ -44,11 +44,15 @@ MIRROR_VENUE_SYMBOLS = ("BTCUSD", "USDCAD")
 MIRROR_VENUE_TIMEFRAME = "M15"
 MIRROR_VENUE_COUNT = 300
 # Chart display stream: the cloud has no MT5 terminal, so its chart
-# reads device-mirrored venue bars. Symbols mirror CHART_SYMBOLS plus
-# the December pair; M15/H1 are the site's chart timeframes in use.
+# reads device-mirrored venue bars as its PRIMARY source (TwelveData
+# is the named fallback). Symbols mirror CHART_SYMBOLS plus the
+# December pair; timeframes mirror CHART_TIMEFRAMES so every chart
+# timeframe can serve venue bars. Freshness still gates selection:
+# at the 5-minute push cadence an M1 window is usually stale and the
+# chart falls back by name rather than presenting it as live.
 CHART_MIRROR_SYMBOLS = ("EURUSD", "GBPUSD", "ETHUSD", "BTCUSD",
                         "XAUUSD", "USDCAD")
-CHART_MIRROR_TIMEFRAMES = ("M15", "H1")
+CHART_MIRROR_TIMEFRAMES = ("M1", "M5", "M15", "M30", "H1", "H4", "D1")
 # Venue keys for the venue-candles stream (chart-alerts design §2):
 # the stream key is (venue, symbol, timeframe). "mt5" is the December
 # FTTrading terminals; "match-trader" is FundingPips (Match-Trader);

@@ -4203,3 +4203,28 @@ def test_chart_levels_are_labelled_inferred_from_candles():
         assert phrase in timeline, f"timeline copy missing: {phrase}"
     for banned in ("liquidity swept", "كشط سيولة"):
         assert banned not in timeline, f"timeline still claims liquidity: {banned}"
+
+
+def test_chart_patterns_and_mt5_primary_source_are_honest():
+    """Chart sync (2026-12-19): MT5 venue bars are the primary chart
+    source with TwelveData as the named fallback, and geometric /
+    harmonic / head-and-shoulders overlays plus the last-candle badge
+    are labelled inferred hypotheses in both languages."""
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "ChartPage.tsx"))
+    for phrase in ("Patterns inferred from candles",
+                   "تشكيلات مستنتجة من الشموع",
+                   "hypotheses, not confirmed orders",
+                   "فرضيات، لا أوامر مؤكدة",
+                   "Last candle pattern (inferred)",
+                   "نمط الشمعة الأخيرة (مستنتج)",
+                   "MT5 venue", "منصة MT5",
+                   "TwelveData fallback", "احتياطي TwelveData",
+                   "خفاش (هارمونيك)", "رأس وكتفين",
+                   "قيد التشكل", "patterns?.patterns"):
+        assert phrase in page, f"pattern/source copy missing: {phrase}"
+
+    api = _read(REPO / "operations" / "api.py")
+    for phrase in ("_chart_candles", "mt5_venue", "fallback_reason",
+                   "build_chart_patterns", "_chart_live_price"):
+        assert phrase in api, f"chart source wiring missing: {phrase}"

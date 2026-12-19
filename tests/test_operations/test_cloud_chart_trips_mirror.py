@@ -60,7 +60,8 @@ def test_account_trips_refuses_login_leak():
 def test_chart_mirror_covers_chart_symbols_and_timeframes():
     for symbol in ("EURUSD", "GBPUSD", "ETHUSD", "BTCUSD", "XAUUSD"):
         assert symbol in CHART_MIRROR_SYMBOLS
-    assert CHART_MIRROR_TIMEFRAMES == ("M15", "H1")
+    assert CHART_MIRROR_TIMEFRAMES == (
+        "M1", "M5", "M15", "M30", "H1", "H4", "D1")
 
 
 def test_mirror_chart_candles_fallback(monkeypatch):

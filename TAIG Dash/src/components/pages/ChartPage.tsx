@@ -6,6 +6,9 @@ import type {
   VenueCandlesPayload,
   ChartExternalEvidenceResponse,
   ChartLiquidity,
+  ChartLivePrice,
+  ChartPatternOverlay,
+  ChartPatterns,
   ChartProvenance,
   ChartStrategy,
   ChartTimeframes,
@@ -33,8 +36,10 @@ import {
 import {
   CandlestickSeries,
   ColorType,
+  LineSeries,
   LineStyle,
   createChart,
+  createSeriesMarkers,
   type IChartApi,
   type IPriceLine,
   type ISeriesApi,
@@ -129,6 +134,17 @@ const T = {
     evDisplacement: "displacement",
     evFvg: "imbalance",
     evRetrace: "retrace",
+    patterns: "Patterns inferred from candles",
+    patternsNote: "Drawn from these candles — geometric, harmonic and head-and-shoulders structures are hypotheses, not confirmed orders.",
+    noPatterns: "No pattern structure in this window.",
+    candlePattern: "Last candle pattern (inferred)",
+    noCandlePattern: "No named pattern on the last candle.",
+    lastPrice: "Last price",
+    mt5Venue: "MT5 venue",
+    twelveFallback: "TwelveData fallback",
+    forming: "forming",
+    completed: "completed",
+    broken: "broken",
   },
   ar: {
     title: "الشارت / قراءة السوق",
@@ -215,6 +231,17 @@ const T = {
     evDisplacement: "دفع سعري",
     evFvg: "فجوة قيمة",
     evRetrace: "ارتداد",
+    patterns: "تشكيلات مستنتجة من الشموع",
+    patternsNote: "مرسومة من هذه الشموع — التشكيلات الهندسية والهارمونيك والرأس والكتفين فرضيات، لا أوامر مؤكدة.",
+    noPatterns: "لا تشكيل في هذه النافذة.",
+    candlePattern: "نمط الشمعة الأخيرة (مستنتج)",
+    noCandlePattern: "لا نمط مسمّى على الشمعة الأخيرة.",
+    lastPrice: "آخر سعر",
+    mt5Venue: "منصة MT5",
+    twelveFallback: "احتياطي TwelveData",
+    forming: "قيد التشكل",
+    completed: "مكتمل",
+    broken: "مكسور",
   },
 } as const;
 
@@ -222,6 +249,39 @@ const TREND_LABEL: Record<string, [string, string]> = {
   bullish: ["Bullish", "صاعد"],
   bearish: ["Bearish", "هابط"],
   sideways: ["Sideways", "عرضي"],
+};
+
+const PATTERN_LABEL: Record<string, [string, string]> = {
+  bull_flag: ["Bull flag", "علم صاعد"],
+  bear_flag: ["Bear flag", "علم هابط"],
+  ascending_triangle: ["Ascending triangle", "مثلث صاعد"],
+  descending_triangle: ["Descending triangle", "مثلث هابط"],
+  double_top: ["Double top", "قمة مزدوجة"],
+  double_bottom: ["Double bottom", "قاع مزدوج"],
+  rising_wedge: ["Rising wedge", "وتد صاعد"],
+  falling_wedge: ["Falling wedge", "وتد هابط"],
+  rectangle_range: ["Rectangle range", "مستطيل"],
+  bat: ["Bat (harmonic)", "خفاش (هارمونيك)"],
+  gartley: ["Gartley (harmonic)", "غارتلي (هارمونيك)"],
+  butterfly: ["Butterfly (harmonic)", "فراشة (هارمونيك)"],
+  crab: ["Crab (harmonic)", "سلطعون (هارمونيك)"],
+  shark: ["Shark (harmonic)", "قرش (هارمونيك)"],
+  cypher: ["Cypher (harmonic)", "سايفر (هارمونيك)"],
+  abcd: ["ABCD (harmonic)", "ABCD (هارمونيك)"],
+  head_shoulders: ["Head and shoulders", "رأس وكتفين"],
+  inverse_head_shoulders: ["Inverse head and shoulders", "رأس وكتفين مقلوب"],
+  pin_bar: ["Pin bar", "بن بار"],
+  bullish_engulfing: ["Bullish engulfing", "ابتلاع صاعد"],
+  bearish_engulfing: ["Bearish engulfing", "ابتلاع هابط"],
+  inside_bar: ["Inside bar", "شمعة داخلية"],
+  doji: ["Doji", "دوجي"],
+  compression_to_expansion: ["Compression → expansion", "انضغاط ← انطلاق"],
+};
+
+const PATTERN_COLOR: Record<string, string> = {
+  geometric: toneColors.info,
+  harmonic: toneColors.warn,
+  head_shoulders: toneColors.danger,
 };
 
 const TREND_COLOR: Record<string, string> = {
@@ -268,6 +328,7 @@ function ChartCanvas({
   buyLiq,
   sellLiq,
   poi,
+  patterns,
   timeframe,
   rtl,
   resetKey,
@@ -278,6 +339,7 @@ function ChartCanvas({
   buyLiq: ChartLiquidity[];
   sellLiq: ChartLiquidity[];
   poi: { top: number; bottom: number; type: string; side: string } | null;
+  patterns: ChartPatternOverlay[];
   timeframe: string;
   rtl: boolean;
   resetKey: string;
@@ -286,6 +348,7 @@ function ChartCanvas({
   const chartRef = useRef<IChartApi | null>(null);
   const seriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const linesRef = useRef<IPriceLine[]>([]);
+  const patternSeriesRef = useRef<ISeriesApi<"Line">[]>([]);
   const fittedRef = useRef<string>("");
   const latest = candles[candles.length - 1];
   const accessibleLabel = rtl
@@ -330,6 +393,7 @@ function ChartCanvas({
     chartRef.current = chart;
     seriesRef.current = series;
     linesRef.current = [];
+    patternSeriesRef.current = [];
     fittedRef.current = "";
 
     return () => {
@@ -337,6 +401,7 @@ function ChartCanvas({
       chartRef.current = null;
       seriesRef.current = null;
       linesRef.current = [];
+      patternSeriesRef.current = [];
       fittedRef.current = "";
     };
   }, [timeframe, rtl]);
@@ -385,6 +450,88 @@ function ChartCanvas({
     }
   }, [sup, res, buyLiq, sellLiq, poi, rtl, timeframe]);
 
+  // Pattern overlays: anchor-to-anchor line series + pivot markers.
+  // Coordinates come from the server inference over these candles;
+  // broken structures render muted/dotted so state reads at a glance.
+  useEffect(() => {
+    const chart = chartRef.current;
+    const series = seriesRef.current;
+    if (!chart || !series) return;
+    for (const s of patternSeriesRef.current) chart.removeSeries(s);
+    patternSeriesRef.current = [];
+    const markers: {
+      time: UTCTimestamp | string;
+      position: "aboveBar" | "belowBar";
+      color: string;
+      shape: "circle";
+      text: string;
+    }[] = [];
+    for (const pattern of patterns) {
+      const color = pattern.state === "broken"
+        ? toneColors.muted
+        : PATTERN_COLOR[pattern.family] ?? toneColors.info;
+      for (const line of pattern.lines) {
+        const points = line.points
+          .map((p) => ({
+            time: chartTime(
+              { time: p.time } as ChartCandle, timeframe),
+            value: p.price,
+          }))
+          .sort((a, b) => String(a.time).localeCompare(String(b.time)));
+        if (points.length < 2) continue;
+        const lineSeries = chart.addSeries(LineSeries, {
+          color,
+          lineWidth: 1,
+          lineStyle: pattern.state === "forming"
+            ? LineStyle.Dashed
+            : pattern.state === "broken"
+              ? LineStyle.Dotted
+              : LineStyle.Solid,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          crosshairMarkerVisible: false,
+        });
+        lineSeries.setData(points);
+        patternSeriesRef.current.push(lineSeries);
+      }
+      if (pattern.zone) {
+        for (const price of [pattern.zone.top, pattern.zone.bottom]) {
+          const zoneSeries = chart.addSeries(LineSeries, {
+            color,
+            lineWidth: 1,
+            lineStyle: LineStyle.Dotted,
+            priceLineVisible: false,
+            lastValueVisible: false,
+            crosshairMarkerVisible: false,
+          });
+          const first = pattern.points[0];
+          const lastPoint = pattern.points[pattern.points.length - 1];
+          if (first && lastPoint) {
+            zoneSeries.setData([
+              { time: chartTime({ time: first.time } as ChartCandle, timeframe), value: price },
+              { time: chartTime({ time: candles[candles.length - 1]?.time ?? lastPoint.time } as ChartCandle, timeframe), value: price },
+            ]);
+            patternSeriesRef.current.push(zoneSeries);
+          } else {
+            chart.removeSeries(zoneSeries);
+          }
+        }
+      }
+      for (const point of pattern.points) {
+        if (!point.label) continue;
+        markers.push({
+          time: chartTime({ time: point.time } as ChartCandle, timeframe),
+          position: pattern.direction === "short" ? "aboveBar" : "belowBar",
+          color,
+          shape: "circle",
+          text: point.label,
+        });
+      }
+    }
+    markers.sort((a, b) => String(a.time).localeCompare(String(b.time)));
+    createSeriesMarkers(series, markers);
+  }, [patterns, candles, timeframe]);
+
   return (
     <div
       ref={hostRef}
@@ -405,6 +552,8 @@ export default function ChartPage({ lang }: { lang: Language }) {
   const [symbol, setSymbol] = useState("XAUUSD");
   const [timeframe, setTimeframe] = useState("M5");
   const [ctx, setCtx] = useState<MarketContext | null>(null);
+  const [patterns, setPatterns] = useState<ChartPatterns | null>(null);
+  const [livePrice, setLivePrice] = useState<ChartLivePrice | null>(null);
   const [candles, setCandles] = useState<ChartCandle[]>([]);
   const [mt5Connected, setMt5Connected] = useState<boolean | null>(null);
   const [cexStatus, setCexStatus] = useState<{
@@ -539,12 +688,16 @@ export default function ChartPage({ lang }: { lang: Language }) {
         if (fresh) {
           setCandles(cr.data.candles);
           setCtx(cr.data.context);
+          setPatterns(cr.data.patterns ?? null);
+          setLivePrice(cr.data.live_price ?? null);
           setProv(cr.data.provenance ?? null);
           setError("");
           setSource("live");
         } else if (initial) {
           setCandles([]);
           setCtx(null);
+          setPatterns(null);
+          setLivePrice(null);
           setProv(cr.data.provenance ?? null);
           setError(cr.error || cr.data.error || "no_candles");
           setSource(cr.ok ? "live" : "mock");
@@ -563,9 +716,10 @@ export default function ChartPage({ lang }: { lang: Language }) {
         } else if (initial) {
           setEvents([]);
         }
-        // Venue bars (cloud mirror §3.2b): the MT5 bars the device pushed,
-        // kept separate from the Twelve Data plane above. M15 only.
-        const vr = await api.getVenueCandles(symbol, "M15");
+        // Venue bars (cloud mirror §3.2b): the MT5 bars the device
+        // pushed for the selected timeframe. These are the chart's
+        // primary source when fresh; the strip states their window.
+        const vr = await api.getVenueCandles(symbol, timeframe);
         if (!cancelled && vr.ok && vr.source === "live") {
           setVenue(vr.data);
         }
@@ -704,10 +858,14 @@ export default function ChartPage({ lang }: { lang: Language }) {
     freshness === "fresh" ? t.fresh : freshness === "stale" ? t.stale : t.nodata;
   const freshnessColor =
     freshness === "fresh" ? "#22c55e" : freshness === "stale" ? "#f59e0b" : "#64748b";
+  const sourceLabel =
+    prov?.primary_source === "mt5_venue" ? t.mt5Venue
+    : prov?.fallback_reason ? t.twelveFallback
+    : provSource ?? "plane";
   const statusLabel =
     source === "loading" ? t.loading
     : source === "mock" ? t.mock
-    : `${provSource ?? "plane"} · ${freshnessLabel}${barAgeSec != null ? ` · ${fmtAgo(barAgeSec)}` : ""}`;
+    : `${sourceLabel} · ${freshnessLabel}${barAgeSec != null ? ` · ${fmtAgo(barAgeSec)}` : ""}`;
   const statusColor =
     source === "loading" ? "#64748b" : source === "mock" ? "#f59e0b" : freshnessColor;
 
@@ -796,8 +954,22 @@ export default function ChartPage({ lang }: { lang: Language }) {
                 <StateChip label={`${t.compression} ${Math.round(ctx.compression * 100)}%`} color={ctx.compression >= 0.6 ? "#a78bfa" : "#64748b"} />
                 {prov && (
                   <StateChip
-                    label={`${prov.source ?? "plane"} · v${prov.version} · ${prov.bars} ${t.barsUnit}`}
+                    label={`${sourceLabel} · ${prov.bars ?? candles.length} ${t.barsUnit}${prov.fallback_reason ? ` · ${prov.fallback_reason}` : ""}`}
                     color={freshnessColor}
+                  />
+                )}
+                {livePrice && (
+                  <StateChip
+                    label={`${t.lastPrice} ${livePrice.price} · ${fmtAgo(Math.floor(livePrice.age_seconds))}`}
+                    color={freshnessColor}
+                  />
+                )}
+                {patterns && (
+                  <StateChip
+                    label={patterns.candlestick.patterns.length
+                      ? `${t.candlePattern}: ${patterns.candlestick.patterns.map((p) => PATTERN_LABEL[p.kind]?.[rtl ? 1 : 0] ?? p.kind).join(" · ")}`
+                      : t.noCandlePattern}
+                    color={toneColors.info}
                   />
                 )}
               </div>
@@ -818,6 +990,7 @@ export default function ChartPage({ lang }: { lang: Language }) {
               buyLiq={ctx?.buy_side_liquidity ?? []}
               sellLiq={ctx?.sell_side_liquidity ?? []}
               poi={ctx?.htf_poi ? { top: ctx.htf_poi.top, bottom: ctx.htf_poi.bottom, type: ctx.htf_poi.type, side: ctx.htf_poi.side } : null}
+              patterns={patterns?.patterns ?? []}
               timeframe={timeframe}
               rtl={rtl}
               resetKey={`${symbol}|${timeframe}`}
@@ -832,6 +1005,23 @@ export default function ChartPage({ lang }: { lang: Language }) {
                 <span style={{ fontSize: "0.68rem", color: "var(--muted-foreground)", fontFamily: ff(lang) }}>{t.inferredNote}</span>
               </div>
             )}
+            <div style={{ padding: "0.35rem 0.6rem", borderTop: "1px solid var(--border)" }}>
+              <div style={{ fontSize: "0.72rem", fontWeight: 600, fontFamily: ff(lang) }}>{t.patterns}</div>
+              <div style={{ fontSize: "0.68rem", color: "var(--muted-foreground)", fontFamily: ff(lang), margin: "2px 0 6px" }}>{t.patternsNote}</div>
+              {patterns?.patterns.length ? (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                  {patterns.patterns.map((pattern, i) => (
+                    <StateChip
+                      key={`${pattern.kind}-${i}`}
+                      label={`${PATTERN_LABEL[pattern.kind]?.[rtl ? 1 : 0] ?? pattern.kind} · ${t[pattern.state]}`}
+                      color={pattern.state === "broken" ? toneColors.muted : PATTERN_COLOR[pattern.family] ?? toneColors.info}
+                    />
+                  ))}
+                </div>
+              ) : (
+                <div style={{ fontSize: "0.7rem", color: "var(--muted-foreground)", fontFamily: ff(lang) }}>{t.noPatterns}</div>
+              )}
+            </div>
           </Card>
 
           {/* right rail */}

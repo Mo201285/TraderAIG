@@ -745,6 +745,57 @@ export interface ChartProvenance {
   quote_age_seconds: number | null;
   freshness: "fresh" | "stale" | "missing";
   single_source: boolean | null;
+  // MT5 venue bars are primary; TwelveData is the named fallback.
+  primary_source?: string | null;
+  fallback_reason?: string | null;
+  last_bar_time?: number;
+  last_close?: number;
+  bar_age_seconds?: number;
+  received_at?: number;
+  age_seconds?: number;
+  detail?: string;
+}
+
+export interface ChartPatternPoint {
+  time: number;
+  price: number;
+  index: number;
+  label: string;
+}
+
+export interface ChartPatternOverlay {
+  kind: string;
+  family: "geometric" | "harmonic" | "head_shoulders";
+  direction: "long" | "short" | "flat";
+  state: "forming" | "completed" | "broken";
+  points: ChartPatternPoint[];
+  lines: { role: string; points: { time: number; price: number }[] }[];
+  zone: { top: number; bottom: number; role: string } | null;
+  inferred: boolean;
+  live_effect: string;
+}
+
+export interface ChartPatterns {
+  patterns: ChartPatternOverlay[];
+  candlestick: {
+    patterns: { kind: string; direction: string }[];
+    index: number | null;
+    time: number | null;
+    inferred: boolean;
+    live_effect: string;
+  };
+  inferred: boolean;
+  live_effect: string;
+}
+
+export interface ChartLivePrice {
+  price: number;
+  bar_time: number;
+  age_seconds: number;
+  source: string | null;
+  freshness: string | null;
+  is_tick: boolean;
+  label: string;
 }
 
 export interface ChartContextResponse {
@@ -754,6 +805,8 @@ export interface ChartContextResponse {
   bars: number;
   candles: ChartCandle[];
   context: MarketContext | null;
+  patterns?: ChartPatterns | null;
+  live_price?: ChartLivePrice | null;
   provenance?: ChartProvenance;
   mt5_status: { connected: boolean; attach_mode: string | null; last_error: string | null };
   cex_status?: {

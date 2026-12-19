@@ -155,6 +155,8 @@ LIVE_STATE_DEVICE_ROUTES = frozenset({
     ("GET", "/live-state/grant-requests/pending"),
     ("GET", "/live-state/link-sync/pending"),
     ("GET", "/live-state/device-identity/pending"),
+    ("GET", "/live-state/bybit-testnet/pending"),
+    ("POST", "/live-state/bybit-testnet/resolve"),
     ("GET", "/market/candles"),
     ("POST", "/mirror/lab-summary"),
     ("POST", "/mirror/venue-candles"),

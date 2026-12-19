@@ -490,6 +490,27 @@ class LiveStateClient:
             {"status": status, "outcome_code": outcome_code,
              "resolved_by": "device"})
 
+    def fetch_bybit_testnet_pending(self) -> Dict[str, Any]:
+        """Pending operator-submitted Bybit testnet pair, if any.
+
+        The response is the ONE place the pair travels: device-token
+        authenticated, straight into the device vault. Callers must
+        never log it.
+        """
+        result = self._request("GET", "/live-state/bybit-testnet/pending")
+        if not isinstance(result.get("pending"), bool):
+            raise LiveStateError(
+                "bybit testnet pending response has no pending flag")
+        return result
+
+    def resolve_bybit_testnet(self, status: str, *,
+                              reason: str = "") -> Dict[str, Any]:
+        """Report the enrolment outcome; carries no credential, ever."""
+        return self._request(
+            "POST", "/live-state/bybit-testnet/resolve",
+            {"status": status, "reason": reason,
+             "resolved_by": "device"})
+
 
 def process_pending_grant_requests(client: "LiveStateClient", *,
                                    authorization_service=None,

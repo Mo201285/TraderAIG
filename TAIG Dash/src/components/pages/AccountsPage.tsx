@@ -375,6 +375,113 @@ function AccountExecutionTable({ lang, accountId }: { lang: Language; accountId:
   );
 }
 
+// Operator-only Bybit TESTNET key enrolment. The status read is refused
+// for non-operator sessions, so the form renders only for the allowlisted
+// operator. Fields are masked (Field secret => password + autocomplete
+// off), cleared immediately on submit, and never logged or echoed: the
+// pair is stored encrypted cloud-side, pulled once by the device poll
+// into the device vault, and the cloud copy is then erased. Enrolment
+// grants no clearance, consent or execution.
+function BybitTestnetEnrolmentForm({ lang }: { lang: Language }) {
+  const en = lang === "en";
+  const [status, setStatus] = useState<
+    Awaited<ReturnType<typeof api.getBybitTestnetEnrolmentStatus>>["data"] | null
+  >(null);
+  const [apiKey, setApiKey] = useState("");
+  const [apiSecret, setApiSecret] = useState("");
+  const [enrolling, setEnrolling] = useState(false);
+  const [enrolNote, setEnrolNote] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void api.getBybitTestnetEnrolmentStatus().then((res) => {
+      if (!cancelled && res.ok && res.source === "live") setStatus(res.data);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  if (!status) return null;
+
+  const submit = async () => {
+    const key = apiKey;
+    const secret = apiSecret;
+    setApiKey("");
+    setApiSecret("");
+    setEnrolling(true);
+    setEnrolNote(null);
+    const res = await api.submitBybitTestnetCredentials({
+      api_key: key,
+      api_secret: secret,
+    });
+    setEnrolling(false);
+    if (res.ok) {
+      setStatus(res.data);
+      setEnrolNote(
+        en
+          ? "Stored encrypted and queued: the device pulls it into its vault on its next poll, then the cloud copy is erased. No clearance or execution is granted."
+          : "حُفظ مشفراً وقُيّد للجهاز: يسحبه الجهاز إلى خزنته في دورته التالية ثم تُمحى نسخة السحابة. لا تصريح ولا تنفيذ.",
+      );
+    } else {
+      setEnrolNote(
+        en
+          ? `Refused: ${res.error ?? "unknown error"}. Nothing was queued.`
+          : `رُفض: ${res.error ?? "خطأ غير معروف"}. لم يُقيّد شيء.`,
+      );
+    }
+  };
+
+  return (
+    <Card className="glass-panel" style={{ marginBottom: "1.25rem" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+        <SectionLabel lang={lang}>
+          {en ? "OPERATOR — BYBIT TESTNET KEYS" : "المشغّل — مفاتيح Bybit Testnet"}
+        </SectionLabel>
+        <StateChip
+          label={
+            status.pending_device_transfer
+              ? en ? "QUEUED FOR DEVICE" : "بانتظار سحب الجهاز"
+              : status.enrolled_at
+                ? en ? "ENROLLED ON DEVICE" : "مسجلة على الجهاز"
+                : en ? "NOT ENROLLED" : "غير مسجلة"
+          }
+          color={status.pending_device_transfer ? "#38bdf8" : status.enrolled_at ? "#22c55e" : "#f59e0b"}
+        />
+      </div>
+      <p style={{ fontSize: "0.74rem", color: "var(--muted-foreground)", fontFamily: ff(lang), marginTop: 8 }}>
+        {en
+          ? "Testnet keys only (testnet.bybit.com, Spot Trade read-write, no wallet/withdraw/transfer). Masked entry; values are never shown again."
+          : "مفاتيح Testnet فقط (testnet.bybit.com، Spot Trade قراءة وكتابة، دون محفظة أو سحب أو تحويل). إدخال مقنّع ولا تُعرض القيم مجدداً."}
+      </p>
+      {status.last_refusal && (
+        <p style={{ fontSize: "0.74rem", color: "#f59e0b", fontFamily: ff(lang) }}>
+          {en ? "Last device refusal: " : "آخر رفض من الجهاز: "}
+          {status.last_refusal}
+        </p>
+      )}
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "end", marginTop: 10 }}>
+        <Field lang={lang} label={en ? "Testnet API key" : "مفتاح API التجريبي"} secret value={apiKey} onChange={setApiKey} />
+        <Field lang={lang} label={en ? "Testnet API secret" : "سر API التجريبي"} secret value={apiSecret} onChange={setApiSecret} />
+        <Btn
+          variant="primary"
+          onClick={() => void submit()}
+          disabled={enrolling || !apiKey || !apiSecret}
+        >
+          {enrolling
+            ? en ? "Storing…" : "جارٍ الحفظ…"
+            : en ? "Enrol testnet keys" : "تسجيل المفاتيح التجريبية"}
+        </Btn>
+      </div>
+      {enrolNote && (
+        <p style={{ fontSize: "0.74rem", color: "var(--muted-foreground)", fontFamily: ff(lang), marginTop: 8 }}>
+          {enrolNote}
+        </p>
+      )}
+    </Card>
+  );
+}
+
 export default function AccountsPage({
   lang,
   onUpgrade,
@@ -1651,6 +1758,8 @@ export default function AccountsPage({
           />
         }
       />
+
+      <BybitTestnetEnrolmentForm lang={lang} />
 
       {/* Rearranged accounts: compact list first, wizard independent,
           one account page with six tabs. */}

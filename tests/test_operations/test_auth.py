@@ -1130,6 +1130,8 @@ def test_device_poll_routes_are_session_exempt_but_token_gated(
         ("GET", "/live-state/grant-requests/pending"),
         ("GET", "/live-state/link-sync/pending"),
         ("GET", "/live-state/device-identity/pending"),
+        ("GET", "/live-state/bybit-testnet/pending"),
+        ("POST", "/live-state/bybit-testnet/resolve"),
         ("GET", "/market/candles"),
         ("POST", "/mirror/lab-summary"),
         ("POST", "/mirror/venue-candles"),
@@ -1153,7 +1155,9 @@ def test_device_poll_routes_are_session_exempt_but_token_gated(
             ("GET", "/live-state/link-sync/pending"),
             ("POST", "/live-state/link-sync/req-1/resolve"),
             ("GET", "/live-state/device-identity/pending"),
-            ("POST", "/live-state/device-identity/req-1/resolve")):
+            ("POST", "/live-state/device-identity/req-1/resolve"),
+            ("GET", "/live-state/bybit-testnet/pending"),
+            ("POST", "/live-state/bybit-testnet/resolve")):
         assert auth_svc.requires_session(method, path) is False, path
     # ...but no neighbour inherits the exemption: wrong method, the user
     # enqueue route, a bare prefix and an extra segment all stay gated.
@@ -1163,6 +1167,10 @@ def test_device_poll_routes_are_session_exempt_but_token_gated(
             ("POST", "/live-state/device-identity/pending"),
             ("GET", "/live-state/device-identity/req-1/resolve"),
             ("POST", "/device-identity/requests"),
+            ("POST", "/live-state/bybit-testnet/pending"),
+            ("GET", "/live-state/bybit-testnet/resolve"),
+            ("POST", "/operator/bybit-testnet/credentials"),
+            ("GET", "/operator/bybit-testnet/credentials/status"),
             ("GET", "/live-state/device-identity"),
             ("POST", "/live-state/device-identity/req-1/resolve/extra"),
             ("POST", "/live-state/link-sync/req-1/delete")):

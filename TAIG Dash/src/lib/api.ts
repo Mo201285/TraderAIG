@@ -1141,7 +1141,52 @@ async function fetchDevice<T>(
 // Domain loaders — resolved through the live path when available, mock otherwise.
 // The Strategy-Lab-backed collections (strategies, validation, observations,
 // regime) map live payloads through ./adapters before returning.
+export type BybitTestnetEnrolmentStatus = {
+  ok: boolean;
+  key_set: boolean;
+  secret_set: boolean;
+  pending_device_transfer: boolean;
+  queued_at: number | null;
+  last_refusal: string | null;
+  enrolled_at: string | null;
+  persistable: boolean;
+};
+
 export const api = {
+  // Operator-only Bybit TESTNET enrolment. Status carries booleans and
+  // timestamps only; a non-operator session is refused 403 and the form
+  // simply does not render. Submitted values are never echoed back.
+  async getBybitTestnetEnrolmentStatus(): Promise<
+    Envelope<BybitTestnetEnrolmentStatus>
+  > {
+    if (!health.live) {
+      return { ok: false, data: {} as BybitTestnetEnrolmentStatus, source: "mock" };
+    }
+    try {
+      const res = await authorizedFetch(
+        "/operator/bybit-testnet/credentials/status",
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return {
+        ok: true,
+        data: (await res.json()) as BybitTestnetEnrolmentStatus,
+        source: "live",
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        data: {} as BybitTestnetEnrolmentStatus,
+        source: "mock",
+        error: String(e),
+      };
+    }
+  },
+  async submitBybitTestnetCredentials(input: {
+    api_key: string;
+    api_secret: string;
+  }): Promise<Envelope<BybitTestnetEnrolmentStatus>> {
+    return postJson("/operator/bybit-testnet/credentials", input);
+  },
   async buildLearningDraft(
     spec: LearningGenerationProposal["spec"],
   ): Promise<Envelope<{ ok: boolean; strategy_id: string; stage: string }>> {

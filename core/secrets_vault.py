@@ -49,6 +49,11 @@ VAULT_SLOTS: Dict[str, str] = {
     # slots; they alias the testnet env names, never the live ones.
     "cex.bybit.demo_api_key": "CEX_BYBIT_TESTNET_KEY",
     "cex.bybit.demo_api_secret": "CEX_BYBIT_TESTNET_SECRET",
+    # Operator web enrolment markers (non-secret timestamps/JSON):
+    # pending = pair queued cloud->device, erased with the pair on
+    # device confirmation; enrolled_at = last confirmed handoff.
+    "cex.bybit.demo_enrolment_pending": "CEX_BYBIT_TESTNET_ENROLMENT_PENDING",
+    "cex.bybit.demo_enrolled_at": "CEX_BYBIT_TESTNET_ENROLLED_AT",
     "payments.stripe.secret_key": "PAYMENTS_STRIPE_SECRET_KEY",
     "payments.stripe.webhook_secret": "PAYMENTS_STRIPE_WEBHOOK_SECRET",
     "payments.pi.api_key": "PAYMENTS_PI_API_KEY",

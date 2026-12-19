@@ -8079,6 +8079,67 @@ def secrets_delete(slot: str) -> Dict:
     return {"ok": True, "slot": slot, "removed": removed}
 
 
+def _require_operator() -> str:
+    """Authenticated allowlisted operator, or a named 403.
+
+    ``current_caller()`` is the proven session identity only -- never
+    the server-selected principal fallback -- so an unauthenticated or
+    non-operator caller cannot reach operator credential enrolment.
+    """
+    from accounts import isolation
+
+    caller = current_caller()
+    if not isolation.is_operator(caller, identity):
+        raise HTTPException(status_code=403, detail={
+            "code": "operator_required",
+            "message": "Bybit testnet enrolment is limited to the "
+                       "allowlisted operator with an authenticated "
+                       "session"})
+    return str(caller)
+
+
+@app.get("/operator/bybit-testnet/credentials/status")
+def bybit_testnet_credentials_status() -> Dict:
+    """Operator-only enrolment state: booleans/timestamps, never values."""
+    _require_operator()
+    from core.secrets_vault import vault
+    from operations import bybit_testnet_enrolment as enrolment
+
+    return {"ok": True, **enrolment.status(vault)}
+
+
+@app.post("/operator/bybit-testnet/credentials")
+def bybit_testnet_credentials_submit(payload: Dict) -> Dict:
+    """Operator-only masked enrolment of Bybit TESTNET keys.
+
+    The pair is stored encrypted in the cloud vault and queued for
+    the device poll, which writes it into the device vault and
+    confirms; the cloud copy is then erased. The response and audit
+    record carry booleans only -- the values are never echoed or
+    logged. Grants no clearance, consent or execution.
+    """
+    caller = _require_operator()
+    from core.secrets_vault import vault
+    from operations import bybit_testnet_enrolment as enrolment
+
+    body = payload or {}
+    try:
+        result = enrolment.submit(
+            vault, body.get("api_key"), body.get("api_secret"))
+    except enrolment.EnrolmentError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    try:
+        identity.record_audit(
+            caller, "bybit_testnet.enrolment_submitted", "Secret",
+            "cex.bybit.demo",
+            {"pending_device_transfer":
+             result["pending_device_transfer"]})
+    except Exception:  # noqa: BLE001
+        pass
+    return result
+
+
 @app.get("/users/current/plan")
 def current_plan() -> Dict:
     """Acting identity's plan, shaped for the dashboard subscriber card."""
@@ -9164,6 +9225,54 @@ def resolve_live_grant_request(request: Request, request_id: str,
             result = existing
     finally:
         session.close()
+    return result
+
+
+@app.get("/live-state/bybit-testnet/pending")
+def pending_bybit_testnet_enrolment(request: Request) -> Dict:
+    """Pending operator-submitted Bybit testnet pair (device auth only).
+
+    This response is the ONE place the pair travels: from the cloud
+    vault, over the bridge, straight into the device vault. Nothing
+    here grants clearance, consent or execution.
+    """
+    from core.secrets_vault import vault
+    from operations import bybit_testnet_enrolment as enrolment
+
+    _live_state_device_token(request)
+    return enrolment.pending_payload(vault)
+
+
+@app.post("/live-state/bybit-testnet/resolve")
+def resolve_bybit_testnet_enrolment(request: Request,
+                                    payload: Dict) -> Dict:
+    """Record the device enrolment outcome (device auth only).
+
+    ``enrolled`` erases the cloud copy: the device vault is the
+    credential's only home now. ``refused`` keeps the pair queued
+    with the named reason. Idempotent. No clearance or consent.
+    """
+    from core.secrets_vault import vault
+    from operations import bybit_testnet_enrolment as enrolment
+
+    _live_state_device_token(request)
+    body = payload or {}
+    try:
+        result = enrolment.resolve(
+            vault, str(body.get("status") or ""),
+            reason=str(body.get("reason") or ""))
+    except enrolment.EnrolmentError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    _refresh_vault_consumers()
+    try:
+        identity.record_audit(
+            "device", "bybit_testnet.enrolment_resolved", "Secret",
+            "cex.bybit.demo",
+            {"status": str(body.get("status") or ""),
+             "credential_erased": bool(result.get("credential_erased"))})
+    except Exception:  # noqa: BLE001
+        pass
     return result
 
 

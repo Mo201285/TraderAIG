@@ -611,6 +611,38 @@ def _cmd_poll_link_sync(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_poll_bybit_testnet(_args: argparse.Namespace) -> int:
+    """One operator Bybit-testnet enrolment poll (cloud -> device).
+
+    Rides the PollGrants cadence: a pair submitted on the site is
+    pulled into the device vault and confirmed, which erases the
+    cloud copy. The outcome line carries booleans/named reasons
+    only; the credential never reaches stdout.
+    """
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv(REPO_ROOT / ".env", override=False)
+    except Exception:  # noqa: BLE001
+        pass
+    from operations.bybit_testnet_enrolment import (
+        process_pending_enrolment)
+
+    try:
+        outcome = process_pending_enrolment(_client())
+    except LiveStateError as exc:
+        print(f"bybit testnet enrolment poll failed: {exc}",
+              file=sys.stderr)
+        return 1
+    if not outcome.get("pending"):
+        print("no pending bybit testnet enrolment")
+    else:
+        print(f"bybit testnet enrolment: {outcome.get('outcome')}"
+              + (f" ({outcome['reason']})"
+                 if outcome.get("reason") else ""))
+    return 0
+
+
 def _cmd_poll_grants(_args: argparse.Namespace) -> int:
     try:
         outcomes = process_pending_grant_requests(_client())
@@ -626,7 +658,8 @@ def _cmd_poll_grants(_args: argparse.Namespace) -> int:
     # the existing scheduled task carries all, no new task needed.
     identity_rc = _cmd_poll_identity(_args)
     link_rc = _cmd_poll_link_sync(_args)
-    return identity_rc or link_rc
+    bybit_rc = _cmd_poll_bybit_testnet(_args)
+    return identity_rc or link_rc or bybit_rc
 
 
 def main(argv=None) -> int:

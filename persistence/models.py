@@ -1538,3 +1538,41 @@ class ExecutionTelemetryRecordDB(Base):
             name="uq_execution_telemetry_account_attempt",
         ),
     )
+
+
+class ExecutionTelemetryPendingDB(Base):
+    """One pending telemetry stamp bundle awaiting the Truth Chain.
+
+    Internal device queue only (2026-12-19): unlike the sanitized
+    measurement table above, a pending bundle carries the local
+    join keys (account_id, order_id, candidate_id, venue ref) the
+    writer needs, so it must never reach the cloud mirror or an
+    operator surface. Bounded per account with a deferred-attempt
+    cap in operations.execution_telemetry_pending; a row changes
+    no execution, risk, clearance, consent or strategy state.
+    """
+
+    __tablename__ = "execution_telemetry_pending"
+
+    pending_id: Mapped[str] = mapped_column(
+        String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(
+        String(128), index=True)
+    order_id: Mapped[str] = mapped_column(
+        String(128), index=True)
+    bundle_json: Mapped[str] = mapped_column(Text, default="{}")
+    terminal_reason: Mapped[str] = mapped_column(
+        String(256), default="")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    last_code: Mapped[str] = mapped_column(
+        String(128), default="")
+    created_at: Mapped[float] = mapped_column(
+        Float, default=0.0, index=True)
+    updated_at: Mapped[float] = mapped_column(Float, default=0.0)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "account_id", "order_id",
+            name="uq_execution_telemetry_pending_account_order",
+        ),
+    )

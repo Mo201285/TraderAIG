@@ -940,6 +940,65 @@ def test_telemetry_pending_bundle_retries_until_written(
     assert adapter._pending_execution_stamps == {}
 
 
+def test_telemetry_pending_reloads_after_restart(monkeypatch, adapter):
+    """Fresh adapter (restart) resumes durable pending bundles."""
+    monkeypatch.setenv("TRADERAIG_EXECUTION_TELEMETRY", "1")
+    adapter._account_id_override = "acct-1"
+    adapter._pending_execution_stamps = {}
+    durable = {"order-9": {
+        "stamps": {"account_id": "acct-1", "order_id": "order-9"},
+        "terminal_reason": "", "attempts": 3}}
+    removed = []
+    monkeypatch.setattr(
+        "operations.execution_telemetry_pending."
+        "load_pending_bundles_best_effort",
+        lambda **kw: dict(durable))
+    monkeypatch.setattr(
+        "operations.execution_telemetry_pending."
+        "remove_pending_bundle_best_effort",
+        lambda **kw: removed.append(kw) or {"removed": True})
+    monkeypatch.setattr(
+        "operations.execution_telemetry_writer."
+        "write_execution_telemetry_best_effort",
+        lambda **kw: {"state": "written",
+                      "code": "telemetry_recorded",
+                      "written": True, "live_effect": "none"})
+    out = adapter._write_execution_telemetry()
+    assert out["state"] == "written"
+    assert adapter._pending_execution_stamps == {}
+    assert removed and removed[0]["order_id"] == "order-9"
+    assert removed[0]["account_id"] == "acct-1"
+
+
+def test_telemetry_deferred_attempt_marked_durably(
+        monkeypatch, adapter):
+    monkeypatch.setenv("TRADERAIG_EXECUTION_TELEMETRY", "1")
+    adapter._account_id_override = "acct-1"
+    adapter._pending_execution_stamps = {"order-1": {
+        "stamps": {"account_id": "acct-1", "order_id": "order-1"},
+        "terminal_reason": "", "attempts": 0}}
+    marked = []
+    monkeypatch.setattr(
+        "operations.execution_telemetry_pending."
+        "load_pending_bundles_best_effort", lambda **kw: {})
+    monkeypatch.setattr(
+        "operations.execution_telemetry_pending."
+        "mark_pending_attempt_best_effort",
+        lambda **kw: marked.append(kw) or
+        {"attempts": 1, "dropped": False})
+    monkeypatch.setattr(
+        "operations.execution_telemetry_writer."
+        "write_execution_telemetry_best_effort",
+        lambda **kw: {"state": "deferred",
+                      "code": "telemetry_deals_not_ingested",
+                      "written": False, "live_effect": "none"})
+    out = adapter._write_execution_telemetry("order-1")
+    assert out["state"] == "deferred"
+    assert "order-1" in adapter._pending_execution_stamps
+    assert marked and marked[0]["code"] == \
+        "telemetry_deals_not_ingested"
+
+
 def test_the_fill_log_reports_the_booked_price_not_zero(monkeypatch, adapter):
     """`OrderSendResult.price` reads 0.0 for market sends on this build, so the
     audit line said every live trade filled at 0.0. Log the price the terminal

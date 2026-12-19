@@ -958,16 +958,40 @@ class MT5Adapter:
                 "stamps": bundle, "terminal_reason": "", "attempts": 0}
             while len(pending) > 256:
                 pending.pop(next(iter(pending)))
+            # Durable twin of the memory queue: a worker restart
+            # must not lose a deferred bundle. Best-effort and
+            # measurement only; failure keeps the memory copy.
+            from operations.execution_telemetry_pending import (
+                enqueue_pending_bundle_best_effort)
+            enqueue_pending_bundle_best_effort(bundle, enabled=True)
         except Exception as exc:  # noqa: BLE001 - measurement only
             log.warning("execution telemetry submit/ack stamp skipped: %s",
                         getattr(exc, "code", type(exc).__name__))
 
     def _note_telemetry_terminal(self, order_id: Optional[str],
                                  reason: str) -> None:
+        if not reason or not self._execution_telemetry_enabled():
+            return
         pending = getattr(self, "_pending_execution_stamps", None) or {}
         entry = pending.get(str(order_id or ""))
-        if entry is not None and reason:
+        account_id = ""
+        if entry is not None:
             entry["terminal_reason"] = str(reason)
+            account_id = str(
+                (entry.get("stamps") or {}).get("account_id") or "")
+        if not account_id:
+            account_id = str(
+                getattr(self, "_account_scope_id", "") or
+                getattr(self, "_account_id_override", "") or "")
+        if account_id and order_id:
+            try:
+                from operations.execution_telemetry_pending import (
+                    note_pending_terminal_reason_best_effort)
+                note_pending_terminal_reason_best_effort(
+                    account_id=account_id, order_id=str(order_id),
+                    reason=str(reason), enabled=True)
+            except Exception:  # noqa: BLE001 - measurement only
+                pass
 
     def _write_execution_telemetry(
             self, order_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -982,7 +1006,28 @@ class MT5Adapter:
         """
         if not self._execution_telemetry_enabled():
             return None
-        pending = getattr(self, "_pending_execution_stamps", None) or {}
+        pending = getattr(self, "_pending_execution_stamps", None)
+        if pending is None:
+            pending = self._pending_execution_stamps = {}
+        # Restart survival: reload this account's durable pending
+        # bundles into memory (memory entries win; they are the
+        # same bundle by construction). Scoped identity only --
+        # the worker-injected scope or the construction override,
+        # never a guessed account.
+        scope = str(
+            getattr(self, "_account_scope_id", "") or
+            getattr(self, "_account_id_override", "") or "")
+        if scope:
+            try:
+                from operations.execution_telemetry_pending import (
+                    load_pending_bundles_best_effort)
+                for oid, entry in load_pending_bundles_best_effort(
+                        account_id=scope,
+                        order_id=str(order_id or ""),
+                        enabled=True).items():
+                    pending.setdefault(oid, entry)
+            except Exception:  # noqa: BLE001 - measurement only
+                pass
         if not pending:
             return None
         order_ids = ([str(order_id)] if order_id
@@ -1010,11 +1055,36 @@ class MT5Adapter:
                 log.warning("execution telemetry writer skipped: %s",
                             last["code"])
             state = str((last or {}).get("state") or "")
+            account_id = str(stamps.get("account_id") or scope or "")
             if state in ("written", "refused", "disabled"):
                 pending.pop(oid, None)
+                if account_id:
+                    try:
+                        from operations.\
+                            execution_telemetry_pending import (
+                                remove_pending_bundle_best_effort)
+                        remove_pending_bundle_best_effort(
+                            account_id=account_id, order_id=oid,
+                            enabled=True)
+                    except Exception:  # noqa: BLE001
+                        pass
             else:
                 entry["attempts"] = int(entry.get("attempts") or 0) + 1
-                if entry["attempts"] >= 20:
+                dropped = entry["attempts"] >= 20
+                if account_id:
+                    try:
+                        from operations.\
+                            execution_telemetry_pending import (
+                                mark_pending_attempt_best_effort)
+                        marked = mark_pending_attempt_best_effort(
+                            account_id=account_id, order_id=oid,
+                            code=str((last or {}).get("code") or ""),
+                            enabled=True)
+                        dropped = dropped or bool(
+                            marked.get("dropped"))
+                    except Exception:  # noqa: BLE001
+                        pass
+                if dropped:
                     log.warning(
                         "execution telemetry bundle dropped after "
                         "20 deferred attempts: %s",

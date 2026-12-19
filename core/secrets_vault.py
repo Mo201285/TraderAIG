@@ -54,6 +54,12 @@ VAULT_SLOTS: Dict[str, str] = {
     # device confirmation; enrolled_at = last confirmed handoff.
     "cex.bybit.demo_enrolment_pending": "CEX_BYBIT_TESTNET_ENROLMENT_PENDING",
     "cex.bybit.demo_enrolled_at": "CEX_BYBIT_TESTNET_ENROLLED_AT",
+    # Live enrolment is a separate handoff; markers never alias demo.
+    "cex.bybit.enrolment_pending": "CEX_BYBIT_ENROLMENT_PENDING",
+    "cex.bybit.enrolled_at": "CEX_BYBIT_ENROLLED_AT",
+    # Short-lived OAuth PKCE flow/candidates; erased on select/cancel.
+    "cex.bybit.oauth_flow": "CEX_BYBIT_OAUTH_FLOW",
+    "cex.bybit.oauth_candidates": "CEX_BYBIT_OAUTH_CANDIDATES",
     "payments.stripe.secret_key": "PAYMENTS_STRIPE_SECRET_KEY",
     "payments.stripe.webhook_secret": "PAYMENTS_STRIPE_WEBHOOK_SECRET",
     "payments.pi.api_key": "PAYMENTS_PI_API_KEY",

@@ -482,6 +482,142 @@ function BybitTestnetEnrolmentForm({ lang }: { lang: Language }) {
   );
 }
 
+function BybitLiveEnrolmentForm({ lang }: { lang: Language }) {
+  const en = lang === "en";
+  const [status, setStatus] = useState<
+    Awaited<ReturnType<typeof api.getBybitLiveEnrolmentStatus>>["data"] | null
+  >(null);
+  const [selectionId, setSelectionId] = useState("");
+  const [acknowledgement, setAcknowledgement] = useState(false);
+  const [oauthBusy, setOauthBusy] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+
+  const load = async () => {
+    const res = await api.getBybitLiveEnrolmentStatus();
+    if (res.ok && res.source === "live") setStatus(res.data);
+  };
+  useEffect(() => {
+    void load();
+  }, []);
+
+  if (!status) return null;
+  const candidates = status.oauth?.candidates ?? [];
+
+  const start = async () => {
+    setOauthBusy(true);
+    setNote(null);
+    const res = await api.startBybitLiveOAuth();
+    setOauthBusy(false);
+    if (res.ok && res.data.authorization_url) {
+      window.location.assign(res.data.authorization_url);
+    } else {
+      setNote(en ? "OAuth start was refused." : "رُفض بدء OAuth.");
+    }
+  };
+  const select = async () => {
+    setOauthBusy(true);
+    setNote(null);
+    const res = await api.selectBybitLiveOAuth({
+      selection_id: selectionId,
+      acknowledgement,
+    });
+    setOauthBusy(false);
+    setAcknowledgement(false);
+    if (res.ok) {
+      await load();
+      setNote(
+        en
+          ? "Selected AI subaccount queued for the device vault. No clearance, consent or execution is granted."
+          : "قُيّد حساب AI الفرعي المختار لخزنة الجهاز. لا تصريح ولا موافقة ولا تنفيذ.",
+      );
+    } else {
+      setNote(en ? "Selection was refused." : "رُفض الاختيار.");
+    }
+  };
+  const cancel = async () => {
+    setOauthBusy(true);
+    await api.cancelBybitLiveOAuth();
+    setOauthBusy(false);
+    setSelectionId("");
+    await load();
+  };
+
+  return (
+    <Card className="glass-panel" style={{ marginBottom: "1.25rem" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+        <SectionLabel lang={lang}>
+          {en ? "OPERATOR — BYBIT LIVE AI SUBACCOUNT" : "المشغّل — حساب Bybit AI الفرعي الحقيقي"}
+        </SectionLabel>
+        <StateChip
+          label={
+            status.pending_device_transfer
+              ? en ? "QUEUED FOR DEVICE" : "بانتظار سحب الجهاز"
+              : status.enrolled_at
+                ? en ? "ENROLLED ON DEVICE" : "مسجل على الجهاز"
+                : candidates.length
+                  ? en ? "SELECT SUBACCOUNT" : "اختر الحساب الفرعي"
+                  : en ? "NOT ENROLLED" : "غير مسجل"
+          }
+          color={status.pending_device_transfer ? "#38bdf8" : status.enrolled_at ? "#22c55e" : "#f59e0b"}
+        />
+      </div>
+      <p style={{ fontSize: "0.74rem", color: "#f59e0b", fontFamily: ff(lang), marginTop: 8 }}>
+        {en
+          ? "OAuth PKCE to an isolated AI subaccount. No key or token is entered here. Enrolment grants no clearance or live consent; execution remains triple-locked."
+          : "OAuth PKCE إلى حساب AI فرعي معزول. لا يُدخل مفتاح أو رمز هنا. التسجيل لا يمنح تصريحاً ولا موافقة حية والتنفيذ مقفل ثلاثياً."}
+      </p>
+      {candidates.length > 0 ? (
+        <div style={{ marginTop: 10 }}>
+          {candidates.map((candidate) => (
+            <label key={candidate.selection_id} style={{ display: "flex", gap: 8, alignItems: "center", fontSize: "0.78rem", fontFamily: ff(lang), marginBottom: 6 }}>
+              <input
+                type="radio"
+                name="bybit-ai-subaccount"
+                checked={selectionId === candidate.selection_id}
+                onChange={() => setSelectionId(candidate.selection_id)}
+              />
+              <span>{candidate.name} · …{candidate.key_suffix}</span>
+            </label>
+          ))}
+          <label style={{ display: "flex", gap: 8, alignItems: "flex-start", fontSize: "0.74rem", color: "var(--muted-foreground)", fontFamily: ff(lang), marginTop: 8 }}>
+            <input
+              type="checkbox"
+              checked={acknowledgement}
+              onChange={(event) => setAcknowledgement(event.target.checked)}
+            />
+            <span>
+              {en
+                ? "I understand enrolment grants no clearance, live consent or execution."
+                : "أفهم أن التسجيل لا يمنح تصريحاً ولا موافقة حية ولا تنفيذاً."}
+            </span>
+          </label>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10 }}>
+            <Btn variant="primary" onClick={() => void select()} disabled={oauthBusy || !selectionId || !acknowledgement}>
+              {en ? "Enrol selected subaccount (locked)" : "تسجيل الحساب الفرعي المختار (مقفل)"}
+            </Btn>
+            <Btn onClick={() => void cancel()} disabled={oauthBusy}>
+              {en ? "Cancel" : "إلغاء"}
+            </Btn>
+          </div>
+        </div>
+      ) : (
+        <div style={{ marginTop: 10 }}>
+          <Btn variant="primary" onClick={() => void start()} disabled={oauthBusy}>
+            {oauthBusy
+              ? en ? "Starting…" : "جارٍ البدء…"
+              : en ? "Connect Bybit AI subaccount" : "ربط حساب Bybit AI الفرعي"}
+          </Btn>
+        </div>
+      )}
+      {note && (
+        <p style={{ fontSize: "0.74rem", color: "var(--muted-foreground)", fontFamily: ff(lang), marginTop: 8 }}>
+          {note}
+        </p>
+      )}
+    </Card>
+  );
+}
+
 export default function AccountsPage({
   lang,
   onUpgrade,
@@ -1760,6 +1896,7 @@ export default function AccountsPage({
       />
 
       <BybitTestnetEnrolmentForm lang={lang} />
+      <BybitLiveEnrolmentForm lang={lang} />
 
       {/* Rearranged accounts: compact list first, wizard independent,
           one account page with six tabs. */}

@@ -643,6 +643,35 @@ def _cmd_poll_bybit_testnet(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_poll_bybit_live(_args: argparse.Namespace) -> int:
+    """One operator Bybit-live enrolment poll (cloud -> device).
+
+    Separate slots/poll from testnet. Outcome carries booleans/named
+    reasons only. Enrolment grants no clearance, consent or execution.
+    """
+    try:
+        from dotenv import load_dotenv
+
+        load_dotenv(REPO_ROOT / ".env", override=False)
+    except Exception:  # noqa: BLE001
+        pass
+    from operations.bybit_live_enrolment import process_pending_enrolment
+
+    try:
+        outcome = process_pending_enrolment(_client())
+    except LiveStateError as exc:
+        print(f"bybit live enrolment poll failed: {exc}",
+              file=sys.stderr)
+        return 1
+    if not outcome.get("pending"):
+        print("no pending bybit live enrolment")
+    else:
+        print(f"bybit live enrolment: {outcome.get('outcome')}"
+              + (f" ({outcome['reason']})"
+                 if outcome.get("reason") else ""))
+    return 0
+
+
 def _cmd_poll_grants(_args: argparse.Namespace) -> int:
     try:
         outcomes = process_pending_grant_requests(_client())
@@ -659,7 +688,8 @@ def _cmd_poll_grants(_args: argparse.Namespace) -> int:
     identity_rc = _cmd_poll_identity(_args)
     link_rc = _cmd_poll_link_sync(_args)
     bybit_rc = _cmd_poll_bybit_testnet(_args)
-    return identity_rc or link_rc or bybit_rc
+    bybit_live_rc = _cmd_poll_bybit_live(_args)
+    return identity_rc or link_rc or bybit_rc or bybit_live_rc
 
 
 def main(argv=None) -> int:

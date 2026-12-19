@@ -1141,8 +1141,9 @@ async function fetchDevice<T>(
 // Domain loaders — resolved through the live path when available, mock otherwise.
 // The Strategy-Lab-backed collections (strategies, validation, observations,
 // regime) map live payloads through ./adapters before returning.
-export type BybitTestnetEnrolmentStatus = {
+export type BybitEnrolmentStatus = {
   ok: boolean;
+  environment: "testnet" | "live";
   key_set: boolean;
   secret_set: boolean;
   pending_device_transfer: boolean;
@@ -1150,7 +1151,22 @@ export type BybitTestnetEnrolmentStatus = {
   last_refusal: string | null;
   enrolled_at: string | null;
   persistable: boolean;
+  clearance_granted: boolean;
+  consent_granted: boolean;
+  execution_locked: boolean;
+  consent_required: boolean;
+  oauth?: {
+    oauth_pending: boolean;
+    awaiting_selection: boolean;
+    candidates: Array<{
+      selection_id: string;
+      name: string;
+      key_suffix: string;
+    }>;
+  };
 };
+export type BybitTestnetEnrolmentStatus = BybitEnrolmentStatus;
+export type BybitLiveEnrolmentStatus = BybitEnrolmentStatus;
 
 export const api = {
   // Operator-only Bybit TESTNET enrolment. Status carries booleans and
@@ -1186,6 +1202,47 @@ export const api = {
     api_secret: string;
   }): Promise<Envelope<BybitTestnetEnrolmentStatus>> {
     return postJson("/operator/bybit-testnet/credentials", input);
+  },
+  // Operator-only Bybit LIVE enrolment, separate slots/routes from
+  // testnet. Storage grants no clearance, consent or execution.
+  async getBybitLiveEnrolmentStatus(): Promise<
+    Envelope<BybitLiveEnrolmentStatus>
+  > {
+    if (!health.live) {
+      return { ok: false, data: {} as BybitLiveEnrolmentStatus, source: "mock" };
+    }
+    try {
+      const res = await authorizedFetch(
+        "/operator/bybit-live/credentials/status",
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return {
+        ok: true,
+        data: (await res.json()) as BybitLiveEnrolmentStatus,
+        source: "live",
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        data: {} as BybitLiveEnrolmentStatus,
+        source: "mock",
+        error: String(e),
+      };
+    }
+  },
+  async startBybitLiveOAuth(): Promise<
+    Envelope<{ authorization_url: string; expires_at: number }>
+  > {
+    return postJson("/operator/bybit-live/oauth/start", {});
+  },
+  async selectBybitLiveOAuth(input: {
+    selection_id: string;
+    acknowledgement: boolean;
+  }): Promise<Envelope<BybitLiveEnrolmentStatus>> {
+    return postJson("/operator/bybit-live/oauth/select", input);
+  },
+  async cancelBybitLiveOAuth(): Promise<Envelope<BybitLiveEnrolmentStatus>> {
+    return postJson("/operator/bybit-live/oauth/cancel", {});
   },
   async buildLearningDraft(
     spec: LearningGenerationProposal["spec"],

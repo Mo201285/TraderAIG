@@ -1,43 +1,66 @@
-"""Operator web enrolment for Bybit TESTNET keys (bybit-demo slots).
+"""Operator web enrolment for Bybit keys, environment-separated.
 
-The owner cannot always reach the device to run the masked enrolment
-script, so the site carries an operator-only form. The flow mirrors
-the MT5 link-sync credential handoff:
+Testnet and live use distinct vault slots, pending markers, routes and
+device polls. A pair submitted through one form can therefore never be
+written into the other environment's slots. The flow mirrors MT5
+link-sync: encrypted cloud-vault handoff, one device-token pull into
+the device vault, then cloud erasure on confirmation.
 
-1. The operator (allowlisted, authenticated session) submits the
-   testnet key/secret on the site. They are stored encrypted in the
-   CLOUD vault's ``cex.bybit.demo_*`` slots with a pending-transfer
-   marker. The response, audit record and logs carry booleans and
-   timestamps only -- never the values.
-2. The device poller (existing PollGrants cadence) pulls the pending
-   pair over the device-token bridge -- the ONE place the credential
-   travels -- writes it into the DEVICE vault slots the ``bybit-demo``
-   profile reads, and reports ``enrolled``.
-3. On ``enrolled`` the cloud erases its copy and the marker, keeping
-   only an ``enrolled_at`` timestamp. The device vault is then the
-   credential's only home, exactly like link-sync.
-
-Only the demo/testnet slots are ever touched: the live slots
-(``cex.bybit.api_*``) are not read or written here, so enrolling
-testnet keys cannot arm the live account. Enrolment grants no
-clearance, consent or execution; the profile stays advisory with an
-empty clearance until governance decides otherwise.
-
-Values are read with ``vault.read`` (vault entries only), never
-``vault.resolve``: an env bootstrap value must not be transferred as
-if the operator had submitted it through the form.
+Live enrolment is credential storage only. It grants no clearance,
+consent or execution; the live profile remains advisory with empty
+clearance and triple-locked (live mode + CEX_LIVE_ALLOWED + keys).
+Values are read with ``vault.read`` only, never env fallback.
 """
 from __future__ import annotations
 
 import json
 import time
+from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
-KEY_SLOT = "cex.bybit.demo_api_key"
-SECRET_SLOT = "cex.bybit.demo_api_secret"
-PENDING_SLOT = "cex.bybit.demo_enrolment_pending"
-ENROLLED_SLOT = "cex.bybit.demo_enrolled_at"
-SLOTS = (KEY_SLOT, SECRET_SLOT)
+@dataclass(frozen=True)
+class EnrolmentSpec:
+    environment: str
+    key_slot: str
+    secret_slot: str
+    pending_slot: str
+    enrolled_slot: str
+    error_prefix: str
+    fetch_method: str
+    resolve_method: str
+
+    @property
+    def slots(self):
+        return (self.key_slot, self.secret_slot)
+
+
+TESTNET = EnrolmentSpec(
+    environment="testnet",
+    key_slot="cex.bybit.demo_api_key",
+    secret_slot="cex.bybit.demo_api_secret",
+    pending_slot="cex.bybit.demo_enrolment_pending",
+    enrolled_slot="cex.bybit.demo_enrolled_at",
+    error_prefix="bybit_testnet",
+    fetch_method="fetch_bybit_testnet_pending",
+    resolve_method="resolve_bybit_testnet",
+)
+LIVE = EnrolmentSpec(
+    environment="live",
+    key_slot="cex.bybit.api_key",
+    secret_slot="cex.bybit.api_secret",
+    pending_slot="cex.bybit.enrolment_pending",
+    enrolled_slot="cex.bybit.enrolled_at",
+    error_prefix="bybit_live",
+    fetch_method="fetch_bybit_live_pending",
+    resolve_method="resolve_bybit_live",
+)
+
+# Backwards-compatible testnet constants.
+KEY_SLOT = TESTNET.key_slot
+SECRET_SLOT = TESTNET.secret_slot
+PENDING_SLOT = TESTNET.pending_slot
+ENROLLED_SLOT = TESTNET.enrolled_slot
+SLOTS = TESTNET.slots
 
 _MIN_LEN = 8
 _MAX_LEN = 512
@@ -56,29 +79,30 @@ def _clean(raw: Any) -> str:
     return "".join(str(raw or "").split())
 
 
-def validate_pair(api_key: Any, api_secret: Any) -> tuple:
+def validate_pair(api_key: Any, api_secret: Any,
+                  spec: EnrolmentSpec = TESTNET) -> tuple:
     """Clean and validate a submitted pair; returns (key, secret)."""
     key = _clean(api_key)
     secret = _clean(api_secret)
     if not key or not secret:
         raise EnrolmentError(
-            "bybit_testnet_credentials_required",
-            "both the testnet API key and secret are required")
+            f"{spec.error_prefix}_credentials_required",
+            f"both the {spec.environment} API key and secret are required")
     if key == secret:
         raise EnrolmentError(
-            "bybit_testnet_credentials_identical",
+            f"{spec.error_prefix}_credentials_identical",
             "the API key and secret are identical; nothing was stored")
     for label, value in (("key", key), ("secret", secret)):
         if not (_MIN_LEN <= len(value) <= _MAX_LEN):
             raise EnrolmentError(
-                "bybit_testnet_credential_length",
-                f"the testnet API {label} length is outside the "
+                f"{spec.error_prefix}_credential_length",
+                f"the {spec.environment} API {label} length is outside the "
                 "accepted range; nothing was stored")
     return key, secret
 
 
-def _marker(vault) -> Dict[str, Any]:
-    raw = vault.read(PENDING_SLOT)
+def _marker(vault, spec: EnrolmentSpec = TESTNET) -> Dict[str, Any]:
+    raw = vault.read(spec.pending_slot)
     if not raw:
         return {}
     try:
@@ -88,29 +112,35 @@ def _marker(vault) -> Dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {"queued_at": None}
 
 
-def status(vault) -> Dict[str, Any]:
+def status(vault, spec: EnrolmentSpec = TESTNET) -> Dict[str, Any]:
     """Booleans and timestamps only -- safe for the operator surface."""
-    marker = _marker(vault)
-    enrolled_at = vault.read(ENROLLED_SLOT)
+    marker = _marker(vault, spec)
+    enrolled_at = vault.read(spec.enrolled_slot)
     return {
-        "key_set": bool(vault.exists(KEY_SLOT)),
-        "secret_set": bool(vault.exists(SECRET_SLOT)),
+        "environment": spec.environment,
+        "key_set": bool(vault.exists(spec.key_slot)),
+        "secret_set": bool(vault.exists(spec.secret_slot)),
         "pending_device_transfer": bool(marker),
         "queued_at": marker.get("queued_at"),
         "last_refusal": marker.get("last_refusal") or None,
         "enrolled_at": enrolled_at or None,
         "persistable": bool(vault.is_persistable()),
+        "clearance_granted": False,
+        "consent_granted": False,
+        "execution_locked": spec.environment == "live",
+        "consent_required": spec.environment == "live",
     }
 
 
 def submit(vault, api_key: Any, api_secret: Any, *,
-           now: Optional[float] = None) -> Dict[str, Any]:
+           now: Optional[float] = None,
+           spec: EnrolmentSpec = TESTNET) -> Dict[str, Any]:
     """Store a submitted pair encrypted and queue device transfer.
 
     Rollback: a failure part-way restores the previous entries, so a
     half-written pair never reaches the device poll.
     """
-    key, secret = validate_pair(api_key, api_secret)
+    key, secret = validate_pair(api_key, api_secret, spec)
     if not vault.is_persistable():
         raise EnrolmentError(
             "vault_not_persistable",
@@ -118,11 +148,12 @@ def submit(vault, api_key: Any, api_secret: Any, *,
             "nothing was stored", status_code=503)
     queued_at = float(now if now is not None else time.time())
     previous = {slot: vault.read(slot)
-                for slot in (KEY_SLOT, SECRET_SLOT, PENDING_SLOT)}
+                for slot in (spec.key_slot, spec.secret_slot,
+                     spec.pending_slot)}
     try:
-        vault.set(KEY_SLOT, key)
-        vault.set(SECRET_SLOT, secret)
-        vault.set(PENDING_SLOT, json.dumps({"queued_at": queued_at}))
+        vault.set(spec.key_slot, key)
+        vault.set(spec.secret_slot, secret)
+        vault.set(spec.pending_slot, json.dumps({"queued_at": queued_at}))
     except Exception as exc:  # noqa: BLE001 - rollback, name the failure
         for slot, value in previous.items():
             try:
@@ -134,33 +165,37 @@ def submit(vault, api_key: Any, api_secret: Any, *,
                 pass
         raise EnrolmentError(
             "vault_write_failed",
-            "storing the testnet credentials failed; nothing was queued",
+            f"storing the {spec.environment} credentials failed; "
+            "nothing was queued",
             status_code=503) from exc
-    return {"ok": True, **status(vault)}
+    return {"ok": True, **status(vault, spec)}
 
 
-def pending_payload(vault) -> Dict[str, Any]:
+def pending_payload(vault,
+                    spec: EnrolmentSpec = TESTNET) -> Dict[str, Any]:
     """The device-pull payload. The ONE place the pair travels.
 
     Device-token authenticated by the caller route; callers must never
     log this. An incomplete pair is reported pending with empty
     fields so the device refuses it by name instead of guessing.
     """
-    marker = _marker(vault)
+    marker = _marker(vault, spec)
     if not marker:
-        return {"pending": False}
+        return {"pending": False, "environment": spec.environment}
     return {
         "pending": True,
+        "environment": spec.environment,
         "queued_at": marker.get("queued_at"),
         "credentials": {
-            "api_key": vault.read(KEY_SLOT) or "",
-            "api_secret": vault.read(SECRET_SLOT) or "",
+            "api_key": vault.read(spec.key_slot) or "",
+            "api_secret": vault.read(spec.secret_slot) or "",
         },
     }
 
 
 def resolve(vault, outcome: str, *, reason: str = "",
-            now: Optional[float] = None) -> Dict[str, Any]:
+            now: Optional[float] = None,
+            spec: EnrolmentSpec = TESTNET) -> Dict[str, Any]:
     """Record the device outcome; enrolled erases the cloud copy.
 
     Idempotent: resolving with nothing pending returns current state.
@@ -170,28 +205,31 @@ def resolve(vault, outcome: str, *, reason: str = "",
     outcome = str(outcome or "").strip().lower()
     if outcome not in ("enrolled", "refused"):
         raise EnrolmentError(
-            "bybit_testnet_outcome_invalid",
+            f"{spec.error_prefix}_outcome_invalid",
             "status must be enrolled or refused")
-    marker = _marker(vault)
+    marker = _marker(vault, spec)
     if not marker:
-        return {"ok": True, "already_resolved": True, **status(vault)}
+        return {"ok": True, "already_resolved": True,
+                **status(vault, spec)}
     if outcome == "refused":
         marker["last_refusal"] = str(reason or "refused_by_device")[:200]
         marker["last_refusal_at"] = float(
             now if now is not None else time.time())
-        vault.set(PENDING_SLOT, json.dumps(marker))
-        return {"ok": True, "already_resolved": False, **status(vault)}
+        vault.set(spec.pending_slot, json.dumps(marker))
+        return {"ok": True, "already_resolved": False,
+                **status(vault, spec)}
     enrolled_at = float(now if now is not None else time.time())
-    vault.set(ENROLLED_SLOT, str(enrolled_at))
+    vault.set(spec.enrolled_slot, str(enrolled_at))
     erased = 0
-    for slot in (KEY_SLOT, SECRET_SLOT, PENDING_SLOT):
+    for slot in (spec.key_slot, spec.secret_slot, spec.pending_slot):
         if vault.delete(slot):
             erased += 1
     return {"ok": True, "already_resolved": False,
-            "credential_erased": erased > 0, **status(vault)}
+            "credential_erased": erased > 0, **status(vault, spec)}
 
 
-def process_pending_enrolment(client, *, vault=None) -> Dict[str, Any]:
+def process_pending_enrolment(client, *, vault=None,
+                              spec: EnrolmentSpec = TESTNET) -> Dict[str, Any]:
     """One device poll: pull a pending pair into the device vault.
 
     Returns an outcome dict with booleans/named reasons only. The
@@ -203,25 +241,28 @@ def process_pending_enrolment(client, *, vault=None) -> Dict[str, Any]:
         from core.secrets_vault import vault as device_vault
 
         vault = device_vault
-    payload = client.fetch_bybit_testnet_pending()
+    payload = getattr(client, spec.fetch_method)()
     if not payload.get("pending"):
-        return {"pending": False, "outcome": "none"}
+        return {"pending": False, "outcome": "none",
+                "environment": spec.environment}
     credentials = payload.get("credentials") or {}
     try:
         key, secret = validate_pair(
-            credentials.get("api_key"), credentials.get("api_secret"))
+            credentials.get("api_key"), credentials.get("api_secret"), spec)
     except EnrolmentError as exc:
-        client.resolve_bybit_testnet("refused", reason=exc.code)
-        return {"pending": True, "outcome": "refused", "reason": exc.code}
+        getattr(client, spec.resolve_method)("refused", reason=exc.code)
+        return {"pending": True, "outcome": "refused", "reason": exc.code,
+                "environment": spec.environment}
     if not vault.is_persistable():
-        client.resolve_bybit_testnet(
+        getattr(client, spec.resolve_method)(
             "refused", reason="device_vault_not_persistable")
         return {"pending": True, "outcome": "refused",
+                "environment": spec.environment,
                 "reason": "device_vault_not_persistable"}
-    previous = {slot: vault.read(slot) for slot in SLOTS}
+    previous = {slot: vault.read(slot) for slot in spec.slots}
     try:
-        vault.set(KEY_SLOT, key)
-        vault.set(SECRET_SLOT, secret)
+        vault.set(spec.key_slot, key)
+        vault.set(spec.secret_slot, secret)
     except Exception:  # noqa: BLE001 - rollback, refuse by name
         for slot, value in previous.items():
             try:
@@ -231,11 +272,16 @@ def process_pending_enrolment(client, *, vault=None) -> Dict[str, Any]:
                     vault.set(slot, value)
             except Exception:  # noqa: BLE001 - best-effort restore
                 pass
-        client.resolve_bybit_testnet(
+        getattr(client, spec.resolve_method)(
             "refused", reason="device_vault_write_failed")
         return {"pending": True, "outcome": "refused",
+                "environment": spec.environment,
                 "reason": "device_vault_write_failed"}
-    client.resolve_bybit_testnet("enrolled")
+    getattr(client, spec.resolve_method)("enrolled")
     return {"pending": True, "outcome": "enrolled",
-            "key_set": bool(vault.exists(KEY_SLOT)),
-            "secret_set": bool(vault.exists(SECRET_SLOT))}
+            "environment": spec.environment,
+            "key_set": bool(vault.exists(spec.key_slot)),
+            "secret_set": bool(vault.exists(spec.secret_slot)),
+            "clearance_granted": False,
+            "consent_granted": False,
+            "execution_locked": spec.environment == "live"}

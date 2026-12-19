@@ -97,7 +97,12 @@ OPEN_PATHS = frozenset({
 
 # This exact redirect is public for GET only. Unsupported methods remain
 # session-gated rather than inheriting the broader OPEN_PATHS exception.
-PUBLIC_REDIRECT_PATHS = frozenset({"/r/fortraders"})
+PUBLIC_REDIRECT_PATHS = frozenset({
+    "/r/fortraders",
+    # Bybit redirects the browser here with a one-time code; handler
+    # validates the one-time PKCE state before any provider exchange.
+    "/operator/bybit-live/oauth/callback",
+})
 # NOTE: `/auth/logout` is deliberately NOT in this list. It is the one auth route
 # that requires a session, because its whole job is to revoke the session it is
 # given — an earlier version excluded the entire `/auth/` prefix for convenience
@@ -157,6 +162,8 @@ LIVE_STATE_DEVICE_ROUTES = frozenset({
     ("GET", "/live-state/device-identity/pending"),
     ("GET", "/live-state/bybit-testnet/pending"),
     ("POST", "/live-state/bybit-testnet/resolve"),
+    ("GET", "/live-state/bybit-live/pending"),
+    ("POST", "/live-state/bybit-live/resolve"),
     ("GET", "/market/candles"),
     ("POST", "/mirror/lab-summary"),
     ("POST", "/mirror/venue-candles"),

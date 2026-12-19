@@ -8092,7 +8092,7 @@ def _require_operator() -> str:
     if not isolation.is_operator(caller, identity):
         raise HTTPException(status_code=403, detail={
             "code": "operator_required",
-            "message": "Bybit testnet enrolment is limited to the "
+            "message": "Bybit credential enrolment is limited to the "
                        "allowlisted operator with an authenticated "
                        "session"})
     return str(caller)
@@ -8139,6 +8139,109 @@ def bybit_testnet_credentials_submit(payload: Dict) -> Dict:
         pass
     return result
 
+
+@app.get("/operator/bybit-live/credentials/status")
+def bybit_live_credentials_status() -> Dict:
+    """Operator-only live OAuth/enrolment state; no values."""
+    _require_operator()
+    from core.secrets_vault import vault
+    from operations import bybit_live_enrolment as enrolment
+    from operations import bybit_oauth
+
+    return {"ok": True, **enrolment.status(vault),
+            "oauth": bybit_oauth.status(vault)}
+
+
+@app.post("/operator/bybit-live/oauth/start")
+def bybit_live_oauth_start(request: Request) -> Dict:
+    """Start Bybit AI-subaccount OAuth PKCE; operator session only."""
+    caller = _require_operator()
+    import os
+
+    from core.secrets_vault import vault
+    from operations import bybit_oauth
+
+    public_base = os.getenv("TRADERAIG_PUBLIC_API_URL", "").rstrip("/")
+    redirect_uri = (public_base or str(request.base_url).rstrip("/")) + \
+        "/operator/bybit-live/oauth/callback"
+    try:
+        result = bybit_oauth.start(vault, redirect_uri)
+    except bybit_oauth.EnrolmentError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    try:
+        identity.record_audit(
+            caller, "bybit_live.oauth_started", "Secret", "cex.bybit",
+            {"account_type": "ai_subaccount",
+             "clearance_granted": False,
+             "consent_granted": False,
+             "execution_locked": True})
+    except Exception:  # noqa: BLE001
+        pass
+    return result
+
+
+@app.get("/operator/bybit-live/oauth/callback")
+def bybit_live_oauth_callback(
+        code: str = "", oauth_state: str = Query("", alias="state")):
+    """Bybit browser callback; one-time state, then back to the site.
+
+    Code/token/key/secret never enter the redirect or response.
+    """
+    import os
+
+    from core.secrets_vault import vault
+    from operations import bybit_oauth
+
+    site = os.getenv(
+        "TRADERAIG_SITE_URL",
+        "https://d3hjgigs1uzgvq.cloudfront.net").rstrip("/")
+    try:
+        bybit_oauth.callback(vault, code, oauth_state)
+        outcome = "select"
+    except bybit_oauth.EnrolmentError as exc:
+        outcome = exc.code
+    return RedirectResponse(
+        url=f"{site}/?bybit_oauth={outcome}", status_code=303)
+
+
+@app.post("/operator/bybit-live/oauth/select")
+def bybit_live_oauth_select(payload: Dict) -> Dict:
+    """Queue only the operator-selected AI subaccount for device."""
+    caller = _require_operator()
+    from core.secrets_vault import vault
+    from operations import bybit_oauth
+
+    body = payload or {}
+    try:
+        result = bybit_oauth.select(
+            vault, body.get("selection_id"),
+            acknowledgement=body.get("acknowledgement"))
+    except bybit_oauth.EnrolmentError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    try:
+        identity.record_audit(
+            caller, "bybit_live.oauth_selected", "Secret", "cex.bybit",
+            {"account_type": "ai_subaccount",
+             "pending_device_transfer":
+             result["pending_device_transfer"],
+             "clearance_granted": False,
+             "consent_granted": False,
+             "execution_locked": True})
+    except Exception:  # noqa: BLE001
+        pass
+    return result
+
+
+@app.post("/operator/bybit-live/oauth/cancel")
+def bybit_live_oauth_cancel() -> Dict:
+    """Erase any pending OAuth flow/candidates; operator only."""
+    _require_operator()
+    from core.secrets_vault import vault
+    from operations import bybit_oauth
+
+    return bybit_oauth.cancel(vault)
 
 @app.get("/users/current/plan")
 def current_plan() -> Dict:
@@ -9271,6 +9374,47 @@ def resolve_bybit_testnet_enrolment(request: Request,
             "cex.bybit.demo",
             {"status": str(body.get("status") or ""),
              "credential_erased": bool(result.get("credential_erased"))})
+    except Exception:  # noqa: BLE001
+        pass
+    return result
+
+
+@app.get("/live-state/bybit-live/pending")
+def pending_bybit_live_enrolment(request: Request) -> Dict:
+    """Pending operator-submitted Bybit live pair (device auth only)."""
+    from core.secrets_vault import vault
+    from operations import bybit_live_enrolment as enrolment
+
+    _live_state_device_token(request)
+    return enrolment.pending_payload(vault)
+
+
+@app.post("/live-state/bybit-live/resolve")
+def resolve_bybit_live_enrolment(request: Request,
+                                 payload: Dict) -> Dict:
+    """Record live enrolment outcome; enrolled erases cloud copy."""
+    from core.secrets_vault import vault
+    from operations import bybit_live_enrolment as enrolment
+
+    _live_state_device_token(request)
+    body = payload or {}
+    try:
+        result = enrolment.resolve(
+            vault, str(body.get("status") or ""),
+            reason=str(body.get("reason") or ""))
+    except enrolment.EnrolmentError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    _refresh_vault_consumers()
+    try:
+        identity.record_audit(
+            "device", "bybit_live.enrolment_resolved", "Secret",
+            "cex.bybit",
+            {"status": str(body.get("status") or ""),
+             "credential_erased": bool(result.get("credential_erased")),
+             "clearance_granted": False,
+             "consent_granted": False,
+             "execution_locked": True})
     except Exception:  # noqa: BLE001
         pass
     return result

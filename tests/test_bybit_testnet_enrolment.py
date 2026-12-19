@@ -102,7 +102,8 @@ def test_submit_rolls_back_on_partial_write():
 
 def test_pending_payload_only_when_queued():
     vault = FakeVault()
-    assert enrolment.pending_payload(vault) == {"pending": False}
+    assert enrolment.pending_payload(vault) == {
+        "pending": False, "environment": "testnet"}
     enrolment.submit(vault, FAKE_KEY, FAKE_SECRET, now=100.0)
     payload = enrolment.pending_payload(vault)
     assert payload["pending"] is True
@@ -143,7 +144,11 @@ def test_device_poll_writes_device_vault_and_confirms():
     device = FakeVault()
     outcome = enrolment.process_pending_enrolment(client, vault=device)
     assert outcome == {"pending": True, "outcome": "enrolled",
-                       "key_set": True, "secret_set": True}
+                       "environment": "testnet",
+                       "key_set": True, "secret_set": True,
+                       "clearance_granted": False,
+                       "consent_granted": False,
+                       "execution_locked": False}
     assert device.entries[enrolment.KEY_SLOT] == FAKE_KEY
     assert device.entries[enrolment.SECRET_SLOT] == FAKE_SECRET
     assert client.resolved == [("enrolled", "")]
@@ -165,7 +170,8 @@ def test_device_poll_no_pending_is_quiet():
     client = FakeClient({"pending": False})
     outcome = enrolment.process_pending_enrolment(
         client, vault=FakeVault())
-    assert outcome == {"pending": False, "outcome": "none"}
+    assert outcome == {"pending": False, "outcome": "none",
+                       "environment": "testnet"}
     assert client.resolved == []
 
 

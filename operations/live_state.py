@@ -512,6 +512,27 @@ class LiveStateClient:
              "resolved_by": "device"})
 
 
+    def fetch_bybit_live_pending(self) -> Dict[str, Any]:
+        """Pending operator-submitted Bybit live pair, if any.
+
+        Separate from testnet; device-token authenticated and never
+        logged by callers. Storage alone grants no consent/execution.
+        """
+        result = self._request("GET", "/live-state/bybit-live/pending")
+        if not isinstance(result.get("pending"), bool):
+            raise LiveStateError(
+                "bybit live pending response has no pending flag")
+        return result
+
+    def resolve_bybit_live(self, status: str, *,
+                           reason: str = "") -> Dict[str, Any]:
+        """Report live enrolment outcome; carries no credential."""
+        return self._request(
+            "POST", "/live-state/bybit-live/resolve",
+            {"status": status, "reason": reason,
+             "resolved_by": "device"})
+
+
 def process_pending_grant_requests(client: "LiveStateClient", *,
                                    authorization_service=None,
                                    accounts=None,

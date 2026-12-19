@@ -449,38 +449,38 @@ def _story(ctx: MarketContext) -> List[Dict]:
         pool = ctx.buy_side_liquidity[0]
         story.append({
             "id": "liquidity_buy",
-            "en": f"Buy-side liquidity {abs(pool.price - close):.1f} above price "
-                  f"(≈{pool.touches} equal highs) - sweep magnet.",
-            "ar": f"سيولة شرائية على بُعد {abs(pool.price - close):.1f} فوق السعر "
-                  f"(≈{pool.touches} قمم متساوية) - هدف كنّس.",
+            "en": f"Inferred level {abs(pool.price - close):.1f} above price "
+                  f"(≈{pool.touches} equal highs, inferred from candles; not observed orders).",
+            "ar": f"مستوى مستنتج على بُعد {abs(pool.price - close):.1f} فوق السعر "
+                  f"(≈{pool.touches} قمم متساوية، مستنتج من الشموع؛ ليست أوامر مرصودة).",
         })
     if ctx.sell_side_liquidity:
         pool = ctx.sell_side_liquidity[0]
         story.append({
             "id": "liquidity_sell",
-            "en": f"Sell-side liquidity {abs(close - pool.price):.1f} below price "
-                  f"(≈{pool.touches} equal lows).",
-            "ar": f"سيولة بيعية على بُعد {abs(close - pool.price):.1f} تحت السعر "
-                  f"(≈{pool.touches} قيعان متساوية).",
+            "en": f"Inferred level {abs(close - pool.price):.1f} below price "
+                  f"(≈{pool.touches} equal lows, inferred from candles; not observed orders).",
+            "ar": f"مستوى مستنتج على بُعد {abs(close - pool.price):.1f} تحت السعر "
+                  f"(≈{pool.touches} قيعان متساوية، مستنتج من الشموع؛ ليست أوامر مرصودة).",
         })
 
     pd = ctx.premium_discount
     if pd >= 0.6:
         story.append({"id": "fair",
-                      "en": f"Price trades in premium (pd {pd:+.2f}) - sellers favored "
+                      "en": f"Price is high in its recent range (premium, pd {pd:+.2f}) - sellers favored "
                             "at these levels.",
-                      "ar": f"السعر في منطقة بريميوم (pd {pd:+.2f}) - البائعون أرجح "
+                      "ar": f"السعر مرتفع داخل نطاقه الحديث (بريميوم، pd {pd:+.2f}) - البائعون أرجح "
                             "عند هذه المستويات."})
     elif pd <= -0.6:
         story.append({"id": "fair",
-                      "en": f"Price trades in discount (pd {pd:+.2f}) - buyers favored "
+                      "en": f"Price is low in its recent range (discount, pd {pd:+.2f}) - buyers favored "
                             "at these levels.",
-                      "ar": f"السعر في منطقة خصم (pd {pd:+.2f}) - المشترون أرجح "
+                      "ar": f"السعر منخفض داخل نطاقه الحديث (خصم، pd {pd:+.2f}) - المشترون أرجح "
                             "عند هذه المستويات."})
     else:
         story.append({"id": "fair",
-                      "en": f"Price near fair value (pd {pd:+.2f}) - neutral.",
-                      "ar": f"السعر قرب القيمة العادلة (pd {pd:+.2f}) - وضع محايد."})
+                      "en": f"Price near the middle of its recent range (pd {pd:+.2f}) - neutral.",
+                      "ar": f"السعر قرب منتصف نطاقه الحديث (pd {pd:+.2f}) - وضع محايد."})
 
     story.append({"id": "compression",
                   "en": f"Volatility is {'squeezing' if ctx.compression >= 0.5 else 'expanding'} "
@@ -492,9 +492,9 @@ def _story(ctx: MarketContext) -> List[Dict]:
         p = ctx.htf_poi
         bottom, top = p.get("bottom", 0.0), p.get("top", 0.0)
         story.append({"id": "poi",
-                      "en": f"HTF point of interest: {p['type']} ({p['side']}) "
+                      "en": f"Inferred point of interest (same timeframe): {p['type']} ({p['side']}) "
                             f"{bottom:.2f}-{top:.2f}.",
-                      "ar": f"نقطة اهتمام عالية الإطار: {p['type']} ({p['side']}) "
+                      "ar": f"نقطة اهتمام مستنتجة (نفس الإطار): {p['type']} ({p['side']}) "
                             f"{bottom:.2f}-{top:.2f}."})
 
     story.append({"id": "score",

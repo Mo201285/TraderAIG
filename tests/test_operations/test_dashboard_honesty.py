@@ -4150,3 +4150,56 @@ def test_execution_telemetry_store_surface_flag_off_alias_only():
                       "venue_order_ref"):
         assert forbidden not in store.split(
             "_ALLOWED_FIELDS", 1)[1].split("})", 1)[0]
+
+
+def test_chart_levels_are_labelled_inferred_from_candles():
+    """Chart honesty (2026-12-19): entry zones / "liquidity" / POI /
+    premium-discount are heuristics derived from the displayed candles
+    alone -- no order book, depth, volume or stop data. The surface must
+    say so in both languages and must not present them as observed
+    liquidity, nor the same-timeframe POI as a higher-timeframe fact."""
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "ChartPage.tsx"))
+    for phrase in ("Levels inferred from candles",
+                   "مستويات مستنتجة من الشموع",
+                   "Inferred from these candles — not observed orders, "
+                   "order-book depth, or stop data.",
+                   "مستنتجة من هذه الشموع — ليست أوامر مرصودة ولا عمق "
+                   "دفتر أوامر ولا بيانات وقف.",
+                   "Above price (inferred)", "Below price (inferred)",
+                   "فوق السعر (مستنتج)", "تحت السعر (مستنتج)",
+                   "Point of interest (inferred, same timeframe)",
+                   "نقطة اهتمام مستنتجة (نفس الإطار)",
+                   "Range position (premium/discount)",
+                   "موقع النطاق (بريميوم/خصم)",
+                   "level sweep (inferred)", "كشط مستوى مستنتج",
+                   "t.inferredNote"):
+        assert phrase in page, f"inferred-level copy missing: {phrase}"
+    for banned in ("Liquidity pools", "مجمعات السيولة",
+                   "سيولة شرائية", "سيولة بيعية",
+                   "buy liq", "sell liq",
+                   "HTF point of interest", "نقطة الاهتمام عالية الإطار",
+                   "كشط سيولة"):
+        assert banned not in page, f"chart still claims observed liquidity: {banned}"
+
+    reader = _read(REPO / "intelligence" / "market_reader.py")
+    for phrase in ("Inferred level", "مستوى مستنتج",
+                   "inferred from candles; not observed orders",
+                   "مستنتج من الشموع؛ ليست أوامر مرصودة",
+                   "Inferred point of interest (same timeframe)",
+                   "نقطة اهتمام مستنتجة (نفس الإطار)",
+                   "high in its recent range", "مرتفع داخل نطاقه الحديث",
+                   "middle of its recent range", "منتصف نطاقه الحديث"):
+        assert phrase in reader, f"story copy missing: {phrase}"
+    for banned in ("Buy-side liquidity", "Sell-side liquidity",
+                   "سيولة شرائية على", "سيولة بيعية على",
+                   "HTF point of interest", "نقطة اهتمام عالية الإطار",
+                   "near fair value", "قرب القيمة العادلة", "sweep magnet"):
+        assert banned not in reader, f"story still claims observed liquidity: {banned}"
+
+    timeline = _read(REPO / "intelligence" / "market_timeline.py")
+    for phrase in ("Inferred level above swept", "Inferred level below swept",
+                   "كُشط المستوى المستنتج فوق", "كُشط المستوى المستنتج تحت"):
+        assert phrase in timeline, f"timeline copy missing: {phrase}"
+    for banned in ("liquidity swept", "كشط سيولة"):
+        assert banned not in timeline, f"timeline still claims liquidity: {banned}"

@@ -100,14 +100,14 @@ def _detect_sweeps(candles: Sequence[Candle], start: int) -> List[Dict]:
         if c.high > hi and c.close < hi:
             events.append(_event(
                 "sweep", "sell", c.time, hi, i,
-                f"Buyside liquidity swept above {hi:.3f}; price could not hold",
-                f"كشط سيولة الشراء فوق {hi:.3f}؛ السعر لم يثبت فوقها"))
+                f"Inferred level above swept ({hi:.3f}); price could not hold",
+                f"كُشط المستوى المستنتج فوق {hi:.3f}؛ السعر لم يثبت فوقها"))
         # Sellside liquidity taken then reclaimed => bullish intent (side=buy).
         if c.low < lo and c.close > lo:
             events.append(_event(
                 "sweep", "buy", c.time, lo, i,
-                f"Sellside liquidity swept below {lo:.3f}; price reclaimed it",
-                f"كشط سيولة البيع تحت {lo:.3f}؛ السعر استعادها"))
+                f"Inferred level below swept ({lo:.3f}); price reclaimed it",
+                f"كُشط المستوى المستنتج تحت {lo:.3f}؛ السعر استعادها"))
     return events
 
 

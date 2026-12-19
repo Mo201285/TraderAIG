@@ -46,7 +46,7 @@ import {
 const T = {
   en: {
     title: "Chart / Market Read",
-    sub: "How the system reads the chart — price, levels, liquidity and the story behind the bias.",
+    sub: "How the system reads the chart — price, levels inferred from candles, and the story behind the bias.",
     symbol: "Symbol",
     timeframe: "Timeframe",
     refresh: "Refresh",
@@ -102,14 +102,15 @@ const T = {
     percentD: "%D",
     structure: "Internal structure",
     structureExt: "External structure",
-    premium: "Premium / Discount",
+    premium: "Range position (premium/discount)",
     compression: "Compression",
-    liq: "Liquidity pools",
-    poi: "HTF point of interest",
-    s: "Support",
-    r: "Resistance",
-    bb: "Buy-side",
-    sb: "Sell-side",
+    liq: "Levels inferred from candles",
+    inferredNote: "Inferred from these candles — not observed orders, order-book depth, or stop data.",
+    poi: "Point of interest (inferred, same timeframe)",
+    s: "Support (inferred)",
+    r: "Resistance (inferred)",
+    bb: "Above price (inferred)",
+    sb: "Below price (inferred)",
     story: "What the system thinks",
     strategy: "Strategy selection",
     strategySub: "Which lab strategies fit the current regime",
@@ -124,14 +125,14 @@ const T = {
     noEvents: "No structural events in this window.",
     eventsUnit: "events",
     moreEvents: "older hidden",
-    evSweep: "sweep",
+    evSweep: "level sweep (inferred)",
     evDisplacement: "displacement",
     evFvg: "imbalance",
     evRetrace: "retrace",
   },
   ar: {
     title: "الشارت / قراءة السوق",
-    sub: "كيف يقرأ النظام الشارت — السعر والمستويات والسيولة والقصة الكامنة خلف التوجه.",
+    sub: "كيف يقرأ النظام الشارت — السعر والمستويات المستنتجة من الشموع والقصة الكامنة خلف التوجه.",
     symbol: "الرمز",
     timeframe: "الفريم",
     refresh: "تحديث",
@@ -187,14 +188,15 @@ const T = {
     percentD: "%D",
     structure: "البنية الداخلية",
     structureExt: "البنية الخارجية",
-    premium: "بريميوم / خصم",
+    premium: "موقع النطاق (بريميوم/خصم)",
     compression: "الانضغاط",
-    liq: "مجمعات السيولة",
-    poi: "نقطة الاهتمام عالية الإطار",
-    s: "دعم",
-    r: "مقاومة",
-    bb: "سيولة شرائية",
-    sb: "سيولة بيعية",
+    liq: "مستويات مستنتجة من الشموع",
+    inferredNote: "مستنتجة من هذه الشموع — ليست أوامر مرصودة ولا عمق دفتر أوامر ولا بيانات وقف.",
+    poi: "نقطة اهتمام مستنتجة (نفس الإطار)",
+    s: "دعم (مستنتج)",
+    r: "مقاومة (مستنتجة)",
+    bb: "فوق السعر (مستنتج)",
+    sb: "تحت السعر (مستنتج)",
     story: "ما يراه النظام",
     strategy: "اختيار الاستراتيجية",
     strategySub: "ما الاستراتيجيات الأنسب للنظام الحالي",
@@ -209,7 +211,7 @@ const T = {
     noEvents: "لا أحداث بنيوية في هذه النافذة.",
     eventsUnit: "حدث",
     moreEvents: "أقدم مخفي",
-    evSweep: "كشط سيولة",
+    evSweep: "كشط مستوى مستنتج",
     evDisplacement: "دفع سعري",
     evFvg: "فجوة قيمة",
     evRetrace: "ارتداد",
@@ -375,11 +377,11 @@ function ChartCanvas({
 
     for (const z of sup) add(z.price, SUPPORT, LineStyle.Solid, `${rtl ? "دعم" : "S"} ${z.touches}×`);
     for (const z of res) add(z.price, RESISTANCE, LineStyle.Solid, `${rtl ? "مقاومة" : "R"} ${z.touches}×`);
-    for (const l of buyLiq) add(l.price, BUY_LIQ, LineStyle.Dotted, rtl ? "سيولة شرائية" : "buy liq");
-    for (const l of sellLiq) add(l.price, SELL_LIQ, LineStyle.Dotted, rtl ? "سيولة بيعية" : "sell liq");
+    for (const l of buyLiq) add(l.price, BUY_LIQ, LineStyle.Dotted, rtl ? "فوق السعر (مستنتج)" : "above (inferred)");
+    for (const l of sellLiq) add(l.price, SELL_LIQ, LineStyle.Dotted, rtl ? "تحت السعر (مستنتج)" : "below (inferred)");
     if (poi) {
-      add(poi.top, POI, LineStyle.Dashed, rtl ? `POI ${poi.type}` : poi.type);
-      add(poi.bottom, POI, LineStyle.Dashed, rtl ? `POI ${poi.type}` : poi.type);
+      add(poi.top, POI, LineStyle.Dashed, rtl ? `منطقة مستنتجة ${poi.type}` : `inferred ${poi.type}`);
+      add(poi.bottom, POI, LineStyle.Dashed, rtl ? `منطقة مستنتجة ${poi.type}` : `inferred ${poi.type}`);
     }
   }, [sup, res, buyLiq, sellLiq, poi, rtl, timeframe]);
 
@@ -827,6 +829,7 @@ export default function ChartPage({ lang }: { lang: Language }) {
                 <ZoneLegend color={BUY_LIQ} label={t.bb} />
                 <ZoneLegend color={SELL_LIQ} label={t.sb} />
                 {ctx.htf_poi && <ZoneLegend color={POI} label={t.poi} />}
+                <span style={{ fontSize: "0.68rem", color: "var(--muted-foreground)", fontFamily: ff(lang) }}>{t.inferredNote}</span>
               </div>
             )}
           </Card>
@@ -971,6 +974,7 @@ export default function ChartPage({ lang }: { lang: Language }) {
 
                 <Card>
                   <SectionLabel lang={lang}>{t.liq}</SectionLabel>
+                  <div style={{ fontSize: "0.68rem", color: "var(--muted-foreground)", fontFamily: ff(lang), marginBottom: 6 }}>{t.inferredNote}</div>
                   <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: "0.72rem" }}>
                     {ctx.buy_side_liquidity.map((l, i) => (
                       <div key={`b${i}`} style={{ display: "flex", justifyContent: "space-between" }}>

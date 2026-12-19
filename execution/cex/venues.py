@@ -548,6 +548,13 @@ class BinanceVenue(VenueAdapter):
         return {"ok": True, "balances": items}
 
 
+def _okx_float(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 class OKXVenue(VenueAdapter):
     name = "okx"
 
@@ -690,13 +697,51 @@ class OKXVenue(VenueAdapter):
             "ask": float(row.get("askPx", 0.0)),
         }
 
+    def fetch_account_config(self) -> Dict[str, Any]:
+        """Account level + auto-loan state (read-only).
+
+        OKX spot tdMode depends on acctLv: 1/2 (spot / spot+futures)
+        use ``cash``; 3/4 (multi-currency / portfolio margin) require
+        ``cross``. autoLoan must stay off: cross margin with auto-loan
+        could borrow against other holdings, which TraderAIG never
+        authorizes implicitly."""
+        cached = getattr(self, "_account_config_cache", None)
+        if cached is not None:
+            return cached
+        path = "/api/v5/account/config"
+        data = self._request("GET", f"{self._base}{path}",
+                             headers=self._headers("GET", path, ""))
+        if "error" in data or data.get("code") != "0" or not data.get("data"):
+            return {"ok": False,
+                    "error": data.get("error",
+                                      f"okx account config code {data.get('code')}")}
+        row = data["data"][0] if isinstance(data["data"][0], dict) else {}
+        try:
+            acct_lv = int(row.get("acctLv"))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "okx acctLv missing or invalid"}
+        result = {"ok": True, "acct_lv": acct_lv,
+                  "auto_loan": bool(row.get("autoLoan")),
+                  "td_mode": "cross" if acct_lv in (3, 4) else "cash"}
+        self._account_config_cache = result
+        return result
+
     def place_market_order(self, symbol: str, side: str, qty: float,
                            client_order_id: str = "") -> Dict[str, Any]:
         self._guard_order()
+        config = self.fetch_account_config()
+        if not config.get("ok"):
+            return {"ok": False, "symbol": symbol,
+                    "error": ("okx_account_config_unavailable: "
+                              f"{config.get('error')} -- order not sent")}
+        if config.get("auto_loan"):
+            return {"ok": False, "symbol": symbol,
+                    "error": ("okx_auto_loan_enabled: refusing order; "
+                              "auto-loan must stay off")}
         path = "/api/v5/trade/order"
         body = {
             "instId": symbol,
-            "tdMode": "cash",
+            "tdMode": config["td_mode"],
             "side": side.lower(),
             "ordType": "market",
             "sz": _truncate(6, qty),
@@ -758,22 +803,38 @@ class OKXVenue(VenueAdapter):
         }
 
     def fetch_balances(self) -> Dict[str, Any]:
+        """Trading-account balances with OKX's own USD valuation.
+
+        ``totalEq`` is the account equity in USD and each detail's
+        ``eqUsd`` values that currency -- a multi-currency demo
+        account (BTC/ETH/USDT/OKB) is funded even though no single
+        USDT line equals its equity. Missing totalEq stays None
+        (unknown), never a guessed sum of unlike units."""
         path = "/api/v5/account/balance"
         data = self._request("GET", f"{self._base}{path}",
                              headers=self._headers("GET", path, ""))
         if "error" in data:
             return {"ok": False, "error": data["error"]}
         items = {}
-        if data.get("data"):
-            for line in data["data"][0].get("details", []):
-                raw = line.get("availEq") or "0"
-                try:
-                    avail = float(raw) or 0.0
-                except (TypeError, ValueError):
-                    avail = 0.0
-                if avail:
-                    items[line.get("ccy", "")] = {"free": avail, "locked": 0.0}
-        return {"ok": True, "balances": items}
+        equity_usd = None
+        adj_equity_usd = None
+        if data.get("data") and isinstance(data["data"][0], dict):
+            account = data["data"][0]
+            equity_usd = _okx_float(account.get("totalEq"))
+            adj_equity_usd = _okx_float(account.get("adjEq"))
+            for line in account.get("details", []):
+                if not isinstance(line, dict):
+                    continue
+                avail = _okx_float(line.get("availEq")) or 0.0
+                frozen = _okx_float(line.get("frozenBal")) or 0.0
+                eq_usd = _okx_float(line.get("eqUsd"))
+                if avail or frozen or eq_usd:
+                    items[line.get("ccy", "")] = {
+                        "free": avail, "locked": frozen,
+                        "eq_usd": eq_usd}
+        return {"ok": True, "balances": items,
+                "equity_usd": equity_usd,
+                "adj_equity_usd": adj_equity_usd}
 
     def fetch_candles(self, symbol: str, timeframe: str = "M15",
                       count: int = 300) -> list:

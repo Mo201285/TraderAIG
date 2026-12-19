@@ -215,7 +215,7 @@ def bind_check(profile):
         return report
     if isinstance(balances, dict) and balances.get("ok") is True:
         raw = balances.get("balances") or {}
-        equity_usd, equity_note = _equity_usd(raw)
+        equity_usd, equity_note = _equity_usd(raw, balances)
         report["balances"] = {"available": True, "balances": raw,
                               "equity_usd": equity_usd,
                               "equity_note": equity_note}
@@ -226,15 +226,20 @@ def bind_check(profile):
     return report
 
 
-def _equity_usd(balances):
-    """Spot-account equity in USDT, when it is well-defined.
+def _equity_usd(balances, result=None):
+    """Account equity in USD, when it is well-defined.
 
-    The demo/testnet account is normally funded in USDT only: then
-    equity is the USDT free balance, and an empty account is 0.0. Any
-    other non-zero currency needs valuation at a market price the
-    probe does not own, so equity is None — unknown, never guessed.
+    The venue's own valuation wins: OKX reports totalEq for the
+    whole multi-currency account, so a BTC/ETH/USDT/OKB demo account
+    shows its real equity instead of null. Without a venue total,
+    only a USDT-only account (or an empty one) is well-defined; any
+    other holding needs a market price the probe does not own, so
+    equity is None — unknown, never guessed.
     Returns (equity_usd_or_None, note_or_None).
     """
+    venue_equity = (result or {}).get("equity_usd")
+    if isinstance(venue_equity, (int, float)):
+        return float(venue_equity), None
     nonzero = {}
     for ccy, line in (balances or {}).items():
         if not isinstance(line, dict):

@@ -459,7 +459,12 @@ class CexLiveEngine:
             return False
         balances = {k: v["free"] for k, v in
                     result.get("balances", {}).items()}
-        equity = sum(balances.values())
+        # Venue-valued equity (OKX totalEq) wins; summing unlike
+        # currency units (1 BTC + 5000 USDT) is not equity.
+        venue_equity = result.get("equity_usd")
+        equity = (float(venue_equity)
+                  if isinstance(venue_equity, (int, float))
+                  else sum(balances.values()))
         state.set_account(AccountState(
             login=0, broker=f"cex:{self._venue.name}",
             balance=equity, equity=equity, leverage=1,

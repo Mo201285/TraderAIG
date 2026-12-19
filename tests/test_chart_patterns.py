@@ -12,9 +12,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from core.contracts import Candle  # noqa: E402
 from intelligence.chart_patterns import (  # noqa: E402
     build_chart_patterns,
+    build_mtf_chart_patterns,
     candlestick_badge,
     geometric_overlays,
     harmonic_overlays,
+    higher_timeframe,
+    project_patterns,
 )
 
 BASE = 1767225600.0
@@ -195,3 +198,66 @@ def test_chart_candles_stale_mirror_last_resort_labelled(monkeypatch):
     candles, prov = api._chart_candles("EURUSD", "M15", 300)
     assert candles and prov["freshness"] == "stale"
     assert prov["fallback_reason"] == "plane_empty_stale_mirror"
+
+
+def test_higher_timeframe_parent_map():
+    assert higher_timeframe("M1") == "M5"
+    assert higher_timeframe("M5") == "M15"
+    assert higher_timeframe("M15") == "H1"
+    assert higher_timeframe("M30") == "H4"
+    assert higher_timeframe("H1") == "H4"
+    assert higher_timeframe("H4") == "D1"
+    assert higher_timeframe("D1") is None
+
+
+def test_project_patterns_zone_relation_and_visible_span():
+    target = [_c(i, 100, 101, 99, 100) for i in range(30)]
+    overlay = {
+        "kind": "ascending_triangle", "family": "geometric",
+        "direction": "long", "state": "forming",
+        "points": [{"time": BASE - 7200, "price": 110, "index": 0,
+                    "label": ""},
+                   {"time": BASE + 3600, "price": 95, "index": 1,
+                    "label": ""}],
+        "lines": [], "zone": None, "inferred": True,
+        "live_effect": "none"}
+    projected = project_patterns([overlay], "H1", "M15", target)
+    assert len(projected) == 1
+    item = projected[0]
+    assert item["source_timeframe"] == "H1"
+    assert item["projected_to_timeframe"] == "M15"
+    assert item["zone"] == {"top": 110, "bottom": 95,
+                            "role": "pattern_zone"}
+    proj = item["projection"]
+    assert proj["visible_start_time"] == target[0].time
+    assert proj["visible_end_time"] == target[-1].time
+    assert proj["price_relation"] == "inside_zone"
+    assert proj["distance_to_zone"] == 0.0
+    assert proj["inferred"] is True and proj["live_effect"] == "none"
+
+
+def test_build_mtf_patterns_projects_higher_onto_smaller():
+    smaller = [_c(i, 100, 101, 99, 100) for i in range(30)]
+    higher = [_c(i, 100, 101, 99, 100) for i in range(30)]
+    payload = build_mtf_chart_patterns(
+        smaller, "M15", higher, {"primary_source": "mt5_venue"})
+    assert payload["current_timeframe"] == "M15"
+    assert payload["higher_timeframe"]["timeframe"] == "H1"
+    assert payload["higher_timeframe"]["unavailable_reason"] is None
+    projected = payload["higher_timeframe"]["patterns"]
+    assert projected, "rectangle range on H1 must project to M15"
+    assert all(p["source_timeframe"] == "H1" for p in projected)
+    assert all(p["projection"]["target_timeframe"] == "M15"
+               for p in projected)
+    assert len(payload["patterns"]) == (
+        len(payload["current_timeframe_patterns"]) + len(projected))
+    assert payload["inferred"] is True
+    assert payload["live_effect"] == "none"
+
+
+def test_build_mtf_patterns_d1_names_no_higher_timeframe():
+    candles = [_c(i, 100, 101, 99, 100) for i in range(30)]
+    payload = build_mtf_chart_patterns(candles, "D1")
+    assert payload["higher_timeframe"]["timeframe"] is None
+    assert payload["higher_timeframe"]["unavailable_reason"] == \
+        "no_higher_timeframe"

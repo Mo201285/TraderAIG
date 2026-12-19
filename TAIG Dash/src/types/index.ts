@@ -771,12 +771,39 @@ export interface ChartPatternOverlay {
   points: ChartPatternPoint[];
   lines: { role: string; points: { time: number; price: number }[] }[];
   zone: { top: number; bottom: number; role: string } | null;
+  source_timeframe?: string;
+  projected_to_timeframe?: string | null;
+  projection?: {
+    source_timeframe: string;
+    target_timeframe: string;
+    zone_top: number;
+    zone_bottom: number;
+    zone_role: string;
+    pattern_start_time: number;
+    pattern_end_time: number;
+    visible_start_time: number;
+    visible_end_time: number;
+    price_relation: "inside_zone" | "above_zone" | "below_zone";
+    distance_to_zone: number;
+    inferred: boolean;
+    live_effect: string;
+  };
   inferred: boolean;
   live_effect: string;
 }
 
 export interface ChartPatterns {
   patterns: ChartPatternOverlay[];
+  current_timeframe?: string;
+  current_timeframe_patterns?: ChartPatternOverlay[];
+  higher_timeframe?: {
+    timeframe: string | null;
+    patterns: ChartPatternOverlay[];
+    provenance: unknown;
+    unavailable_reason: string | null;
+    inferred: boolean;
+    live_effect: string;
+  };
   candlestick: {
     patterns: { kind: string; direction: string }[];
     index: number | null;

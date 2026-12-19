@@ -135,8 +135,12 @@ const T = {
     evFvg: "imbalance",
     evRetrace: "retrace",
     patterns: "Patterns inferred from candles",
-    patternsNote: "Drawn from these candles — geometric, harmonic and head-and-shoulders structures are hypotheses, not confirmed orders.",
+    patternsNote: "Drawn from these candles — geometric, harmonic and head-and-shoulders structures are hypotheses, not confirmed orders. Gold zones are higher-timeframe patterns projected onto this smaller timeframe.",
     noPatterns: "No pattern structure in this window.",
+    higherPatterns: "Higher-timeframe pattern zones",
+    insideZone: "price inside zone",
+    aboveZone: "price above zone",
+    belowZone: "price below zone",
     candlePattern: "Last candle pattern (inferred)",
     noCandlePattern: "No named pattern on the last candle.",
     lastPrice: "Last price",
@@ -232,8 +236,12 @@ const T = {
     evFvg: "فجوة قيمة",
     evRetrace: "ارتداد",
     patterns: "تشكيلات مستنتجة من الشموع",
-    patternsNote: "مرسومة من هذه الشموع — التشكيلات الهندسية والهارمونيك والرأس والكتفين فرضيات، لا أوامر مؤكدة.",
+    patternsNote: "مرسومة من هذه الشموع — التشكيلات الهندسية والهارمونيك والرأس والكتفين فرضيات، لا أوامر مؤكدة. المناطق الذهبية نماذج الفريم الأعلى مسقطة على هذا الفريم الأصغر.",
     noPatterns: "لا تشكيل في هذه النافذة.",
+    higherPatterns: "مناطق نماذج الفريم الأعلى",
+    insideZone: "السعر داخل المنطقة",
+    aboveZone: "السعر فوق المنطقة",
+    belowZone: "السعر تحت المنطقة",
     candlePattern: "نمط الشمعة الأخيرة (مستنتج)",
     noCandlePattern: "لا نمط مسمّى على الشمعة الأخيرة.",
     lastPrice: "آخر سعر",
@@ -467,21 +475,26 @@ function ChartCanvas({
       text: string;
     }[] = [];
     for (const pattern of patterns) {
+      const projected = Boolean(pattern.projection);
       const color = pattern.state === "broken"
         ? toneColors.muted
-        : PATTERN_COLOR[pattern.family] ?? toneColors.info;
+        : projected
+          ? "#c9a227"
+          : PATTERN_COLOR[pattern.family] ?? toneColors.info;
       for (const line of pattern.lines) {
-        const points = line.points
+        const rawPoints = line.points
           .map((p) => ({
             time: chartTime(
-              { time: p.time } as ChartCandle, timeframe),
+              { time: projected ? Math.max(p.time, candles[0].time) : p.time } as ChartCandle, timeframe),
             value: p.price,
           }))
           .sort((a, b) => String(a.time).localeCompare(String(b.time)));
+        const points = rawPoints.filter(
+          (point, index) => index === 0 || String(point.time) !== String(rawPoints[index - 1].time));
         if (points.length < 2) continue;
         const lineSeries = chart.addSeries(LineSeries, {
           color,
-          lineWidth: 1,
+          lineWidth: projected ? 2 : 1,
           lineStyle: pattern.state === "forming"
             ? LineStyle.Dashed
             : pattern.state === "broken"
@@ -498,8 +511,8 @@ function ChartCanvas({
         for (const price of [pattern.zone.top, pattern.zone.bottom]) {
           const zoneSeries = chart.addSeries(LineSeries, {
             color,
-            lineWidth: 1,
-            lineStyle: LineStyle.Dotted,
+            lineWidth: projected ? 2 : 1,
+            lineStyle: projected ? LineStyle.Dashed : LineStyle.Dotted,
             priceLineVisible: false,
             lastValueVisible: false,
             crosshairMarkerVisible: false,
@@ -508,7 +521,7 @@ function ChartCanvas({
           const lastPoint = pattern.points[pattern.points.length - 1];
           if (first && lastPoint) {
             zoneSeries.setData([
-              { time: chartTime({ time: first.time } as ChartCandle, timeframe), value: price },
+              { time: chartTime({ time: pattern.projection?.visible_start_time ?? first.time } as ChartCandle, timeframe), value: price },
               { time: chartTime({ time: candles[candles.length - 1]?.time ?? lastPoint.time } as ChartCandle, timeframe), value: price },
             ]);
             patternSeriesRef.current.push(zoneSeries);
@@ -519,12 +532,13 @@ function ChartCanvas({
       }
       for (const point of pattern.points) {
         if (!point.label) continue;
+        if (point.time < candles[0].time || point.time > candles[candles.length - 1].time) continue;
         markers.push({
           time: chartTime({ time: point.time } as ChartCandle, timeframe),
           position: pattern.direction === "short" ? "aboveBar" : "belowBar",
           color,
           shape: "circle",
-          text: point.label,
+          text: projected ? `${pattern.source_timeframe} ${point.label}` : point.label,
         });
       }
     }
@@ -1013,8 +1027,8 @@ export default function ChartPage({ lang }: { lang: Language }) {
                   {patterns.patterns.map((pattern, i) => (
                     <StateChip
                       key={`${pattern.kind}-${i}`}
-                      label={`${PATTERN_LABEL[pattern.kind]?.[rtl ? 1 : 0] ?? pattern.kind} · ${t[pattern.state]}`}
-                      color={pattern.state === "broken" ? toneColors.muted : PATTERN_COLOR[pattern.family] ?? toneColors.info}
+                      label={`${pattern.source_timeframe ?? timeframe} ${PATTERN_LABEL[pattern.kind]?.[rtl ? 1 : 0] ?? pattern.kind} · ${t[pattern.state]}${pattern.projection ? ` · ${pattern.projection.zone_bottom}–${pattern.projection.zone_top} · ${pattern.projection.price_relation === "inside_zone" ? t.insideZone : pattern.projection.price_relation === "above_zone" ? t.aboveZone : t.belowZone}` : ""}`}
+                      color={pattern.state === "broken" ? toneColors.muted : pattern.projection ? "#c9a227" : PATTERN_COLOR[pattern.family] ?? toneColors.info}
                     />
                   ))}
                 </div>

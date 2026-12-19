@@ -4221,12 +4221,18 @@ def test_chart_patterns_and_mt5_primary_source_are_honest():
                    "MT5 venue", "منصة MT5",
                    "TwelveData fallback", "احتياطي TwelveData",
                    "خفاش (هارمونيك)", "رأس وكتفين",
-                   "قيد التشكل", "patterns?.patterns"):
+                   "قيد التشكل", "patterns?.patterns",
+                   "Higher-timeframe pattern zones",
+                   "مناطق نماذج الفريم الأعلى",
+                   "projected onto this smaller timeframe",
+                   "مسقطة على هذا الفريم الأصغر",
+                   "visible_start_time", "#c9a227"):
         assert phrase in page, f"pattern/source copy missing: {phrase}"
 
     api = _read(REPO / "operations" / "api.py")
     for phrase in ("_chart_candles", "mt5_venue", "fallback_reason",
-                   "build_chart_patterns", "_chart_live_price"):
+                   "build_mtf_chart_patterns", "higher_timeframe",
+                   "_chart_live_price"):
         assert phrase in api, f"chart source wiring missing: {phrase}"
 
 

@@ -13265,13 +13265,25 @@ def _chart_live_price(candles, provenance) -> Optional[Dict]:
     }
 
 
+def _mtf_chart_patterns(symbol: str, timeframe: str, candles) -> Dict:
+    """Current + higher-timeframe projected pattern overlays."""
+    from intelligence.chart_patterns import (
+        build_mtf_chart_patterns, higher_timeframe)
+
+    parent = higher_timeframe(timeframe)
+    higher_candles, higher_prov = ([], None)
+    if parent:
+        higher_candles, higher_prov = _chart_candles(symbol, parent, 300)
+    return build_mtf_chart_patterns(
+        list(candles), timeframe, list(higher_candles), higher_prov)
+
+
 @app.get("/chart/context")
 def chart_context(symbol: str = "XAUUSD", timeframe: str = "M5",
                   bars: int = 300) -> Dict:
     """Live candles + the system's market read for the Chart page."""
     from datetime import datetime as _dt
     from core.market_plane import canonical_symbol
-    from intelligence.chart_patterns import build_chart_patterns
     from intelligence.market_reader import build_market_context
 
     symbol = canonical_symbol(symbol)
@@ -13303,9 +13315,10 @@ def chart_context(symbol: str = "XAUUSD", timeframe: str = "M5",
             for c in candles
         ],
         "context": ctx.as_dict(),
-        # Pattern overlays (geometric/harmonic/head-and-shoulders +
-        # last-candle badge), inferred from these exact candles.
-        "patterns": build_chart_patterns(list(candles)),
+        # Pattern overlays: current timeframe plus the higher
+        # timeframe's patterns projected as zones onto this smaller
+        # timeframe, inferred from candles, live_effect none.
+        "patterns": _mtf_chart_patterns(symbol, timeframe, candles),
         "live_price": _chart_live_price(candles, provenance),
         # Where these bars came from: MT5 venue primary, TwelveData
         # fallback named in provenance (28.6 read path unchanged for

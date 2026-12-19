@@ -24,6 +24,20 @@ from core.contracts import Candle
 RECENT_SIGNAL_BARS = 150
 MAX_HARMONIC_OVERLAYS = 4
 
+# Multi-timeframe projection: patterns are detected on the parent
+# (higher) timeframe and their zones drawn on the selected smaller
+# timeframe.  D1 has no higher chart timeframe available, named as
+# such rather than invented.
+HIGHER_TIMEFRAME = {
+    "M1": "M5", "M5": "M15", "M15": "H1", "M30": "H4",
+    "H1": "H4", "H4": "D1", "D1": None,
+}
+
+
+def higher_timeframe(timeframe: str):
+    """Parent timeframe whose patterns project onto ``timeframe``."""
+    return HIGHER_TIMEFRAME.get(str(timeframe).upper())
+
 
 def _pt(candles: Sequence[Candle], index: int, price: float,
         label: str = "") -> Dict:
@@ -334,6 +348,105 @@ def build_chart_patterns(candles: Sequence[Candle]) -> Dict:
         "patterns": geometric_overlays(candles)
         + harmonic_overlays(candles),
         "candlestick": candlestick_badge(candles),
+        "inferred": True,
+        "live_effect": "none",
+    }
+
+
+def project_patterns(overlays: Sequence[Dict], source_timeframe: str,
+                     target_timeframe: str,
+                     target_candles: Sequence[Candle]) -> List[Dict]:
+    """Project higher-timeframe overlays onto a smaller timeframe.
+
+    Coordinates keep their original times/prices (the pattern was
+    detected on the higher timeframe); each overlay gains its source
+    timeframe, a pattern zone (its own PRZ/range zone, else the
+    bounding prices of its anchors), the visible span clamped to the
+    smaller-timeframe window, and where the latest smaller-timeframe
+    close sits relative to that zone.  Inferred throughout.
+    """
+    if not target_candles:
+        return []
+    first_time = float(target_candles[0].time)
+    last_time = float(target_candles[-1].time)
+    last_close = float(target_candles[-1].close)
+    out: List[Dict] = []
+    for overlay in overlays:
+        prices = [float(pt["price"]) for pt in overlay.get("points", [])]
+        times = [float(pt["time"]) for pt in overlay.get("points", [])]
+        for line in overlay.get("lines", []):
+            prices += [float(pt["price"]) for pt in line.get("points", [])]
+            times += [float(pt["time"]) for pt in line.get("points", [])]
+        if not prices or not times:
+            continue
+        zone = overlay.get("zone")
+        if zone:
+            top, bottom = float(zone["top"]), float(zone["bottom"])
+            role = str(zone.get("role") or "pattern_zone")
+        else:
+            top, bottom = max(prices), min(prices)
+            role = "pattern_zone"
+        if top < bottom:
+            top, bottom = bottom, top
+        relation = ("inside_zone" if bottom <= last_close <= top
+                    else "above_zone" if last_close > top
+                    else "below_zone")
+        distance = (0.0 if relation == "inside_zone"
+                    else last_close - top if relation == "above_zone"
+                    else bottom - last_close)
+        projected = dict(overlay)
+        projected["source_timeframe"] = source_timeframe
+        projected["projected_to_timeframe"] = target_timeframe
+        projected["zone"] = {"top": round(top, 5),
+                             "bottom": round(bottom, 5), "role": role}
+        projected["projection"] = {
+            "source_timeframe": source_timeframe,
+            "target_timeframe": target_timeframe,
+            "zone_top": round(top, 5), "zone_bottom": round(bottom, 5),
+            "zone_role": role,
+            "pattern_start_time": min(times),
+            "pattern_end_time": max(times),
+            "visible_start_time": max(min(times), first_time),
+            "visible_end_time": last_time,
+            "price_relation": relation,
+            "distance_to_zone": round(distance, 5),
+            "inferred": True, "live_effect": "none",
+        }
+        out.append(projected)
+    return out
+
+
+def build_mtf_chart_patterns(candles: Sequence[Candle], timeframe: str,
+                             higher_candles: Sequence[Candle] = (),
+                             higher_provenance: Optional[Dict] = None
+                             ) -> Dict:
+    """Current-timeframe patterns plus higher-timeframe projections."""
+    current = build_chart_patterns(candles)
+    for overlay in current["patterns"]:
+        overlay["source_timeframe"] = timeframe
+        overlay["projected_to_timeframe"] = None
+    parent = higher_timeframe(timeframe)
+    higher_block = {
+        "timeframe": parent, "patterns": [],
+        "provenance": higher_provenance,
+        "unavailable_reason": None,
+        "inferred": True, "live_effect": "none",
+    }
+    if parent is None:
+        higher_block["unavailable_reason"] = "no_higher_timeframe"
+    elif not higher_candles:
+        higher_block["unavailable_reason"] = "higher_timeframe_no_candles"
+    else:
+        detected = (geometric_overlays(higher_candles)
+                    + harmonic_overlays(higher_candles))
+        higher_block["patterns"] = project_patterns(
+            detected, parent, timeframe, candles)
+    return {
+        "patterns": current["patterns"] + higher_block["patterns"],
+        "current_timeframe": timeframe,
+        "current_timeframe_patterns": current["patterns"],
+        "higher_timeframe": higher_block,
+        "candlestick": current["candlestick"],
         "inferred": True,
         "live_effect": "none",
     }

@@ -4228,3 +4228,19 @@ def test_chart_patterns_and_mt5_primary_source_are_honest():
     for phrase in ("_chart_candles", "mt5_venue", "fallback_reason",
                    "build_chart_patterns", "_chart_live_price"):
         assert phrase in api, f"chart source wiring missing: {phrase}"
+
+
+def test_bybit_operator_cards_stack_fields_for_mobile_rtl():
+    """Mobile RTL (2026-12-19): the Bybit Testnet key/secret fields and
+    the live one-time token field must stack full-width; a horizontal
+    row of fixed-min-width fields overflowed a phone viewport and
+    pushed the inputs off-screen so the token could not be entered."""
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "AccountsPage.tsx"))
+    for phrase in ("bybitCardStyle", "bybitStackStyle",
+                   'flexDirection: "column"',
+                   "<Field fullWidth", 'dir="ltr"',
+                   "One-time Bybit access token"):
+        assert phrase in page, f"stacked Bybit field wiring missing: {phrase}"
+    assert 'flex: "1 1 260px"' not in page, (
+        "token input must not return to a fixed-basis flex row")

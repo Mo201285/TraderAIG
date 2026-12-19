@@ -382,6 +382,30 @@ function AccountExecutionTable({ lang, accountId }: { lang: Language; accountId:
 // pair is stored encrypted cloud-side, pulled once by the device poll
 // into the device vault, and the cloud copy is then erased. Enrolment
 // grants no clearance, consent or execution.
+const bybitCardStyle: React.CSSProperties = {
+  marginBottom: "1.25rem",
+  width: "100%",
+  maxWidth: "100%",
+  minWidth: 0,
+  boxSizing: "border-box",
+  overflow: "hidden",
+};
+const bybitStackStyle: React.CSSProperties = {
+  display: "flex",
+  flexDirection: "column",
+  gap: 8,
+  alignItems: "stretch",
+  width: "100%",
+  maxWidth: "100%",
+  minWidth: 0,
+  boxSizing: "border-box",
+  marginTop: 10,
+};
+const bybitTextStyle: React.CSSProperties = {
+  overflowWrap: "anywhere",
+  minWidth: 0,
+};
+
 function BybitTestnetEnrolmentForm({ lang }: { lang: Language }) {
   const en = lang === "en";
   const [status, setStatus] = useState<
@@ -433,8 +457,8 @@ function BybitTestnetEnrolmentForm({ lang }: { lang: Language }) {
   };
 
   return (
-    <Card className="glass-panel" style={{ marginBottom: "1.25rem" }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+    <Card className="glass-panel" style={bybitCardStyle}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap", minWidth: 0 }}>
         <SectionLabel lang={lang}>
           {en ? "OPERATOR — BYBIT TESTNET KEYS" : "المشغّل — مفاتيح Bybit Testnet"}
         </SectionLabel>
@@ -449,7 +473,7 @@ function BybitTestnetEnrolmentForm({ lang }: { lang: Language }) {
           color={status.pending_device_transfer ? "#38bdf8" : status.enrolled_at ? "#22c55e" : "#f59e0b"}
         />
       </div>
-      <p style={{ fontSize: "0.74rem", color: "var(--muted-foreground)", fontFamily: ff(lang), marginTop: 8 }}>
+      <p style={{ fontSize: "0.74rem", color: "var(--muted-foreground)", fontFamily: ff(lang), marginTop: 8, ...bybitTextStyle }}>
         {en
           ? "Testnet keys only (testnet.bybit.com, Spot Trade read-write, no wallet/withdraw/transfer). Masked entry; values are never shown again."
           : "مفاتيح Testnet فقط (testnet.bybit.com، Spot Trade قراءة وكتابة، دون محفظة أو سحب أو تحويل). إدخال مقنّع ولا تُعرض القيم مجدداً."}
@@ -460,9 +484,9 @@ function BybitTestnetEnrolmentForm({ lang }: { lang: Language }) {
           {status.last_refusal}
         </p>
       )}
-      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "end", marginTop: 10 }}>
-        <Field lang={lang} label={en ? "Testnet API key" : "مفتاح API التجريبي"} secret value={apiKey} onChange={setApiKey} />
-        <Field lang={lang} label={en ? "Testnet API secret" : "سر API التجريبي"} secret value={apiSecret} onChange={setApiSecret} />
+      <div style={bybitStackStyle}>
+        <Field fullWidth lang={lang} label={en ? "Testnet API key" : "مفتاح API التجريبي"} secret value={apiKey} onChange={setApiKey} />
+        <Field fullWidth lang={lang} label={en ? "Testnet API secret" : "سر API التجريبي"} secret value={apiSecret} onChange={setApiSecret} />
         <Btn
           variant="primary"
           onClick={() => void submit()}
@@ -576,8 +600,8 @@ function BybitLiveEnrolmentForm({ lang }: { lang: Language }) {
   };
 
   return (
-    <Card className="glass-panel" style={{ marginBottom: "1.25rem" }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+    <Card className="glass-panel" style={bybitCardStyle}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap", minWidth: 0 }}>
         <SectionLabel lang={lang}>
           {en ? "OPERATOR — BYBIT LIVE AI SUBACCOUNT" : "المشغّل — حساب Bybit AI الفرعي الحقيقي"}
         </SectionLabel>
@@ -594,7 +618,7 @@ function BybitLiveEnrolmentForm({ lang }: { lang: Language }) {
           color={status.pending_device_transfer ? "#38bdf8" : status.enrolled_at ? "#22c55e" : "#f59e0b"}
         />
       </div>
-      <p style={{ fontSize: "0.74rem", color: "#f59e0b", fontFamily: ff(lang), marginTop: 8 }}>
+      <p style={{ fontSize: "0.74rem", color: "#f59e0b", fontFamily: ff(lang), marginTop: 8, ...bybitTextStyle }}>
         {en
           ? "OAuth PKCE to an isolated AI subaccount. Bybit shows a one-time access token for cloud use: paste it only in the masked field below; it is used once and never stored. Enrolment grants no clearance or live consent; execution remains triple-locked."
           : "OAuth PKCE إلى حساب AI فرعي معزول. يعرض Bybit رمز وصول لمرة واحدة للاستخدام السحابي: الصقه في الحقل المقنع أدناه فقط؛ يُستخدم مرة ولا يُحفظ. التسجيل لا يمنح تصريحاً ولا موافقة حية والتنفيذ مقفل ثلاثياً."}
@@ -624,7 +648,7 @@ function BybitLiveEnrolmentForm({ lang }: { lang: Language }) {
                 : "أفهم أن التسجيل لا يمنح تصريحاً ولا موافقة حية ولا تنفيذاً."}
             </span>
           </label>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10 }}>
+          <div style={bybitStackStyle}>
             <Btn variant="primary" onClick={() => void select()} disabled={oauthBusy || !selectionId || !acknowledgement}>
               {en ? "Enrol selected subaccount (locked)" : "تسجيل الحساب الفرعي المختار (مقفل)"}
             </Btn>
@@ -640,14 +664,26 @@ function BybitLiveEnrolmentForm({ lang }: { lang: Language }) {
               ? en ? "Working…" : "جارٍ العمل…"
               : en ? "Connect Bybit AI subaccount" : "ربط حساب Bybit AI الفرعي"}
           </Btn>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10 }}>
+          <div style={bybitStackStyle}>
             <input
               type="password"
               autoComplete="off"
+              dir="ltr"
               value={accessToken}
               onChange={(event) => setAccessToken(event.target.value)}
               placeholder={en ? "One-time Bybit access token" : "رمز وصول Bybit لمرة واحدة"}
-              style={{ flex: "1 1 260px", minWidth: 0 }}
+              style={{
+                width: "100%",
+                maxWidth: "100%",
+                minWidth: 0,
+                boxSizing: "border-box",
+                padding: "8px 10px",
+                borderRadius: 5,
+                border: "1px solid var(--border)",
+                background: "var(--muted)",
+                color: "var(--foreground)",
+                fontSize: "0.85rem",
+              }}
             />
             <Btn
               variant="primary"
@@ -5324,6 +5360,7 @@ function Field({
   placeholder,
   type,
   step,
+  fullWidth,
 }: {
   lang: Language;
   label: string;
@@ -5333,9 +5370,19 @@ function Field({
   placeholder?: string;
   type?: string;
   step?: string;
+  fullWidth?: boolean;
 }) {
   return (
-    <label style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+    <label
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: 3,
+        ...(fullWidth
+          ? { width: "100%", maxWidth: "100%", minWidth: 0, boxSizing: "border-box" as const }
+          : {}),
+      }}
+    >
       <span style={{ fontSize: "0.62rem", fontFamily: "var(--font-mono)", color: "var(--muted-foreground)", letterSpacing: "0.04em" }}>
         {label}
       </span>
@@ -5354,7 +5401,14 @@ function Field({
           color: "var(--foreground)",
           fontSize: "0.78rem",
           fontFamily: "var(--font-body)",
-          minWidth: 150,
+          ...(fullWidth
+            ? {
+                width: "100%",
+                maxWidth: "100%",
+                minWidth: 0,
+                boxSizing: "border-box" as const,
+              }
+            : { minWidth: 150 }),
         }}
       />
     </label>

@@ -156,7 +156,7 @@ const T = {
     layerLabels: "Point labels",
     layerPoi: "Point of interest",
     layerBroken: "Broken patterns",
-    cleanDefault: "Clean default: at most 3 drawn patterns, last 120 candles; broken and point labels are hidden until enabled.",
+    cleanDefault: "Hierarchy: one higher-timeframe context zone + one current-timeframe focus, last 120 candles; harmonic, broken and point labels stay hidden until enabled.",
     hiddenPatterns: "hidden by the clean default",
   },
   ar: {
@@ -267,7 +267,7 @@ const T = {
     layerLabels: "تسميات النقاط",
     layerPoi: "نقطة الاهتمام",
     layerBroken: "النماذج المكسورة",
-    cleanDefault: "الوضع النظيف الافتراضي: 3 نماذج مرسومة كحد أقصى وآخر 120 شمعة؛ المكسور وتسميات النقاط مخفية حتى تفعيلها.",
+    cleanDefault: "التسلسل: منطقة سياق واحدة من الفريم الأعلى + تركيز واحد من الفريم الحالي، وآخر 120 شمعة؛ الهارمونيك والمكسور وتسميات النقاط مخفية حتى تفعيلها.",
     hiddenPatterns: "مخفي بالوضع النظيف الافتراضي",
   },
 } as const;
@@ -354,7 +354,7 @@ function chartTime(c: ChartCandle, timeframe: string): UTCTimestamp | string {
 // and layered; the full inferred set stays available behind toggles and
 // in the pattern cards' hidden count. Inference itself is unchanged.
 const CHART_VISIBLE_CANDLES = 120;
-const MAX_DRAWN_PATTERNS = 3;
+const MAX_DRAWN_PATTERNS = 2;
 
 type ChartLayers = {
   levels: boolean;
@@ -370,7 +370,7 @@ const DEFAULT_CHART_LAYERS: ChartLayers = {
   levels: true,
   current: true,
   higher: true,
-  harmonic: true,
+  harmonic: false,
   labels: false,
   poi: false,
   broken: false,
@@ -416,7 +416,10 @@ function selectDrawnPatterns(
         (pattern) => !pattern.projection && pattern.family === "harmonic"
           && pattern.state === "forming")).slice(0, 1)
     : [];
-  return [...higher, ...current, ...harmonic].slice(0, MAX_DRAWN_PATTERNS);
+  // One focus only on the smaller timeframe: the current pattern, or the
+  // harmonic when current patterns are off -- never both competing.
+  const focus = current.length ? current : harmonic;
+  return [...higher, ...focus].slice(0, MAX_DRAWN_PATTERNS);
 }
 
 function nearestLevel(zones: ChartZone[], price: number | null): ChartZone[] {
@@ -546,8 +549,8 @@ function ChartCanvas({
     // Liquidity levels are derived from these same support/resistance
     // zones at the same prices, so they are named in the one line's
     // title instead of drawn as a second line on top of it.
-    for (const z of sup) add(z.price, SUPPORT, LineStyle.Solid, rtl ? `دعم / تحت السعر (مستنتج) ${z.touches}×` : `S / below (inferred) ${z.touches}×`);
-    for (const z of res) add(z.price, RESISTANCE, LineStyle.Solid, rtl ? `مقاومة / فوق السعر (مستنتج) ${z.touches}×` : `R / above (inferred) ${z.touches}×`);
+    for (const z of sup) add(z.price, SUPPORT, LineStyle.Dotted, rtl ? `دعم ${z.touches}×` : `S ${z.touches}×`);
+    for (const z of res) add(z.price, RESISTANCE, LineStyle.Dotted, rtl ? `مقاومة ${z.touches}×` : `R ${z.touches}×`);
     if (poi) {
       add(poi.top, POI, LineStyle.Dashed, rtl ? `منطقة مستنتجة ${poi.type}` : `inferred ${poi.type}`);
       add(poi.bottom, POI, LineStyle.Dashed, rtl ? `منطقة مستنتجة ${poi.type}` : `inferred ${poi.type}`);
@@ -570,6 +573,7 @@ function ChartCanvas({
       shape: "circle";
       text: string;
     }[] = [];
+    const hasProjectedZone = patterns.some((pattern) => pattern.projection);
     for (const pattern of patterns) {
       const projected = Boolean(pattern.projection);
       const color = pattern.state === "broken"
@@ -592,7 +596,7 @@ function ChartCanvas({
         if (points.length < 2) continue;
         const lineSeries = chart.addSeries(LineSeries, {
           color,
-          lineWidth: projected ? 2 : 1,
+          lineWidth: 2,
           lineStyle: pattern.state === "forming"
             ? LineStyle.Dashed
             : pattern.state === "broken"
@@ -605,14 +609,19 @@ function ChartCanvas({
         lineSeries.setData(points);
         patternSeriesRef.current.push(lineSeries);
       }
-      const zone = pattern.zone ?? (pattern.projection
+      // With a higher-timeframe context zone drawn, the focus pattern's
+      // own zone boundaries stay hidden -- four horizontal lines across
+      // two timeframes read as clutter, not hierarchy.
+      const zone = pattern.projection
         ? { top: pattern.projection.zone_top, bottom: pattern.projection.zone_bottom }
-        : null);
+        : hasProjectedZone
+          ? null
+          : pattern.zone;
       if (zone) {
         for (const price of [zone.top, zone.bottom]) {
           const zoneSeries = chart.addSeries(LineSeries, {
             color,
-            lineWidth: projected ? 2 : 1,
+            lineWidth: 1,
             lineStyle: projected ? LineStyle.Dashed : LineStyle.Dotted,
             priceLineVisible: false,
             lastValueVisible: false,

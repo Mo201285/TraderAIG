@@ -4285,25 +4285,29 @@ def test_unified_okx_10usdt_model_card_is_plan_scoped_and_shadow():
 
 
 def test_chart_clean_default_caps_drawn_patterns_and_layers():
-    """Clean chart default (2026-12-20): at most 3 drawn patterns (one
-    higher-timeframe zone, one current, one forming harmonic), broken
-    patterns and point labels hidden by default, nearest support and
-    resistance only with liquidity merged into their titles instead of
-    duplicate lines, last 120 candles, and independent layer toggles.
-    The inference payload itself is unchanged."""
+    """Clean chart hierarchy (2026-12-20): at most 2 drawn patterns (one
+    higher-timeframe context zone plus one smaller-timeframe focus --
+    current pattern or harmonic, never both), harmonic/broken patterns
+    and point labels hidden by default, the focus pattern's own zone
+    hidden while a context zone is drawn, nearest support and
+    resistance only as short dotted lines, last 120 candles, and
+    independent layer toggles. Inference payload itself is unchanged."""
     page = _strip_comments(
         _read(DASH / "components" / "pages" / "ChartPage.tsx"))
     for phrase in ("CHART_VISIBLE_CANDLES = 120",
-                   "MAX_DRAWN_PATTERNS = 3",
+                   "MAX_DRAWN_PATTERNS = 2",
                    "DEFAULT_CHART_LAYERS",
+                   "harmonic: false",
                    "labels: false", "poi: false", "broken: false",
+                   "const focus = current.length ? current : harmonic",
+                   "hasProjectedZone",
                    "selectDrawnPatterns", "nearestLevel",
                    "candles.slice(-CHART_VISIBLE_CANDLES)",
                    "patterns={drawnPatterns}",
                    "showLabels={layers.labels}",
                    "aria-pressed={layers[key]}",
-                   "Clean default: at most 3 drawn patterns",
-                   "الوضع النظيف الافتراضي: 3 نماذج مرسومة كحد أقصى",
+                   "Hierarchy: one higher-timeframe context zone",
+                   "التسلسل: منطقة سياق واحدة من الفريم الأعلى",
                    "طبقات الشارت", "النماذج المكسورة"):
         assert phrase in page, f"clean chart default missing: {phrase}"
     # Higher-timeframe patterns draw as zone only, never their lines.

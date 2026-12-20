@@ -265,3 +265,60 @@ def test_technical_indicators_reject_invalid_ohlc():
     invalid = _candle(1, 100, 99, 101, 100)
     with pytest.raises(ValueError, match="high must not be below"):
         compute_technical_indicators([invalid])
+
+
+def test_smc_hierarchy_interaction_and_drawn_budget():
+    """Liquidity + SMC/ICT across timeframes: parent sets context,
+    selected timeframe is focus, interaction is classified, and the
+    drawn budget is one liquidity line per side + one POI zone."""
+    from intelligence.market_reader import LiquidityLevel, _smc_hierarchy
+
+    current = build_market_context(_uptrend(300), "TEST", "M5")
+    higher = build_market_context(_uptrend(300), "TEST", "M15")
+    price = current.last_close
+    current.atr = higher.atr = 1.0
+    current.micro_trend = TrendDirection.BULLISH
+    higher.intermediate_trend = TrendDirection.BULLISH
+    # Above: pools within tolerance -> confluent, parent line drawn.
+    current.buy_side_liquidity = [
+        LiquidityLevel("buy", price + 2.0, 3, 1, 2)]
+    higher.buy_side_liquidity = [
+        LiquidityLevel("buy", price + 2.1, 4, 1, 2)]
+    # Below: separate pools -> nearer (current) line drawn.
+    current.sell_side_liquidity = [
+        LiquidityLevel("sell", price - 1.0, 2, 1, 2)]
+    higher.sell_side_liquidity = [
+        LiquidityLevel("sell", price - 5.0, 5, 1, 2)]
+    # Local POI nested inside the parent POI, price inside both.
+    current.htf_poi = {"type": "fvg", "side": "long",
+                       "top": price + 0.5, "bottom": price - 0.5}
+    higher.htf_poi = {"type": "order_block", "side": "long",
+                      "top": price + 2.0, "bottom": price - 2.0}
+
+    h = _smc_hierarchy(current, higher, "M15")
+    assert h["higher_timeframe"] == "M15"
+    assert h["interaction"]["trend_alignment"] == "aligned"
+    assert h["interaction"]["poi_relation"] == "nested"
+    assert h["interaction"]["price_vs_higher_poi"] == "inside"
+    assert h["interaction"]["liquidity_confluence"] == {
+        "above": "confluent", "below": "separate"}
+    assert len(h["drawn_liquidity"]) == 2
+    above = [p for p in h["drawn_liquidity"] if p["side"] == "above"][0]
+    assert above["timeframe"] == "M15"
+    assert above["source_timeframes"] == ["M5", "M15"]
+    below = [p for p in h["drawn_liquidity"] if p["side"] == "below"][0]
+    assert below["timeframe"] == "M5"
+    assert h["hidden_liquidity_count"] == 2
+    # Price inside the parent POI: parent zone is the one drawn.
+    assert h["drawn_poi"]["timeframe"] == "M15"
+    assert h["hidden_poi_count"] == 1
+    assert h["inferred"] is True and h["live_effect"] == "none"
+
+
+def test_smc_hierarchy_unavailable_parent_is_named():
+    ctx = build_market_context(_uptrend(300), "TEST", "D1",
+                               higher_candles=[], higher_timeframe=None)
+    h = ctx.as_dict()["smc_hierarchy"]
+    assert h["unavailable_reason"] == "no_higher_timeframe"
+    assert h["higher"] is None
+    assert len(h["drawn_liquidity"]) <= 2

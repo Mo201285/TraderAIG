@@ -1,4 +1,4 @@
-"""Source-fact guards for the dashboard's honesty invariants (28.4).
+﻿"""Source-fact guards for the dashboard's honesty invariants (28.4).
 
 The credential screen shipped a login form that verified only that the email and
 password boxes were non-empty, discarded both, and signed in as a hard-coded
@@ -4168,8 +4168,10 @@ def test_chart_levels_are_labelled_inferred_from_candles():
                    "دفتر أوامر ولا بيانات وقف.",
                    "Above price (inferred)", "Below price (inferred)",
                    "فوق السعر (مستنتج)", "تحت السعر (مستنتج)",
-                   "Point of interest (inferred, same timeframe)",
-                   "نقطة اهتمام مستنتجة (نفس الإطار)",
+                   "SMC/ICT point of interest (inferred)",
+                   "نقطة اهتمام SMC/ICT مستنتجة",
+                   "each landmark labelled by its source timeframe",
+                   "كل معلم موسوم بفريمه المصدر",
                    "Range position (premium/discount)",
                    "موقع النطاق (بريميوم/خصم)",
                    "level sweep (inferred)", "كشط مستوى مستنتج",
@@ -4298,19 +4300,56 @@ def test_chart_clean_default_caps_drawn_patterns_and_layers():
                    "MAX_DRAWN_PATTERNS = 2",
                    "DEFAULT_CHART_LAYERS",
                    "harmonic: false",
-                   "labels: false", "poi: false", "broken: false",
+                   "labels: false", "poi: true", "broken: false",
                    "const focus = current.length ? current : harmonic",
                    "hasProjectedZone",
-                   "selectDrawnPatterns", "nearestLevel",
+                   "selectDrawnPatterns", "drawn_liquidity", "drawn_poi",
                    "candles.slice(-CHART_VISIBLE_CANDLES)",
                    "patterns={drawnPatterns}",
                    "showLabels={layers.labels}",
                    "aria-pressed={layers[key]}",
-                   "Hierarchy: one higher-timeframe context zone",
-                   "التسلسل: منطقة سياق واحدة من الفريم الأعلى",
+                   "Hierarchy: one context zone (parent pattern or SMC/ICT POI)",
+                   "التسلسل: منطقة سياق واحدة (نموذج الفريم الأعلى أو منطقة SMC/ICT)",
                    "طبقات الشارت", "النماذج المكسورة"):
         assert phrase in page, f"clean chart default missing: {phrase}"
     # Higher-timeframe patterns draw as zone only, never their lines.
     assert "projected ? [] : pattern.lines" in page
     # No duplicate liquidity price lines on top of support/resistance.
     assert "buyLiq" not in page and "sellLiq" not in page
+
+
+def test_chart_smc_liquidity_hierarchy_across_timeframes():
+    """Liquidity + SMC/ICT landmarks (2026-12-20): the parent
+    timeframe sets context and the selected timeframe is the focus;
+    interaction (trend alignment, POI nesting, liquidity confluence)
+    is classified server-side from the same parent candles the
+    patterns use -- one fetch -- and drawing is budgeted to one
+    liquidity line per side plus one POI zone, every landmark
+    labelled by its source timeframe and inferred, live_effect none.
+    """
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "ChartPage.tsx"))
+    for phrase in ("Liquidity + SMC/ICT hierarchy",
+                   "تسلسل السيولة ومعالم SMC/ICT",
+                   "smc_hierarchy?.drawn_liquidity",
+                   "smc_hierarchy?.drawn_poi",
+                   "source_timeframes",
+                   "trend_alignment", "poi_relation",
+                   "liquidity_confluence",
+                   "nestedPoi", "confluent",
+                   "hidden_liquidity_count"):
+        assert phrase in page, f"SMC hierarchy wiring missing: {phrase}"
+    # Support/resistance are not redrawn on top of the liquidity pools
+    # derived from the same clustered swings.
+    assert "nearestLevel" not in page
+    assert "ctx.buy_side_liquidity.map" not in page
+
+    reader = _read(REPO / "intelligence" / "market_reader.py")
+    for phrase in ("_smc_hierarchy", "drawn_liquidity", "drawn_poi",
+                   "trend_alignment", "poi_relation",
+                   "liquidity_confluence", "no_higher_timeframe"):
+        assert phrase in reader, f"hierarchy read missing: {phrase}"
+
+    api = _read(REPO / "operations" / "api.py")
+    assert "higher_candles=list(higher_candles)" in api
+    assert api.count("_chart_candles(symbol, parent, 300)") == 1

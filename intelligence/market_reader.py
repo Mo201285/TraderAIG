@@ -105,6 +105,9 @@ class MarketContext:
     technical_indicators: TechnicalIndicators = field(
         default_factory=empty_technical_indicators
     )
+    # Liquidity + SMC/ICT landmarks across the selected timeframe and
+    # its parent, with their interaction classified.  Display only.
+    smc_hierarchy: Optional[Dict] = None
 
     def as_dict(self) -> Dict:
         return {
@@ -133,6 +136,7 @@ class MarketContext:
             "context_score": self.context_score,
             "score_breakdown": self.score_breakdown,
             "technical_indicators": self.technical_indicators.as_dict(),
+            "smc_hierarchy": self.smc_hierarchy,
         }
 
 
@@ -276,12 +280,205 @@ def _point_of_interest(ev) -> Optional[Dict]:
 
 
 # ===========================================================================
+# Liquidity + SMC/ICT hierarchy across timeframes
+# ===========================================================================
+
+
+def _nearest_pool(ctx: "MarketContext", side: str,
+                  price: float) -> Optional[Dict]:
+    """Nearest inferred liquidity pool on one side of the current price."""
+    pools = ctx.buy_side_liquidity if side == "above" \
+        else ctx.sell_side_liquidity
+    candidates = [p for p in pools
+                  if (p.price > price if side == "above"
+                      else p.price < price)]
+    if not candidates:
+        return None
+    pool = min(candidates, key=lambda p: abs(p.price - price))
+    distance = abs(pool.price - price)
+    return {
+        "side": side, "timeframe": ctx.timeframe,
+        "price": round(pool.price, 5), "touches": pool.touches,
+        "distance": round(distance, 5),
+        "distance_atr": round(distance / ctx.atr, 3) if ctx.atr else None,
+        "inferred": True, "live_effect": "none",
+    }
+
+
+def _poi_landmark(ctx: "MarketContext", price: float) -> Optional[Dict]:
+    """The timeframe's SMC/ICT point of interest (FVG or order block)."""
+    if not ctx.htf_poi:
+        return None
+    top = float(ctx.htf_poi["top"])
+    bottom = float(ctx.htf_poi["bottom"])
+    if top < bottom:
+        top, bottom = bottom, top
+    relation = ("inside" if bottom <= price <= top
+                else "above" if price > top else "below")
+    distance = (0.0 if relation == "inside"
+                else price - top if relation == "above" else bottom - price)
+    return {
+        "timeframe": ctx.timeframe, "type": ctx.htf_poi["type"],
+        "side": ctx.htf_poi["side"],
+        "top": round(top, 5), "bottom": round(bottom, 5),
+        "price_relation": relation, "distance": round(distance, 5),
+        "inferred": True, "live_effect": "none",
+    }
+
+
+def _landmarks(ctx: "MarketContext", price: float) -> Dict:
+    return {
+        "timeframe": ctx.timeframe,
+        "liquidity_above": _nearest_pool(ctx, "above", price),
+        "liquidity_below": _nearest_pool(ctx, "below", price),
+        "poi": _poi_landmark(ctx, price),
+        "structure_break": ctx.internal_break,
+        "premium_discount": round(ctx.premium_discount, 3),
+        "inferred": True, "live_effect": "none",
+    }
+
+
+def _smc_hierarchy(current: "MarketContext",
+                   higher: Optional["MarketContext"],
+                   higher_timeframe: Optional[str]) -> Dict:
+    """How the parent timeframe's landmarks interact with this one's.
+
+    The higher timeframe sets context (where price is drawn, which
+    zone matters); the selected timeframe is the focus (nearest pool,
+    local structure).  Drawing is budgeted server-side so the chart
+    cannot stack both timeframes' full landmark sets: at most one
+    liquidity line above and one below (the nearer pool, the parent
+    winning a confluence), and at most one POI zone.  Everything is
+    inferred from candles; ``live_effect`` is ``none`` throughout.
+    """
+    price = current.last_close
+    cur = _landmarks(current, price)
+    out: Dict = {
+        "current": cur, "higher": None,
+        "higher_timeframe": higher_timeframe,
+        "unavailable_reason": None,
+        "interaction": None,
+        "drawn_liquidity": [], "drawn_poi": None,
+        "hidden_liquidity_count": 0, "hidden_poi_count": 0,
+        "inferred": True, "live_effect": "none",
+    }
+    if higher is None:
+        out["unavailable_reason"] = (
+            "no_higher_timeframe" if higher_timeframe is None
+            else "higher_timeframe_no_candles")
+        drawn = [p for p in (cur["liquidity_above"],
+                             cur["liquidity_below"]) if p]
+        for pool in drawn:
+            pool = dict(pool)
+            pool["source_timeframes"] = [pool["timeframe"]]
+            pool["confluent"] = False
+            out["drawn_liquidity"].append(pool)
+        out["drawn_poi"] = cur["poi"]
+        return out
+
+    high = _landmarks(higher, price)
+    out["higher"] = high
+
+    # Trend alignment: parent intermediate trend vs local micro trend.
+    parent_trend = higher.intermediate_trend
+    local_trend = current.micro_trend
+    if TrendDirection.SIDEWAYS in (parent_trend, local_trend):
+        alignment = "neutral"
+    elif parent_trend is local_trend:
+        alignment = "aligned"
+    else:
+        alignment = "counter"
+
+    # POI interaction: local zone nested in / overlapping / separate
+    # from the parent zone.
+    cur_poi, high_poi = cur["poi"], high["poi"]
+    if cur_poi and high_poi:
+        if (high_poi["bottom"] <= cur_poi["bottom"]
+                and cur_poi["top"] <= high_poi["top"]):
+            poi_relation = "nested"
+        elif cur_poi["bottom"] <= high_poi["top"] \
+                and high_poi["bottom"] <= cur_poi["top"]:
+            poi_relation = "overlapping"
+        else:
+            poi_relation = "separate"
+    elif high_poi:
+        poi_relation = "higher_only"
+    elif cur_poi:
+        poi_relation = "current_only"
+    else:
+        poi_relation = "none"
+
+    # Liquidity confluence per side + the one drawn line per side.
+    tolerance = max(0.25 * higher.atr, 0.4 * current.atr)
+    confluence: Dict[str, str] = {}
+    total_pools = 0
+    for side in ("above", "below"):
+        cur_pool = cur[f"liquidity_{side}"]
+        high_pool = high[f"liquidity_{side}"]
+        total_pools += bool(cur_pool) + bool(high_pool)
+        if cur_pool and high_pool:
+            confluent = abs(cur_pool["price"]
+                            - high_pool["price"]) <= tolerance
+            confluence[side] = "confluent" if confluent else "separate"
+            # Parent wins a confluence (one line, both timeframes
+            # named); otherwise the nearer pool is the immediate draw
+            # and the parent pool stays named in the hierarchy card.
+            chosen = high_pool if confluent else min(
+                (cur_pool, high_pool), key=lambda p: p["distance"])
+        elif high_pool or cur_pool:
+            confluent = False
+            confluence[side] = "higher_only" if high_pool \
+                else "current_only"
+            chosen = high_pool or cur_pool
+        else:
+            confluence[side] = "none"
+            continue
+        drawn = dict(chosen)
+        drawn["confluent"] = confluent
+        drawn["source_timeframes"] = (
+            [current.timeframe, higher.timeframe] if confluent
+            else [chosen["timeframe"]])
+        out["drawn_liquidity"].append(drawn)
+    out["hidden_liquidity_count"] = total_pools - len(
+        out["drawn_liquidity"])
+
+    # One drawn POI zone: the parent zone when price is inside or
+    # near it (context is live), else the local zone, else the parent.
+    if high_poi and (high_poi["price_relation"] == "inside"
+                     or high_poi["distance"] <= higher.atr):
+        out["drawn_poi"] = high_poi
+    elif cur_poi:
+        out["drawn_poi"] = cur_poi
+    else:
+        out["drawn_poi"] = high_poi
+    out["hidden_poi_count"] = (bool(cur_poi) + bool(high_poi)
+                               - bool(out["drawn_poi"]))
+
+    out["interaction"] = {
+        "trend_alignment": alignment,
+        "parent_trend": parent_trend.value,
+        "local_trend": local_trend.value,
+        "poi_relation": poi_relation,
+        "price_vs_higher_poi": (high_poi["price_relation"]
+                                if high_poi else None),
+        "liquidity_confluence": confluence,
+        "current_structure_break": current.internal_break,
+        "higher_structure_break": higher.internal_break,
+        "inferred": True, "live_effect": "none",
+    }
+    return out
+
+
+# ===========================================================================
 # Main builder
 # ===========================================================================
 
 
 def build_market_context(candles: Sequence[Candle], symbol: str = "XAUUSD",
-                         timeframe: str = "M15") -> MarketContext:
+                         timeframe: str = "M15",
+                         higher_candles: Optional[Sequence[Candle]] = None,
+                         higher_timeframe: Optional[str] = None
+                         ) -> MarketContext:
     """Run the full market-read pipeline over the supplied candle buffer."""
     atr = (_atr(candles, 40) or 1.0) if candles else 1.0
     closes = [c.close for c in candles]
@@ -346,6 +543,10 @@ def build_market_context(candles: Sequence[Candle], symbol: str = "XAUUSD",
     ctx.score_breakdown = _score(ctx)
     ctx.context_score = int(round(ctx.score_breakdown["total"]))
     ctx.market_story = _story(ctx)
+    higher_ctx = (build_market_context(list(higher_candles), symbol,
+                                       higher_timeframe or timeframe)
+                  if higher_candles else None)
+    ctx.smc_hierarchy = _smc_hierarchy(ctx, higher_ctx, higher_timeframe)
     return ctx
 
 

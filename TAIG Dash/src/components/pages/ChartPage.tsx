@@ -6,13 +6,14 @@ import type {
   VenueCandlesPayload,
   ChartExternalEvidenceResponse,
   ChartLivePrice,
+  ChartLiquidityLandmark,
   ChartPatternOverlay,
   ChartPatterns,
+  ChartPoiLandmark,
   ChartProvenance,
   ChartStrategy,
   ChartTimeframes,
   ChartTimelineEvent,
-  ChartZone,
   EvidenceRow,
   Language,
   MarketContext,
@@ -108,9 +109,19 @@ const T = {
     structureExt: "External structure",
     premium: "Range position (premium/discount)",
     compression: "Compression",
-    liq: "Levels inferred from candles",
+    liq: "Liquidity + SMC/ICT hierarchy",
     inferredNote: "Inferred from these candles — not observed orders, order-book depth, or stop data.",
-    poi: "Point of interest (inferred, same timeframe)",
+    poi: "SMC/ICT point of interest (inferred)",
+    poiSource: "Levels inferred from candles — each landmark labelled by its source timeframe; the parent timeframe sets context, this timeframe is the focus.",
+    aligned: "aligned with parent trend",
+    counter: "counter to parent trend",
+    neutralAlign: "parent trend neutral",
+    nestedPoi: "local POI nested in parent POI",
+    overlappingPoi: "POIs overlapping",
+    separatePoi: "POIs separate",
+    confluent: "liquidity confluent across timeframes",
+    separateLiq: "liquidity separate per timeframe",
+    hiddenLandmarks: "landmarks hidden by the hierarchy budget",
     s: "Support (inferred)",
     r: "Resistance (inferred)",
     bb: "Above price (inferred)",
@@ -149,14 +160,14 @@ const T = {
     completed: "completed",
     broken: "broken",
     layers: "Chart layers",
-    layerLevels: "Nearest levels",
+    layerLevels: "Liquidity hierarchy",
     layerCurrent: "Current patterns",
     layerHigher: "Higher-timeframe zones",
     layerHarmonic: "Harmonic",
     layerLabels: "Point labels",
-    layerPoi: "Point of interest",
+    layerPoi: "SMC/ICT POI",
     layerBroken: "Broken patterns",
-    cleanDefault: "Hierarchy: one higher-timeframe context zone + one current-timeframe focus, last 120 candles; harmonic, broken and point labels stay hidden until enabled.",
+    cleanDefault: "Hierarchy: one context zone (parent pattern or SMC/ICT POI) + one current-timeframe focus + nearest inferred liquidity above/below, last 120 candles; harmonic, broken and point labels stay hidden until enabled.",
     hiddenPatterns: "hidden by the clean default",
   },
   ar: {
@@ -219,9 +230,19 @@ const T = {
     structureExt: "البنية الخارجية",
     premium: "موقع النطاق (بريميوم/خصم)",
     compression: "الانضغاط",
-    liq: "مستويات مستنتجة من الشموع",
+    liq: "تسلسل السيولة ومعالم SMC/ICT",
     inferredNote: "مستنتجة من هذه الشموع — ليست أوامر مرصودة ولا عمق دفتر أوامر ولا بيانات وقف.",
-    poi: "نقطة اهتمام مستنتجة (نفس الإطار)",
+    poi: "نقطة اهتمام SMC/ICT مستنتجة",
+    poiSource: "مستويات مستنتجة من الشموع — كل معلم موسوم بفريمه المصدر؛ الفريم الأعلى يضع السياق وهذا الفريم هو التركيز.",
+    aligned: "متوافق مع اتجاه الفريم الأعلى",
+    counter: "معاكس لاتجاه الفريم الأعلى",
+    neutralAlign: "اتجاه الفريم الأعلى محايد",
+    nestedPoi: "نقطة الاهتمام المحلية داخل منطقة الفريم الأعلى",
+    overlappingPoi: "منطقتا الاهتمام متداخلتان",
+    separatePoi: "منطقتا الاهتمام منفصلتان",
+    confluent: "السيولة ملتقيّة عبر الفريمات",
+    separateLiq: "السيولة منفصلة لكل فريم",
+    hiddenLandmarks: "معالم مخفية بميزانية التسلسل",
     s: "دعم (مستنتج)",
     r: "مقاومة (مستنتجة)",
     bb: "فوق السعر (مستنتج)",
@@ -260,14 +281,14 @@ const T = {
     completed: "مكتمل",
     broken: "مكسور",
     layers: "طبقات الشارت",
-    layerLevels: "أقرب المستويات",
+    layerLevels: "تسلسل السيولة",
     layerCurrent: "نماذج الفريم الحالي",
     layerHigher: "مناطق الفريم الأعلى",
     layerHarmonic: "الهارمونيك",
     layerLabels: "تسميات النقاط",
-    layerPoi: "نقطة الاهتمام",
+    layerPoi: "منطقة SMC/ICT",
     layerBroken: "النماذج المكسورة",
-    cleanDefault: "التسلسل: منطقة سياق واحدة من الفريم الأعلى + تركيز واحد من الفريم الحالي، وآخر 120 شمعة؛ الهارمونيك والمكسور وتسميات النقاط مخفية حتى تفعيلها.",
+    cleanDefault: "التسلسل: منطقة سياق واحدة (نموذج الفريم الأعلى أو منطقة SMC/ICT) + تركيز واحد من الفريم الحالي + أقرب سيولة مستنتجة فوق/تحت، وآخر 120 شمعة؛ الهارمونيك والمكسور وتسميات النقاط مخفية حتى تفعيلها.",
     hiddenPatterns: "مخفي بالوضع النظيف الافتراضي",
   },
 } as const;
@@ -372,7 +393,7 @@ const DEFAULT_CHART_LAYERS: ChartLayers = {
   higher: true,
   harmonic: false,
   labels: false,
-  poi: false,
+  poi: true,
   broken: false,
 };
 
@@ -422,17 +443,9 @@ function selectDrawnPatterns(
   return [...higher, ...focus].slice(0, MAX_DRAWN_PATTERNS);
 }
 
-function nearestLevel(zones: ChartZone[], price: number | null): ChartZone[] {
-  if (!zones.length) return [];
-  if (price == null) return [zones[0]];
-  return [[...zones].sort(
-    (a, b) => Math.abs(a.price - price) - Math.abs(b.price - price))[0]];
-}
-
 function ChartCanvas({
   candles,
-  sup,
-  res,
+  liquidity,
   poi,
   patterns,
   showLabels,
@@ -441,9 +454,8 @@ function ChartCanvas({
   resetKey,
 }: {
   candles: ChartCandle[];
-  sup: ChartZone[];
-  res: ChartZone[];
-  poi: { top: number; bottom: number; type: string; side: string } | null;
+  liquidity: ChartLiquidityLandmark[];
+  poi: ChartPoiLandmark | null;
   patterns: ChartPatternOverlay[];
   showLabels: boolean;
   timeframe: string;
@@ -532,8 +544,12 @@ function ChartCanvas({
     }
   }, [candles, timeframe, resetKey]);
 
-  // Zones/liquidity/POI as price lines on the same series: removed then re-added
-  // so a refresh can move a level without leaving the old one behind.
+  // Liquidity hierarchy + SMC/ICT POI as price lines: at most one
+  // inferred liquidity line above and one below (the nearer pool
+  // across timeframes, the parent winning a confluence and naming
+  // both), plus one POI zone.  Support/resistance are the same
+  // clustered swings these pools derive from, so they are not drawn
+  // again as duplicate lines.
   useEffect(() => {
     const series = seriesRef.current;
     if (!series) return;
@@ -546,16 +562,19 @@ function ChartCanvas({
       }));
     };
 
-    // Liquidity levels are derived from these same support/resistance
-    // zones at the same prices, so they are named in the one line's
-    // title instead of drawn as a second line on top of it.
-    for (const z of sup) add(z.price, SUPPORT, LineStyle.Dotted, rtl ? `دعم ${z.touches}×` : `S ${z.touches}×`);
-    for (const z of res) add(z.price, RESISTANCE, LineStyle.Dotted, rtl ? `مقاومة ${z.touches}×` : `R ${z.touches}×`);
-    if (poi) {
-      add(poi.top, POI, LineStyle.Dashed, rtl ? `منطقة مستنتجة ${poi.type}` : `inferred ${poi.type}`);
-      add(poi.bottom, POI, LineStyle.Dashed, rtl ? `منطقة مستنتجة ${poi.type}` : `inferred ${poi.type}`);
+    for (const pool of liquidity) {
+      const sources = (pool.source_timeframes ?? [pool.timeframe]).join("+");
+      add(pool.price,
+        pool.side === "above" ? RESISTANCE : SUPPORT,
+        LineStyle.Dotted,
+        `${sources} ${pool.side === "above" ? "▲" : "▼"} ${pool.touches}×`);
     }
-  }, [sup, res, poi, rtl, timeframe]);
+    if (poi) {
+      const label = `${poi.timeframe} ${poi.type === "fvg" ? "FVG" : "OB"}`;
+      add(poi.top, POI, LineStyle.Dashed, label);
+      add(poi.bottom, POI, LineStyle.Dashed, label);
+    }
+  }, [liquidity, poi, rtl, timeframe]);
 
   // Pattern overlays: anchor-to-anchor line series + pivot markers.
   // Coordinates come from the server inference over these candles;
@@ -613,7 +632,9 @@ function ChartCanvas({
       // own zone boundaries stay hidden -- four horizontal lines across
       // two timeframes read as clutter, not hierarchy.
       const zone = pattern.projection
-        ? { top: pattern.projection.zone_top, bottom: pattern.projection.zone_bottom }
+        ? poi
+          ? null
+          : { top: pattern.projection.zone_top, bottom: pattern.projection.zone_bottom }
         : hasProjectedZone
           ? null
           : pattern.zone;
@@ -654,7 +675,7 @@ function ChartCanvas({
     }
     markers.sort((a, b) => String(a.time).localeCompare(String(b.time)));
     createSeriesMarkers(series, markers);
-  }, [patterns, candles, timeframe, showLabels]);
+  }, [patterns, candles, timeframe, showLabels, poi]);
 
   return (
     <div
@@ -1008,7 +1029,6 @@ export default function ChartPage({ lang }: { lang: Language }) {
     patterns?.patterns ?? [], layers, visibleCandles[0]?.time ?? 0);
   const hiddenPatternCount = Math.max(
     0, (patterns?.patterns.length ?? 0) - drawnPatterns.length);
-  const lastClose = candles.length ? candles[candles.length - 1].close : null;
   const layerToggles: { key: keyof ChartLayers; label: string }[] = [
     { key: "levels", label: t.layerLevels },
     { key: "current", label: t.layerCurrent },
@@ -1144,9 +1164,8 @@ export default function ChartPage({ lang }: { lang: Language }) {
             )}
             <ChartCanvas
               candles={visibleCandles}
-              sup={layers.levels ? nearestLevel(ctx?.support_zones ?? [], lastClose) : []}
-              res={layers.levels ? nearestLevel(ctx?.resistance_zones ?? [], lastClose) : []}
-              poi={layers.poi && ctx?.htf_poi ? { top: ctx.htf_poi.top, bottom: ctx.htf_poi.bottom, type: ctx.htf_poi.type, side: ctx.htf_poi.side } : null}
+              liquidity={layers.levels ? ctx?.smc_hierarchy?.drawn_liquidity ?? [] : []}
+              poi={layers.poi ? ctx?.smc_hierarchy?.drawn_poi ?? null : null}
               patterns={drawnPatterns}
               showLabels={layers.labels}
               timeframe={timeframe}
@@ -1155,9 +1174,9 @@ export default function ChartPage({ lang }: { lang: Language }) {
             />
             {ctx && (
               <div style={{ display: "flex", flexWrap: "wrap", gap: 6, padding: "0.35rem 0.6rem", borderTop: "1px solid var(--border)", textAlign: "center", justifyContent: rtl ? "right" : "left" }}>
-                <ZoneLegend color={SUPPORT} label={t.s} />
-                <ZoneLegend color={RESISTANCE} label={t.r} />
-                {layers.poi && ctx.htf_poi && <ZoneLegend color={POI} label={t.poi} />}
+                <ZoneLegend color={RESISTANCE} label={t.bb} />
+                <ZoneLegend color={SUPPORT} label={t.sb} />
+                {layers.poi && ctx.smc_hierarchy?.drawn_poi && <ZoneLegend color={POI} label={`${ctx.smc_hierarchy.drawn_poi.timeframe} ${t.poi}`} />}
                 <span style={{ fontSize: "0.68rem", color: "var(--muted-foreground)", fontFamily: ff(lang) }}>{t.inferredNote}</span>
               </div>
             )}
@@ -1325,42 +1344,63 @@ export default function ChartPage({ lang }: { lang: Language }) {
 
                 <Card>
                   <SectionLabel lang={lang}>{t.liq}</SectionLabel>
-                  <div style={{ fontSize: "0.68rem", color: "var(--muted-foreground)", fontFamily: ff(lang), marginBottom: 6 }}>{t.inferredNote}</div>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: "0.72rem" }}>
-                    {ctx.buy_side_liquidity.map((l, i) => (
-                      <div key={`b${i}`} style={{ display: "flex", justifyContent: "space-between" }}>
-                        <span style={{ color: BUY_LIQ }}>▲ {t.bb}</span>
-                        <span style={{ fontFamily: "var(--font-mono)" }}>{l.price.toFixed(3)} · {l.touches}×</span>
-                      </div>
-                    ))}
-                    {ctx.sell_side_liquidity.map((l, i) => (
-                      <div key={`s${i}`} style={{ display: "flex", justifyContent: "space-between" }}>
-                        <span style={{ color: SELL_LIQ }}>▼ {t.sb}</span>
-                        <span style={{ fontFamily: "var(--font-mono)" }}>{l.price.toFixed(3)} · {l.touches}×</span>
-                      </div>
-                    ))}
-                    {!ctx.buy_side_liquidity.length && !ctx.sell_side_liquidity.length && (
-                      <span style={{ color: "var(--muted-foreground)" }}>None</span>
-                    )}
-                  </div>
-                  <DividerLine />
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <span style={{ fontSize: "0.75rem", color: "var(--muted-foreground)", fontFamily: ff(lang) }}>
-                      {t.s} · {ctx.support_zones.length} | {t.r} · {ctx.resistance_zones.length}
-                    </span>
-                    {ctx.htf_poi && (
-                      <StateChip
-                        label={`${ctx.htf_poi.type} · ${ctx.htf_poi.side}`}
-                        color={POI}
-                      />
-                    )}
-                  </div>
+                  <div style={{ fontSize: "0.68rem", color: "var(--muted-foreground)", fontFamily: ff(lang), marginBottom: 6 }}>{t.poiSource} {t.inferredNote}</div>
+                  {ctx.smc_hierarchy ? (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: "0.72rem" }}>
+                      {[ctx.smc_hierarchy.higher, ctx.smc_hierarchy.current]
+                        .filter(Boolean)
+                        .map((landmarks) => (
+                          <div key={landmarks!.timeframe} style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                            <span style={{ fontFamily: "var(--font-mono)", color: "#c9a227" }}>{landmarks!.timeframe}</span>
+                            {landmarks!.liquidity_above && (
+                              <div style={{ display: "flex", justifyContent: "space-between" }}>
+                                <span style={{ color: BUY_LIQ }}>▲ {t.bb}</span>
+                                <span style={{ fontFamily: "var(--font-mono)" }}>{landmarks!.liquidity_above.price.toFixed(3)} · {landmarks!.liquidity_above.touches}×</span>
+                              </div>
+                            )}
+                            {landmarks!.liquidity_below && (
+                              <div style={{ display: "flex", justifyContent: "space-between" }}>
+                                <span style={{ color: SELL_LIQ }}>▼ {t.sb}</span>
+                                <span style={{ fontFamily: "var(--font-mono)" }}>{landmarks!.liquidity_below.price.toFixed(3)} · {landmarks!.liquidity_below.touches}×</span>
+                              </div>
+                            )}
+                            {landmarks!.poi && (
+                              <div style={{ display: "flex", justifyContent: "space-between" }}>
+                                <span style={{ color: POI }}>{landmarks!.poi.type === "fvg" ? "FVG" : "OB"} · {landmarks!.poi.side}</span>
+                                <span style={{ fontFamily: "var(--font-mono)" }}>{landmarks!.poi.bottom.toFixed(3)}–{landmarks!.poi.top.toFixed(3)}</span>
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      {ctx.smc_hierarchy.interaction && (
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 2 }}>
+                          <StateChip
+                            label={ctx.smc_hierarchy.interaction.trend_alignment === "aligned" ? t.aligned : ctx.smc_hierarchy.interaction.trend_alignment === "counter" ? t.counter : t.neutralAlign}
+                            color={ctx.smc_hierarchy.interaction.trend_alignment === "aligned" ? "#22c55e" : ctx.smc_hierarchy.interaction.trend_alignment === "counter" ? "#f87171" : "#64748b"}
+                          />
+                          {ctx.smc_hierarchy.interaction.poi_relation === "nested" && <StateChip label={t.nestedPoi} color="#c9a227" />}
+                          {ctx.smc_hierarchy.interaction.poi_relation === "overlapping" && <StateChip label={t.overlappingPoi} color="#f59e0b" />}
+                          {ctx.smc_hierarchy.interaction.poi_relation === "separate" && <StateChip label={t.separatePoi} color="#64748b" />}
+                          {Object.values(ctx.smc_hierarchy.interaction.liquidity_confluence).includes("confluent")
+                            ? <StateChip label={t.confluent} color="#c9a227" />
+                            : <StateChip label={t.separateLiq} color="#64748b" />}
+                        </div>
+                      )}
+                      {(ctx.smc_hierarchy.hidden_liquidity_count + ctx.smc_hierarchy.hidden_poi_count) > 0 && (
+                        <span style={{ fontSize: "0.68rem", color: "var(--muted-foreground)", fontFamily: ff(lang) }}>
+                          {ctx.smc_hierarchy.hidden_liquidity_count + ctx.smc_hierarchy.hidden_poi_count} {t.hiddenLandmarks}
+                        </span>
+                      )}
+                    </div>
+                  ) : (
+                    <span style={{ fontSize: "0.72rem", color: "var(--muted-foreground)", fontFamily: ff(lang) }}>—</span>
+                  )}
                 </Card>
 
                 <Card>
                   <SectionLabel lang={lang}>{t.story}</SectionLabel>
                   <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                    {ctx.market_story.map((s) => (
+                    {ctx.market_story.filter((s) => !["support", "resistance", "liquidity_buy", "liquidity_sell", "poi"].includes(s.id)).map((s) => (
                       <div
                         key={s.id}
                         style={{

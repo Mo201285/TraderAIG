@@ -13265,15 +13265,11 @@ def _chart_live_price(candles, provenance) -> Optional[Dict]:
     }
 
 
-def _mtf_chart_patterns(symbol: str, timeframe: str, candles) -> Dict:
+def _mtf_chart_patterns(symbol: str, timeframe: str, candles,
+                        higher_candles=(), higher_prov=None) -> Dict:
     """Current + higher-timeframe projected pattern overlays."""
-    from intelligence.chart_patterns import (
-        build_mtf_chart_patterns, higher_timeframe)
+    from intelligence.chart_patterns import build_mtf_chart_patterns
 
-    parent = higher_timeframe(timeframe)
-    higher_candles, higher_prov = ([], None)
-    if parent:
-        higher_candles, higher_prov = _chart_candles(symbol, parent, 300)
     return build_mtf_chart_patterns(
         list(candles), timeframe, list(higher_candles), higher_prov)
 
@@ -13300,7 +13296,17 @@ def chart_context(symbol: str = "XAUUSD", timeframe: str = "M5",
                 "context": None, "provenance": provenance,
                 "live_price": None, "patterns": None,
                 "cex_status": _cex_status_compact()}
-    ctx = build_market_context(list(candles), symbol, timeframe)
+    # The parent timeframe is fetched once and shared: its patterns
+    # project as zones and its liquidity/SMC-ICT landmarks interact
+    # with this timeframe's in the hierarchy read.
+    from intelligence.chart_patterns import higher_timeframe
+    parent = higher_timeframe(timeframe)
+    higher_candles, higher_prov = ([], None)
+    if parent:
+        higher_candles, higher_prov = _chart_candles(symbol, parent, 300)
+    ctx = build_market_context(
+        list(candles), symbol, timeframe,
+        higher_candles=list(higher_candles), higher_timeframe=parent)
     return {
         "ok": True,
         "symbol": symbol,
@@ -13318,7 +13324,8 @@ def chart_context(symbol: str = "XAUUSD", timeframe: str = "M5",
         # Pattern overlays: current timeframe plus the higher
         # timeframe's patterns projected as zones onto this smaller
         # timeframe, inferred from candles, live_effect none.
-        "patterns": _mtf_chart_patterns(symbol, timeframe, candles),
+        "patterns": _mtf_chart_patterns(
+            symbol, timeframe, candles, higher_candles, higher_prov),
         "live_price": _chart_live_price(candles, provenance),
         # Where these bars came from: MT5 venue primary, TwelveData
         # fallback named in provenance (28.6 read path unchanged for

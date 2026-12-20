@@ -69,6 +69,13 @@ def test_chart_context_returns_candles_and_context(monkeypatch):
     assert ctx["technical_indicators"]["method"] == "technical_indicators_v1"
     assert ctx["technical_indicators"]["as_of"] == body["candles"][-1]["time"]
     assert body["mt5_status"]["connected"] is True
+    hierarchy = ctx["smc_hierarchy"]
+    assert hierarchy["higher_timeframe"] == "M15"
+    assert hierarchy["higher"]["timeframe"] == "M15"
+    assert hierarchy["current"]["timeframe"] == "M5"
+    assert len(hierarchy["drawn_liquidity"]) <= 2
+    assert hierarchy["inferred"] is True
+    assert hierarchy["live_effect"] == "none"
 
 
 def test_chart_context_bars_clamped(monkeypatch):

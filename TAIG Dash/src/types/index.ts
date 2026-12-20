@@ -676,6 +676,70 @@ export interface ChartHtfPoi {
   bottom: number;
 }
 
+// Liquidity + SMC/ICT landmarks across the selected timeframe and its
+// parent, with their interaction classified server-side.  Every
+// landmark is inferred from candles and labelled by source timeframe.
+export interface ChartLiquidityLandmark {
+  side: "above" | "below";
+  timeframe: string;
+  price: number;
+  touches: number;
+  distance: number;
+  distance_atr: number | null;
+  inferred: boolean;
+  live_effect: string;
+  confluent?: boolean;
+  source_timeframes?: string[];
+}
+
+export interface ChartPoiLandmark {
+  timeframe: string;
+  type: "fvg" | "order_block";
+  side: string;
+  top: number;
+  bottom: number;
+  price_relation: "inside" | "above" | "below";
+  distance: number;
+  inferred: boolean;
+  live_effect: string;
+}
+
+export interface ChartSmcLandmarks {
+  timeframe: string;
+  liquidity_above: ChartLiquidityLandmark | null;
+  liquidity_below: ChartLiquidityLandmark | null;
+  poi: ChartPoiLandmark | null;
+  structure_break: string;
+  premium_discount: number;
+  inferred: boolean;
+  live_effect: string;
+}
+
+export interface ChartSmcHierarchy {
+  current: ChartSmcLandmarks;
+  higher: ChartSmcLandmarks | null;
+  higher_timeframe: string | null;
+  unavailable_reason: string | null;
+  interaction: {
+    trend_alignment: "aligned" | "counter" | "neutral";
+    parent_trend: string;
+    local_trend: string;
+    poi_relation: string;
+    price_vs_higher_poi: string | null;
+    liquidity_confluence: Record<string, string>;
+    current_structure_break: string;
+    higher_structure_break: string;
+    inferred: boolean;
+    live_effect: string;
+  } | null;
+  drawn_liquidity: ChartLiquidityLandmark[];
+  drawn_poi: ChartPoiLandmark | null;
+  hidden_liquidity_count: number;
+  hidden_poi_count: number;
+  inferred: boolean;
+  live_effect: string;
+}
+
 export interface TechnicalIndicators {
   method: string;
   as_of: number | null;
@@ -730,6 +794,7 @@ export interface MarketContext {
   context_score: number;
   score_breakdown: Record<string, number>;
   technical_indicators?: TechnicalIndicators;
+  smc_hierarchy?: ChartSmcHierarchy | null;
 }
 
 // Where the chart's bars came from. This is the shared MarketPlane read (28.6),

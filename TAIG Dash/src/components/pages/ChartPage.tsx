@@ -5,7 +5,6 @@ import type {
   MirrorResponse,
   VenueCandlesPayload,
   ChartExternalEvidenceResponse,
-  ChartLiquidity,
   ChartLivePrice,
   ChartPatternOverlay,
   ChartPatterns,
@@ -149,6 +148,16 @@ const T = {
     forming: "forming",
     completed: "completed",
     broken: "broken",
+    layers: "Chart layers",
+    layerLevels: "Nearest levels",
+    layerCurrent: "Current patterns",
+    layerHigher: "Higher-timeframe zones",
+    layerHarmonic: "Harmonic",
+    layerLabels: "Point labels",
+    layerPoi: "Point of interest",
+    layerBroken: "Broken patterns",
+    cleanDefault: "Clean default: at most 3 drawn patterns, last 120 candles; broken and point labels are hidden until enabled.",
+    hiddenPatterns: "hidden by the clean default",
   },
   ar: {
     title: "الشارت / قراءة السوق",
@@ -250,6 +259,16 @@ const T = {
     forming: "قيد التشكل",
     completed: "مكتمل",
     broken: "مكسور",
+    layers: "طبقات الشارت",
+    layerLevels: "أقرب المستويات",
+    layerCurrent: "نماذج الفريم الحالي",
+    layerHigher: "مناطق الفريم الأعلى",
+    layerHarmonic: "الهارمونيك",
+    layerLabels: "تسميات النقاط",
+    layerPoi: "نقطة الاهتمام",
+    layerBroken: "النماذج المكسورة",
+    cleanDefault: "الوضع النظيف الافتراضي: 3 نماذج مرسومة كحد أقصى وآخر 120 شمعة؛ المكسور وتسميات النقاط مخفية حتى تفعيلها.",
+    hiddenPatterns: "مخفي بالوضع النظيف الافتراضي",
   },
 } as const;
 
@@ -329,14 +348,91 @@ function chartTime(c: ChartCandle, timeframe: string): UTCTimestamp | string {
   return c.time as UTCTimestamp;
 }
 
+// Clean chart default (2026-12-20): the chart was drawing every layer at
+// once -- up to 22 patterns across both timeframes plus duplicated
+// support/liquidity lines and every point label. Drawing is now capped
+// and layered; the full inferred set stays available behind toggles and
+// in the pattern cards' hidden count. Inference itself is unchanged.
+const CHART_VISIBLE_CANDLES = 120;
+const MAX_DRAWN_PATTERNS = 3;
+
+type ChartLayers = {
+  levels: boolean;
+  current: boolean;
+  higher: boolean;
+  harmonic: boolean;
+  labels: boolean;
+  poi: boolean;
+  broken: boolean;
+};
+
+const DEFAULT_CHART_LAYERS: ChartLayers = {
+  levels: true,
+  current: true,
+  higher: true,
+  harmonic: true,
+  labels: false,
+  poi: false,
+  broken: false,
+};
+
+function patternEndTime(pattern: ChartPatternOverlay): number {
+  return pattern.points.reduce((latest, point) => Math.max(latest, point.time), 0);
+}
+
+function selectDrawnPatterns(
+  patterns: ChartPatternOverlay[],
+  layers: ChartLayers,
+  visibleStartTime: number,
+): ChartPatternOverlay[] {
+  const eligible = patterns.filter((pattern) =>
+    (layers.broken || pattern.state !== "broken")
+    && patternEndTime(pattern) >= visibleStartTime);
+  // Dedupe repeated family/direction structures (current and projected
+  // separately), keeping only the most recent of each.
+  const byFamilyDirection = new Map<string, ChartPatternOverlay>();
+  for (const pattern of eligible) {
+    const key = `${pattern.projection ? "higher" : "current"}|${pattern.family}|${pattern.direction}`;
+    const kept = byFamilyDirection.get(key);
+    if (!kept || patternEndTime(pattern) > patternEndTime(kept)) {
+      byFamilyDirection.set(key, pattern);
+    }
+  }
+  const deduped = [...byFamilyDirection.values()].sort(
+    (a, b) => patternEndTime(b) - patternEndTime(a));
+  const formingFirst = (list: ChartPatternOverlay[]) =>
+    [...list].sort((a, b) =>
+      Number(b.state === "forming") - Number(a.state === "forming")
+      || patternEndTime(b) - patternEndTime(a));
+  const higher = layers.higher
+    ? formingFirst(deduped.filter((pattern) => pattern.projection)).slice(0, 1)
+    : [];
+  const current = layers.current
+    ? formingFirst(deduped.filter(
+        (pattern) => !pattern.projection && pattern.family !== "harmonic")).slice(0, 1)
+    : [];
+  const harmonic = layers.harmonic
+    ? formingFirst(deduped.filter(
+        (pattern) => !pattern.projection && pattern.family === "harmonic"
+          && pattern.state === "forming")).slice(0, 1)
+    : [];
+  return [...higher, ...current, ...harmonic].slice(0, MAX_DRAWN_PATTERNS);
+}
+
+function nearestLevel(zones: ChartZone[], price: number | null): ChartZone[] {
+  if (!zones.length) return [];
+  if (price == null) return [zones[0]];
+  return [[...zones].sort(
+    (a, b) => Math.abs(a.price - price) - Math.abs(b.price - price))[0]];
+}
+
 function ChartCanvas({
   candles,
   sup,
   res,
-  buyLiq,
-  sellLiq,
   poi,
   patterns,
+  showLabels,
   timeframe,
   rtl,
   resetKey,
@@ -344,10 +440,9 @@ function ChartCanvas({
   candles: ChartCandle[];
   sup: ChartZone[];
   res: ChartZone[];
-  buyLiq: ChartLiquidity[];
-  sellLiq: ChartLiquidity[];
   poi: { top: number; bottom: number; type: string; side: string } | null;
   patterns: ChartPatternOverlay[];
+  showLabels: boolean;
   timeframe: string;
   rtl: boolean;
   resetKey: string;
@@ -448,15 +543,16 @@ function ChartCanvas({
       }));
     };
 
-    for (const z of sup) add(z.price, SUPPORT, LineStyle.Solid, `${rtl ? "دعم" : "S"} ${z.touches}×`);
-    for (const z of res) add(z.price, RESISTANCE, LineStyle.Solid, `${rtl ? "مقاومة" : "R"} ${z.touches}×`);
-    for (const l of buyLiq) add(l.price, BUY_LIQ, LineStyle.Dotted, rtl ? "فوق السعر (مستنتج)" : "above (inferred)");
-    for (const l of sellLiq) add(l.price, SELL_LIQ, LineStyle.Dotted, rtl ? "تحت السعر (مستنتج)" : "below (inferred)");
+    // Liquidity levels are derived from these same support/resistance
+    // zones at the same prices, so they are named in the one line's
+    // title instead of drawn as a second line on top of it.
+    for (const z of sup) add(z.price, SUPPORT, LineStyle.Solid, rtl ? `دعم / تحت السعر (مستنتج) ${z.touches}×` : `S / below (inferred) ${z.touches}×`);
+    for (const z of res) add(z.price, RESISTANCE, LineStyle.Solid, rtl ? `مقاومة / فوق السعر (مستنتج) ${z.touches}×` : `R / above (inferred) ${z.touches}×`);
     if (poi) {
       add(poi.top, POI, LineStyle.Dashed, rtl ? `منطقة مستنتجة ${poi.type}` : `inferred ${poi.type}`);
       add(poi.bottom, POI, LineStyle.Dashed, rtl ? `منطقة مستنتجة ${poi.type}` : `inferred ${poi.type}`);
     }
-  }, [sup, res, buyLiq, sellLiq, poi, rtl, timeframe]);
+  }, [sup, res, poi, rtl, timeframe]);
 
   // Pattern overlays: anchor-to-anchor line series + pivot markers.
   // Coordinates come from the server inference over these candles;
@@ -481,7 +577,9 @@ function ChartCanvas({
         : projected
           ? "#c9a227"
           : PATTERN_COLOR[pattern.family] ?? toneColors.info;
-      for (const line of pattern.lines) {
+      // A higher-timeframe pattern is drawn as its zone only on this
+      // smaller timeframe; its own lines/points stay on its timeframe.
+      for (const line of projected ? [] : pattern.lines) {
         const rawPoints = line.points
           .map((p) => ({
             time: chartTime(
@@ -507,8 +605,11 @@ function ChartCanvas({
         lineSeries.setData(points);
         patternSeriesRef.current.push(lineSeries);
       }
-      if (pattern.zone) {
-        for (const price of [pattern.zone.top, pattern.zone.bottom]) {
+      const zone = pattern.zone ?? (pattern.projection
+        ? { top: pattern.projection.zone_top, bottom: pattern.projection.zone_bottom }
+        : null);
+      if (zone) {
+        for (const price of [zone.top, zone.bottom]) {
           const zoneSeries = chart.addSeries(LineSeries, {
             color,
             lineWidth: projected ? 2 : 1,
@@ -530,7 +631,7 @@ function ChartCanvas({
           }
         }
       }
-      for (const point of pattern.points) {
+      for (const point of showLabels && !projected ? pattern.points : []) {
         if (!point.label) continue;
         if (point.time < candles[0].time || point.time > candles[candles.length - 1].time) continue;
         markers.push({
@@ -544,7 +645,7 @@ function ChartCanvas({
     }
     markers.sort((a, b) => String(a.time).localeCompare(String(b.time)));
     createSeriesMarkers(series, markers);
-  }, [patterns, candles, timeframe]);
+  }, [patterns, candles, timeframe, showLabels]);
 
   return (
     <div
@@ -567,6 +668,7 @@ export default function ChartPage({ lang }: { lang: Language }) {
   const [timeframe, setTimeframe] = useState("M5");
   const [ctx, setCtx] = useState<MarketContext | null>(null);
   const [patterns, setPatterns] = useState<ChartPatterns | null>(null);
+  const [layers, setLayers] = useState<ChartLayers>(DEFAULT_CHART_LAYERS);
   const [livePrice, setLivePrice] = useState<ChartLivePrice | null>(null);
   const [candles, setCandles] = useState<ChartCandle[]>([]);
   const [mt5Connected, setMt5Connected] = useState<boolean | null>(null);
@@ -892,6 +994,22 @@ export default function ChartPage({ lang }: { lang: Language }) {
   const pdPct = Math.round(pd * 100);
   const pdTone = pd >= 0.3 ? "#f87171" : pd <= -0.3 ? "#22c55e" : "#64748b";
 
+  const visibleCandles = candles.slice(-CHART_VISIBLE_CANDLES);
+  const drawnPatterns = selectDrawnPatterns(
+    patterns?.patterns ?? [], layers, visibleCandles[0]?.time ?? 0);
+  const hiddenPatternCount = Math.max(
+    0, (patterns?.patterns.length ?? 0) - drawnPatterns.length);
+  const lastClose = candles.length ? candles[candles.length - 1].close : null;
+  const layerToggles: { key: keyof ChartLayers; label: string }[] = [
+    { key: "levels", label: t.layerLevels },
+    { key: "current", label: t.layerCurrent },
+    { key: "higher", label: t.layerHigher },
+    { key: "harmonic", label: t.layerHarmonic },
+    { key: "labels", label: t.layerLabels },
+    { key: "poi", label: t.layerPoi },
+    { key: "broken", label: t.layerBroken },
+  ];
+
   const trendRow = (label: string, v: string) => (
     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
       <span style={{ fontSize: "0.72rem", color: "var(--muted-foreground)", fontFamily: ff(lang) }}>{label}</span>
@@ -949,6 +1067,24 @@ export default function ChartPage({ lang }: { lang: Language }) {
             ↻ {t.refresh}
           </button>
         </div>
+        <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", marginTop: 8 }}>
+          <span style={{ fontSize: "0.7rem", fontFamily: ff(lang), color: "var(--muted-foreground)" }}>{t.layers}</span>
+          {layerToggles.map(({ key, label }) => (
+            <button
+              key={key}
+              aria-pressed={layers[key]}
+              onClick={() => setLayers((prev) => ({ ...prev, [key]: !prev[key] }))}
+              style={{
+                ...refreshStyle,
+                opacity: layers[key] ? 1 : 0.45,
+                borderColor: layers[key] ? "#c9a227" : "var(--border)",
+              }}
+            >
+              {label}
+            </button>
+          ))}
+          <span style={{ fontSize: "0.68rem", fontFamily: ff(lang), color: "var(--muted-foreground)" }}>{t.cleanDefault}</span>
+        </div>
       </Card>
 
       {!candles.length ? (
@@ -998,13 +1134,12 @@ export default function ChartPage({ lang }: { lang: Language }) {
               </div>
             )}
             <ChartCanvas
-              candles={candles}
-              sup={ctx?.support_zones ?? []}
-              res={ctx?.resistance_zones ?? []}
-              buyLiq={ctx?.buy_side_liquidity ?? []}
-              sellLiq={ctx?.sell_side_liquidity ?? []}
-              poi={ctx?.htf_poi ? { top: ctx.htf_poi.top, bottom: ctx.htf_poi.bottom, type: ctx.htf_poi.type, side: ctx.htf_poi.side } : null}
-              patterns={patterns?.patterns ?? []}
+              candles={visibleCandles}
+              sup={layers.levels ? nearestLevel(ctx?.support_zones ?? [], lastClose) : []}
+              res={layers.levels ? nearestLevel(ctx?.resistance_zones ?? [], lastClose) : []}
+              poi={layers.poi && ctx?.htf_poi ? { top: ctx.htf_poi.top, bottom: ctx.htf_poi.bottom, type: ctx.htf_poi.type, side: ctx.htf_poi.side } : null}
+              patterns={drawnPatterns}
+              showLabels={layers.labels}
               timeframe={timeframe}
               rtl={rtl}
               resetKey={`${symbol}|${timeframe}`}
@@ -1013,18 +1148,16 @@ export default function ChartPage({ lang }: { lang: Language }) {
               <div style={{ display: "flex", flexWrap: "wrap", gap: 6, padding: "0.35rem 0.6rem", borderTop: "1px solid var(--border)", textAlign: "center", justifyContent: rtl ? "right" : "left" }}>
                 <ZoneLegend color={SUPPORT} label={t.s} />
                 <ZoneLegend color={RESISTANCE} label={t.r} />
-                <ZoneLegend color={BUY_LIQ} label={t.bb} />
-                <ZoneLegend color={SELL_LIQ} label={t.sb} />
-                {ctx.htf_poi && <ZoneLegend color={POI} label={t.poi} />}
+                {layers.poi && ctx.htf_poi && <ZoneLegend color={POI} label={t.poi} />}
                 <span style={{ fontSize: "0.68rem", color: "var(--muted-foreground)", fontFamily: ff(lang) }}>{t.inferredNote}</span>
               </div>
             )}
             <div style={{ padding: "0.35rem 0.6rem", borderTop: "1px solid var(--border)" }}>
               <div style={{ fontSize: "0.72rem", fontWeight: 600, fontFamily: ff(lang) }}>{t.patterns}</div>
               <div style={{ fontSize: "0.68rem", color: "var(--muted-foreground)", fontFamily: ff(lang), margin: "2px 0 6px" }}>{t.patternsNote}</div>
-              {patterns?.patterns.length ? (
+              {drawnPatterns.length ? (
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                  {patterns.patterns.map((pattern, i) => (
+                  {drawnPatterns.map((pattern, i) => (
                     <StateChip
                       key={`${pattern.kind}-${i}`}
                       label={`${pattern.source_timeframe ?? timeframe} ${PATTERN_LABEL[pattern.kind]?.[rtl ? 1 : 0] ?? pattern.kind} · ${t[pattern.state]}${pattern.projection ? ` · ${pattern.projection.zone_bottom}–${pattern.projection.zone_top} · ${pattern.projection.price_relation === "inside_zone" ? t.insideZone : pattern.projection.price_relation === "above_zone" ? t.aboveZone : t.belowZone}` : ""}`}
@@ -1034,6 +1167,11 @@ export default function ChartPage({ lang }: { lang: Language }) {
                 </div>
               ) : (
                 <div style={{ fontSize: "0.7rem", color: "var(--muted-foreground)", fontFamily: ff(lang) }}>{t.noPatterns}</div>
+              )}
+              {hiddenPatternCount > 0 && (
+                <div style={{ fontSize: "0.68rem", color: "var(--muted-foreground)", fontFamily: ff(lang), marginTop: 4 }}>
+                  {hiddenPatternCount} {t.hiddenPatterns}
+                </div>
               )}
             </div>
           </Card>

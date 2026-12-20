@@ -4282,3 +4282,31 @@ def test_unified_okx_10usdt_model_card_is_plan_scoped_and_shadow():
     api_py = _read(REPO / "operations" / "api.py")
     assert '@app.get("/models/okx-10usdt")' in api_py
     assert "effective_entitlements" in api_py
+
+
+def test_chart_clean_default_caps_drawn_patterns_and_layers():
+    """Clean chart default (2026-12-20): at most 3 drawn patterns (one
+    higher-timeframe zone, one current, one forming harmonic), broken
+    patterns and point labels hidden by default, nearest support and
+    resistance only with liquidity merged into their titles instead of
+    duplicate lines, last 120 candles, and independent layer toggles.
+    The inference payload itself is unchanged."""
+    page = _strip_comments(
+        _read(DASH / "components" / "pages" / "ChartPage.tsx"))
+    for phrase in ("CHART_VISIBLE_CANDLES = 120",
+                   "MAX_DRAWN_PATTERNS = 3",
+                   "DEFAULT_CHART_LAYERS",
+                   "labels: false", "poi: false", "broken: false",
+                   "selectDrawnPatterns", "nearestLevel",
+                   "candles.slice(-CHART_VISIBLE_CANDLES)",
+                   "patterns={drawnPatterns}",
+                   "showLabels={layers.labels}",
+                   "aria-pressed={layers[key]}",
+                   "Clean default: at most 3 drawn patterns",
+                   "الوضع النظيف الافتراضي: 3 نماذج مرسومة كحد أقصى",
+                   "طبقات الشارت", "النماذج المكسورة"):
+        assert phrase in page, f"clean chart default missing: {phrase}"
+    # Higher-timeframe patterns draw as zone only, never their lines.
+    assert "projected ? [] : pattern.lines" in page
+    # No duplicate liquidity price lines on top of support/resistance.
+    assert "buyLiq" not in page and "sellLiq" not in page

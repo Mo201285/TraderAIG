@@ -998,10 +998,13 @@ def test_the_machine_token_may_read(client, monkeypatch):
     monkeypatch.setenv("TRADERAIG_AUTH", "1")
     monkeypatch.setenv("AUTH_SERVICE_TOKEN", "machine-token-value")
 
-    assert client.get("/users", headers={
+    assert client.get("/account", headers={
         "X-Service-Token": "machine-token-value"}).status_code == 200
-    assert client.get("/users", headers={
+    assert client.get("/account", headers={
         "X-Service-Token": "wrong-token"}).status_code == 401
+    # Users are admin-only (2026-12-20): the machine token is not an admin.
+    assert client.get("/users", headers={
+        "X-Service-Token": "machine-token-value"}).status_code == 403
 
 
 def test_the_provider_webhook_stays_reachable_without_a_session(client, monkeypatch):

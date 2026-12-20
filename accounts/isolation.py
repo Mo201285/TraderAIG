@@ -266,6 +266,8 @@ def is_operator(caller_user_id: Optional[str],
         user = service.get_user(caller_user_id)
     except Exception:
         return False
+    if user is not None and getattr(user, "banned", False):
+        return False
     return bool(user) and str(getattr(user, "email", "")).strip().lower() \
         in allowed
 

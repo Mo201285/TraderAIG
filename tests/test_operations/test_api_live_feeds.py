@@ -115,13 +115,17 @@ def test_recommendations_empty_board_ok(client):
     assert isinstance(r.json(), list)
 
 
-def test_list_users_shape(client):
-    r = client.get("/users")
-    assert r.status_code == 200
-    assert r.json() == []
+def test_list_users_shape(client, monkeypatch):
+    # Admin-only (2026-12-20): no session / non-admin sees no user list.
+    assert client.get("/users").status_code == 403
     client.post("/users", json={
         "email": "one@inst.com", "display_name": "One", "plan": "pro"})
-    users = client.get("/users").json()
+    assert client.get("/users").status_code == 403
+    monkeypatch.setenv("TRADERAIG_OPERATOR_EMAILS", "one@inst.com")
+    from governance.auth import auth as auth_svc
+    uid = api.identity.list_users()[0].user_id
+    headers = {"Authorization": f"Bearer {auth_svc.issue(uid)[0]}"}
+    users = client.get("/users", headers=headers).json()
     assert len(users) == 1
     u = users[0]
     assert u["email"] == "one@inst.com"

@@ -123,7 +123,9 @@ def _required_schema() -> dict[str, dict[str, str]]:
     return {
         "experiences": {"metadata_json": "TEXT DEFAULT '{}'", "owner_user_id": "TEXT"},
         "challenge_policies": {"payload_hash": "VARCHAR(64) DEFAULT ''"},
-        "users": {"password_hash": "TEXT", "password_set_at": "FLOAT"},
+        "users": {"password_hash": "TEXT", "password_set_at": "FLOAT",
+                  "banned_at": "FLOAT", "banned_reason": "TEXT",
+                  "pre_ban_status": "VARCHAR(32)"},
         # Per-account risk overrides; an empty object means the account inherits
         # its owner's policy. Additive so existing account ownership is intact.
         "accounts": {

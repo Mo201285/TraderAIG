@@ -406,6 +406,103 @@ const bybitTextStyle: React.CSSProperties = {
   minWidth: 0,
 };
 
+
+// Admin-only users/accounts + ban/unban + governance alerts. The admin
+// read is refused for non-admin sessions, so this card renders only for
+// the allowlisted admin. Ban blocks usage only: no account, clearance,
+// consent or worker moves. Alerts name missing requirements and
+// violations; they authorise nothing (live_effect none).
+function AdminUsersCard({ lang }: { lang: Language }) {
+  const en = lang === "en";
+  const [users, setUsers] = useState<
+    Awaited<ReturnType<typeof api.getAdminUsers>>["data"]["users"] | null
+  >(null);
+  const [alerts, setAlerts] = useState<
+    Awaited<ReturnType<typeof api.getGovernanceAlerts>>["data"] | null
+  >(null);
+  const [reason, setReason] = useState("");
+  const [note, setNote] = useState<string | null>(null);
+
+  const load = async () => {
+    const res = await api.getAdminUsers();
+    if (res.ok && res.source === "live") setUsers(res.data.users);
+    const al = await api.getGovernanceAlerts();
+    if (al.ok && al.source === "live") setAlerts(al.data);
+  };
+  useEffect(() => {
+    void load();
+  }, []);
+
+  if (!users) return null;
+
+  const act = async (userId: string, banned: boolean) => {
+    if (!banned && !reason.trim()) {
+      setNote(en ? "A ban requires a written reason." : "الحظر يتطلب سبباً مكتوباً.");
+      return;
+    }
+    const res = banned
+      ? await api.unbanUser(userId)
+      : await api.banUser(userId, reason.trim());
+    setNote(
+      res.ok
+        ? en ? "Done." : "تم."
+        : en ? `Refused: ${res.error ?? "unknown"}` : `رُفض: ${res.error ?? "غير معروف"}`,
+    );
+    await load();
+  };
+
+  return (
+    <Card className="glass-panel" style={bybitCardStyle}>
+      <SectionLabel lang={lang}>
+        {en ? "ADMIN — USERS, ACCOUNTS & GOVERNANCE ALERTS" : "الأدمين — المستخدمون والحسابات وتنبيهات الحوكمة"}
+      </SectionLabel>
+      <p style={{ fontSize: "0.74rem", color: "var(--muted-foreground)", fontFamily: ff(lang), marginTop: 8, ...bybitTextStyle }}>
+        {en
+          ? "Admin only. Ban blocks sign-in and usage; it deletes nothing and moves no account, clearance, consent or worker."
+          : "للأدمين فقط. الحظر يمنع الدخول والاستخدام؛ لا يحذف شيئاً ولا ينقل حساباً أو تصريحاً أو موافقة أو عاملاً."}
+      </p>
+      {alerts && alerts.missing_requirements.length > 0 && (
+        <div style={bybitStackStyle}>
+          {alerts.missing_requirements.map((a, i) => (
+            <p key={i} style={{ fontSize: "0.74rem", color: "#f59e0b", fontFamily: ff(lang), ...bybitTextStyle }}>
+              {en ? "Missing requirement: " : "متطلب ناقص: "}
+              {en ? a.message_en : a.message_ar}
+            </p>
+          ))}
+        </div>
+      )}
+      {alerts && alerts.recent_violations.length > 0 && (
+        <p style={{ fontSize: "0.74rem", color: "#ef4444", fontFamily: ff(lang), marginTop: 8, ...bybitTextStyle }}>
+          {en ? "Recent violations: " : "مخالفات حديثة: "}
+          {alerts.recent_violations.map((v) => v.code).join(", ")}
+        </p>
+      )}
+      <div style={bybitStackStyle}>
+        <Field fullWidth lang={lang} label={en ? "Ban reason (required)" : "سبب الحظر (إلزامي)"} value={reason} onChange={setReason} />
+        {users.map((u) => (
+          <div key={u.user_id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
+            <span style={{ fontSize: "0.8rem", fontFamily: ff(lang), ...bybitTextStyle }}>
+              {u.display_name || u.email} — {u.plan} / {u.status}
+              {u.banned ? (en ? " / BANNED" : " / محظور") : ""}
+              {" · "}
+              {u.accounts.length} {en ? "account(s)" : "حساب"}
+              {u.accounts.map((a) => ` ${a.label ?? a.account_id}`).join(",")}
+            </span>
+            <Btn variant={u.banned ? "primary" : "ghost"} onClick={() => void act(u.user_id, u.banned)}>
+              {u.banned ? (en ? "Unban" : "فك الحظر") : en ? "Ban" : "حظر"}
+            </Btn>
+          </div>
+        ))}
+      </div>
+      {note && (
+        <p style={{ fontSize: "0.74rem", color: "var(--muted-foreground)", fontFamily: ff(lang), marginTop: 8 }}>
+          {note}
+        </p>
+      )}
+    </Card>
+  );
+}
+
 function BybitTestnetEnrolmentForm({ lang }: { lang: Language }) {
   const en = lang === "en";
   const [status, setStatus] = useState<
@@ -1981,6 +2078,7 @@ export default function AccountsPage({
         }
       />
 
+      <AdminUsersCard lang={lang} />
       <BybitTestnetEnrolmentForm lang={lang} />
       <BybitLiveEnrolmentForm lang={lang} />
 

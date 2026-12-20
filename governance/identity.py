@@ -168,6 +168,18 @@ class User:
     # own deployment.
     password_hash: Optional[str] = None
     password_set_at: Optional[float] = None
+    # Admin ban (2026-12-20, owner directive): a banned user cannot sign in,
+    # keep a session, or exercise entitlements. Ban is separate from the
+    # subscription lifecycle: `pre_ban_status` remembers what unban restores,
+    # so banning never silently rewrites a plan and unbanning never invents
+    # an active subscription the user did not hold.
+    banned_at: Optional[float] = None
+    banned_reason: Optional[str] = None
+    pre_ban_status: Optional[str] = None
+
+    @property
+    def banned(self) -> bool:
+        return self.banned_at is not None
 
     def grant_plan_entitlements(self) -> None:
         self.entitlements = set(PLAN_ENTITLEMENTS.get(self.plan, set()))
@@ -189,6 +201,9 @@ class User:
             "account_ids": self.account_ids,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            "banned": self.banned,
+            "banned_at": self.banned_at,
+            "banned_reason": self.banned_reason,
         }
 
 
@@ -425,6 +440,8 @@ class IdentityService:
         that was never live.
         """
         user = self._get_or_raise(user_id)
+        if user.banned:
+            return set()
         if user.subscription_status != SubscriptionStatus.ACTIVE:
             return set()
         return set(user.entitlements)
@@ -550,6 +567,64 @@ class IdentityService:
                   {"reason": "expired"})
         log.warning(f"Subscription expired for {user_id}")
         _persist_user(user, sub)
+
+    def ban_user(self, user_id: str, *, actor: str,
+                 reason: Optional[str] = None) -> User:
+        """Admin ban: block sign-in/session/entitlements, keep the record.
+
+        The subscription status moves to SUSPENDED and the prior status is
+        remembered for unban. Accounts, plan and history are untouched --
+        a ban is a usage block, not a deletion and not a trading action.
+        Idempotent: banning an already-banned user keeps the first ban.
+        """
+        user = self._get_or_raise(user_id)
+        if user.banned:
+            return user
+        user.pre_ban_status = user.subscription_status.value
+        user.banned_at = time.time()
+        user.banned_reason = (reason or "").strip() or None
+        user.subscription_status = SubscriptionStatus.SUSPENDED
+        sub = self._subscriptions.get(user_id)
+        if sub is not None:
+            sub.status = SubscriptionStatus.SUSPENDED
+        user.updated_at = time.time()
+        self._log(actor, "user.ban", "User", user_id,
+                  {"reason": user.banned_reason,
+                   "pre_ban_status": user.pre_ban_status})
+        log.warning(f"User banned: {user_id} by {actor}")
+        _persist_user(user, sub)
+        return user
+
+    def unban_user(self, user_id: str, *, actor: str) -> User:
+        """Lift an admin ban, restoring the pre-ban subscription status.
+
+        A subscription whose expiry passed while banned comes back EXPIRED,
+        never ACTIVE: unban restores usage, it does not grant time.
+        Idempotent for a user who is not banned.
+        """
+        user = self._get_or_raise(user_id)
+        if not user.banned:
+            return user
+        try:
+            restored = SubscriptionStatus(user.pre_ban_status or "pending")
+        except ValueError:
+            restored = SubscriptionStatus.PENDING
+        sub = self._subscriptions.get(user_id)
+        if (restored == SubscriptionStatus.ACTIVE and sub is not None
+                and 0 < sub.expires_at <= time.time()):
+            restored = SubscriptionStatus.EXPIRED
+        user.banned_at = None
+        user.banned_reason = None
+        user.pre_ban_status = None
+        user.subscription_status = restored
+        if sub is not None:
+            sub.status = restored
+        user.updated_at = time.time()
+        self._log(actor, "user.unban", "User", user_id,
+                  {"restored_status": restored.value})
+        log.info(f"User unbanned: {user_id} by {actor}")
+        _persist_user(user, sub)
+        return user
 
     def check_expirations(self) -> List[str]:
         """Expire any subscriptions past their expiry. Returns impacted user_ids."""

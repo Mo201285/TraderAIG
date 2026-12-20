@@ -93,6 +93,9 @@ class UserRepository:
         row.password_hash = user.password_hash
         if user.password_set_at is not None:
             row.password_set_at = user.password_set_at
+        row.banned_at = user.banned_at
+        row.banned_reason = user.banned_reason
+        row.pre_ban_status = user.pre_ban_status
         if subscription is not None:
             row.expires_at = subscription.expires_at
         row.updated_at = datetime.now(timezone.utc).isoformat()
@@ -209,6 +212,9 @@ class UserRepository:
             # as a user who cannot log in, not as a crash on boot.
             password_hash=getattr(row, "password_hash", None),
             password_set_at=getattr(row, "password_set_at", None),
+            banned_at=getattr(row, "banned_at", None),
+            banned_reason=getattr(row, "banned_reason", None),
+            pre_ban_status=getattr(row, "pre_ban_status", None),
         )
 
 

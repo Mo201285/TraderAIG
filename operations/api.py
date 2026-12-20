@@ -595,8 +595,11 @@ def _verify_presented_session(supplied: Optional[str]):
     recoverable by retrying.
     """
     session = auth.verify(supplied)
-    if identity.get_user(session.user_id) is None:
+    user = identity.get_user(session.user_id)
+    if user is None:
         raise AuthError("this account no longer exists", status_code=401)
+    if getattr(user, "banned", False):
+        raise AuthError("account_banned", status_code=403)
     return session
 
 
@@ -648,8 +651,11 @@ def _identify_caller(request: Request) -> None:
     if looks_like_api_token(supplied):
         try:
             principal = api_tokens.verify(supplied)
-            if identity.get_user(principal.user_id) is None:
+            _owner = identity.get_user(principal.user_id)
+            if _owner is None:
                 raise AuthError("this token's owner no longer exists")
+            if getattr(_owner, "banned", False):
+                raise AuthError("account_banned", status_code=403)
         except AuthError:
             request.state.auth_kind = "invalid"
             return
@@ -702,8 +708,11 @@ def _reject_without_session(request: Request):
             # read-only credential would make that scope useless, so `can_write`
             # is checked only for methods that write.
             principal = api_tokens.verify(supplied)
-            if identity.get_user(principal.user_id) is None:
+            _owner = identity.get_user(principal.user_id)
+            if _owner is None:
                 raise AuthError("this token's owner no longer exists")
+            if getattr(_owner, "banned", False):
+                raise AuthError("account_banned", status_code=403)
             writes = request.method.upper() not in ("GET", "HEAD", "OPTIONS")
             if writes and not principal.can_write:
                 raise AuthError("this developer token is read-only",
@@ -7480,6 +7489,18 @@ def login(payload: Dict, request: Request) -> Dict:
     # A genuine login forgives the target, not the source: keep the IP budget so
     # valid credentials cannot be used to walk the budget clean between accounts.
     limiter.clear(*keys[1:])
+    _user = identity.get_user(user_id)
+    if _user is not None and getattr(_user, "banned", False):
+        identity.record_audit("api", "auth.login.banned", "User", user_id, {})
+        from operations import governance_alerts
+
+        governance_alerts.record_violation(
+            "banned_login_attempt", actor_id=user_id, target_id=user_id,
+            identity_service=identity)
+        raise HTTPException(status_code=403, detail={
+            "code": "account_banned",
+            "message": "this account is banned by the admin / "
+                       "هذا الحساب محظور من الأدمين"})
     token, session = auth.issue(user_id)
     identity.record_audit("api", "auth.login.ok", "User", user_id,
                           {"expires_at": session.expires_at})
@@ -7569,6 +7590,18 @@ def cognito_session(payload: Dict, request: Request) -> Dict:
         raise HTTPException(status_code=exc.status_code,
                             detail=exc.detail) from None
 
+    if getattr(result.user, "banned", False):
+        identity.record_audit("api", "auth.cognito.banned", "User",
+                              result.user.user_id, {})
+        from operations import governance_alerts
+
+        governance_alerts.record_violation(
+            "banned_login_attempt", actor_id=result.user.user_id,
+            target_id=result.user.user_id, identity_service=identity)
+        raise HTTPException(status_code=403, detail={
+            "code": "account_banned",
+            "message": "this account is banned by the admin / "
+                       "هذا الحساب محظور من الأدمين"})
     token_out, session = auth.issue(result.user.user_id)
     identity.record_audit(
         "api", "auth.cognito.ok", "User", result.user.user_id,
@@ -7736,6 +7769,14 @@ def create_user(payload: Dict) -> Dict:
 
 @app.get("/users")
 def list_users(limit: int = 100) -> List[Dict]:
+    """All users -- ADMIN ONLY (owner directive 2026-12-20).
+
+    This route used to answer any authenticated caller (and the machine
+    service token) with every user's email: the address book behind a
+    login. Seeing users is an admin act, so it now requires the same
+    proven allowlisted-operator session as credential enrolment.
+    """
+    _require_operator("list_users")
     users = identity.list_users()[:limit]
     return [
         {
@@ -7744,11 +7785,151 @@ def list_users(limit: int = 100) -> List[Dict]:
             "display_name": u.display_name,
             "plan": u.plan.value,
             "status": u.subscription_status.value,
+            "banned": bool(getattr(u, "banned", False)),
+            "banned_at": getattr(u, "banned_at", None),
+            "banned_reason": getattr(u, "banned_reason", None),
             "created_at": time.strftime(
                 "%Y-%m-%dT%H:%M:%SZ", time.gmtime(u.created_at)),
         }
         for u in users
     ]
+
+
+@app.get("/admin/users")
+def admin_users(limit: int = 200) -> Dict:
+    """Admin view: every user with their accounts. ADMIN ONLY.
+
+    Account rows carry alias/label/status/owner only -- never credentials,
+    never consent or trading authority. Ban/unban below changes usage
+    only; it does not move ownership, clearance or workers.
+    """
+    _require_operator("list_users_accounts")
+    from persistence.repositories_accounts import AccountRegistryRepository
+
+    try:
+        accounts = AccountRegistryRepository().list_all()
+    except Exception:  # noqa: BLE001 - named, not invented
+        accounts = []
+    by_owner: Dict[str, List[Dict]] = {}
+    for row in accounts:
+        by_owner.setdefault(str(row.get("owner_user_id") or ""), []).append({
+            "account_id": row.get("account_id"),
+            "label": row.get("display_name"),
+            "venue": row.get("venue"),
+            "status": row.get("status"),
+            "visibility": "admin_read_only",
+        })
+    users = []
+    for u in identity.list_users()[:limit]:
+        users.append({
+            "user_id": u.user_id,
+            "email": u.email,
+            "display_name": u.display_name,
+            "plan": u.plan.value,
+            "status": u.subscription_status.value,
+            "banned": bool(getattr(u, "banned", False)),
+            "banned_at": getattr(u, "banned_at", None),
+            "banned_reason": getattr(u, "banned_reason", None),
+            "accounts": by_owner.get(u.user_id, []),
+        })
+    return {"ok": True, "users": users, "admin_only": True,
+            "live_effect": "none"}
+
+
+def _admin_ban_target(user_id: str, admin_id: str) -> None:
+    """Refuse bans that would lock out administration itself."""
+    from accounts import isolation
+
+    from operations import governance_alerts
+
+    if user_id == admin_id:
+        governance_alerts.record_violation(
+            "ban_self_attempt", actor_id=admin_id, target_id=user_id,
+            identity_service=identity)
+        raise HTTPException(status_code=409, detail={
+            "code": "cannot_ban_self",
+            "message": "the admin cannot ban their own account"})
+    if isolation.is_operator(user_id, identity):
+        governance_alerts.record_violation(
+            "ban_admin_attempt", actor_id=admin_id, target_id=user_id,
+            identity_service=identity)
+        raise HTTPException(status_code=409, detail={
+            "code": "cannot_ban_admin",
+            "message": "an allowlisted admin cannot be banned; remove them "
+                       "from TRADERAIG_OPERATOR_EMAILS first"})
+
+
+@app.post("/admin/users/{user_id}/ban")
+def admin_ban_user(user_id: str, payload: Optional[Dict] = None) -> Dict:
+    """Ban a user from using the platform. ADMIN ONLY, audited.
+
+    Blocks password + Cognito sign-in, existing sessions, developer
+    tokens and entitlements. Deletes nothing, moves no account, stops
+    no worker and grants/revokes no trading consent.
+    """
+    admin_id = _require_operator("ban_user")
+    if identity.get_user(user_id) is None:
+        raise HTTPException(status_code=404, detail="user not found")
+    _admin_ban_target(user_id, admin_id)
+    reason = str((payload or {}).get("reason") or "").strip()
+    if not reason:
+        from operations import governance_alerts
+
+        governance_alerts.record_violation(
+            "ban_without_reason", actor_id=admin_id, target_id=user_id,
+            identity_service=identity)
+        raise HTTPException(status_code=400, detail={
+            "code": "missing_requirement:ban_reason_required",
+            "message": "a ban requires a written reason / "
+                       "الحظر يتطلب سبباً مكتوباً"})
+    user = identity.ban_user(user_id, actor=admin_id, reason=reason)
+    return {"ok": True, "user_id": user_id, "banned": True,
+            "banned_at": user.banned_at,
+            "banned_reason": user.banned_reason,
+            "status": user.subscription_status.value}
+
+
+@app.post("/admin/users/{user_id}/unban")
+def admin_unban_user(user_id: str) -> Dict:
+    """Lift a ban, restoring the pre-ban subscription status. ADMIN ONLY."""
+    admin_id = _require_operator("unban_user")
+    if identity.get_user(user_id) is None:
+        raise HTTPException(status_code=404, detail="user not found")
+    user = identity.unban_user(user_id, actor=admin_id)
+    return {"ok": True, "user_id": user_id, "banned": False,
+            "status": user.subscription_status.value}
+
+
+@app.get("/admin/governance-alerts")
+def admin_governance_alerts() -> Dict:
+    """Missing requirements + recent violations. ADMIN ONLY, read-only.
+
+    Alerts notify and name the decision owner; they grant nothing,
+    ban nobody and change no clearance, consent or worker state.
+    """
+    _require_operator("governance_alerts")
+    from accounts import isolation
+    from operations import governance_alerts
+    from persistence.repositories_accounts import AccountRegistryRepository
+
+    try:
+        accounts = AccountRegistryRepository().list_all()
+    except Exception:  # noqa: BLE001 - named empty, not invented
+        accounts = []
+    missing = governance_alerts.missing_requirements(
+        identity.list_users(), accounts, isolation.operator_emails())
+    violations = []
+    for entry in identity.audit_log(limit=200):
+        if entry.action.startswith("governance.alert."):
+            violations.append({
+                "code": entry.action.removeprefix("governance.alert."),
+                "timestamp": entry.timestamp,
+                "target": str(entry.object_id or "")[:8],
+                "live_effect": "none",
+            })
+    return {"ok": True, "missing_requirements": missing,
+            "recent_violations": violations[:50],
+            "admin_only": True, "live_effect": "none"}
 
 
 @app.get("/users/{user_id}")
@@ -8079,22 +8260,29 @@ def secrets_delete(slot: str) -> Dict:
     return {"ok": True, "slot": slot, "removed": removed}
 
 
-def _require_operator() -> str:
+def _require_operator(action: str = "operator_access") -> str:
     """Authenticated allowlisted operator, or a named 403.
 
     ``current_caller()`` is the proven session identity only -- never
     the server-selected principal fallback -- so an unauthenticated or
     non-operator caller cannot reach operator credential enrolment.
+    A refused attempt is a governance violation: audited and alerted
+    (throttled, notify-only, live_effect none).
     """
     from accounts import isolation
 
     caller = current_caller()
     if not isolation.is_operator(caller, identity):
+        from operations import governance_alerts
+
+        governance_alerts.record_violation(
+            f"non_admin_{action}", actor_id=caller,
+            identity_service=identity)
         raise HTTPException(status_code=403, detail={
             "code": "operator_required",
-            "message": "Bybit credential enrolment is limited to the "
-                       "allowlisted operator with an authenticated "
-                       "session"})
+            "message": "admin only: limited to the allowlisted operator "
+                       "with an authenticated session / "
+                       "للأدمين فقط"})
     return str(caller)
 
 

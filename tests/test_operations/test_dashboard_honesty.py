@@ -301,7 +301,9 @@ def test_ownership_guard_covers_every_user_id_route():
         if "user_id}" not in head or "{entitlement}" in head:
             continue
         body = _strip_comments(block)
-        if "_own(" not in body:
+        # Admin ban/unban deliberately act on another user; their guard
+        # is the allowlisted-admin check, which is stricter than _own.
+        if "_own(" not in body and "_require_operator(" not in body:
             offenders.append(head)
     assert not offenders, (
         "user_id routes with no ownership check: " + ", ".join(offenders))

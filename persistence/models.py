@@ -43,6 +43,10 @@ class UserRecord(Base):
     # deployment they are trying to secure.
     password_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
     password_set_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Admin ban state; nullable/additive like the credential columns.
+    banned_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    banned_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    pre_ban_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
     created_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
     updated_at: Mapped[str] = mapped_column(String(64), default=_now_iso)
 

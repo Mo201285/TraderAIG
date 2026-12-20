@@ -1169,7 +1169,69 @@ export type BybitEnrolmentStatus = {
 export type BybitTestnetEnrolmentStatus = BybitEnrolmentStatus;
 export type BybitLiveEnrolmentStatus = BybitEnrolmentStatus;
 
+export type AdminUserRow = {
+  user_id: string;
+  email: string;
+  display_name: string;
+  plan: string;
+  status: string;
+  banned: boolean;
+  banned_at: number | null;
+  banned_reason: string | null;
+  accounts: Array<{
+    account_id: string;
+    label: string | null;
+    venue: string | null;
+    status: string | null;
+    visibility: string;
+  }>;
+};
+export type GovernanceAlert = {
+  code: string;
+  severity: string;
+  message_en: string;
+  message_ar: string;
+  decision_owner: string;
+  live_effect: string;
+};
+
 export const api = {
+  // Admin-only users/accounts + ban/unban + governance alerts. A
+  // non-admin session is refused 403 and the card does not render.
+  async getAdminUsers(): Promise<
+    Envelope<{ ok: boolean; users: AdminUserRow[]; admin_only: boolean }>
+  > {
+    if (!health.live) {
+      return { ok: false, data: { ok: false, users: [], admin_only: true }, source: "mock" };
+    }
+    try {
+      const res = await authorizedFetch("/admin/users");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: await res.json(), source: "live" };
+    } catch (e) {
+      return { ok: false, data: { ok: false, users: [], admin_only: true }, source: "mock", error: String(e) };
+    }
+  },
+  async getGovernanceAlerts(): Promise<
+    Envelope<{ ok: boolean; missing_requirements: GovernanceAlert[]; recent_violations: Array<{ code: string; timestamp: number; target: string }> }>
+  > {
+    if (!health.live) {
+      return { ok: false, data: { ok: false, missing_requirements: [], recent_violations: [] }, source: "mock" };
+    }
+    try {
+      const res = await authorizedFetch("/admin/governance-alerts");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return { ok: true, data: await res.json(), source: "live" };
+    } catch (e) {
+      return { ok: false, data: { ok: false, missing_requirements: [], recent_violations: [] }, source: "mock", error: String(e) };
+    }
+  },
+  async banUser(userId: string, reason: string): Promise<Envelope<{ ok: boolean; banned: boolean }>> {
+    return postJson(`/admin/users/${userId}/ban`, { reason });
+  },
+  async unbanUser(userId: string): Promise<Envelope<{ ok: boolean; banned: boolean }>> {
+    return postJson(`/admin/users/${userId}/unban`, {});
+  },
   // Operator-only Bybit TESTNET enrolment. Status carries booleans and
   // timestamps only; a non-operator session is refused 403 and the form
   // simply does not render. Submitted values are never echoed back.

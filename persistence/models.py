@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from sqlalchemy import (
     Boolean,
     Float,
+    Index,
     Integer,
     PrimaryKeyConstraint,
     String,
@@ -831,6 +832,13 @@ class MirrorVenueCandlesDB(Base):
     """
 
     __tablename__ = "mirror_venue_candles"
+    __table_args__ = (
+        # Latest-window reads filter by stream and order by id; without
+        # this index SQLite scans every retained payload (288 rows per
+        # stream x 42 streams), which took chart reads to tens of seconds.
+        Index("ix_mirror_venue_candles_stream",
+              "venue", "symbol", "timeframe", "id"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     venue: Mapped[str] = mapped_column(String(32), default="mt5")

@@ -745,3 +745,17 @@ def test_source_priority_ranks_cloud_above_mt5():
     assert source_rank("mt5") == 100
     assert SOURCE_PRIORITY["cloud"] > SOURCE_PRIORITY["twelvedata"]
     assert SOURCE_PRIORITY["twelvedata"] > SOURCE_PRIORITY["mt5"]
+
+
+def test_mirror_venue_candles_latest_read_uses_stream_index(_persistence):
+    """Latest-window reads must not scan every retained mirror payload."""
+    from sqlalchemy import text
+
+    from persistence.db import _test_engine
+
+    with _test_engine.connect() as conn:
+        plan = conn.execute(text(
+            "EXPLAIN QUERY PLAN SELECT * FROM mirror_venue_candles "
+            "WHERE venue = 'mt5' AND symbol = 'BTCUSD' "
+            "AND timeframe = 'M15' ORDER BY id DESC LIMIT 1")).all()
+    assert any("ix_mirror_venue_candles_stream" in str(row) for row in plan)

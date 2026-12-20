@@ -277,6 +277,11 @@ def _patch_sqlite_schema() -> None:
                 "CREATE UNIQUE INDEX IF NOT EXISTS "
                 "uq_research_queue_origin_ref "
                 "ON research_queue_items (origin_ref)"))
+        if inspector.has_table("mirror_venue_candles"):
+            conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS "
+                "ix_mirror_venue_candles_stream "
+                "ON mirror_venue_candles (venue, symbol, timeframe, id)"))
         _ensure_sqlite_product_entitlement_indexes(conn)
 
 

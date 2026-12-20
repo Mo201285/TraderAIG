@@ -9,10 +9,8 @@ never changes a clearance decision. A file that fails the unified schema
 (``operations/recommendation_schema.py``) contributes zero entries and is
 listed in ``problems`` -- fail-closed, never silently dropped.
 
-The four files (repo-relative)::
+The two files (repo-relative)::
 
-    files/fundingpips-monthly-competition/cleared_strategies.json
-    files/fundednext-december-competition/cleared_strategies.json
     files/cex-venue-retest/cleared_strategies.json
     files/december-competition/cleared_strategies.json
 
@@ -26,8 +24,8 @@ file cannot be read -- a missing or invalid file brings the gap back
 (fail-closed), it never silently counts nothing. The file carries
 both December accounts (``accounts``); the index annotates each entry
 with ``_accounts`` and ``entries_for_account`` matches membership, so
-both accounts resolve while the active count stays 17 (design §2.2
-counts December as 3 entries, not 6).
+both accounts resolve while December contributes 2 active entries
+(and 1 revoked), not 4/2 by account.
 
 The universe (design §2.2) is the pairs provider's 31 symbols
 (``operations/pairs.yaml`` v3) plus the CEX rail (BTCUSDT, ETHUSDT), which
@@ -55,8 +53,6 @@ from operations.recommendation_schema import (
 #: from the working directory, so the index works from any checkout or
 #: worktree -- the same convention as ``pairs_provider.pairs_config_path``.
 DEFAULT_CLEARANCE_FILES = (
-    "files/fundingpips-monthly-competition/cleared_strategies.json",
-    "files/fundednext-december-competition/cleared_strategies.json",
     "files/cex-venue-retest/cleared_strategies.json",
     "files/december-competition/cleared_strategies.json",
 )

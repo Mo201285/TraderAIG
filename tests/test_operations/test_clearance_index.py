@@ -1,4 +1,4 @@
-"""The unified read-only clearance index: one reader, four files, the
+"""The unified read-only clearance index: one reader, two files, the
 December file read (gap only when it cannot be read), and the venue
 intersection deciding USDCNH.
 """
@@ -56,19 +56,9 @@ def _entry(strategy_id, asset, status="active"):
     }
 
 
-# -- the four real files ------------------------------------------------------
+# -- the two real files -------------------------------------------------------
 
 EXPECTED_ACTIVE_IDS = {
-    # FundingPips (8)
-    "audusd:ict_liquidity_sweep_reversal:v1",
-    "audusd:ict_liquidity_sweep_reversal:v6",
-    "eurusd:ob_mitigation:v3",
-    "xauusd:ict_liquidity_sweep_reversal:v0",
-    "xauusd:ict_liquidity_sweep_reversal:v2",
-    "xauusd:ict_liquidity_sweep_reversal:v3",
-    "xauusd:ict_liquidity_sweep_reversal:v6",
-    "xauusd:ict_liquidity_sweep_reversal:v7",
-    # FundedNext (1) -- audusd ict v1 again, on a different account
     # CEX (5)
     "btcusdt:ict_fvg_continuation:v2",
     "btcusdt:ob_mitigation:v3",
@@ -81,12 +71,12 @@ EXPECTED_ACTIVE_IDS = {
 }
 
 
-def test_index_reads_the_four_real_files():
+def test_index_reads_the_two_real_files():
     index = ci.load_clearance_index()
     assert index.problems == []
     assert all(f.ok for f in index.files)
-    assert len(index.files) == 4
-    assert index.active_count == 16
+    assert len(index.files) == 2
+    assert index.active_count == 7
     assert index.revoked_count == 1
     assert set(index.active_strategy_ids()) == EXPECTED_ACTIVE_IDS
     assert index.revoked_entries[0]["strategy_id"] == (
@@ -95,8 +85,8 @@ def test_index_reads_the_four_real_files():
 
 def test_index_counts_per_account():
     index = ci.load_clearance_index()
-    assert len(index.entries_for_account("101377873")) == 8
-    assert len(index.entries_for_account("35609990")) == 1
+    assert index.entries_for_account("101377873") == []
+    assert index.entries_for_account("35609990") == []
     assert len(index.entries_for_account("okx-demo")) == 5
     assert [e["strategy_id"]
             for e in index.entries_for_account("1556265")] == [
@@ -110,21 +100,21 @@ def test_index_counts_per_account():
 
 def test_index_counts_per_venue():
     index = ci.load_clearance_index()
-    assert len(index.entries_for_venue("match-trader")) == 8
-    assert len(index.entries_for_venue("mt5")) == 3
+    assert index.entries_for_venue("match-trader") == []
+    assert len(index.entries_for_venue("mt5")) == 2
     assert len(index.entries_for_venue("cex")) == 5
 
 
 def test_index_entries_carry_provenance():
     index = ci.load_clearance_index()
-    entry = index.entries_for_account("35609990")[0]
-    assert entry["strategy_id"] == "audusd:ict_liquidity_sweep_reversal:v1"
+    entry = index.entries_for_account("1556265")[0]
+    assert entry["strategy_id"] == "btcusd:ict_liquidity_sweep_reversal:v1"
     assert entry["_source_file"] == (
-        "files/fundednext-december-competition/cleared_strategies.json")
-    assert entry["_account"] == "35609990"
+        "files/december-competition/cleared_strategies.json")
+    assert entry["_account"] == "1556265"
     assert entry["_venue"] == "mt5"
-    assert entry["_broker"] == "FundedNext"
-    assert entry["_server"] == "FundedNext-Server3"
+    assert entry["_broker"] == "FTTrading"
+    assert entry["_server"] == "FTTrading-Server"
 
 
 def test_index_records_each_file_sha256():

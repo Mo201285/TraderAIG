@@ -21,8 +21,16 @@ from typing import Any, Dict, List, Optional
 from operations.live_state import SNAPSHOT_MAX_AGE_SECONDS, snapshot_state
 
 MIRROR_SCHEMA = 1
-# Last 288 pushes per stream = 24h at a 5-minute push (design §10.6).
+# Lab summaries are small (~2 KB), so their 24h history remains cheap:
+# last 288 pushes = 24h at a 5-minute push (design §10.6).
 MIRROR_MAX_SNAPSHOTS = 288
+# Venue-candle and account-trip payloads are full snapshots (~39 KB and
+# ~61 KB measured 2026-12-20) and every read returns the latest row only.
+# Retaining 288 per stream across 42 chart streams grew the cloud DB to
+# ~495 MB and filled the EC2 disk, failing the backup's weekly copy.
+# Keep one hour (12 pushes) for these display-only streams instead.
+MIRROR_VENUE_MAX_SNAPSHOTS = 12
+MIRROR_TRIPS_MAX_SNAPSHOTS = 12
 MIRROR_MAX_AGE_SECONDS = SNAPSHOT_MAX_AGE_SECONDS
 
 # Validation evidence carried for each paper entry in the lab summary

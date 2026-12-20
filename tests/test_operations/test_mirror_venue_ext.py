@@ -19,7 +19,7 @@ sys.path.insert(0, ".")
 from operations.live_state import LiveStateClient  # noqa: E402
 from operations.mirror import (  # noqa: E402
     MIRROR_ALERT_WINDOW_MAX_BARS,
-    MIRROR_MAX_SNAPSHOTS,
+    MIRROR_VENUE_MAX_SNAPSHOTS,
     alert_window_state,
     append_alert_bars,
     build_alert_window,
@@ -294,7 +294,7 @@ def test_repository_venue_prune_is_per_venue_key(tmp_path):
 
     repo = MirrorRepository(bind_test_session())
     for venue in ("mt5", "match-trader"):
-        for i in range(MIRROR_MAX_SNAPSHOTS + 5):
+        for i in range(MIRROR_VENUE_MAX_SNAPSHOTS + 5):
             payload = build_venue_candles(
                 "AUDUSD", "M1", _bars(), published_by="device",
                 collected_at=1796000000.0 + i, venue=venue)
@@ -310,7 +310,7 @@ def test_repository_venue_prune_is_per_venue_key(tmp_path):
                 .where(MirrorVenueCandlesDB.symbol == "AUDUSD")
                 .where(MirrorVenueCandlesDB.timeframe == "M1")
             ).scalar_one()
-            assert count == MIRROR_MAX_SNAPSHOTS
+            assert count == MIRROR_VENUE_MAX_SNAPSHOTS
     finally:
         session.close()
 

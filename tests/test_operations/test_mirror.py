@@ -15,7 +15,7 @@ import pytest
 sys.path.insert(0, ".")
 
 from operations.mirror import (  # noqa: E402
-    MIRROR_MAX_SNAPSHOTS,
+    MIRROR_VENUE_MAX_SNAPSHOTS,
     build_alert_window,
     build_lab_summary,
     build_venue_candles,
@@ -254,16 +254,16 @@ def test_venue_candles_accept_candle_objects():
 
 
 # ---------------------------------------------------------------------------
-# Repository: save/get/prune-288
+# Repository: save/get/prune venue payloads to the bounded cap
 # ---------------------------------------------------------------------------
 
 
-def test_mirror_repository_prunes_to_288(tmp_path):
+def test_mirror_repository_prunes_venue_to_cap(tmp_path):
     from persistence.db import bind_test_session
     from persistence.repositories import MirrorRepository
 
     repo = MirrorRepository(bind_test_session())
-    for i in range(MIRROR_MAX_SNAPSHOTS + 5):
+    for i in range(MIRROR_VENUE_MAX_SNAPSHOTS + 5):
         payload = build_venue_candles(
             "BTCUSD", "M15", _venue_bars(), published_by="device",
             collected_at=1796000000.0 + i)
@@ -271,7 +271,7 @@ def test_mirror_repository_prunes_to_288(tmp_path):
                                 received_at=1796000000.0 + i)
     latest = repo.get_latest_venue_candles("BTCUSD", "M15")
     assert latest is not None
-    assert latest["payload"]["collected_at"] == 1796000000.0 + MIRROR_MAX_SNAPSHOTS + 4
+    assert latest["payload"]["collected_at"] == 1796000000.0 + MIRROR_VENUE_MAX_SNAPSHOTS + 4
 
     from sqlalchemy import func, select
 
@@ -279,7 +279,7 @@ def test_mirror_repository_prunes_to_288(tmp_path):
     session = bind_test_session()
     count = session.execute(
         select(func.count()).select_from(MirrorVenueCandlesDB)).scalar_one()
-    assert count == MIRROR_MAX_SNAPSHOTS
+    assert count == MIRROR_VENUE_MAX_SNAPSHOTS
 
 
 def test_mirror_repository_latest_lab_summary(tmp_path):

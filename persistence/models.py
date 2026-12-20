@@ -834,8 +834,8 @@ class MirrorVenueCandlesDB(Base):
     __tablename__ = "mirror_venue_candles"
     __table_args__ = (
         # Latest-window reads filter by stream and order by id; without
-        # this index SQLite scans every retained payload (288 rows per
-        # stream x 42 streams), which took chart reads to tens of seconds.
+        # this index SQLite scans every retained payload, which took
+        # chart reads to tens of seconds at the former 288-row retention.
         Index("ix_mirror_venue_candles_stream",
               "venue", "symbol", "timeframe", "id"),
     )

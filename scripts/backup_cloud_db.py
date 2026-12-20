@@ -29,7 +29,9 @@ Verification (every run): the copy is opened read-only and must pass
 
 Retention (the plan is silent on exact numbers; this is the documented choice):
   daily backups kept 7 days; on Sundays the daily file is also copied to
-  weekly/ and weekly copies are kept 4 weeks. Total <= 11 files (~17 MB).
+  weekly/ and weekly copies are kept 4 weeks. The weekly copy is written
+  to a .tmp name and atomically renamed: a disk-full failure during the
+  copy must never leave a truncated weekly .db that a pull then rejects.
 
 Log: /opt/traderaig/backups/backup.log (one line per run, plus journal output).
 
@@ -98,6 +100,25 @@ def prune(directory, keep_days):
             os.remove(path)
             removed += 1
     return removed
+
+
+def copy_weekly_backup(final_path, weekly_path):
+    """Copy the verified daily backup to weekly/ atomically.
+
+    A partial weekly file is worse than none: the off-EC2 pull lists it,
+    fails its integrity check, and reports the whole backup chain failed
+    even though the daily copy is sound (2026-12-20 disk-full incident).
+    """
+    tmp_path = weekly_path + ".tmp"
+    try:
+        shutil.copy2(final_path, tmp_path)
+        os.replace(tmp_path, weekly_path)
+    except Exception:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def upload_to_s3(local_path, s3_key):
@@ -189,24 +210,28 @@ def main():
                 pass
         size = os.path.getsize(final_path)
 
-        # Weekly copy (Sundays, UTC).
-        weekly = None
-        if utc_now().weekday() == 6:  # Monday=0 ... Sunday=6
-            weekly = os.path.join(weekly_dir, final_name)
-            shutil.copy2(final_path, weekly)
-
-        # S3 upload (after local publish + verification; a failure here
-        # fails the run loudly but never touches the local backup).
+        # S3 daily upload first (after local publish + verification; a
+        # failure here fails the run loudly but never touches the local
+        # backup), so the daily copy is durable even if the Sunday
+        # weekly copy then runs out of disk.
         s3_keys = []
         if not args.no_s3:
             upload_to_s3(final_path, "daily/" + final_name)
             s3_keys.append("daily/" + final_name)
-            if weekly is not None:
-                upload_to_s3(weekly, "weekly/" + final_name)
-                s3_keys.append("weekly/" + final_name)
 
+        # Prune expired backups before the weekly copy so retention
+        # itself frees the space the copy needs.
         removed_daily = prune(dest_dir, args.keep_daily)
         removed_weekly = prune(weekly_dir, args.keep_weekly * 7)
+
+        # Weekly copy (Sundays, UTC), atomically via .tmp + rename.
+        weekly = None
+        if utc_now().weekday() == 6:  # Monday=0 ... Sunday=6
+            weekly = os.path.join(weekly_dir, final_name)
+            copy_weekly_backup(final_path, weekly)
+            if not args.no_s3:
+                upload_to_s3(weekly, "weekly/" + final_name)
+                s3_keys.append("weekly/" + final_name)
 
         log("OK backup=%s size=%d counts=%s weekly=%s s3=%s pruned_daily=%d "
             "pruned_weekly=%d" % (

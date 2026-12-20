@@ -1980,10 +1980,11 @@ class LiveStateRepository:
 class MirrorRepository:
     """Display-only mirror snapshots pushed by the device (cloud mirror).
 
-    Append-only with a bounded history: the newest MIRROR_MAX_SNAPSHOTS
-    rows per stream are kept (24h at a 5-minute push); older rows are
-    pruned on save. Reads return the latest row only. Nothing here is
-    ever read by a governance path.
+    Append-only with a bounded history: lab summaries keep 288 rows
+    (24h at a 5-minute push); full venue-candle and account-trip payloads
+    keep 12 rows per stream (1h) because reads return the latest row only
+    and 288 full payloads per stream filled the cloud disk. Older rows
+    are pruned on save. Nothing here is ever read by a governance path.
     """
 
     def __init__(self, session: Optional[Session] = None) -> None:
@@ -2028,8 +2029,11 @@ class MirrorRepository:
         )
         self._session.add(row)
         self._session.commit()
+        from operations.mirror import MIRROR_VENUE_MAX_SNAPSHOTS
+
         self._prune(MirrorVenueCandlesDB, venue=row.venue,
-                    symbol=row.symbol, timeframe=row.timeframe)
+                    symbol=row.symbol, timeframe=row.timeframe,
+                    limit=MIRROR_VENUE_MAX_SNAPSHOTS)
         return self._row_to_entry(row)
 
     def get_latest_venue_candles(self, symbol: str,
@@ -2058,7 +2062,10 @@ class MirrorRepository:
         )
         self._session.add(row)
         self._session.commit()
-        self._prune(MirrorAccountTripsDB, account_key=row.account_key)
+        from operations.mirror import MIRROR_TRIPS_MAX_SNAPSHOTS
+
+        self._prune(MirrorAccountTripsDB, account_key=row.account_key,
+                    limit=MIRROR_TRIPS_MAX_SNAPSHOTS)
         return self._row_to_entry(row)
 
     def get_latest_account_trips(self, account_key: str) -> Optional[Dict[str, Any]]:
@@ -2193,9 +2200,12 @@ class MirrorRepository:
     def _prune(self, model, *, venue: Optional[str] = None,
                symbol: Optional[str] = None,
                timeframe: Optional[str] = None,
-               account_key: Optional[str] = None) -> None:
-        """Keep only the newest MIRROR_MAX_SNAPSHOTS rows per stream."""
+               account_key: Optional[str] = None,
+               limit: Optional[int] = None) -> None:
+        """Keep only the newest ``limit`` rows per stream."""
         from operations.mirror import MIRROR_MAX_SNAPSHOTS
+
+        keep = MIRROR_MAX_SNAPSHOTS if limit is None else max(1, int(limit))
 
         stmt = select(model.id).order_by(model.id.desc())
         if venue is not None:
@@ -2207,7 +2217,7 @@ class MirrorRepository:
         if account_key is not None:
             stmt = stmt.where(model.account_key == account_key)
         stale_ids = self._session.execute(
-            stmt.offset(MIRROR_MAX_SNAPSHOTS)).scalars().all()
+            stmt.offset(keep)).scalars().all()
         if stale_ids:
             self._session.execute(
                 delete(model).where(model.id.in_(stale_ids)))

@@ -37,14 +37,23 @@ def _terminal_fingerprint(login: str, server: str, environment: str) -> str:
 
 def verify_mt5_credentials(account: Dict[str, Any],
                            credentials: Dict[str, Any], *,
-                           require_environment: bool = False) -> Dict[str, Any]:
-    """Verify that credentials resolve to the exact registered MT5 identity."""
+                           require_environment: bool = False,
+                           terminal_path: str = "") -> Dict[str, Any]:
+    """Verify that credentials resolve to the exact registered MT5 identity.
+
+    ``terminal_path`` pins the probe to the account's dedicated
+    terminal copy; when empty, the probe resolves the one dedicated
+    copy for the login (``mt5-<label><login>``) itself, so a
+    BrightFunded/December/GoatFunded account is never verified
+    through a default or another account's terminal.
+    """
     from accounts.onboarding import MT5Probe
 
     probe = MT5Probe().verify(
         venue="mt5",
         credentials=credentials,
         server=str(account.get("venue_server") or ""),
+        terminal_path=terminal_path,
     )
     if not probe.ok:
         reason = str(probe.reason or "")
@@ -100,6 +109,8 @@ def verify_mt5_credentials(account: Dict[str, Any],
             _terminal_fingerprint(actual_login, actual_server, environment)
             if environment else ""
         ),
+        "terminal_path": str(getattr(probe, "terminal_path", "") or ""),
+        "terminal_connected": getattr(probe, "terminal_connected", None),
     }
 
 

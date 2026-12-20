@@ -213,6 +213,8 @@ class ProbeResult:
     permissions: Dict[str, str] = field(default_factory=dict)
     assets: List[str] = field(default_factory=list)
     balances_present: bool = False
+    terminal_path: str = ""
+    terminal_connected: Optional[bool] = None
     reason: str = ""
     detail: str = ""
     evidence: List[str] = field(default_factory=list)
@@ -232,11 +234,58 @@ class ProbeResult:
             "permissions": dict(self.permissions),
             "assets": list(self.assets),
             "balances_present": self.balances_present,
+            "terminal_path": self.terminal_path,
+            "terminal_connected": self.terminal_connected,
             "reason": self.reason,
             "detail": self.detail,
             "evidence": list(self.evidence),
         }
 
+
+
+
+#: Shared/template terminal folders an identity probe must never bind
+#: when a path is supplied explicitly: they carry other accounts' live
+#: state (or none), so binding one proves nothing about isolation.
+_SHARED_TERMINAL_FOLDERS = frozenset({"mt5", "mt5-dev", "mt5-portable"})
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def dedicated_terminal_path(login: str, repo_root: Optional[Path] = None):
+    """Resolve the one dedicated terminal copy for ``login``, if any.
+
+    Convention (scripts/copy_mt5_terminal.py): ``mt5-<label><login>``
+    under the repo root -- ``mt5-bright315246986``,
+    ``mt5-dec1556265``, ``mt5-goat491232115``. Returns ``(path, "")``
+    when exactly one copy exists, ``("", "")`` when none does (the
+    caller keeps the historical default-terminal behaviour), and
+    ``("", reason)`` when several match: ambiguity is a named
+    refusal, never a guess between two accounts' terminals.
+    """
+    login = str(login or "").strip()
+    if not login.isdigit():
+        return "", ""
+    root = Path(repo_root) if repo_root is not None else _REPO_ROOT
+    matches = sorted(
+        candidate / "terminal64.exe"
+        for candidate in root.glob(f"mt5-*{login}")
+        if candidate.is_dir()
+        and candidate.name not in _SHARED_TERMINAL_FOLDERS
+        and (candidate / "terminal64.exe").is_file())
+    if len(matches) > 1:
+        return "", "mt5_terminal_path_ambiguous"
+    if matches:
+        return str(matches[0]), ""
+    return "", ""
+
+
+def _terminal_folder(path: str) -> str:
+    """Normalised folder of a terminal exe path or terminal_info path."""
+    text = str(path or "").strip().replace("/", "\\").rstrip("\\")
+    if text.casefold().endswith("terminal64.exe"):
+        text = text[: -len("terminal64.exe")].rstrip("\\")
+    return text.casefold()
 
 # ---------------------------------------------------------------------------
 # Connectors
@@ -255,16 +304,19 @@ class MT5Probe:
 
     def __init__(self, *, enabled: Optional[bool] = None,
                  timeout: float = 25.0,
-                 script: Optional[Path] = None) -> None:
+                 script: Optional[Path] = None,
+                 repo_root: Optional[Path] = None) -> None:
         if enabled is None:
             enabled = str(os.getenv("TRADERAIG_MT5_PROBE", "0")).strip().lower() in (
                 "1", "true", "yes", "on")
         self.enabled = bool(enabled)
         self.timeout = float(timeout)
         self.script = Path(script) if script else _MT5_PROBE_SCRIPT
+        self.repo_root = Path(repo_root) if repo_root else None
 
     def verify(self, *, venue: str, credentials: Mapping[str, Any],
-               requested_kind: str = "", server: str = "") -> ProbeResult:
+               requested_kind: str = "", server: str = "",
+               terminal_path: str = "") -> ProbeResult:
         if not self.enabled:
             return ProbeResult(
                 ok=False, probe_available=False, venue="mt5",
@@ -279,10 +331,47 @@ class MT5Probe:
                 detail=f"probe script not found at {self.script}",
                 evidence=["probe:missing"])
 
+        login = str((credentials or {}).get("login") or "")
+        # Terminal isolation: an explicit path wins; otherwise the
+        # account's one dedicated copy (mt5-<label><login>) is used
+        # when it exists, so the probe can never silently bind a
+        # default or another account's running terminal. A supplied
+        # path that is missing or shared is refused by name -- never
+        # a silent fallback.
+        resolved_path = str(terminal_path or "").strip()
+        if resolved_path:
+            folder = Path(resolved_path).parent.name
+            if folder in _SHARED_TERMINAL_FOLDERS:
+                return ProbeResult(
+                    ok=False, probe_available=False, venue="mt5",
+                    reason="mt5_terminal_path_shared",
+                    detail=("the supplied terminal_path is a shared or "
+                            "template terminal; identity verification "
+                            "requires the account's dedicated copy"),
+                    evidence=["probe:terminal_path_shared"])
+            if not Path(resolved_path).is_file():
+                return ProbeResult(
+                    ok=False, probe_available=False, venue="mt5",
+                    reason="mt5_terminal_path_missing",
+                    detail=("the supplied terminal_path does not exist: "
+                            f"{resolved_path}"),
+                    evidence=["probe:terminal_path_missing"])
+        else:
+            resolved_path, refusal = dedicated_terminal_path(
+                login, self.repo_root)
+            if refusal:
+                return ProbeResult(
+                    ok=False, probe_available=False, venue="mt5",
+                    reason=refusal,
+                    detail=("more than one dedicated terminal copy "
+                            f"matches login {login}; refusing to guess "
+                            "which terminal proves this identity"),
+                    evidence=["probe:terminal_path_ambiguous"])
         payload = {
-            "login": str((credentials or {}).get("login") or ""),
+            "login": login,
             "password": str((credentials or {}).get("password") or ""),
             "server": str((credentials or {}).get("server") or server or ""),
+            "path": resolved_path,
         }
         try:
             proc = subprocess.run(
@@ -313,6 +402,18 @@ class MT5Probe:
 
         account = parsed.get("account") or {}
         terminal = parsed.get("terminal") or {}
+        actual_terminal_path = str(terminal.get("path") or "")
+        if resolved_path and actual_terminal_path and \
+                _terminal_folder(actual_terminal_path) != \
+                _terminal_folder(resolved_path):
+            return ProbeResult(
+                ok=False, venue="mt5",
+                reason="mt5_terminal_path_mismatch",
+                detail=("the probe bound a different terminal than "
+                        "the account's dedicated copy; identity is "
+                        "not proven for the dedicated terminal"),
+                terminal_path=actual_terminal_path,
+                evidence=["probe:terminal_path_mismatch"])
         mode = _as_int(account.get("trade_mode"))
         return ProbeResult(
             ok=True, venue="mt5",
@@ -331,6 +432,8 @@ class MT5Probe:
                 "withdraw": "unknown",
             },
             balances_present=account.get("balance") is not None,
+            terminal_path=actual_terminal_path or resolved_path,
+            terminal_connected=_as_bool(terminal.get("connected")),
             evidence=[f"probe:mt5:trade_mode={mode}",
                       f"terminal:{(terminal.get('company') or '')}"],
         )
@@ -349,7 +452,8 @@ class CexProbe:
     _VENUES = ("binance", "okx", "bybit")
 
     def verify(self, *, venue: str, credentials: Mapping[str, Any],
-               requested_kind: str = "", server: str = "") -> ProbeResult:
+               requested_kind: str = "", server: str = "",
+               terminal_path: str = "") -> ProbeResult:
         venue = str(venue or "").strip().lower()
         if venue not in self._VENUES:
             return ProbeResult(

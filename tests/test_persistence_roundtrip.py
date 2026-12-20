@@ -13,8 +13,11 @@ from governance.identity import (  # noqa: E402
     SubscriptionStatus,
     User,
 )
+from sqlalchemy import delete  # noqa: E402
+
 from learning.experience import ErrorType, ExperienceRecord, MarketSnapshot  # noqa: E402
 from persistence.db import bind_test_session  # noqa: E402
+from persistence.models import VetoRecordDB  # noqa: E402
 from persistence.repositories import (
     ExperienceRepository,
     OpsRunRepository,
@@ -129,6 +132,21 @@ def test_veto_repository_round_trip_and_merge_idempotency():
     session = bind_test_session()
     repo = RiskVetoRepository(session)
 
+    # d-2 is saved without recorded_at on purpose (DB-default check
+    # below), so its timestamp is "now". The rows are deleted again
+    # in the finally: bind_test_session() shares one DB across the
+    # suite, and a leftover default-now veto lands inside any other
+    # test's list_for_day window for today (CI #642, 2026-12-20:
+    # test_veto_repo_list_for_day saw this d-2 in its day window).
+    try:
+        _veto_round_trip(repo)
+    finally:
+        session.execute(delete(VetoRecordDB).where(
+            VetoRecordDB.decision_id.in_(("d-1", "d-2"))))
+        session.commit()
+
+
+def _veto_round_trip(repo):
     repo.save({
         "decision_id": "d-1",
         "candidate_id": "c-1",

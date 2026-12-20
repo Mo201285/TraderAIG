@@ -708,11 +708,19 @@ def test_veto_repo_list_for_day():
                    "account_id": ACCOUNT_B,
                    "strategy_id": "learning-core-test-strategy",
                    "reason_code": "learning_core_test_other"})
-        rows = repo.list_for_day(day_start, day_end)
+        # Filter to this test's own rows: the window day is not
+        # unique once it becomes "today" -- any other file's veto
+        # saved without recorded_at gets the DB-default now and
+        # lands in this window (CI #642 on 2026-12-20: a leftover
+        # d-2 from test_persistence_roundtrip). The window logic
+        # is still proven on the owned rows (d-out excluded).
+        rows = [r for r in repo.list_for_day(day_start, day_end)
+                if r["decision_id"] in decision_ids]
         assert [r["decision_id"] for r in rows] == ["d-in", "d-other"]
         assert [r["decision_id"] for r in
                 repo.list_for_day(day_start, day_end,
-                                  account_id=ACCOUNT)] == ["d-in"]
+                                  account_id=ACCOUNT)
+                if r["decision_id"] in decision_ids] == ["d-in"]
     finally:
         session.execute(delete(VetoRecordDB).where(
             VetoRecordDB.decision_id.in_(decision_ids)))

@@ -72,18 +72,24 @@ def test_chart_context_returns_candles_and_context(monkeypatch):
 
 
 def test_chart_context_bars_clamped(monkeypatch):
+    # Counts are captured per timeframe: chart_context also fetches the
+    # higher timeframe (300 bars) whose patterns project onto the
+    # selected smaller timeframe, so a single last-count would read the
+    # parent fetch instead of the clamped selected-timeframe fetch.
     seen = {}
     fake = _fake_adapter(300)
     orig = fake.fetch_candles
     def capture(s, tf, count):
-        seen["count"] = count
+        seen[tf] = count
         return orig(s, tf, count)
     fake.fetch_candles = capture
     monkeypatch.setattr(api, "mt5_adapter", fake)
     api.chart_context(symbol="XAUUSD", timeframe="M5", bars=99999)
-    assert seen["count"] == 5000
+    assert seen["M5"] == 5000
+    assert seen["M15"] == 300
     api.chart_context(symbol="XAUUSD", timeframe="H1", bars=10)
-    assert seen["count"] == 50
+    assert seen["H1"] == 50
+    assert seen["H4"] == 300
 
 
 def test_chart_context_no_candles_reports_error(monkeypatch):
@@ -160,11 +166,20 @@ def test_chart_context_reconnects_if_disconnected(monkeypatch):
     fake = SimpleNamespace(
         connected=False,
         _terminal_running=lambda: True,
-        connect=lambda: calls.__setitem__("connect", calls["connect"] + 1),
         fetch_candles=lambda s, tf, count: _synthetic(200),
         status=lambda: {"connected": True, "attach_mode": "script",
                         "last_error": None},
     )
+
+    def connect():
+        # A real reconnect flips the adapter to connected, so the
+        # higher-timeframe fetch in the same chart_context call does
+        # not reconnect a second time.
+        calls["connect"] += 1
+        fake.connected = True
+        return True
+
+    fake.connect = connect
     monkeypatch.setattr(api, "mt5_adapter", fake)
     body = api.chart_context(symbol="XAUUSD", timeframe="M5", bars=200)
     assert body["ok"] is True

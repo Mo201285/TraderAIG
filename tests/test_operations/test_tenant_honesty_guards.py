@@ -75,7 +75,8 @@ def _route_blocks():
 
 
 def test_every_route_that_takes_a_caller_supplied_owner_resolves_it_at_the_seam():
-    """A `{user_id}` route must resolve ownership through `_own`/`_guard`.
+    """A `{user_id}` route must resolve ownership through `_own`/`_guard`,
+    or be an admin route guarded by `_require_operator`.
 
     This is the IDOR guard (`test_dashboard_honesty.
     test_ownership_guard_covers_every_user_id_route`) carried into the
@@ -85,17 +86,22 @@ def test_every_route_that_takes_a_caller_supplied_owner_resolves_it_at_the_seam(
     `_own` and `_guard` both resolve the acting tenant through `owner_scope()`,
     so a handler that calls either is on the seam. The `{entitlement}` routes
     are exempt here because their own guard is asserted separately below.
+    Admin ban/unban deliberately act on another user; their guard is the
+    allowlisted-admin check (`_require_operator`), which is stricter than
+    `_own` -- the same exception `test_dashboard_honesty` already makes.
     """
     offenders = []
     for head, block in _route_blocks():
         if "{user_id}" not in head:
             continue
         body = _strip_comments(block)
-        if "_own(" not in body and "_guard(" not in body:
+        if ("_own(" not in body and "_guard(" not in body
+                and "_require_operator(" not in body):
             offenders.append(head)
     assert not offenders, (
         "user_id routes with no ownership check (a caller-supplied owner must "
-        "go through _own/_guard, which resolve via owner_scope()): "
+        "go through _own/_guard, which resolve via owner_scope(), or be an "
+        "admin route behind _require_operator): "
         + ", ".join(offenders))
 
 
@@ -435,13 +441,22 @@ def test_sabotage_a_caller_supplied_owner_route_without_a_guard_is_caught():
         "the detector missed an unguarded user_id route")
     assert detector(guarded) == [], (
         "the detector flagged a correctly guarded route")
+    admin_guarded = (
+        '@app.post("/admin/widgets/{user_id}/ban")\n'
+        "def widget(user_id: str) -> Dict:\n"
+        '    _require_operator("ban_user")\n'
+        "    return identity.get_user(user_id).as_dict()\n"
+    )
+    assert detector(admin_guarded) == [], (
+        "the detector flagged an admin route behind _require_operator")
 
 
 def _unguarded_user_id_routes(source: str):
     """The guard-1 predicate, extracted so it can be sabotage-tested directly.
 
     Takes source text and returns the decorator lines of `{user_id}` routes
-    that call neither `_own` nor `_guard`. Keeping it separate from the test
+    that call none of `_own`, `_guard` or `_require_operator` (the admin
+    exception). Keeping it separate from the test
     that uses it is what lets `test_sabotage_a_caller_supplied_owner_route_
     without_a_guard_is_caught` show the detector actually fires, instead of the
     guard passing because it scanned nothing.
@@ -454,6 +469,7 @@ def _unguarded_user_id_routes(source: str):
         if "{user_id}" not in head:
             continue
         body = _strip_comments(block)
-        if "_own(" not in body and "_guard(" not in body:
+        if ("_own(" not in body and "_guard(" not in body
+                and "_require_operator(" not in body):
             offenders.append(head)
     return offenders

@@ -25,6 +25,10 @@ from governance.identity import RiskPolicy, identity
 from learning.experience import ExperienceLedger
 from operations.launch import collect_mt5_runtime_checks
 from operations.live_engine import LiveEngine, ORDER_ELIGIBLE_STAGES
+from operations.trading_windows_shadow import (
+    make_trading_windows_shadow_resolver,
+    make_trading_windows_shadow_sink,
+)
 from risk.evaluation import EvaluationHaltStore, resolve_account_is_real
 from risk.governor import RiskGovernor, live_stage_resolver
 from schools.board import SchoolBoard
@@ -144,6 +148,29 @@ class AccountDecisionDeskManager:
 
         return resolve
 
+    def _governor(self, account_id: str, state_ref: CanonicalState,
+                  *, is_real: bool) -> RiskGovernor:
+        """Per-account governor with the shadow window guard wired.
+
+        News/weekend measurement only (approved 2026-12-21): the
+        resolver reads this account's حساباتي toggles and the sealed
+        BLS calendar, the sink appends would_block records tagged
+        ``desk``; the check always passes and never vetoes.
+        """
+        return RiskGovernor(
+            state_ref,
+            stage_resolver=self._stage_resolver(account_id),
+            require_strategy_linkage=True,
+            live_execution=True,
+            evaluation_scope_resolver=lambda: {
+                "account_id": account_id, "is_real": is_real},
+            evaluation_halt_store=EvaluationHaltStore(),
+            trading_windows_shadow_resolver=(
+                make_trading_windows_shadow_resolver()),
+            trading_windows_shadow_sink=(
+                make_trading_windows_shadow_sink(source="desk")),
+        )
+
     def start(self, account_id: str, *, symbols: Sequence[str],
               timeframe: str = "M15", interval: float = 30.0,
               paper: bool = False) -> Dict[str, Any]:
@@ -213,15 +240,7 @@ class AccountDecisionDeskManager:
             # demo/competition account gets is_real=False and the
             # halt check stays inert for it.
             is_real = resolve_account_is_real(account_id)
-            governor = RiskGovernor(
-                state_ref,
-                stage_resolver=self._stage_resolver(account_id),
-                require_strategy_linkage=True,
-                live_execution=True,
-                evaluation_scope_resolver=lambda: {
-                    "account_id": account_id, "is_real": is_real},
-                evaluation_halt_store=EvaluationHaltStore(),
-            )
+            governor = self._governor(account_id, state_ref, is_real=is_real)
 
             def launch_checks(engine, include_operational: bool):
                 from persistence.repositories_accounts import AccountRegistryRepository

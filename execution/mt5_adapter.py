@@ -40,6 +40,10 @@ from core.state import (
 from decision.candidate import TradeCandidate
 from execution import terminal_ownership
 from governance.identity import RiskPolicy
+from operations.trading_windows_shadow import (
+    make_trading_windows_shadow_resolver,
+    make_trading_windows_shadow_sink,
+)
 from risk.evaluation import EvaluationHaltStore
 from risk.governor import (
     RiskDecision, RiskDecisionKind, RiskGovernor, live_stage_resolver)
@@ -197,11 +201,20 @@ class MT5Adapter:
         # the desk's wiring: the terminal's own trade_mode says
         # whether this account is real. The resolver is lazy --
         # it reads the live terminal per candidate.
-        self._gate = RiskGovernor(stage_resolver=live_stage_resolver,
-                                  require_strategy_linkage=True,
-                                  live_execution=True,
-                                  evaluation_scope_resolver=self._evaluation_scope,
-                                  evaluation_halt_store=EvaluationHaltStore())
+        # News/weekend windows are measured here in shadow only
+        # (approved 2026-12-21): would_block records tagged
+        # ``mt5_gate``; the check always passes, so this gate's veto
+        # behaviour is unchanged until a post-shadow-week decision.
+        self._gate = RiskGovernor(
+            stage_resolver=live_stage_resolver,
+            require_strategy_linkage=True,
+            live_execution=True,
+            evaluation_scope_resolver=self._evaluation_scope,
+            evaluation_halt_store=EvaluationHaltStore(),
+            trading_windows_shadow_resolver=(
+                make_trading_windows_shadow_resolver()),
+            trading_windows_shadow_sink=(
+                make_trading_windows_shadow_sink(source="mt5_gate")))
 
     # ------------------------------------------------------------------
     # Identity (per-account overrides fall back to the configured account)
@@ -1287,7 +1300,14 @@ class MT5Adapter:
         return None
 
     def _gate_enable(self, candidate: TradeCandidate, policy) -> bool:
-        d = self._gate.veto_reason(candidate, policy)
+        # Pass this terminal's identity so the shadow window guard
+        # measures with the account's real toggles (registry matcher
+        # and account-row lookup both accept login@server), not the
+        # approved defaults. Shadow only: never a veto reason.
+        account_id = (f"{self.login}@{self.server}"
+                      if self.login and self.server else None)
+        d = self._gate.veto_reason(candidate, policy,
+                                   account_id=account_id)
         if d.kind != RiskDecisionKind.APPROVED:
             log.warning(f"local MT5 gate vetoed {candidate.candidate_id[:8]}: {d.reason}")
             return False

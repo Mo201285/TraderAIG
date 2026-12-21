@@ -123,8 +123,11 @@ def test_dec9_candidate_refused_by_the_block(tmp_path):
     assert d.kind == RiskDecisionKind.VETOED
     assert _veto_code(s) == "strategy_blocked"
     assert _block_check(d)["passed"] is False
+    # The shadow trading-windows measurement is appended even on this
+    # short-circuit; it always passes and adds no veto reason.
     assert [c["name"] for c in d.checks] == ["strategy_blocked",
-                                             "evaluation_halt"]
+                                             "evaluation_halt",
+                                             "trading_windows_shadow"]
 
 
 def test_exposure_refuses_pre_discount_over_cap(tmp_path):

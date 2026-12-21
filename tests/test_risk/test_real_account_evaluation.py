@@ -147,9 +147,12 @@ def test_halted_account_candidates_vetoed_with_halt_reason():
     assert halt["halt_id"] in decision.reason
     # Short-circuit: the halt is the whole decision, not one reason among many.
     # (The governance block check runs first and passes -- the candidate
-    # carries no blocked strategy -- so it is listed, but adds no reason.)
+    # carries no blocked strategy -- so it is listed, but adds no reason.
+    # The shadow trading-windows measurement is likewise appended, always
+    # passes, and adds no veto reason.)
     assert [c["name"] for c in decision.checks] == ["strategy_blocked",
-                                                    "evaluation_halt"]
+                                                    "evaluation_halt",
+                                                    "trading_windows_shadow"]
 
 
 def test_halt_survives_roll_risk_day():

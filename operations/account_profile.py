@@ -192,6 +192,7 @@ PROFILE_FIELDS = (
     "contract",
     "watch_cadence",
     "institutional_balance",
+    "trading_windows",
 )
 
 #: Fields a profile file must carry are judged by validate(), not
@@ -452,6 +453,7 @@ class AccountProfile:
     symbols: Optional[Tuple[str, ...]] = None
     fees: Optional[Dict[str, Any]] = None
     contract: Optional[Dict[str, Any]] = None
+    trading_windows: Optional[Dict[str, Any]] = None
 
     # -- derived reads -------------------------------------------------
 
@@ -478,6 +480,17 @@ class AccountProfile:
 
         return attachment_for_account(
             venue=self.venue, execution_mode=self.execution_mode)
+
+    def effective_trading_windows(self) -> Dict[str, Any]:
+        """Dynamic per-account news/weekend toggles (shadow-first).
+
+        Absent stored settings use the approved defaults: news guard
+        on (5m before/after), weekend guard off. Stored settings are
+        validated by risk.trading_windows; invalid values raise there
+        and are named by validate().
+        """
+        from risk.trading_windows import TradingWindowsSettings
+        return TradingWindowsSettings.from_dict(self.trading_windows).as_dict()
 
     @property
     def is_monitoring_only(self) -> bool:
@@ -523,6 +536,7 @@ class AccountProfile:
             "contract": self.contract,
             "watch_cadence": self.effective_watch_cadence(),
             "institutional_balance": self.institutional_balance(),
+            "trading_windows": self.effective_trading_windows(),
         }
 
     @classmethod
@@ -596,6 +610,7 @@ class AccountProfile:
             ),
             fees=data.get("fees"),
             contract=data.get("contract"),
+            trading_windows=data.get("trading_windows"),
         )
 
     # -- validation ----------------------------------------------------
@@ -664,6 +679,12 @@ class AccountProfile:
                 "unknown_execution_mode",
                 f"execution_mode {self.execution_mode!r} is not one of "
                 f"{list(EXECUTION_MODES)}")
+
+        # -- trading windows (news/weekend dynamic toggles) ----------
+        try:
+            self.effective_trading_windows()
+        except ValueError as exc:
+            refuse("trading_windows_invalid", str(exc))
 
         # -- CEX fields (design §8.2, step 7b) ------------------------
         # Each field is judged against the venue: a CEX field on a

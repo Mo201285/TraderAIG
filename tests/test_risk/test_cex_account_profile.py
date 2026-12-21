@@ -175,9 +175,9 @@ class FakeMt5:
 def test_cex_fields_are_in_profile_fields():
     for field in ("exchange", "mode", "credentials_ref", "market_type",
                   "symbols", "fees", "contract", "watch_cadence",
-                  "institutional_balance"):
+                  "institutional_balance", "trading_windows"):
         assert field in ap.PROFILE_FIELDS
-    assert len(ap.PROFILE_FIELDS) == 21
+    assert len(ap.PROFILE_FIELDS) == 22
 
 
 def test_to_dict_round_trip_includes_cex_fields_and_derived_watch():

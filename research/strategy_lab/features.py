@@ -7,6 +7,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
+from core.candle_aggregation import rolling_upper_median_positive
 from core.contracts import Candle
 from intelligence.channel_breakout import detect_channel_breakouts
 from intelligence.institutional import institutional_flow
@@ -139,12 +140,19 @@ def extract_features(
     channel_by_index = {
         signal.signal_index: signal
         for signal in detect_channel_breakouts(candles)}
+    # Named hot aggregation path: rolling upper-median ranges precomputed
+    # once (NumPy above threshold in core.candle_aggregation, exact pure
+    # fallback below it) instead of re-sorting a window per bar. Values
+    # are identical to _atr(ctx) / _median(mid ranges) / _median(ctx[-6:]).
+    _ranges = [c.range for c in candles]
+    _med40 = rolling_upper_median_positive(_ranges, 40)
+    _med25 = rolling_upper_median_positive(_ranges, 25)
+    _med6 = rolling_upper_median_positive(_ranges, 6)
     for i in range(29, len(candles)):
         c = candles[i]
         ctx = candles[: i + 1]
-        mid = candles[i - 24 : i + 1] if i >= 24 else candles
-        atr = _atr(ctx)
-        med_atr = _median([x.range for x in mid])
+        atr = _med40[i]
+        med_atr = _med25[i]
         session = "off"
         mm = minute_of_day(c.time) if minute_of_day else None
         if mm is not None:
@@ -193,10 +201,8 @@ def extract_features(
                 time=c.time,
                 close=c.close,
                 atr=round(atr, 6),
-                volatility_bucket=_volatility_bucket(
-                    _median([x.range for x in ctx[-6:]]), med_atr),
-                spread_bucket=_spread_bucket(c, _median(
-                    [x.range for x in ctx[-6:]])),
+                volatility_bucket=_volatility_bucket(_med6[i], med_atr),
+                spread_bucket=_spread_bucket(c, _med6[i]),
                 session=session,
                 weekday=int(math.floor(c.time / 86400) % 7),
                 regime=_regime_label(c, ctx),

@@ -17,6 +17,7 @@ from __future__ import annotations
 from statistics import median
 from typing import Dict, List, Optional, Sequence
 
+from core.candle_aggregation import atr_mean
 from core.contracts import Candle
 
 # Harmonic / head-and-shoulders detections older than this many bars
@@ -66,16 +67,9 @@ def _slope(values: Sequence[float]) -> float:
 
 
 def _atr(candles: Sequence[Candle], period: int = 14) -> float:
-    if len(candles) < 2:
-        return 0.0
-    trs = []
-    for i in range(1, len(candles)):
-        today, prev = candles[i], candles[i - 1]
-        trs.append(max(today.high - today.low,
-                       abs(today.high - prev.close),
-                       abs(today.low - prev.close)))
-    window = trs[-period:]
-    return sum(window) / max(1, len(window))
+    # Named hot aggregation path: vectorized in core.candle_aggregation
+    # (NumPy above threshold, exact pure fallback below it).
+    return atr_mean(candles, period)
 
 
 def geometric_overlays(candles: Sequence[Candle]) -> List[Dict]:

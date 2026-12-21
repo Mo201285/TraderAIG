@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional, Sequence
 
+from core.candle_aggregation import atr_series as _atr_series_vectorized
 from core.contracts import Candle, TradeDirection
 from core.logging import get_logger
 from intelligence.smc import _find_fvgs
@@ -49,22 +50,12 @@ _TYPE_ORDER = {"sweep": 0, "displacement": 1, "fvg": 2, "retrace": 3}
 
 
 def _atr_series(candles: Sequence[Candle], period: int = ATR_PERIOD) -> List[Optional[float]]:
-    """Average True Range aligned to `candles`; `None` until the window warms."""
-    out: List[Optional[float]] = []
-    trs: List[float] = []
-    for i, c in enumerate(candles):
-        if i == 0:
-            tr = c.high - c.low
-        else:
-            prev_close = candles[i - 1].close
-            tr = max(c.high - c.low, abs(c.high - prev_close), abs(c.low - prev_close))
-        trs.append(tr)
-        if i + 1 < period:
-            out.append(None)
-        else:
-            window = trs[i + 1 - period:i + 1]
-            out.append(sum(window) / period)
-    return out
+    """Average True Range aligned to `candles`; `None` until the window warms.
+
+    Named hot aggregation path: vectorized in core.candle_aggregation
+    (NumPy above threshold, exact pure fallback below it).
+    """
+    return _atr_series_vectorized(candles, period)
 
 
 def _event(kind: str, side: str, time: float, price: float, index: int,

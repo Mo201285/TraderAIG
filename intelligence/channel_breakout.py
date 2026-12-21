@@ -21,6 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import List, Optional, Sequence
 
+from core.candle_aggregation import true_range_series
 from core.contracts import Candle
 
 INTAKE_ID = "sci-hutchinson-currency-channel-momentum"
@@ -89,14 +90,9 @@ def atr_ema_series(candles: Sequence[Candle],
     """EMA(period) of true range; first TR is the first bar's range."""
     if not candles:
         return []
-    true_ranges = [candles[0].high - candles[0].low]
-    for prev, bar in zip(candles, candles[1:]):
-        true_ranges.append(max(
-            bar.high - bar.low,
-            abs(bar.high - prev.close),
-            abs(bar.low - prev.close),
-        ))
-    return ema_series(true_ranges, period)
+    # Named hot aggregation path: true ranges vectorized in
+    # core.candle_aggregation; the EMA itself stays sequential (exact).
+    return ema_series(true_range_series(candles, first_range=True), period)
 
 
 def detect_channel_breakouts(

@@ -383,6 +383,44 @@ class AccountRegistryRepository:
             session.commit()
         return True
 
+    def get_trading_windows(self, account_id: str) -> Optional[Dict[str, Any]]:
+        """Stored news/weekend toggles; None = unknown account.
+
+        An empty object is a real answer (approved defaults apply),
+        distinct from an unknown account.
+        """
+        with self._db() as session:
+            row = session.get(AccountRecord, str(account_id or ""))
+            if row is None:
+                return None
+            raw = getattr(row, "trading_windows_json", None) or "{}"
+            try:
+                settings = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(
+                    f"account {account_id!r} has malformed trading "
+                    "windows data") from exc
+        if not isinstance(settings, dict):
+            raise RuntimeError(
+                f"account {account_id!r} trading windows must be a "
+                "JSON object")
+        return settings
+
+    def set_trading_windows(self, account_id: str,
+                            settings: Dict[str, Any]) -> bool:
+        if not isinstance(settings, dict):
+            raise ValueError("account trading windows must be a JSON object")
+        encoded = json.dumps(settings, sort_keys=True,
+                             separators=(",", ":"), allow_nan=False)
+        with self._db() as session:
+            row = session.get(AccountRecord, str(account_id or ""))
+            if row is None:
+                return False
+            row.trading_windows_json = encoded
+            row.updated_at = datetime.now(timezone.utc).isoformat()
+            session.commit()
+        return True
+
     def get_live_authorization(self, account_id: str) -> Optional[Dict[str, Any]]:
         with self._db() as session:
             row = session.get(AccountRecord, str(account_id or ""))

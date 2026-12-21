@@ -6,6 +6,7 @@ import type {
   KnownMt5Server,
   AccountDecisionDeskView,
   AccountRiskPolicyLimits,
+  AccountTradingWindows,
   AccountLearningRecord,
   AccountRegistrationResult,
   ChallengePolicyRecord,
@@ -4632,6 +4633,17 @@ function AccountGovernancePanel({
     () => api.getAccountRiskPolicy(accountId),
     version + refreshVersion,
   );
+  const [windowsDraft, setWindowsDraft] =
+    useState<AccountTradingWindows | null>(null);
+  const tradingWindows = useData(
+    () => api.getAccountTradingWindows(accountId),
+    version + refreshVersion,
+  );
+  useEffect(() => {
+    if (tradingWindows.source === "live" && tradingWindows.data) {
+      setWindowsDraft(tradingWindows.data.trading_windows);
+    }
+  }, [tradingWindows.data, tradingWindows.source]);
   // Live-trading state comes from the DEVICE snapshot (bundle §3),
   // never from the cloud's own authorization row: the cloud row does
   // not carry the device's live consent.
@@ -4723,6 +4735,26 @@ function AccountGovernancePanel({
       );
       setActionNote(null);
     }
+  }
+
+  async function saveTradingWindows() {
+    if (!windowsDraft || !tradingWindows.data) return;
+    const current = tradingWindows.data.trading_windows;
+    const changes: Partial<Omit<AccountTradingWindows, "mode">> = {};
+    (Object.keys(windowsDraft) as (keyof AccountTradingWindows)[]).forEach(
+      (key) => {
+        if (key !== "mode" && windowsDraft[key] !== current[key]) {
+          (changes as Record<string, unknown>)[key] = windowsDraft[key];
+        }
+      },
+    );
+    if (Object.keys(changes).length === 0) return;
+    await mutate(
+      () => api.updateAccountTradingWindows(accountId, changes),
+      en
+        ? "Trading-window toggles saved (shadow only)."
+        : "حُفظت مفاتيح نوافذ التداول (ظلياً فقط).",
+    );
   }
 
   async function resetRiskPolicy() {
@@ -4905,6 +4937,58 @@ function AccountGovernancePanel({
           </div>
         </>
       )}
+
+      <div style={{ borderTop: "1px solid var(--border)", marginTop: 12, paddingTop: 10 }}>
+        <strong style={{ fontSize: "0.72rem", fontFamily: ff(lang) }}>
+          {en ? "News / weekend entry windows — shadow" : "نوافذ الدخول وقت الأخبار والعطلة — ظلي"}
+        </strong>
+        <div style={{ ...hintStyle(en, lang), margin: "6px 0" }}>
+          {en
+            ? "New entries only, 5 minutes before/after high-impact news; existing positions are never closed. Crypto is excluded from the weekend guard. Shadow only: nothing is blocked yet."
+            : "دخول جديد فقط، 5 دقائق قبل/بعد الخبر عالي التأثير؛ الصفقات القائمة لا تُغلق. الكريبتو مستثنى من حارس العطلة. ظلي فقط: لا منع بعد."}
+        </div>
+        {tradingWindows.source === "loading" ? (
+          <LoadingState label={en ? "Reading trading windows…" : "جارٍ قراءة نوافذ التداول…"} lang={lang} />
+        ) : tradingWindows.source !== "live" || !tradingWindows.data ? (
+          <ErrorState
+            title={en ? "Trading windows unavailable" : "نوافذ التداول غير متاحة"}
+            hint={tradingWindows.error ?? "/accounts/{id}/trading-windows"}
+            lang={lang}
+          />
+        ) : (
+          <div style={{ display: "flex", gap: 14, flexWrap: "wrap", alignItems: "center" }}>
+            <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: "0.7rem", color: "var(--muted-foreground)" }}>
+              <input
+                type="checkbox"
+                checked={windowsDraft?.news_guard_enabled ?? tradingWindows.data.trading_windows.news_guard_enabled}
+                onChange={(event) =>
+                  setWindowsDraft((current) =>
+                    current ? { ...current, news_guard_enabled: event.target.checked } : current,
+                  )
+                }
+              />
+              {en ? "News guard (±5 min)" : "حارس الأخبار (±5 دقائق)"}
+            </label>
+            <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: "0.7rem", color: "var(--muted-foreground)" }}>
+              <input
+                type="checkbox"
+                checked={windowsDraft?.weekend_guard_enabled ?? tradingWindows.data.trading_windows.weekend_guard_enabled}
+                onChange={(event) =>
+                  setWindowsDraft((current) =>
+                    current ? { ...current, weekend_guard_enabled: event.target.checked } : current,
+                  )
+                }
+              />
+              {en ? "Weekend guard (crypto excluded)" : "حارس العطلة (الكريبتو مستثنى)"}
+            </label>
+            <Btn variant="primary" disabled={busy !== null} onClick={saveTradingWindows}>
+              {busy === "action"
+                ? en ? "Saving…" : "جارٍ الحفظ…"
+                : en ? "Save toggles" : "حفظ المفاتيح"}
+            </Btn>
+          </div>
+        )}
+      </div>
 
       <div style={{ borderTop: "1px solid var(--border)", marginTop: 12, paddingTop: 10 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 6 }}>

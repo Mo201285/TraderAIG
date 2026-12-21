@@ -105,6 +105,9 @@ class AccountRecord(Base):
         String(96), default="", nullable=False)
     binding_source: Mapped[str] = mapped_column(Text, default="")
     risk_policy_json: Mapped[str] = mapped_column(Text, default="{}")
+    # Per-account news/weekend trading-window toggles (shadow-first,
+    # approved 2026-12-21); "{}" means the approved defaults.
+    trading_windows_json: Mapped[str] = mapped_column(Text, default="{}")
     live_authorization_json: Mapped[str] = mapped_column(Text, default="{}")
     # Declared MT5 identity-verification state (MT5 entry unification
     # step 2): {"status": "verified"|"stored_unverified", "reason": ...,

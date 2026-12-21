@@ -130,6 +130,7 @@ def _required_schema() -> dict[str, dict[str, str]]:
         # its owner's policy. Additive so existing account ownership is intact.
         "accounts": {
             "risk_policy_json": "TEXT DEFAULT '{}'",
+            "trading_windows_json": "TEXT DEFAULT '{}'",
             "provider_product_type": "TEXT DEFAULT ''",
             "tournament_template_id": "TEXT DEFAULT ''",
             "live_authorization_json": "TEXT DEFAULT '{}'",

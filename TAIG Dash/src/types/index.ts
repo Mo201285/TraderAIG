@@ -576,6 +576,25 @@ export interface AccountRiskProfileView {
   authoritative_body: "risk/governor.py";
 }
 
+export interface AccountTradingWindows {
+  news_guard_enabled: boolean;
+  weekend_guard_enabled: boolean;
+  news_minutes_before: number;
+  news_minutes_after: number;
+  weekend_close_lead_minutes: number;
+  mode: "shadow";
+}
+
+export interface AccountTradingWindowsView {
+  account_id: string;
+  trading_windows: AccountTradingWindows;
+  stored: Partial<AccountTradingWindows>;
+  source: "account" | "approved_defaults";
+  mode: "shadow";
+  live_effect: "none";
+  is_authorisation: false;
+}
+
 export interface ExerciseStatus {
   running: boolean;
   last_run: string | null;

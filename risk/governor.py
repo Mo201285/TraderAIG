@@ -281,7 +281,9 @@ class RiskGovernor:
                  live_execution: bool = False,
                  evaluation_scope_resolver=None,
                  evaluation_halt_store=None,
-                 governance_blocks_path=None) -> None:
+                 governance_blocks_path=None,
+                 trading_windows_shadow_resolver=None,
+                 trading_windows_shadow_sink=None) -> None:
         self._state = state_ref or state
         # stage_resolver(candidate) -> Optional[str] of the *current* registry
         # stage. When None, falls back to the stage recorded on the candidate.
@@ -317,6 +319,16 @@ class RiskGovernor:
         # `compute_volume()` reached without a preceding `veto_reason()` reads
         # None instead of sizing against the previous trade's headroom.
         self._challenge_verdict: Optional[Dict] = None
+        # News/weekend trading windows (approved 2026-12-21): SHADOW
+        # ONLY. The resolver(account_id, candidate) returns the
+        # per-account settings/calendar inputs or None; the check
+        # records would_block in the decision checks and NEVER adds
+        # a veto reason. Live enforcement is a separate governance
+        # decision after a shadow week. Both default to None, which
+        # leaves the check inert and named inactive.
+        self._trading_windows_shadow_resolver = (
+            trading_windows_shadow_resolver)
+        self._trading_windows_shadow_sink = trading_windows_shadow_sink
 
     # ------------------------------------------------------------------
     def veto_reason(self, candidate: TradeCandidate,
@@ -352,6 +364,8 @@ class RiskGovernor:
         # never a halt.
         checks.append(self._check_evaluation_halt(limit, reasons))
         if reasons:
+            checks.append(self._check_trading_windows_shadow(
+                candidate, account_id))
             return self._finish_decision(candidate, checks, reasons,
                                           account_id=account_id)
 
@@ -380,6 +394,11 @@ class RiskGovernor:
         # managed) and the cap is evaluated on the verdict it leaves behind.
         checks.append(self._check_challenge_policy(candidate, reasons))
         checks.append(self._check_total_risk_cap(candidate, reasons))
+        # Shadow measurement last: it reads the same candidate the
+        # hard checks judged and records would_block; it cannot
+        # change the outcome (see _check_trading_windows_shadow).
+        checks.append(self._check_trading_windows_shadow(
+            candidate, account_id))
 
         return self._finish_decision(candidate, checks, reasons,
                                       account_id=account_id)
@@ -1469,6 +1488,84 @@ class RiskGovernor:
             return check
 
         check.update(passed=True, permission=permission, detail=detail)
+        return check
+
+    def _check_trading_windows_shadow(
+            self, candidate: TradeCandidate,
+            account_id: Optional[str]) -> Dict:
+        """News/weekend windows, measured in shadow on the live path.
+
+        Approved 2026-12-21: new entries only, +/-5 minutes around a
+        high-impact event touching the symbol; existing positions are
+        never closed or reduced; per-account dynamic toggles (news
+        on by default, weekend off); calendar blindness is named
+        fail-closed; crypto is excluded from the weekend guard.
+
+        This check ALWAYS passes and never appends a veto reason:
+        ``would_block`` is the shadow-week measurement governance
+        reads before any live-enforcement decision. A resolver or
+        evaluation failure is named in the detail, never raised into
+        the live decision and never silently treated as clear.
+        """
+        check: Dict = {"name": "trading_windows_shadow", "passed": True,
+                       "active": False, "mode": "shadow",
+                       "live_effect": "none", "detail": {}}
+        resolver = self._trading_windows_shadow_resolver
+        if resolver is None:
+            check["detail"] = {"reason": "shadow_resolver_not_wired"}
+            return check
+        try:
+            inputs = resolver(account_id, candidate)
+            if not inputs:
+                check["detail"] = {"reason": "no_account_settings"}
+                return check
+            from risk.trading_windows import (
+                TradingWindowsSettings, evaluate_trading_windows)
+            settings = inputs.get("settings")
+            if isinstance(settings, dict):
+                settings = TradingWindowsSettings.from_dict(settings)
+            now = inputs.get("now") or datetime.now(timezone.utc)
+            kwargs: Dict[str, Any] = {
+                "symbol": candidate.symbol,
+                "now": now,
+                "settings": settings,
+                "calendar": inputs.get("calendar"),
+                "action": inputs.get("action", "open"),
+                "existing_positions": inputs.get(
+                    "existing_positions", ()),
+                "provider_block_reasons": inputs.get(
+                    "provider_block_reasons", ()),
+            }
+            if inputs.get("calendar_max_age") is not None:
+                kwargs["calendar_max_age"] = inputs["calendar_max_age"]
+            decision = evaluate_trading_windows(**kwargs)
+        except Exception as exc:  # noqa: BLE001 - shadow must not break live
+            check["detail"] = {
+                "reason": "shadow_evaluation_failed",
+                "error": f"{exc.__class__.__name__}: {exc}",
+            }
+            return check
+        check["active"] = True
+        check["would_block"] = decision.would_block
+        check["detail"] = decision.as_dict()
+        if inputs.get("calendar_problems"):
+            check["detail"]["calendar_problems"] = list(
+                inputs["calendar_problems"])
+        sink = self._trading_windows_shadow_sink
+        if sink is not None:
+            try:
+                sink({
+                    "candidate_id": candidate.candidate_id,
+                    "account_id": account_id,
+                    "symbol": candidate.symbol,
+                    "would_block": decision.would_block,
+                    "reasons": list(decision.reasons),
+                    "mode": "shadow", "live_effect": "none",
+                    "at": datetime.now(timezone.utc).isoformat(),
+                })
+            except Exception as exc:  # noqa: BLE001
+                check["detail"]["sink_error"] = (
+                    f"{exc.__class__.__name__}: {exc}")
         return check
 
     def _max_sane_size(self, limit: Dict, symbol: Optional[str] = None) -> float:

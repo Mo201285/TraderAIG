@@ -2051,6 +2051,50 @@ def reset_account_risk_policy(account_id: str,
             }}
 
 
+@app.get("/accounts/{account_id}/trading-windows")
+def get_account_trading_windows(account_id: str) -> Dict:
+    """Per-account news/weekend toggles (shadow); not trade approval."""
+    from accounts.trading_windows import (
+        AccountTradingWindowsError, AccountTradingWindowsService)
+
+    principal, access = _account_risk_policy_access(account_id)
+    del principal
+    try:
+        view = AccountTradingWindowsService().get(account_id)
+    except AccountTradingWindowsError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    return {**view,
+            "isolation": {
+                "caller_authenticated": access["caller_authenticated"],
+                "ownership_verified": access["ownership_verified"],
+            }}
+
+
+@app.put("/accounts/{account_id}/trading-windows")
+def set_account_trading_windows(account_id: str, payload: Dict) -> Dict:
+    """Owner-scoped dynamic toggles; shadow mode cannot be widened."""
+    from accounts.trading_windows import (
+        AccountTradingWindowsError, AccountTradingWindowsService)
+
+    principal, access = _account_risk_policy_access(account_id)
+    _guard(Entitlement.CAN_MANAGE_RISK, owner_user_id=principal)
+    try:
+        view = AccountTradingWindowsService().update(account_id, payload)
+    except AccountTradingWindowsError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={
+            "code": exc.code, "message": str(exc)}) from exc
+    identity.record_audit(
+        principal, "account.trading_windows.update", "Account",
+        account_id, {"trading_windows": view["trading_windows"]},
+        account_id=account_id)
+    return {**view,
+            "isolation": {
+                "caller_authenticated": access["caller_authenticated"],
+                "ownership_verified": access["ownership_verified"],
+            }}
+
+
 @app.get("/accounts/{account_id}/evaluation-halts")
 def list_account_evaluation_halts(account_id: str) -> Dict:
     """Halt/evaluation log for an owned account; newest first."""

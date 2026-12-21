@@ -29,6 +29,8 @@ import type {
   AccountDecisionDeskView,
   AccountRiskPolicyLimits,
   AccountRiskProfileView,
+  AccountTradingWindows,
+  AccountTradingWindowsView,
   AccountStrategyBindingsView,
   AccountChallengeView,
   AutonomousOpsStatusView,
@@ -3392,6 +3394,45 @@ export const api = {
       : "";
     return deleteJson<AccountRiskProfileView>(
       `/accounts/${encodeURIComponent(accountId)}/risk-policy${query}`,
+    );
+  },
+  async getAccountTradingWindows(
+    accountId: string,
+  ): Promise<Envelope<AccountTradingWindowsView>> {
+    if (!health.live) {
+      return {
+        ok: false,
+        data: {} as AccountTradingWindowsView,
+        source: "mock",
+        error: "API is not live — trading windows are unknown",
+      };
+    }
+    try {
+      const res = await authorizedFetch(
+        `/accounts/${encodeURIComponent(accountId)}/trading-windows`,
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return {
+        ok: true,
+        data: (await res.json()) as AccountTradingWindowsView,
+        source: "live",
+      };
+    } catch (e) {
+      return {
+        ok: false,
+        data: {} as AccountTradingWindowsView,
+        source: "mock",
+        error: String(e),
+      };
+    }
+  },
+  async updateAccountTradingWindows(
+    accountId: string,
+    changes: Partial<Omit<AccountTradingWindows, "mode">>,
+  ): Promise<Envelope<AccountTradingWindowsView>> {
+    return putJson<AccountTradingWindowsView>(
+      `/accounts/${encodeURIComponent(accountId)}/trading-windows`,
+      changes,
     );
   },
   // Re-verify stored MT5 credentials through the device identity

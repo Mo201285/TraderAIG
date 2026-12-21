@@ -65,7 +65,8 @@ def _make_fake_mt5():
 class _PermissiveGate:
     """A local gate that approves, so the venue is the only thing left to refuse."""
 
-    def veto_reason(self, candidate, policy=None):
+    def veto_reason(self, candidate, policy=None,
+                    spread_ratio_limit=None, *, account_id=None):
         return RiskDecision(decision_id="gate-1",
                             candidate_id=candidate.candidate_id,
                             kind=RiskDecisionKind.APPROVED, reason="ok")

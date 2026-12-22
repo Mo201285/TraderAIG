@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from risk.brightfunded_guard import (  # noqa: E402
     BrightFundedGuardSettings,
     BrightFundedGuardState,
+    choose_daily_cap,
     evaluate_brightfunded_guard,
     trailing_floor,
 )
@@ -82,7 +83,9 @@ def test_one_position_and_risk_preferred_max():
     state = BrightFundedGuardState()
     d = decide(state, 1000, positions=1)
     assert "brightfunded_one_position_limit" in d.reasons
-    d = decide(BrightFundedGuardState(), 1000, risk=7.0)
+    capped = BrightFundedGuardState()
+    capped.lock_daily_cap(10.0, trading_day="2026-12-21")
+    d = decide(capped, 1000, risk=7.0)
     assert not d.would_block
     assert d.warnings == ("brightfunded_risk_above_preferred",)
     d = decide(BrightFundedGuardState(), 1000, risk=10.5)
@@ -145,3 +148,35 @@ def test_state_roundtrip_and_settings_validation():
         BrightFundedGuardSettings(internal_total_drawdown=61).validate()
     with pytest.raises(ValueError):
         BrightFundedGuardSettings(internal_daily_loss=31).validate()
+
+
+def test_choose_daily_cap_flexible_5_75_10():
+    best = dict(signal_quality_high=True, spread_r=0.02,
+                volatility_normal=True, total_drawdown=2.0)
+    assert choose_daily_cap(**best) == 10.0
+    assert choose_daily_cap(**{**best, "spread_r": 0.05}) == 7.5
+    assert choose_daily_cap(**{**best, "spread_r": None}) == 7.5
+    assert choose_daily_cap() == 5.0
+    # Existing daily loss or deep total drawdown forces base.
+    assert choose_daily_cap(**best, daily_loss=1.0) == 5.0
+    assert choose_daily_cap(**{**best, "total_drawdown": 10.0}) == 5.0
+
+
+def test_daily_cap_locked_for_day_and_base_by_default():
+    state = BrightFundedGuardState()
+    # No chosen cap: base $5, so $7 risk exceeds the daily budget.
+    d = decide(state, 1000, risk=7.0)
+    assert d.details["chosen_daily_cap"] == 5.0
+    assert "brightfunded_risk_exceeds_daily_budget" in d.reasons
+    state = BrightFundedGuardState()
+    assert state.lock_daily_cap(7.5, trading_day="2026-12-21") == 7.5
+    # Never raised later the same day.
+    assert state.lock_daily_cap(10.0, trading_day="2026-12-21") == 7.5
+    d = decide(state, 1000, risk=7.0)
+    assert d.details["chosen_daily_cap"] == 7.5
+    assert "brightfunded_risk_exceeds_daily_budget" not in d.reasons
+    restored = BrightFundedGuardState.from_dict(state.as_dict())
+    assert restored.chosen_daily_cap == 7.5
+    with pytest.raises(ValueError):
+        BrightFundedGuardState().lock_daily_cap(
+            11.0, trading_day="2026-12-21")

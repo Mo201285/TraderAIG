@@ -96,3 +96,34 @@ def test_evaluation_store_bypasses_the_cache(monkeypatch):
         "acct-1", evaluation_store=object())
     assert calls["n"] == 2
     assert result["readiness_cache"]["bypassed"] == "evaluation_store"
+
+
+def test_arm_flag_change_recomputes_within_ttl(monkeypatch):
+    """Governance state is never served stale: arming (or disarming)
+    inside the TTL window must recompute, not replay the old payload.
+    Regression: CI #679/#681/#682, test_status_reports_both_gates."""
+    calls = _install_counter(monkeypatch)
+    armed = {"v": False}
+    monkeypatch.setattr(le, "mt5_live_armed", lambda: armed["v"])
+    le.live_engine_readiness("acct-1")
+    armed["v"] = True
+    result = le.live_engine_readiness("acct-1")
+    assert calls["n"] == 2
+    assert result["readiness_cache"]["hit"] is False
+
+
+def test_cleared_set_change_recomputes_within_ttl(monkeypatch):
+    calls = _install_counter(monkeypatch)
+    cleared = {"v": ["s1"]}
+    monkeypatch.setattr(
+        le, "promotion_cleared_strategies",
+        lambda venue="mt5": list(cleared["v"]))
+    le.live_engine_readiness("acct-1")
+    cleared["v"] = []
+    result = le.live_engine_readiness("acct-1")
+    assert calls["n"] == 2
+    assert result["readiness_cache"]["hit"] is False
+    # Same governing inputs again: the cache still collapses polls.
+    again = le.live_engine_readiness("acct-1")
+    assert calls["n"] == 2
+    assert again["readiness_cache"]["hit"] is True

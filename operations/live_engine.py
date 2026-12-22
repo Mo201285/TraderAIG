@@ -1709,6 +1709,25 @@ def _readiness_cache_clear() -> None:
         _readiness_cache.clear()
 
 
+def _readiness_gate_fingerprint() -> Tuple[Any, ...]:
+    """Cheap governing inputs that must invalidate a cached payload.
+
+    The arm flag, the promotion-cleared set and the quarantine set are
+    governance state: a payload computed before the operator armed (or
+    disarmed) live trading, or before a clearance/quarantine change,
+    must never be served as current readiness inside the TTL window.
+    Reading them is a registry-file parse -- far cheaper than the
+    launch checks the cache exists to collapse -- so they ride in the
+    cache key instead of waiting for expiry.
+    """
+    return (
+        mt5_live_armed(),
+        tuple(promotion_cleared_strategies(venue="mt5")),
+        tuple((q.get("strategy_id", ""), q.get("reason", ""))
+              for q in quarantined_strategies()),
+    )
+
+
 def _readiness_lock_for(key: str) -> threading.Lock:
     with _readiness_cache_guard:
         lock = _readiness_locks.get(key)
@@ -1771,7 +1790,7 @@ def live_engine_readiness(account_id: Optional[str] = None, *,
             "hit": False, "age_s": 0.0, "ttl_s": READINESS_CACHE_TTL_S,
             "bypassed": "evaluation_store"}
         return result
-    key = account_id or ""
+    key = repr((account_id or "", _readiness_gate_fingerprint()))
     now = _readiness_clock()
     with _readiness_cache_guard:
         entry = _readiness_cache.get(key)

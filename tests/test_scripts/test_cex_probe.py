@@ -453,3 +453,19 @@ def test_main_returns_two_when_probe_raises(monkeypatch, capsys):
     assert cp.main(["--repo-root", "C:\\nonexistent"]) == 2
     out = json.loads(capsys.readouterr().out)
     assert "boom" in out["probe_error"]
+
+
+def test_backend_get_timeout_is_named_timeout_not_unreachable(monkeypatch):
+    """A slow-but-alive backend must never read as unreachable."""
+    import urllib.error
+
+    def _slow(*args, **kwargs):
+        raise urllib.error.URLError(TimeoutError("timed out"))
+
+    monkeypatch.setattr(cp.urllib.request, "urlopen", _slow)
+    with pytest.raises(cp.ProbeError) as caught:
+        cp.backend_get("http://127.0.0.1:8000", "/cex/engine", "")
+    message = str(caught.value)
+    assert "timeout" in message
+    assert "unreachable" not in message
+    assert "not proof backend down" in message

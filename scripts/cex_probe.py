@@ -112,6 +112,18 @@ def backend_get(base, path, token):
             raise ProbeError(
                 "backend %s returned HTTP %d with no body" % (path, status))
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        # A timeout is NOT proof the backend is down: on 2026-12-22 the
+        # backend answered every request, just slower than this probe's
+        # budget while slow /mt5/engine computations queued ahead of it
+        # under memory pressure.  Name it timeout so the watch never
+        # reports a live backend as unreachable.
+        reason = getattr(exc, "reason", exc)
+        if isinstance(exc, TimeoutError) or isinstance(
+                reason, TimeoutError) or "timed out" in str(exc).lower():
+            raise ProbeError(
+                "backend %s timeout after %ss (response too slow, "
+                "not proof backend down): %s"
+                % (path, HTTP_TIMEOUT_S, exc))
         raise ProbeError("backend %s unreachable: %s" % (path, exc))
     if len(raw) > MAX_BODY:
         raise ProbeError("backend %s returned an oversized response" % path)

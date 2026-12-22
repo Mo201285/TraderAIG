@@ -1687,8 +1687,40 @@ def live_engine_readiness_for_engine(
     }
 
 
-def live_engine_readiness(account_id: Optional[str] = None, *,
-                          evaluation_store: Any = None) -> Dict[str, Any]:
+#: Readiness is a read-only display payload (GET /mt5/engine and the
+#: live-state snapshot), never an order gate.  Under memory pressure a
+#: single computation can take seconds and concurrent monitors queued
+#: behind each other until unrelated routes timed out (2026-12-22
+#: investigation: /mt5/engine requests of 10-123s starved the CEX
+#: probe's 10s budget).  A short TTL cache with per-account
+#: single-flight collapses that stampede to one computation; the age
+#: is reported in the payload so a cached read is never passed off as
+#: a fresh measurement.
+READINESS_CACHE_TTL_S = 5.0
+_readiness_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_readiness_locks: Dict[str, threading.Lock] = {}
+_readiness_cache_guard = threading.Lock()
+_readiness_clock = time.monotonic
+
+
+def _readiness_cache_clear() -> None:
+    """Drop every cached readiness payload (tests / explicit refresh)."""
+    with _readiness_cache_guard:
+        _readiness_cache.clear()
+
+
+def _readiness_lock_for(key: str) -> threading.Lock:
+    with _readiness_cache_guard:
+        lock = _readiness_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _readiness_locks[key] = lock
+        return lock
+
+
+def _live_engine_readiness_uncached(
+        account_id: Optional[str] = None, *,
+        evaluation_store: Any = None) -> Dict[str, Any]:
     """The GET /mt5/engine payload, shared by the route and the Phase 1 bridge.
 
     Read-only: arm state, promotion-cleared strategies, launch evidence
@@ -1715,6 +1747,59 @@ def live_engine_readiness(account_id: Optional[str] = None, *,
               else live_engine)
     return live_engine_readiness_for_engine(
         engine, account_id, evaluation_store=evaluation_store)
+
+
+def live_engine_readiness(account_id: Optional[str] = None, *,
+                          evaluation_store: Any = None) -> Dict[str, Any]:
+    """Cached, single-flight ``_live_engine_readiness_uncached``.
+
+    Concurrent callers for the same account share one computation
+    instead of queueing duplicate launch checks behind each other.
+    An explicit ``evaluation_store`` bypasses the cache: a caller
+    supplying its own evidence store is asking for a measurement
+    against that store, not the shared display payload.  Every
+    return is a deep copy, so a caller mutating its payload can
+    never poison the cached one, and ``readiness_cache`` names the
+    hit and the payload's age honestly.
+    """
+    import copy
+
+    if evaluation_store is not None:
+        result = _live_engine_readiness_uncached(
+            account_id, evaluation_store=evaluation_store)
+        result["readiness_cache"] = {
+            "hit": False, "age_s": 0.0, "ttl_s": READINESS_CACHE_TTL_S,
+            "bypassed": "evaluation_store"}
+        return result
+    key = account_id or ""
+    now = _readiness_clock()
+    with _readiness_cache_guard:
+        entry = _readiness_cache.get(key)
+    if entry is not None and now - entry[0] < READINESS_CACHE_TTL_S:
+        result = copy.deepcopy(entry[1])
+        result["readiness_cache"] = {
+            "hit": True, "age_s": round(now - entry[0], 3),
+            "ttl_s": READINESS_CACHE_TTL_S}
+        return result
+    with _readiness_lock_for(key):
+        # Re-check inside the lock: a concurrent caller may have
+        # computed while this one waited (the single-flight point).
+        now = _readiness_clock()
+        with _readiness_cache_guard:
+            entry = _readiness_cache.get(key)
+        if entry is not None and now - entry[0] < READINESS_CACHE_TTL_S:
+            result = copy.deepcopy(entry[1])
+            result["readiness_cache"] = {
+                "hit": True, "age_s": round(now - entry[0], 3),
+                "ttl_s": READINESS_CACHE_TTL_S}
+            return result
+        computed = _live_engine_readiness_uncached(account_id)
+        with _readiness_cache_guard:
+            _readiness_cache[key] = (_readiness_clock(),
+                                     copy.deepcopy(computed))
+        computed["readiness_cache"] = {
+            "hit": False, "age_s": 0.0, "ttl_s": READINESS_CACHE_TTL_S}
+        return computed
 
 
 # The paper watch is a SECOND ENGINE IN THIS PROCESS, never a second process.

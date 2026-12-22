@@ -85,3 +85,89 @@ def test_push_continues_when_rehydrate_fails(monkeypatch, capsys):
         ["push", "--account-id", "acct-1"]) == 0
     assert pushed == {"account_id": "acct-1"}
     assert "rehydrate skipped" in capsys.readouterr().err
+
+
+def _push_all_setup(monkeypatch):
+    """One healthy snapshot; mirror streams stubbed per test."""
+    _env(monkeypatch)
+    monkeypatch.setattr(
+        "governance.identity.identity.rehydrate", lambda: 1)
+    monkeypatch.setattr(
+        live_state_sync, "build_snapshot",
+        lambda account_id: {"account_id": account_id})
+    monkeypatch.setattr(live_state_sync, "LiveStateClient", _Client)
+    monkeypatch.setattr(
+        live_state_sync, "_all_push_account_ids", lambda: ["acct-1"])
+    records = []
+    monkeypatch.setattr(
+        live_state_sync, "record_push_outcome",
+        lambda **kwargs: records.append(kwargs))
+    monkeypatch.setattr(
+        live_state_sync, "live_state_log_path",
+        lambda name: Path(name))
+    for name in ("_cmd_push_lab_summary", "_cmd_push_venue_candles",
+                 "_cmd_push_account_trips",
+                 "_cmd_push_execution_telemetry"):
+        monkeypatch.setattr(live_state_sync, name, lambda args: 0)
+    return records
+
+
+def test_push_all_names_timed_out_stream_and_continues(
+        monkeypatch, capsys):
+    """2026-12-22 audit: a hung mirror stream must not stall the
+    5-minute cadence, and its failure must be named in the mirror
+    log and the summary instead of an anonymous exit 1."""
+    import time
+
+    records = _push_all_setup(monkeypatch)
+    ran = []
+
+    def slow_lab(args):
+        time.sleep(0.3)
+        return 0
+
+    monkeypatch.setattr(
+        live_state_sync, "_cmd_push_lab_summary", slow_lab)
+    monkeypatch.setattr(
+        live_state_sync, "_cmd_push_venue_candles",
+        lambda args: ran.append("venue") or 0)
+
+    assert live_state_sync.main(
+        ["push", "--all-managed",
+         "--stream-timeout-seconds", "0.05"]) == 1
+    assert ran == ["venue"]  # later streams still ran
+    out = capsys.readouterr()
+    assert "snapshot_failures=0" in out.out
+    assert "stream_failures=lab-summary" in out.out
+    assert "live_state_stream_timeout:lab-summary" in out.err
+    named = [r for r in records
+             if r.get("account_id") == "stream-lab-summary"]
+    assert len(named) == 1
+    assert named[0]["outcome"] == "failed"
+    assert named[0]["error"].startswith(
+        "live_state_stream_timeout:lab-summary:")
+
+
+def test_push_all_names_stream_exception(monkeypatch, capsys):
+    records = _push_all_setup(monkeypatch)
+
+    def boom(args):
+        raise RuntimeError("calendar exploded")
+
+    monkeypatch.setattr(
+        live_state_sync, "_cmd_push_account_trips", boom)
+
+    assert live_state_sync.main(["push", "--all-managed"]) == 1
+    out = capsys.readouterr()
+    assert "stream_failures=account-trips" in out.out
+    named = [r for r in records
+             if r.get("account_id") == "stream-account-trips"]
+    assert named and "RuntimeError:calendar exploded" in named[0]["error"]
+
+
+def test_push_all_clean_summary(monkeypatch, capsys):
+    _push_all_setup(monkeypatch)
+    assert live_state_sync.main(["push", "--all-managed"]) == 0
+    out = capsys.readouterr()
+    assert "snapshot_failures=0" in out.out
+    assert "stream_failures=none" in out.out

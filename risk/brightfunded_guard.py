@@ -10,8 +10,13 @@ that peak, and locks at $1,000 once equity reaches $1,060:
 The provider daily loss limit ($30) is a separate rule.
 
 Mohamed's internal limits are deliberately much tighter than the
-provider's: $20 total drawdown from peak, $10 daily loss, one position,
-$5 risk preferred and $10 maximum per trade, and a halt well before the
+provider's: $20 total drawdown from peak, a flexible $5-$10 daily cap
+chosen before the day's first entry and locked for the day ($5 base,
+$7.50 at 3 of 4 best conditions, $10 only when all four hold: high
+signal quality, spread <= 0.025R, normal volatility, total drawdown
+< $5 with no daily loss yet; any daily loss or total drawdown >= $10
+forces $5), one position, $5 risk preferred and $10 maximum per trade,
+and a halt well before the
 provider floor. This module is pure and shadow-only: it returns
 ``would_block`` with ``allowed=True`` and ``live_effect: none``. It never
 closes, reduces, or opens anything, and it grants no automation: the
@@ -48,7 +53,11 @@ class BrightFundedGuardSettings:
     profit_target: float = 1100.0
     # Mohamed's internal limits: tighter than the provider on purpose.
     internal_total_drawdown: float = 20.0
-    internal_daily_loss: float = 10.0
+    internal_daily_loss: float = 10.0  # ceiling of the flexible cap
+    daily_cap_base: float = 5.0
+    daily_cap_mid: float = 7.5
+    daily_cap_max: float = 10.0
+    daily_cap_spread_r_max: float = 0.025
     preferred_risk: float = 5.0
     max_risk: float = 10.0
     max_positions: int = 1
@@ -61,6 +70,8 @@ class BrightFundedGuardSettings:
         for name in ("initial_equity", "provider_trailing_drawdown",
                      "provider_daily_loss", "floor_lock", "profit_target",
                      "internal_total_drawdown", "internal_daily_loss",
+                     "daily_cap_base", "daily_cap_mid", "daily_cap_max",
+                     "daily_cap_spread_r_max",
                      "preferred_risk", "max_risk", "floor_halt_buffer",
                      "floor_warn_buffer"):
             v = getattr(self, name)
@@ -74,6 +85,10 @@ class BrightFundedGuardSettings:
         if self.internal_daily_loss > self.provider_daily_loss:
             raise ValueError("brightfunded_guard.internal_daily_loss must "
                              "not exceed the provider daily limit")
+        if not (0 < self.daily_cap_base <= self.daily_cap_mid
+                <= self.daily_cap_max <= self.internal_daily_loss):
+            raise ValueError("brightfunded_guard.daily caps must satisfy "
+                             "0 < base <= mid <= max <= internal_daily_loss")
         if self.preferred_risk > self.max_risk:
             raise ValueError("brightfunded_guard.preferred_risk must not "
                              "exceed max_risk")
@@ -104,6 +119,40 @@ def trailing_floor(peak_equity: float,
                peak - float(cfg.provider_trailing_drawdown))
 
 
+def choose_daily_cap(*, signal_quality_high: bool = False,
+                     spread_r: Optional[float] = None,
+                     volatility_normal: bool = False,
+                     total_drawdown: float = 0.0,
+                     daily_loss: float = 0.0,
+                     settings: Optional[BrightFundedGuardSettings] = None
+                     ) -> float:
+    """Flexible daily cap $5/$7.50/$10, chosen before first entry.
+
+    Four best conditions: high signal quality, spread <= 0.025R,
+    normal volatility, healthy drawdown state (total < $5 and no
+    daily loss yet). All four -> max, exactly three -> mid, else base.
+    Any existing daily loss or total drawdown >= $10 forces base.
+    Unknown spread never counts as a met condition.
+    """
+    cfg = settings or BrightFundedGuardSettings()
+    cfg.validate()
+    if daily_loss > 0 or total_drawdown >= 10.0:
+        return float(cfg.daily_cap_base)
+    conditions = (
+        bool(signal_quality_high),
+        spread_r is not None and math.isfinite(float(spread_r))
+        and float(spread_r) <= float(cfg.daily_cap_spread_r_max),
+        bool(volatility_normal),
+        total_drawdown < 5.0 and daily_loss <= 0,
+    )
+    met = sum(conditions)
+    if met == 4:
+        return float(cfg.daily_cap_max)
+    if met == 3:
+        return float(cfg.daily_cap_mid)
+    return float(cfg.daily_cap_base)
+
+
 @dataclass
 class BrightFundedGuardState:
     """Caller-persisted guard state. Peak never falls; day fields roll."""
@@ -114,6 +163,35 @@ class BrightFundedGuardState:
     day_low_equity: Optional[float] = None
     last_equity: Optional[float] = None
     last_observed_at: Optional[datetime] = None
+    chosen_daily_cap: Optional[float] = None
+    chosen_daily_cap_day: Optional[str] = None
+
+    def lock_daily_cap(self, cap: float, *, trading_day: str,
+                       settings: Optional[BrightFundedGuardSettings] = None
+                       ) -> float:
+        """Lock today's cap before first entry; never raised same day."""
+        cfg = settings or BrightFundedGuardSettings()
+        cfg.validate()
+        value = float(cap)
+        if not math.isfinite(value) or not (
+                float(cfg.daily_cap_base) <= value
+                <= float(cfg.daily_cap_max)):
+            raise ValueError("chosen_daily_cap outside flexible range")
+        if self.chosen_daily_cap_day == trading_day \
+                and self.chosen_daily_cap is not None:
+            return float(self.chosen_daily_cap)
+        self.chosen_daily_cap = value
+        self.chosen_daily_cap_day = trading_day
+        return value
+
+    def daily_cap_for(self, trading_day: Optional[str],
+                      settings: Optional[BrightFundedGuardSettings] = None
+                      ) -> float:
+        cfg = settings or BrightFundedGuardSettings()
+        if trading_day and self.chosen_daily_cap_day == trading_day \
+                and self.chosen_daily_cap is not None:
+            return float(self.chosen_daily_cap)
+        return float(cfg.daily_cap_base)
 
     def observe(self, equity: float, *, trading_day: str,
                 observed_at: datetime,
@@ -154,6 +232,8 @@ class BrightFundedGuardState:
             "last_equity": self.last_equity,
             "last_observed_at": (self.last_observed_at.isoformat()
                                  if self.last_observed_at else None),
+            "chosen_daily_cap": self.chosen_daily_cap,
+            "chosen_daily_cap_day": self.chosen_daily_cap_day,
         }
 
     @classmethod
@@ -170,6 +250,8 @@ class BrightFundedGuardState:
             last_equity=data.get("last_equity"),
             last_observed_at=(datetime.fromisoformat(observed)
                               if observed else None),
+            chosen_daily_cap=data.get("chosen_daily_cap"),
+            chosen_daily_cap_day=data.get("chosen_daily_cap_day"),
         )
 
 
@@ -243,7 +325,11 @@ def evaluate_brightfunded_guard(
                          - float(state.day_low_equity))
     distance_to_floor = (eq - floor
                          if eq is not None and floor is not None else None)
+    daily_cap = state.daily_cap_for(trading_day, cfg)
     details.update({
+        "chosen_daily_cap": daily_cap,
+        "daily_cap_range": [float(cfg.daily_cap_base),
+                            float(cfg.daily_cap_max)],
         "equity": eq, "peak_equity": peak, "trailing_floor": floor,
         "floor_locked": bool(floor is not None
                              and floor >= float(cfg.floor_lock)),
@@ -254,7 +340,7 @@ def evaluate_brightfunded_guard(
             if peak_drawdown is not None else None),
         "daily_loss": daily_loss,
         "internal_daily_remaining": (
-            max(0.0, float(cfg.internal_daily_loss) - daily_loss)
+            max(0.0, daily_cap - daily_loss)
             if daily_loss is not None else None),
         "open_positions": open_positions,
         "proposed_risk": proposed_risk,
@@ -282,7 +368,7 @@ def evaluate_brightfunded_guard(
         warnings.append("brightfunded_approaching_trailing_floor")
     if peak_drawdown >= float(cfg.internal_total_drawdown):
         reasons.append("brightfunded_internal_total_drawdown_halt")
-    if daily_loss >= float(cfg.internal_daily_loss):
+    if daily_loss >= daily_cap:
         reasons.append("brightfunded_internal_daily_loss_halt")
     if open_positions >= int(cfg.max_positions):
         reasons.append("brightfunded_one_position_limit")
@@ -300,7 +386,7 @@ def evaluate_brightfunded_guard(
         # projected drawdown reaching a halt line blocks the entry.
         if peak_drawdown + risk >= float(cfg.internal_total_drawdown):
             reasons.append("brightfunded_risk_exceeds_total_budget")
-        if daily_loss + risk >= float(cfg.internal_daily_loss):
+        if daily_loss + risk > daily_cap:
             reasons.append("brightfunded_risk_exceeds_daily_budget")
         if eq - risk <= floor + float(cfg.floor_halt_buffer):
             reasons.append("brightfunded_risk_too_close_to_floor")

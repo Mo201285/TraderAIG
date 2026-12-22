@@ -155,6 +155,51 @@ def test_cors_preflight_is_never_refused_by_enforcement(client):
     assert res.headers.get("access-control-allow-origin") == "http://localhost:8443"
 
 
+def test_auth_rejection_carries_cors_headers_for_site_origin(client):
+    """A 401 from the session gate must be readable by the site.
+
+    Regression (2026-12-22 audit): CORSMiddleware was registered
+    before the session middleware, so Starlette ran the session gate
+    OUTSIDE CORS and its 401 left without
+    ``Access-Control-Allow-Origin`` while 200/405 responses carried
+    it. The browser then hid the rejection body behind a CORS error
+    and the UI could not show "session expired". CORS must wrap the
+    auth rejection, not sit inside it.
+    """
+    from governance.identity import identity
+
+    identity._users.clear()
+    assert client.post("/users", json={"email": "first@x.co"}).status_code == 201
+    origin = "https://d3hjgigs1uzgvq.cloudfront.net"
+    for path in ("/accounts", "/admin/users", "/chart/context"):
+        res = client.get(path, headers={"Origin": origin})
+        assert res.status_code == 401, path
+        assert res.headers.get("access-control-allow-origin") == origin, path
+        assert res.headers.get(
+            "access-control-allow-credentials") == "true", path
+        assert res.json()["detail"] == "no session token supplied", path
+    # A malformed token is refused by the same gate and must be just
+    # as readable from the site origin.
+    res = client.get("/accounts", headers={
+        "Origin": origin, "Authorization": "Bearer not-a-token"})
+    assert res.status_code == 401
+    assert res.headers.get("access-control-allow-origin") == origin
+    assert res.json()["detail"] == "malformed session token"
+
+
+def test_auth_rejection_has_no_cors_headers_for_foreign_origin(client):
+    """Wrapping the 401 in CORS must not widen who may read it: an
+    untrusted origin still gets no ``Access-Control-Allow-Origin``."""
+    from governance.identity import identity
+
+    identity._users.clear()
+    assert client.post("/users", json={"email": "first@x.co"}).status_code == 201
+    for path in ("/accounts", "/admin/users", "/chart/context"):
+        res = client.get(path, headers={"Origin": "https://attacker.example"})
+        assert res.status_code == 401, path
+        assert res.headers.get("access-control-allow-origin") is None, path
+
+
 def test_firebase_hosting_origins_are_no_longer_allowed(client):
     """The Firebase hosting origins were removed from CORS with the
     light-mountain-364518 project: a preflight from either Firebase origin

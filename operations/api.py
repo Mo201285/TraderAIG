@@ -351,31 +351,6 @@ def _own(user_id: str, *, action: str = "access") -> str:
                 f"principal and may only {action} its own user record "
                 f"(see /system/health.tenancy)"))
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "http://127.0.0.1:8443",
-        "http://localhost:8443",
-        "http://127.0.0.1:5173",
-        "http://localhost:5173",
-        "https://d3hjgigs1uzgvq.cloudfront.net",
-        # CloudFront origin (distribution E7C3JUZ6AI9XD, created 2026-11-26).
-        # The regex below also allows any *.cloudfront.net origin; this
-        # explicit entry pins the exact origin. Without it the published
-        # site cannot call this API from a browser at all (preflight
-        # refuses with "Disallowed CORS origin"), so the restored Cognito
-        # routes below would stay unreachable from the login panel.
-    ],
-    allow_origin_regex=(
-        r"https://([A-Za-z0-9-]+\.)*cloudfront\.net"
-        r"|http://(127\.0\.0\.1|localhost):\d+"
-    ),
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
 @app.middleware("http")
 async def _enforce_session(request: Request, call_next):
     """Require a session for every non-open request when enforcement is on.
@@ -438,6 +413,43 @@ async def _enforce_session(request: Request, call_next):
         return await call_next(request)
 
 
+# CORS is registered AFTER the session middleware on purpose.
+# Starlette runs the LAST registered middleware outermost, so this
+# order makes the stack timing -> CORS -> session gate -> routes:
+# CORS wraps the session gate's rejection, and a 401/403 from
+# `_reject_without_session` carries Access-Control-Allow-Origin for
+# an allowed origin exactly like a 200 does. Registered before the
+# session middleware (the pre-2026-12-22 order) CORS sat INSIDE the
+# gate, the rejection left without CORS headers, and the browser hid
+# the "session expired" body behind a CORS/network error. The timing
+# middleware below is registered last and stays outermost, so
+# preflights and rejections are still timed and logged. Do not move
+# this block above `_enforce_session`.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://127.0.0.1:8443",
+        "http://localhost:8443",
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+        "https://d3hjgigs1uzgvq.cloudfront.net",
+        # CloudFront origin (distribution E7C3JUZ6AI9XD, created 2026-11-26).
+        # The regex below also allows any *.cloudfront.net origin; this
+        # explicit entry pins the exact origin. Without it the published
+        # site cannot call this API from a browser at all (preflight
+        # refuses with "Disallowed CORS origin"), so the restored Cognito
+        # routes below would stay unreachable from the login panel.
+    ],
+    allow_origin_regex=(
+        r"https://([A-Za-z0-9-]+\.)*cloudfront\.net"
+        r"|http://(127\.0\.0\.1|localhost):\d+"
+    ),
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
 #: Slow-request threshold for the timing middleware (ms). Above this,
 #: a request is logged as a warning so the next thread-pool stall
 #: names its culprit instead of needing a log-archaeology pass
@@ -453,8 +465,9 @@ async def _log_request_timing(request: Request, call_next):
     INFO for every request; WARNING above SLOW_REQUEST_MS. The
     middleware never reads the body and never changes the response;
     an exception from the handler is still timed, logged and
-    re-raised. Registered after the session middleware, so it runs
-    outermost and measures the full request including auth.
+    re-raised. Registered last (after CORS and the session
+    middleware), so it runs outermost and measures the full request
+    including auth and preflight.
     """
     started = time.perf_counter()
     try:

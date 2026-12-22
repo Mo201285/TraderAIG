@@ -1565,6 +1565,12 @@ class CexVenueAdapter(VenueAdapter):
         self._paper_equity = _opt_float(paper_equity)
         self._account: Dict[str, Any] = {}
         self._specs: Dict[str, Dict[str, Any]] = {}
+        # Base currency -> listed USDT instrument, for VALUATION of
+        # balance holdings only (e.g. OKB on OKX). Deliberately a
+        # separate map from `_specs`: being priceable must never make
+        # an asset offered, cleared, or evaluable -- that vocabulary
+        # is CEX_ASSET_TO_INST plus a governance decision.
+        self._valuation_insts: Dict[str, str] = {}
         self._fees: Dict[str, Optional[float]] = {}
         self._discovery_notes: List[str] = []
         self._discovered = False
@@ -1655,7 +1661,12 @@ class CexVenueAdapter(VenueAdapter):
         non-USDT quote, or an unparsable spec is skipped and
         noted -- it is then SYMBOL_NOT_OFFERED, never evaluated
         on a guessed spec. An empty discovery is a failed read,
-        never an empty offered set."""
+        never an empty offered set. Every listed USDT instrument is
+        also recorded in `_valuation_insts` (base currency -> instId)
+        so a balance holding outside the strategy vocabulary -- OKB
+        in an OKX demo balance, 2026-12-22 -- can still be marked at
+        its live ticker for equity; that map prices holdings, it
+        offers and clears nothing."""
         from operations.cex_registry_bind import discover_cex_instruments
 
         venue = self._require_venue()
@@ -1668,8 +1679,13 @@ class CexVenueAdapter(VenueAdapter):
         reverse = {inst: asset
                    for asset, inst in self._asset_table().items()}
         offered: Dict[str, Any] = {}
+        valuation: Dict[str, str] = {}
         notes: List[str] = []
         for inst, spec in instruments.items():
+            base_ccy = str(spec.get("base_ccy") or "").strip().upper()
+            if (base_ccy
+                    and str(spec.get("quote_ccy") or "").upper() == "USDT"):
+                valuation.setdefault(base_ccy, inst)
             asset = reverse.get(inst)
             if asset is None:
                 continue
@@ -1696,6 +1712,7 @@ class CexVenueAdapter(VenueAdapter):
                 "quote_ccy": spec.get("quote_ccy"),
             }
         self._specs = offered
+        self._valuation_insts = valuation
         self._discovery_notes = notes
         self._discovered = True
         return offered
@@ -1796,16 +1813,24 @@ class CexVenueAdapter(VenueAdapter):
         return {"bid": bid, "ask": ask, "spread": ask - bid,
                 "tick": float(spec["tick"]), "spec": spec}
 
-    def _mark_price(self, ccy: str) -> Optional[float]:
-        """The live mid price of one base currency in USDT, or
-        None when it cannot be marked (no instrument mapping, no
-        ticker, a crossed book). Marking is a real valuation off
-        the public ticker, never a guessed rate."""
-        inst = None
+    def _mark_inst(self, ccy: str) -> Optional[str]:
+        """The listed USDT instrument a holding is marked on: the
+        offered spec's instrument when the currency is in the
+        strategy vocabulary, else any USDT instrument the venue
+        lists for it (`_valuation_insts`, valuation only). None
+        when the venue lists no such instrument -- the holding is
+        then a named unknown upstream, never valued at zero."""
         for spec in self._specs.values():
             if str(spec.get("base_ccy") or "").upper() == ccy.upper():
-                inst = spec.get("instId")
-                break
+                return spec.get("instId")
+        return self._valuation_insts.get(ccy.upper())
+
+    def _mark_price(self, ccy: str) -> Optional[float]:
+        """The live mid price of one base currency in USDT, or
+        None when it cannot be marked (no listed USDT instrument,
+        no ticker, a crossed book). Marking is a real valuation off
+        the public ticker, never a guessed rate."""
+        inst = self._mark_inst(ccy)
         if not inst:
             return None
         try:
@@ -1816,7 +1841,8 @@ class CexVenueAdapter(VenueAdapter):
             return None
         bid = _opt_float(ticker.get("bid"))
         ask = _opt_float(ticker.get("ask"))
-        if bid is None or ask is None or bid <= 0 or ask <= 0:
+        if (bid is None or ask is None or bid <= 0 or ask <= 0
+                or ask <= bid):
             return None
         return (bid + ask) / 2.0
 
@@ -1828,11 +1854,14 @@ class CexVenueAdapter(VenueAdapter):
         live read the account balances: equity is the USDT free
         balance plus each base holding marked at its live ticker
         mid (a real mark-to-market, never a guessed valuation) --
-        a currency with no instrument mapping, or an unreadable
-        ticker, leaves equity unknown. An open position on spot
-        is a base-currency balance at or above the instrument's
-        minimum size. Paper has no venue account to read: equity
-        is the configured paper_equity seed, and paper holdings
+        a currency with no listed USDT instrument, or an unreadable
+        ticker, leaves equity unknown (named, never zero). A holding
+        outside the strategy vocabulary (OKB) is marked the same way
+        and noted as valuation only: it counts toward equity, never
+        toward the offered set or open positions. An open position
+        on spot is a base-currency balance at or above the offered
+        instrument's minimum size. Paper has no venue account to
+        read: equity is the configured paper_equity seed, and paper holdings
         are not visible (noted, never assumed empty)."""
         venue = self._require_venue()
         notes = list(self._discovery_notes)
@@ -1873,6 +1902,9 @@ class CexVenueAdapter(VenueAdapter):
                 else:
                     total = 0.0
                     unvalued: List[str] = []
+                    offered_ccys = {
+                        str(spec.get("base_ccy") or "").upper()
+                        for spec in self._specs.values()}
                     for ccy, row in items.items():
                         free = _opt_float(row.get("free")) or 0.0
                         if free <= 0:
@@ -1885,6 +1917,12 @@ class CexVenueAdapter(VenueAdapter):
                             unvalued.append(ccy)
                             continue
                         total += free * price
+                        if ccy.upper() not in offered_ccys:
+                            notes.append(
+                                f"{ccy} valued at the live "
+                                f"{self._mark_inst(ccy)} ticker "
+                                f"(valuation only -- not an offered "
+                                f"or cleared asset)")
                     if unvalued:
                         notes.append(
                             "cannot value "

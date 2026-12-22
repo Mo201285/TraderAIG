@@ -433,6 +433,78 @@ def test_live_context_unvalued_currency_equity_unknown():
     assert any("cannot value SOL" in note for note in ctx.notes)
 
 
+def _okb_venue(ticker):
+    """OKX-shaped venue listing OKB-USDT beside the cleared pair.
+
+    OKB is the venue's own token sitting in the demo balance
+    (2026-12-22 audit): it is not in the CEX strategy vocabulary,
+    so discovery never offers it -- but equity still has to value
+    the holding or every risk line refuses as unknown.
+    """
+    return FakeOKXVenue(
+        mode="testnet",
+        instruments=[
+            {"instId": "BTC-USDT", "baseCcy": "BTC",
+             "quoteCcy": "USDT", "minSz": "0.00001",
+             "tickSz": "0.1", "lotSz": "0.00001"},
+            {"instId": "ETH-USDT", "baseCcy": "ETH",
+             "quoteCcy": "USDT", "minSz": "0.0001",
+             "tickSz": "0.01", "lotSz": "0.0001"},
+            {"instId": "OKB-USDT", "baseCcy": "OKB",
+             "quoteCcy": "USDT", "minSz": "0.001",
+             "tickSz": "0.01", "lotSz": "0.001"},
+        ],
+        ticker=ticker,
+        balances={
+            "ok": True,
+            "balances": {
+                "USDT": {"free": 1000.0, "locked": 0.0},
+                "OKB": {"free": 2.0, "locked": 0.0},
+            },
+        })
+
+
+def test_live_context_values_okb_at_live_ticker():
+    venue = _okb_venue({"ok": True, "symbol": "OKB-USDT",
+                        "bid": 49.0, "ask": 51.0})
+    adapter = _adapter(venue=venue)
+    offered = adapter.discover_offered()
+    # Valuation must not widen the offered/cleared vocabulary.
+    assert "OKBUSDT" not in offered
+    assert set(offered) == {"BTCUSDT", "ETHUSDT"}
+    ctx = adapter.live_context()
+    # USDT 1,000 + 2.0 OKB marked at the OKB-USDT mid (50.0).
+    assert ctx.equity == pytest.approx(1100.0)
+    assert "OKB-USDT" in venue.fetch_ticker_calls
+    # An OKB holding is equity, not an open strategy position.
+    assert ctx.open_symbols == ()
+    assert ctx.open_count == 0
+    assert any("OKB" in note and "valuation only" in note
+               for note in ctx.notes)
+
+
+def test_live_context_okb_ticker_unreadable_equity_unknown():
+    """If OKB cannot be priced, equity is a named unknown -- the
+    holding is never silently valued at zero (which would report
+    the USDT leg alone as if it were the whole equity)."""
+    venue = _okb_venue({"ok": False, "error": "ticker unavailable"})
+    adapter = _adapter(venue=venue)
+    adapter.discover_offered()
+    ctx = adapter.live_context()
+    assert ctx.equity is None
+    assert any("cannot value OKB" in note for note in ctx.notes)
+
+
+def test_live_context_okb_crossed_book_equity_unknown():
+    venue = _okb_venue({"ok": True, "symbol": "OKB-USDT",
+                        "bid": 51.0, "ask": 49.0})
+    adapter = _adapter(venue=venue)
+    adapter.discover_offered()
+    ctx = adapter.live_context()
+    assert ctx.equity is None
+    assert any("cannot value OKB" in note for note in ctx.notes)
+
+
 def test_live_context_balances_unreadable():
     adapter = _adapter(venue=FakeOKXVenue(
         mode="testnet",

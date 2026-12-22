@@ -67,17 +67,35 @@ def session():
         AccountConnectionRecord,
         AccountIdentityRecord,
         AccountRecord,
+        EvidenceRecord,
+        ExternalProviderRecord,
         ExternalReferralEvent,
+        ReferralRecord,
+        ResearchMissionRecord,
+        ResearchMissionRunRecord,
+        ResearchPackageRecord,
+        ResearchQueueItemRecord,
     )
+    from persistence.models_trades import AccountStrategyBindingRecord
 
-    # Only the account tables. A registry test that also cleaned the trade
-    # tables would be asserting that the trade schema exists, in a file whose
-    # subject is the registry -- so the trade tests own their own cleanup and
-    # each half of P1 can be read, and broken, on its own. Referral events are
-    # account-family rows (they reference the registry) and must not leak
-    # across the shared StaticPool database either.
+    # Every table AccountConsistencyChecker.report() audits, not just the
+    # registry's own. The checker reports nine categories (connections,
+    # identity conflicts, unowned accounts, strategy bindings, referrals,
+    # referral events, evidence, research packages, research missions), and
+    # the shared StaticPool database means rows left by an earlier file --
+    # referral attribution/rewards clean before their tests, not after --
+    # survive into this file. Deleting only the accounts then orphans those
+    # rows and the quiet-checker test reads "ok: false" for drift this file
+    # created by cleaning half the family. Same full-family cleanup the
+    # referral fixtures already perform, extended to the evidence/research
+    # tables the checker also audits. Users are not deleted: they are seeded
+    # below and other files' sponsor rows resolve against them.
     for model in (AccountConnectionRecord, AccountIdentityRecord, AccountRecord,
-                  ExternalReferralEvent):
+                  AccountStrategyBindingRecord, ReferralRecord,
+                  ExternalReferralEvent, ExternalProviderRecord,
+                  ResearchMissionRunRecord, ResearchMissionRecord,
+                  ResearchQueueItemRecord, ResearchPackageRecord,
+                  EvidenceRecord):
         s.execute(delete(model))
 
     for user_id, email in (("op-1", "op1@test.local"),

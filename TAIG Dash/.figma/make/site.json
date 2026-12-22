@@ -1,5 +1,6 @@
 {
-  "description": "This bilingual web application offers users seamless access in Arabic and English, enhancing communication and engagement through a secure login system.",
+  "title": "TraderAIG — Institutional Operating Core",
+  "language": "ar",
   "robots": {
     "index": false
   },

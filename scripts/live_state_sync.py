@@ -41,8 +41,10 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import threading
+import time
 from pathlib import Path
-from typing import List
+from typing import Callable, List, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
@@ -172,6 +174,80 @@ def _cmd_push(args: argparse.Namespace) -> int:
     return 0
 
 
+# Per-stream guard (2026-12-22 audit): the scheduled push runs every
+# 5 minutes with MultipleInstances=IgnoreNew and a 72h task limit, so
+# one hung mirror stream silently stopped the whole cadence, and a
+# sub-stream failure surfaced only as an unnamed exit 1 (stderr is not
+# captured by the task). Each mirror stream now runs under a named
+# timeout inside an overall budget, and every failure is recorded by
+# stream name in the mirror log plus a one-line summary. The exit
+# code stays 1 on any failure; the summary distinguishes snapshot
+# failures from named stream failures.
+STREAM_TIMEOUT_ENV = "TRADERAIG_LIVE_STATE_STREAM_TIMEOUT_SECONDS"
+OVERALL_TIMEOUT_ENV = "TRADERAIG_LIVE_STATE_OVERALL_TIMEOUT_SECONDS"
+DEFAULT_STREAM_TIMEOUT_SECONDS = 45.0
+DEFAULT_OVERALL_TIMEOUT_SECONDS = 180.0
+
+
+def _timeout_seconds(value, env_name: str, default: float) -> float:
+    raw = value if value is not None else os.getenv(env_name, "")
+    try:
+        seconds = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return seconds if seconds > 0 else default
+
+
+def _run_named_stream(
+        name: str, fn: Callable[[argparse.Namespace], int],
+        args: argparse.Namespace,
+        timeout_seconds: float) -> Tuple[int, Optional[str]]:
+    """Run one mirror stream under a timeout; name any failure.
+
+    The stream runs on a daemon thread: Python cannot kill a hung
+    thread, but the daemon never blocks process exit, so one stuck
+    stream cannot stall the 5-minute cadence. A stream that finishes
+    late may still write its own mirror-log line after the timeout
+    record; the timeout record remains the named failure for the
+    cycle. Exceptions escaping the stream (imports, config, identity
+    lookups) are caught and named instead of vanishing into
+    uncaptured stderr.
+    """
+    outcome: dict = {}
+
+    def _target() -> None:
+        try:
+            outcome["rc"] = int(fn(args))
+        except BaseException as exc:  # noqa: BLE001 - named below
+            outcome["exc"] = exc
+
+    thread = threading.Thread(
+        target=_target, name=f"live-state-{name}", daemon=True)
+    thread.start()
+    thread.join(timeout_seconds)
+    if thread.is_alive():
+        error = (f"live_state_stream_timeout:{name}:"
+                 f"{timeout_seconds:g}s")
+    elif "exc" in outcome:
+        exc = outcome["exc"]
+        if isinstance(exc, KeyboardInterrupt):
+            raise exc
+        error = (f"live_state_stream_failed:{name}:"
+                 f"{exc.__class__.__name__}:{exc}")
+    elif outcome.get("rc", 1) != 0:
+        error = f"live_state_stream_failed:{name}:rc={outcome['rc']}"
+    else:
+        return 0, None
+    print(f"live_state_sync: {error}", file=sys.stderr)
+    try:
+        _record_mirror_outcome(
+            account_id=f"stream-{name}", outcome="failed", error=error)
+    except Exception as exc:  # noqa: BLE001 - summary still names it
+        print(f"live_state_sync: mirror log write failed for {name}: "
+              f"{exc.__class__.__name__}:{exc}", file=sys.stderr)
+    return 1, error
+
+
 def _cmd_push_all(_args: argparse.Namespace) -> int:
     """Push one snapshot per account (configured + managed)."""
     client = _client()
@@ -208,15 +284,52 @@ def _cmd_push_all(_args: argparse.Namespace) -> int:
               f"(received_at={result.get('received_at')})")
     # Mirror streams (design §8a): the lab summary once, then the venue
     # windows. Best-effort: a mirror failure adds to the failure count
-    # but never aborts the account snapshots above, and never masks them.
-    if _cmd_push_lab_summary(_args) != 0:
-        failures += 1
-    if _cmd_push_venue_candles(_args) != 0:
-        failures += 1
-    if _cmd_push_account_trips(_args) != 0:
-        failures += 1
-    if _cmd_push_execution_telemetry(_args) != 0:
-        failures += 1
+    # but never aborts the account snapshots above, and never masks
+    # them. Each stream is timeout-guarded and named on failure.
+    snapshot_failures = failures
+    stream_timeout = _timeout_seconds(
+        getattr(_args, "stream_timeout_seconds", None),
+        STREAM_TIMEOUT_ENV, DEFAULT_STREAM_TIMEOUT_SECONDS)
+    overall_timeout = _timeout_seconds(
+        getattr(_args, "overall_timeout_seconds", None),
+        OVERALL_TIMEOUT_ENV, DEFAULT_OVERALL_TIMEOUT_SECONDS)
+    deadline = time.monotonic() + overall_timeout
+    streams = (
+        ("lab-summary", _cmd_push_lab_summary),
+        ("venue-candles", _cmd_push_venue_candles),
+        ("account-trips", _cmd_push_account_trips),
+        ("execution-telemetry", _cmd_push_execution_telemetry),
+    )
+    failed_streams: List[str] = []
+    for name, fn in streams:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            error = (f"live_state_stream_skipped_overall_deadline:"
+                     f"{name}:{overall_timeout:g}s")
+            print(f"live_state_sync: {error}", file=sys.stderr)
+            try:
+                _record_mirror_outcome(
+                    account_id=f"stream-{name}", outcome="failed",
+                    error=error)
+            except Exception:  # noqa: BLE001 - summary still names it
+                pass
+            failed_streams.append(name)
+            failures += 1
+            continue
+        rc, _error = _run_named_stream(
+            name, fn, _args, min(stream_timeout, remaining))
+        if rc != 0:
+            failed_streams.append(name)
+            failures += 1
+    summary = (
+        "live_state_push_summary "
+        f"snapshot_failures={snapshot_failures} "
+        "stream_failures="
+        + (",".join(failed_streams) if failed_streams else "none")
+        + " live_effect=none")
+    print(summary)
+    if failures:
+        print(summary, file=sys.stderr)
     return 1 if failures else 0
 
 
@@ -708,6 +821,15 @@ def main(argv=None) -> int:
     push.add_argument("--execution-telemetry", action="store_true",
                       help="push sanitized execution telemetry "
                            "(mirror, flag-gated)")
+    push.add_argument("--stream-timeout-seconds", type=float, default=None,
+                      help="per-mirror-stream timeout for --all-managed "
+                           f"(default {DEFAULT_STREAM_TIMEOUT_SECONDS:g}s "
+                           f"or ${STREAM_TIMEOUT_ENV})")
+    push.add_argument("--overall-timeout-seconds", type=float, default=None,
+                      help="overall mirror-stream budget for "
+                           "--all-managed "
+                           f"(default {DEFAULT_OVERALL_TIMEOUT_SECONDS:g}s "
+                           f"or ${OVERALL_TIMEOUT_ENV})")
     push.set_defaults(func=_cmd_push)
 
     poll = sub.add_parser(
@@ -726,7 +848,19 @@ def main(argv=None) -> int:
     identity_poll.set_defaults(func=_cmd_poll_identity)
 
     args = parser.parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except SystemExit:
+        # Intentional refusals (missing bridge config, argparse) keep
+        # their message and exit code.
+        raise
+    except Exception as exc:  # noqa: BLE001 - named, never silent
+        # The scheduled task does not capture stderr; at minimum the
+        # failure carries a stable name for a diagnostic run, and the
+        # exit code stays non-zero.
+        print(f"live_state_sync_failed:{args.command}:"
+              f"{exc.__class__.__name__}:{exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

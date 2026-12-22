@@ -9,13 +9,15 @@ that peak, and locks at $1,000 once equity reaches $1,060:
 
 The provider daily loss limit ($30) is a separate rule.
 
-Mohamed's internal limits are deliberately much tighter than the
-provider's: $20 total drawdown from peak, a flexible $5-$10 daily cap
-chosen before the day's first entry and locked for the day ($5 base,
-$7.50 at 3 of 4 best conditions, $10 only when all four hold: high
-signal quality, spread <= 0.025R, normal volatility, total drawdown
-< $5 with no daily loss yet; any daily loss or total drawdown >= $10
-forces $5), one position, $5 risk preferred and $10 maximum per trade,
+Mohamed's internal limits are deliberately tighter than the
+provider's: $40 total drawdown from peak and a flexible $5-$20 daily
+cap chosen before the day's first entry and locked for the day. Five
+documented conditions score the cap (<=2: $5, 3: $10, 4: $15, 5:
+$20): high signal quality, spread <= 0.025R, normal volatility,
+total drawdown < $5 with no daily loss yet, and all costs fully
+known. Any daily loss or total drawdown >= $20 forces $5; total
+drawdown $10-$20 caps the day at $10. One position, $5 risk
+preferred and $20 maximum per trade,
 and a halt well before the
 provider floor. This module is pure and shadow-only: it returns
 ``would_block`` with ``allowed=True`` and ``live_effect: none``. It never
@@ -52,14 +54,15 @@ class BrightFundedGuardSettings:
     floor_lock: float = 1000.0
     profit_target: float = 1100.0
     # Mohamed's internal limits: tighter than the provider on purpose.
-    internal_total_drawdown: float = 20.0
-    internal_daily_loss: float = 10.0  # ceiling of the flexible cap
+    internal_total_drawdown: float = 40.0
+    internal_daily_loss: float = 20.0  # ceiling of the flexible cap
     daily_cap_base: float = 5.0
-    daily_cap_mid: float = 7.5
-    daily_cap_max: float = 10.0
+    daily_cap_mid: float = 10.0
+    daily_cap_high: float = 15.0
+    daily_cap_max: float = 20.0
     daily_cap_spread_r_max: float = 0.025
     preferred_risk: float = 5.0
-    max_risk: float = 10.0
+    max_risk: float = 20.0
     max_positions: int = 1
     # Halt new entries this far above the provider floor, and warn earlier.
     floor_halt_buffer: float = 10.0
@@ -70,7 +73,8 @@ class BrightFundedGuardSettings:
         for name in ("initial_equity", "provider_trailing_drawdown",
                      "provider_daily_loss", "floor_lock", "profit_target",
                      "internal_total_drawdown", "internal_daily_loss",
-                     "daily_cap_base", "daily_cap_mid", "daily_cap_max",
+                     "daily_cap_base", "daily_cap_mid", "daily_cap_high",
+                     "daily_cap_max",
                      "daily_cap_spread_r_max",
                      "preferred_risk", "max_risk", "floor_halt_buffer",
                      "floor_warn_buffer"):
@@ -86,9 +90,11 @@ class BrightFundedGuardSettings:
             raise ValueError("brightfunded_guard.internal_daily_loss must "
                              "not exceed the provider daily limit")
         if not (0 < self.daily_cap_base <= self.daily_cap_mid
-                <= self.daily_cap_max <= self.internal_daily_loss):
+                <= self.daily_cap_high <= self.daily_cap_max
+                <= self.internal_daily_loss):
             raise ValueError("brightfunded_guard.daily caps must satisfy "
-                             "0 < base <= mid <= max <= internal_daily_loss")
+                             "0 < base <= mid <= high <= max "
+                             "<= internal_daily_loss")
         if self.preferred_risk > self.max_risk:
             raise ValueError("brightfunded_guard.preferred_risk must not "
                              "exceed max_risk")
@@ -124,19 +130,22 @@ def choose_daily_cap(*, signal_quality_high: bool = False,
                      volatility_normal: bool = False,
                      total_drawdown: float = 0.0,
                      daily_loss: float = 0.0,
+                     costs_fully_known: bool = False,
                      settings: Optional[BrightFundedGuardSettings] = None
                      ) -> float:
-    """Flexible daily cap $5/$7.50/$10, chosen before first entry.
+    """Flexible daily cap $5/$10/$15/$20, chosen before first entry.
 
-    Four best conditions: high signal quality, spread <= 0.025R,
-    normal volatility, healthy drawdown state (total < $5 and no
-    daily loss yet). All four -> max, exactly three -> mid, else base.
-    Any existing daily loss or total drawdown >= $10 forces base.
-    Unknown spread never counts as a met condition.
+    Five conditions: high signal quality, spread <= 0.025R, normal
+    volatility, healthy drawdown state (total < $5 and no daily loss
+    yet), and all costs fully known. Score <=2 -> $5, 3 -> $10,
+    4 -> $15, 5 -> $20. Any existing daily loss or total drawdown
+    >= $20 forces $5; total drawdown $10-$20 caps the day at $10.
+    Unknown spread or costs never count as met conditions. The cap
+    is locked for the day and never raised after an entry or loss.
     """
     cfg = settings or BrightFundedGuardSettings()
     cfg.validate()
-    if daily_loss > 0 or total_drawdown >= 10.0:
+    if daily_loss > 0 or total_drawdown >= 20.0:
         return float(cfg.daily_cap_base)
     conditions = (
         bool(signal_quality_high),
@@ -144,13 +153,20 @@ def choose_daily_cap(*, signal_quality_high: bool = False,
         and float(spread_r) <= float(cfg.daily_cap_spread_r_max),
         bool(volatility_normal),
         total_drawdown < 5.0 and daily_loss <= 0,
+        bool(costs_fully_known),
     )
     met = sum(conditions)
-    if met == 4:
-        return float(cfg.daily_cap_max)
-    if met == 3:
-        return float(cfg.daily_cap_mid)
-    return float(cfg.daily_cap_base)
+    if met == 5:
+        cap = float(cfg.daily_cap_max)
+    elif met == 4:
+        cap = float(cfg.daily_cap_high)
+    elif met == 3:
+        cap = float(cfg.daily_cap_mid)
+    else:
+        cap = float(cfg.daily_cap_base)
+    if total_drawdown >= 10.0:
+        cap = min(cap, float(cfg.daily_cap_mid))
+    return cap
 
 
 @dataclass

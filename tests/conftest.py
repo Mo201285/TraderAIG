@@ -273,3 +273,25 @@ def _isolate_machine_credentials(monkeypatch):
 
     monkeypatch.setattr(vault, "read", _read)
     yield
+
+
+@pytest.fixture(autouse=True)
+def _clear_readiness_cache():
+    """The readiness TTL cache is process-wide, so empty it around tests.
+
+    A cached /mt5/engine payload for one account id would otherwise be
+    served to the next test that stubs a different worker/singleton for
+    the same id, making readiness assertions order-dependent (the same
+    leakage class the leverage-cache fixture above exists for).
+    """
+    def _clean():
+        try:
+            from operations import live_engine
+
+            live_engine._readiness_cache_clear()
+        except Exception:  # noqa: BLE001
+            pass
+
+    _clean()
+    yield
+    _clean()

@@ -88,6 +88,11 @@ PATTERN_CODES = (
 EXPECTED_EXIT_REASONS = (
     "tp", "sl", "target", "stop", "time", "guard", "manual",
     "expert", "so",
+    # Correct MT5 ENUM_DEAL_REASON vocabulary (2026-12-23 map fix):
+    # a client/mobile/web close is a named manual exit, rollover/
+    # vmargin/split are named venue mechanics -- none of them is an
+    # "unexpected" reason. unknown_<n> stays unexpected by design.
+    "client", "mobile", "web", "rollover", "vmargin", "split",
 )
 
 
@@ -473,6 +478,12 @@ class PerExecutionLearning:
         exit_deal = self._session.get(
             TradeDealRecord, trip.exit_deal_id) \
             if trip.exit_deal_id else None
+        # Era-aware reading: pre-fix rows carry inverted labels and
+        # no raw code; interpret translates them at read time so a
+        # historical SL stored as "so" and a TP stored as "rollover"
+        # are scored as what they were. Stored rows are not rewritten.
+        from operations.management_proof import (
+            interpret_stored_close_reason)
         evidence: Dict[str, Any] = {
             "account_id": trip.account_id,
             "trade_ref": trip.round_trip_id,
@@ -480,8 +491,12 @@ class PerExecutionLearning:
             "symbol": trip.symbol,
             "december_protected": december_protected,
             "has_fill": trip.exit_deal_id is not None,
-            "exit_reason": (exit_deal.close_reason
-                            if exit_deal is not None else ""),
+            "exit_reason": (
+                interpret_stored_close_reason({
+                    "close_reason": exit_deal.close_reason,
+                    "close_reason_raw": getattr(
+                        exit_deal, "close_reason_raw", None)})
+                if exit_deal is not None else "") or "",
             "realized_pnl": (exit_deal.pnl
                              if exit_deal is not None else None),
             "recorded_pnl": trip.net_pnl,

@@ -49,6 +49,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence
 from operations.management_proof import (
     EXIT_DEAL_KINDS,
     UNATTRIBUTED,
+    interpret_stored_close_reason,
     ManagementAction,
     aggregate_day as aggregate_proof_day,
     previous_utc_day,
@@ -542,7 +543,10 @@ def aggregate_day_evidence(
             exit_bucket = exits_by_strategy.setdefault(
                 exit_sid, {"total": 0, "unknown_reason": 0})
             exit_bucket["total"] += 1
-            if not str(deal.get("close_reason") or "").strip():
+            # Era-aware: a legacy inverted label and a reported
+            # unknown_<n> code are both known-reported reasons;
+            # only no label and no raw code is unknown.
+            if interpret_stored_close_reason(deal) is None:
                 exit_bucket["unknown_reason"] += 1
 
         for sid in strategies:

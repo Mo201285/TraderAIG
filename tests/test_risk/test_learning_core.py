@@ -89,13 +89,21 @@ def _trip(*, trip_id, net, strategy=STRATEGY_V3, at, account=ACCOUNT):
     }
 
 
+_CORRECT_RAW = {"client": 0, "mobile": 1, "web": 2, "expert": 3,
+                "sl": 4, "tp": 5, "so": 6, "rollover": 7,
+                "vmargin": 8, "split": 9}
+
+
 def _exit_deal(*, deal_id, position_ref, reason, at, strategy=STRATEGY_V3,
-               account=ACCOUNT, symbol="BTCUSD"):
+               account=ACCOUNT, symbol="BTCUSD", raw="auto"):
+    if raw == "auto":
+        raw = _CORRECT_RAW.get(reason)
     return {
         "deal_id": deal_id, "account_id": account,
         "venue_position_ref": position_ref, "symbol": symbol,
         "deal_kind": "exit", "executed_at": at,
-        "close_reason": reason, "strategy_id": strategy,
+        "close_reason": reason, "close_reason_raw": raw,
+        "strategy_id": strategy,
     }
 
 

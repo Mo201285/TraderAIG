@@ -288,10 +288,29 @@ class TradeDealRepository(_ScopedRepository):
             )
             if payload.get("close_reason") is not None:
                 row.close_reason = str(payload.get("close_reason") or "") or None
+            # Raw venue reason code beside the label (2026-12-23 map
+            # fix): presence of the raw code is the era discriminator
+            # readers use, so it is stored whenever the venue reported
+            # one -- including codes outside the known enumeration.
+            if payload.get("close_reason_raw") is not None:
+                try:
+                    row.close_reason_raw = int(payload["close_reason_raw"])
+                except (TypeError, ValueError):
+                    row.close_reason_raw = None
             for column in _DEAL_NUMERIC:
                 setattr(row, column, _opt_float(payload.get(column)))
             if payload.get("executed_at") is not None:
                 row.executed_at = _opt_float(payload.get("executed_at"))
+            # Clock provenance: raw venue epoch + which clock the
+            # stored executed_at is on + measured offset subtracted.
+            # Absent stays NULL (pre-provenance row), never invented.
+            for column in ("venue_time_raw", "server_utc_offset_seconds"):
+                if payload.get(column) is not None:
+                    setattr(row, column, _opt_float(payload.get(column)))
+            for column in ("executed_at_clock_source", "offset_source"):
+                if payload.get(column) is not None:
+                    setattr(row, column,
+                            str(payload.get(column) or "") or None)
             session.add(row)
             session.commit()
             out = self._row_to_dict(row)
@@ -433,6 +452,17 @@ class TradePositionRepository(_ScopedRepository):
                     setattr(row, column, value)
             if payload.get("closed_at") is not None:
                 row.closed_at = _opt_float(payload.get("closed_at"))
+            # Clock provenance for opened_at (2026-12-23): only a
+            # payload that carries it writes it; a sync without
+            # provenance must not erase what an earlier sync recorded.
+            for column in ("venue_open_time_raw",
+                           "server_utc_offset_seconds"):
+                if payload.get(column) is not None:
+                    setattr(row, column, _opt_float(payload.get(column)))
+            for column in ("opened_at_clock_source", "offset_source"):
+                if payload.get(column) is not None:
+                    setattr(row, column,
+                            str(payload.get(column) or "") or None)
             row.updated_at = _ts()
             session.commit()
             return self._row_to_dict(row)

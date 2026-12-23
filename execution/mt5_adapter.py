@@ -184,6 +184,14 @@ class MT5Adapter:
         # _server_utc_offset_seconds().
         self._server_offset_s: float = 0.0
         self._server_offset_measured_at: float = 0.0
+        # Measurement state beside the numeric offset: the measured
+        # value (None = unmeasurable) and its source. The numeric
+        # path keeps the old 0.0-on-unmeasurable behaviour; records
+        # written from a conversion carry this state so an
+        # unmeasurable offset is NAMED, never silently UTC.
+        self._server_offset_measured_s: Optional[float] = None
+        self._server_offset_source: str = ""
+        self._offset_unmeasurable_logged: bool = False
         # Hard local gates (mirror of institutional defaults, never loosened).
         # Wired with the live registry-stage resolver so a quarantine that
         # lands mid-cycle vetoes locally too (G3 appendix B).
@@ -714,7 +722,11 @@ class MT5Adapter:
         # the position manager's time-stop was delayed by an hour on
         # top of the attribution miss, and how execution telemetry's
         # submit->first-fill latency read ~1h. Unmeasurable -> 0.0
-        # (the old behaviour) and never raises.
+        # numerically (behaviour unchanged, never raises), but the
+        # measurement state beside it records None +
+        # "offset_unmeasurable" so every record written from the
+        # conversion names the fallback instead of passing a raw
+        # server epoch off as UTC (2026-12-23 clock audit).
         now = time.time()
         if now - self._server_offset_measured_at < 3600.0:
             return self._server_offset_s
@@ -724,9 +736,35 @@ class MT5Adapter:
             measured = measured_server_utc_offset_hours()
         except Exception:  # noqa: BLE001 - measurement is best-effort
             measured = None
-        self._server_offset_s = (float(measured) * 3600.0
-                                 if measured is not None else 0.0)
+        if measured is not None:
+            self._server_offset_measured_s = float(measured) * 3600.0
+            self._server_offset_source = "measured_tick"
+            self._offset_unmeasurable_logged = False
+        else:
+            self._server_offset_measured_s = None
+            self._server_offset_source = "offset_unmeasurable"
+            if not self._offset_unmeasurable_logged:
+                self._offset_unmeasurable_logged = True
+                log.warning(
+                    "server UTC offset unmeasurable: venue timestamps "
+                    "stored raw and named offset_unmeasurable until "
+                    "measurement recovers")
+        self._server_offset_s = (self._server_offset_measured_s
+                                 if self._server_offset_measured_s
+                                 is not None else 0.0)
         return self._server_offset_s
+
+    def _offset_measurement(self):
+        """(measured offset seconds or None, source) for record
+        provenance. Call after `_server_utc_offset_seconds()` so the
+        cache is fresh. A test double that replaces the numeric
+        method leaves the source unset; its returned value is then
+        treated as measured, which is what those doubles mean."""
+        offset_s = self._server_utc_offset_seconds()
+        source = getattr(self, "_server_offset_source", "") or ""
+        if not source:
+            return float(offset_s), "measured_tick"
+        return getattr(self, "_server_offset_measured_s", None), source
 
     def _durable_realized_pnl(self, ticket: str, *, repo=None) -> float:
         """Durable realized PnL for one ticket, or 0.0 when unknown.
@@ -773,6 +811,7 @@ class MT5Adapter:
             raise RuntimeError(
                 f"MT5 positions_get failed: {mt5.last_error()}")
         remote: Dict[str, PositionState] = {}
+        measured_offset_s, offset_source = self._offset_measurement()
         for p in rows:
             origin_meta = self._origin_meta(p)
             # A broker sync must never wipe partial-close bookkeeping: keep an
@@ -802,7 +841,9 @@ class MT5Adapter:
                 tp=p.tp if p.tp > 0 else None,
                 # Server-local epoch -> UTC: the broker clock runs
                 # UTC+1 here; canonical open_time is a UTC epoch.
-                open_time=p.time - self._server_utc_offset_seconds(),
+                # Unmeasurable offset keeps the raw value numerically
+                # and names it in the provenance attrs below.
+                open_time=p.time - (measured_offset_s or 0.0),
                 unrealized_pnl=p.profit,
                 realized_pnl=realized,
                 swap=float(p.swap or 0.0),
@@ -820,6 +861,14 @@ class MT5Adapter:
             setattr(pos, "origin", origin_meta["origin"])
             setattr(pos, "origin_magic", origin_meta["magic"])
             setattr(pos, "origin_comment", origin_meta["comment"])
+            # Clock provenance for open_time, persisted beside it.
+            setattr(pos, "venue_open_time_raw", float(p.time))
+            setattr(pos, "opened_at_clock_source",
+                    "venue_server_converted_utc"
+                    if measured_offset_s is not None
+                    else "venue_server_raw_offset_unmeasurable")
+            setattr(pos, "server_utc_offset_seconds", measured_offset_s)
+            setattr(pos, "offset_source", offset_source)
             sid = self._strategy_of_position(p)
             if sid:
                 setattr(pos, "strategy_id", sid)
@@ -933,6 +982,12 @@ class MT5Adapter:
                 symbol=candidate.symbol,
                 side=candidate.direction.value, bid=tick.bid, ask=tick.ask,
                 quote_time=now.isoformat(), decision_time=now.isoformat(),
+                # The tick's own server clock, raw: quote_time above
+                # is host UTC at stamp time, and without tick.time
+                # the quote's age and the server offset are both
+                # unmeasurable after the fact.
+                tick_time=getattr(tick, "time", None),
+                tick_time_msc=getattr(tick, "time_msc", None),
                 strategy_id=candidate.strategy_id or "",
                 risk_distance=risk or None, enabled=True)
         except Exception as exc:  # noqa: BLE001 - measurement only
@@ -1694,7 +1749,21 @@ class MT5Adapter:
         # `d.time` is a server-local epoch; canonical timestamps are UTC.
         # Same measured correction as position open_time, applied at
         # ingestion so the ledger and the durable deal row agree.
-        offset_s = self._server_utc_offset_seconds()
+        measured_offset_s, offset_source = self._offset_measurement()
+        offset_s = measured_offset_s or 0.0
+        from operations.management_proof import (
+            deal_close_reason, deal_close_reason_raw)
+        metadata["close_reason"] = deal_close_reason(
+            getattr(d, "reason", None))
+        metadata["close_reason_raw"] = deal_close_reason_raw(
+            getattr(d, "reason", None))
+        metadata["venue_time_raw"] = float(d.time)
+        metadata["executed_at_clock_source"] = (
+            "venue_server_converted_utc"
+            if measured_offset_s is not None
+            else "venue_server_raw_offset_unmeasurable")
+        metadata["server_utc_offset_seconds"] = measured_offset_s
+        metadata["offset_source"] = offset_source
         record = ExperienceRecord(
             record_id=(f"mt5:{self._account_scope_id}:{deal_id}"
                        if self._account_scope_id else f"mt5:{deal_id}"),
@@ -1730,7 +1799,8 @@ class MT5Adapter:
                 from execution.trade_persistence import persist_mt5_deal
                 persist_mt5_deal(
                     d, account_id=acct, strategy_id=str(sid or ""),
-                    server_utc_offset_seconds=offset_s)
+                    server_utc_offset_seconds=measured_offset_s,
+                    offset_source=offset_source)
         except Exception:  # noqa: BLE001
             pass
         return record.as_dict()
@@ -1755,11 +1825,19 @@ class MT5Adapter:
         # time_done/time_setup are server-local epochs, like deal.time.
         # A missing time stays 0 (unknown), never a negative epoch.
         raw_ts = getattr(o, "time_done", 0) or getattr(o, "time_setup", 0)
+        measured_offset_s, offset_source = self._offset_measurement()
+        metadata["venue_time_raw"] = float(raw_ts) if raw_ts else None
+        metadata["executed_at_clock_source"] = (
+            "venue_server_converted_utc"
+            if measured_offset_s is not None
+            else "venue_server_raw_offset_unmeasurable")
+        metadata["server_utc_offset_seconds"] = measured_offset_s
+        metadata["offset_source"] = offset_source
         record = ExperienceRecord(
             record_id=(f"mt5o:{self._account_scope_id}:{o.ticket}"
                        if self._account_scope_id else f"mt5o:{o.ticket}"),
             decision_id=f"mt5-order:{o.ticket}",
-            timestamp=(raw_ts - self._server_utc_offset_seconds()
+            timestamp=(raw_ts - (measured_offset_s or 0.0)
                        if raw_ts else 0),
             actual_result={
                 "pnl": None,
@@ -1835,12 +1913,21 @@ class MT5Adapter:
             self._last_error = str(mt5.last_error())
             log.warning(f"copy_rates failed for {symbol}: {self._last_error}")
             return []
+        # Bar times are RAW venue server epochs, deliberately not
+        # converted here (conversion is a separate decision and
+        # would shift every historical series). They are labelled
+        # with their clock and the measured offset so a consumer
+        # aligning bars to UTC session/news windows can see the
+        # +1h instead of silently inheriting it.
+        measured_offset_s, _offset_source = self._offset_measurement()
         candles = [
             Candle(symbol=canonical_symbol(symbol), timeframe=tf_name,
                    time=int(r["time"]),
                    open=float(r["open"]), high=float(r["high"]),
                    low=float(r["low"]), close=float(r["close"]),
-                   volume=float(r["real_volume"] or 0), tick_volume=float(r["tick_volume"]))
+                   volume=float(r["real_volume"] or 0), tick_volume=float(r["tick_volume"]),
+                   clock_source="venue_server_raw",
+                   server_utc_offset_seconds=measured_offset_s)
             for r in rates
         ]
         self._sync_stats["candles_fetched"] = (

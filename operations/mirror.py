@@ -283,6 +283,15 @@ def _bar_to_dict(bar: Any) -> Dict[str, Any]:
         if value is None:
             raise ValueError(f"venue bar is missing {key}")
         out[key] = value
+    # Clock provenance rides along when the producer labelled it:
+    # venue bar times are raw server epochs, and a display consumer
+    # must be able to see that instead of reading them as UTC.
+    # Absent stays absent (older producers), never invented.
+    if raw.get("clock_source"):
+        out["clock_source"] = str(raw["clock_source"])
+    if raw.get("server_utc_offset_seconds") is not None:
+        out["server_utc_offset_seconds"] = float(
+            raw["server_utc_offset_seconds"])
     return out
 
 

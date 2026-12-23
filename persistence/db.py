@@ -189,6 +189,22 @@ def _required_schema() -> dict[str, dict[str, str]]:
         # engine ran has no process to name, and a fresh CREATE still has them.
         "account_connections": {"pid": "INTEGER", "port": "INTEGER",
                                 "instance": "TEXT"},
+        # Close-reason raw code + clock provenance (2026-12-23 fix for
+        # the inverted ENUM_DEAL_REASON map and silent offset fallback).
+        # Additive and nullable: pre-fix rows keep NULL raw/provenance,
+        # which is exactly how readers tell the inverted-label era
+        # from the correct one. PostgreSQL deployments need these as
+        # explicit ALTERs before restart (the drift assert below
+        # refuses to guess); SQLite patches itself.
+        "deals": {"close_reason_raw": "INTEGER",
+                  "venue_time_raw": "FLOAT",
+                  "executed_at_clock_source": "VARCHAR(64)",
+                  "server_utc_offset_seconds": "FLOAT",
+                  "offset_source": "VARCHAR(64)"},
+        "positions": {"venue_open_time_raw": "FLOAT",
+                      "opened_at_clock_source": "VARCHAR(64)",
+                      "server_utc_offset_seconds": "FLOAT",
+                      "offset_source": "VARCHAR(64)"},
         # Phase 4 tenant isolation: risk_vetoes is partitioned by the state
         # that recorded the veto ("" = default/operator state). Nullable +
         # DEFAULT '' so the ALTER is additive and no existing row is

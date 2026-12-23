@@ -148,12 +148,41 @@ class TradeDealRecord(Base):
     symbol: Mapped[str] = mapped_column(String(64), index=True)
     side: Mapped[str] = mapped_column(String(16))
     deal_kind: Mapped[str] = mapped_column(String(16), index=True)
-    # The venue's own reason for the close (MT5 TradeDeal.reason):
-    # sl / so / tp / expert / manual / ... Nullable: a deal ingested
+    # The venue's own reason for the close (MT5 ENUM_DEAL_REASON):
+    # client / mobile / web / expert / sl / tp / so / rollover /
+    # vmargin / split / unknown_<n>. Nullable: a deal ingested
     # before close_reason capture has no reason recorded, and
     # inventing one would misclassify a historical close. The
     # proof-of-fire reader reports those exits as "unknown reason".
-    close_reason: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # ERA BOUNDARY (2026-12-23 fix): rows ingested before the fix
+    # deployed carry INVERTED labels from a wrong map (stored "so"
+    # meant SL, "rollover" meant TP, "tp" meant expert/manager,
+    # "expert" meant client) and close_reason_raw IS NULL; rows
+    # after it carry the correct label and the raw code. Raw-code
+    # presence is the discriminator; readers must go through
+    # operations.management_proof.interpret_stored_close_reason and
+    # never read this label alone. Historical rows are not
+    # relabelled by the fix -- that is a separate decision.
+    close_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # The raw venue reason code beside the label, so a future map
+    # error is detectable from the row itself. NULL on pre-fix rows
+    # and on deals whose venue reported no reason.
+    close_reason_raw: Mapped[int | None] = mapped_column(
+        Integer, nullable=True)
+    # Clock provenance for executed_at: the venue's raw server-local
+    # epoch (deal.time) before conversion, which clock the stored
+    # executed_at is on, and the measured server-minus-UTC offset
+    # that was subtracted (NULL + offset_source="offset_unmeasurable"
+    # when measurement failed -- the stored value is then the raw
+    # server epoch, named as such, never silently passed off as UTC).
+    venue_time_raw: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+    executed_at_clock_source: Mapped[str | None] = mapped_column(
+        String(64), nullable=True)
+    server_utc_offset_seconds: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+    offset_source: Mapped[str | None] = mapped_column(
+        String(64), nullable=True)
     qty: Mapped[float | None] = mapped_column(Float, nullable=True)
     price: Mapped[float | None] = mapped_column(Float, nullable=True)
     fee: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -207,6 +236,19 @@ class TradePositionRecord(Base):
     realized_pnl: Mapped[float | None] = mapped_column(Float, nullable=True)
     swap: Mapped[float | None] = mapped_column(Float, nullable=True)
     opened_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Clock provenance for opened_at, same contract as deals: raw
+    # venue server epoch, which clock opened_at is on, and the
+    # measured offset subtracted (NULL + "offset_unmeasurable" when
+    # measurement failed and opened_at is the raw server epoch).
+    # NULL on rows written before provenance capture (2026-12-23 fix).
+    venue_open_time_raw: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+    opened_at_clock_source: Mapped[str | None] = mapped_column(
+        String(64), nullable=True)
+    server_utc_offset_seconds: Mapped[float | None] = mapped_column(
+        Float, nullable=True)
+    offset_source: Mapped[str | None] = mapped_column(
+        String(64), nullable=True)
     closed_at: Mapped[float | None] = mapped_column(Float, nullable=True)
     updated_at: Mapped[float] = mapped_column(Float, default=_now_ts)
 

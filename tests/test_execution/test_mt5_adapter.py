@@ -208,11 +208,17 @@ def test_fetch_candles_maps_real_rates(monkeypatch, adapter):
         for i in range(5)
     ]
 
+    monkeypatch.setattr(adapter, "_server_utc_offset_seconds",
+                        lambda: 3600.0)
     candles = adapter.fetch_candles("XAUUSD")
     assert len(candles) == 5
     assert candles[0].symbol == "XAUUSD"
     assert candles[0].timeframe == "M15"
     assert candles[-1].close == 2000.2
+    # Raw venue server epoch, labelled, NOT converted.
+    assert candles[0].time == 1000
+    assert candles[0].clock_source == "venue_server_raw"
+    assert candles[0].server_utc_offset_seconds == 3600.0
 
 
 def test_fetch_candles_uses_historical_start_position(monkeypatch, adapter):
@@ -447,12 +453,21 @@ def test_positions_sync_converts_server_open_time_to_utc(
     monkeypatch.setattr(adapter, "_server_utc_offset_seconds",
                         lambda: 3600.0)
     adapter.sync_positions()
-    assert state.get_position("9003").open_time == 1000.0
+    pos = state.get_position("9003")
+    assert pos.open_time == 1000.0
+    assert pos.venue_open_time_raw == 4600.0
+    assert pos.opened_at_clock_source == "venue_server_converted_utc"
+    assert pos.server_utc_offset_seconds == 3600.0
+    assert pos.offset_source == "measured_tick"
 
 
 def test_positions_sync_keeps_open_time_when_offset_unmeasurable(
         monkeypatch, adapter):
-    """Unmeasurable server offset -> 0.0: the old behaviour, unchanged."""
+    """Unmeasurable offset: numeric value unchanged, but named.
+
+    The monkeypatched numeric method returning 0.0 is treated as a
+    measured zero (test-double seam); the real unmeasurable path is
+    covered by test_offset_measurement_names_unmeasurable below."""
     _live_creds(monkeypatch)
     fake = _make_fake_mt5()
     monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
@@ -483,16 +498,25 @@ def test_deal_record_and_persistence_convert_server_time_to_utc(monkeypatch):
     monkeypatch.setattr(
         "execution.trade_persistence.persist_mt5_deal",
         lambda deal, account_id="", strategy_id="",
-        server_utc_offset_seconds=0.0: persisted.append(
+        server_utc_offset_seconds=None, offset_source="": persisted.append(
             (deal.ticket, account_id, server_utc_offset_seconds))
         or True)
     deal = SimpleNamespace(
         deal=91, ticket=91, time=4600, symbol="BTCUSD", volume=0.1,
         price=60000.0, type=0, entry=0, profit=0.0, commission=0.0,
         swap=0.0, magic=0, comment="", position=99)
+    deal.reason = 4
     adapter._deal_to_record(deal)
     assert seen[-1].timestamp == 1000.0
     assert persisted == [(91, "account-worker", 3600.0)]
+    meta = seen[-1].metadata
+    assert meta["close_reason"] == "sl"
+    assert meta["close_reason_raw"] == 4
+    assert meta["venue_time_raw"] == 4600.0
+    assert meta["executed_at_clock_source"] == \
+        "venue_server_converted_utc"
+    assert meta["server_utc_offset_seconds"] == 3600.0
+    assert meta["offset_source"] == "measured_tick"
 
 
 def test_order_record_converts_server_time_to_utc(monkeypatch):
@@ -850,7 +874,10 @@ def test_telemetry_caller_flag_on_stamps_decision_submit_ack(
     assert bundle["candidate_id"] == candidate.candidate_id
     assert bundle["decision_quote"] == {
         "bid": 1999.9, "ask": 2000.1,
-        "quote_time": bundle["decision_time"]}
+        "quote_time": bundle["decision_time"],
+        "tick_time_raw": 1000.0, "tick_time_msc_raw": None,
+        "clock_source": "venue_server_raw"}
+    assert bundle["decision_clock_source"] == "host_utc"
     assert bundle["submit_time"] >= bundle["decision_time"]
     assert bundle["ack_time"] >= bundle["submit_time"]
     assert bundle["venue_order_ref"] == "777"
@@ -1205,7 +1232,7 @@ def test_deal_persistence_uses_registry_identity_when_unscoped(monkeypatch):
     monkeypatch.setattr(
         "execution.trade_persistence.persist_mt5_deal",
         lambda deal, account_id="", strategy_id="",
-        server_utc_offset_seconds=0.0: persisted.append(
+        server_utc_offset_seconds=None, offset_source="": persisted.append(
             (deal.ticket, account_id)) or True)
     deal = SimpleNamespace(
         deal=88, ticket=88, time=1500, symbol="BTCUSD", volume=0.1,
@@ -1227,7 +1254,7 @@ def test_deal_persistence_skipped_when_identity_unknown(monkeypatch):
     monkeypatch.setattr(
         "execution.trade_persistence.persist_mt5_deal",
         lambda deal, account_id="", strategy_id="",
-        server_utc_offset_seconds=0.0: persisted.append(1)
+        server_utc_offset_seconds=None, offset_source="": persisted.append(1)
         or True)
     deal = SimpleNamespace(
         deal=89, ticket=89, time=1500, symbol="BTCUSD", volume=0.1,
@@ -1248,7 +1275,7 @@ def test_injected_scope_wins_over_registry_identity(monkeypatch):
     monkeypatch.setattr(
         "execution.trade_persistence.persist_mt5_deal",
         lambda deal, account_id="", strategy_id="",
-        server_utc_offset_seconds=0.0: persisted.append(
+        server_utc_offset_seconds=None, offset_source="": persisted.append(
             account_id) or True)
     deal = SimpleNamespace(
         deal=90, ticket=90, time=1500, symbol="BTCUSD", volume=0.1,
@@ -1928,3 +1955,22 @@ def test_no_expected_identity_keeps_legacy_sync_behaviour(monkeypatch):
     assert adapter.sync_positions() == []
     assert adapter.sync_history(days=7) == []
     assert adapter._sync_stats["identity_gate"] == "not_configured"
+
+
+def test_offset_measurement_names_unmeasurable(monkeypatch):
+    """Real measurement failure: numeric 0.0 (behaviour unchanged)
+    but state names offset_unmeasurable with measured value None."""
+    import challenge.live as live_mod
+    adapter = MT5Adapter()
+    monkeypatch.setattr(
+        live_mod, "measured_server_utc_offset_hours", lambda: None)
+    assert adapter._server_utc_offset_seconds() == 0.0
+    measured, source = adapter._offset_measurement()
+    assert measured is None
+    assert source == "offset_unmeasurable"
+    # Recovery is measured again, distinct from unmeasurable zero.
+    adapter._server_offset_measured_at = 0.0
+    monkeypatch.setattr(
+        live_mod, "measured_server_utc_offset_hours", lambda: 1.0)
+    assert adapter._server_utc_offset_seconds() == 3600.0
+    assert adapter._offset_measurement() == (3600.0, "measured_tick")

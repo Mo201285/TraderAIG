@@ -189,7 +189,7 @@ def test_record_round_trip_derives_from_truth_chain(
     session.add(TradeDealRecord(
         deal_id="deal-exit", account_id="acct-1", venue="mt5",
         symbol="BTCUSD", side="sell", deal_kind="fill",
-        close_reason="tp", pnl=200.0))
+        close_reason="tp", close_reason_raw=5, pnl=200.0))
     session.add(RoundTripRecord(
         round_trip_id="rt-hist", account_id="acct-1", venue="mt5",
         symbol="BTCUSD", side="buy", strategy_id="btcusd:ict:v3",
@@ -211,3 +211,12 @@ def test_record_round_trip_unknown_refuses_by_name(learning):
     with pytest.raises(PerExecutionError) as exc:
         learning.record_round_trip("rt-missing", now=NOW)
     assert exc.value.code == "round_trip_not_found"
+
+def test_exit_reason_vocabulary_correct_mt5_and_unknown_named():
+    for reason in ("client", "mobile", "web", "expert", "sl", "tp",
+                   "so", "rollover", "vmargin", "split"):
+        card = evaluate_trade(_evidence(exit_reason=reason))
+        assert card["stages"]["exit"]["verdict"] == "as_designed", reason
+    card = evaluate_trade(_evidence(exit_reason="unknown_99"))
+    assert card["stages"]["exit"]["deviation_code"] == \
+        "exit_reason_unexpected"

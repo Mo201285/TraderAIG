@@ -116,3 +116,24 @@ def test_unlinked_bundle_refused():
         attempt_from_truth_chain(order, [], stamps=bundle,
                                  enabled=True)
     assert exc.value.code == "telemetry_stamp_order_id_required"
+
+
+def test_decision_stamp_carries_tick_time_and_clock_sources():
+    d = decision_stamp(**ID, bid=1.1000, ask=1.1002,
+                       quote_time="2026-12-18T10:00:00Z",
+                       decision_time="2026-12-18T10:00:01Z",
+                       tick_time=1796003600, tick_time_msc=1796003600123,
+                       risk_distance=0.01, enabled=True)
+    assert d["decision_clock_source"] == "host_utc"
+    assert d["quote"]["tick_time_raw"] == 1796003600.0
+    assert d["quote"]["tick_time_msc_raw"] == 1796003600123.0
+    assert d["quote"]["clock_source"] == "venue_server_raw"
+    bundle = stamp_bundle(d, enabled=True)
+    assert bundle["decision_clock_source"] == "host_utc"
+    assert bundle["decision_quote"]["tick_time_raw"] == 1796003600.0
+    # Missing tick time stays None (named downstream), never host-filled.
+    d2 = decision_stamp(**ID, bid=1.1000, ask=1.1002,
+                        quote_time="2026-12-18T10:00:00Z",
+                        decision_time="2026-12-18T10:00:01Z",
+                        enabled=True)
+    assert d2["quote"]["tick_time_raw"] is None

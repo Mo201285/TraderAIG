@@ -59,9 +59,20 @@ def decision_stamp(*, account_id: Any, venue: Any, order_id: Any,
                    symbol: Any, side: Any, candidate_id: Any = "",
                    bid: Any, ask: Any,
                    quote_time: Any, decision_time: Any,
+                   tick_time: Any = None, tick_time_msc: Any = None,
+                   quote_clock_source: Any = "venue_server_raw",
+                   decision_clock_source: Any = "host_utc",
                    strategy_id: Any = "", risk_distance: Any = None,
                    enabled: Optional[bool] = None) -> Dict[str, Any]:
-    """Decision moment with the bid/ask known at that moment."""
+    """Decision moment with the bid/ask known at that moment.
+
+    ``quote_time``/``decision_time`` are host-clock stamps;
+    ``tick_time`` is the venue tick's own raw server epoch, kept
+    beside them with its clock source. Without it the quote's age
+    and the server offset are unmeasurable after the fact -- the
+    gap the 2026-12-23 clock audit named. A missing tick_time is
+    stored as None and named unmeasurable downstream, never
+    backfilled from the host clock."""
     _gate(enabled)
     ident = _identity(account_id, venue, order_id, symbol, side,
                       candidate_id)
@@ -81,12 +92,19 @@ def decision_stamp(*, account_id: Any, venue: Any, order_id: Any,
         raise TelemetryError(
             "stamp_risk_distance_unmeasurable",
             "declared risk distance must be positive")
+    tick_raw = _num(tick_time)
+    tick_msc = _num(tick_time_msc)
     return {
         "kind": "decision", **ident,
         "strategy_id": str(strategy_id or ""),
         "decision_time": _iso(decision_t),
+        "decision_clock_source": str(decision_clock_source or "host_utc"),
         "quote": {"bid": bid_n, "ask": ask_n,
-                  "quote_time": _iso(quote_t)},
+                  "quote_time": _iso(quote_t),
+                  "tick_time_raw": tick_raw,
+                  "tick_time_msc_raw": tick_msc,
+                  "clock_source": str(
+                      quote_clock_source or "venue_server_raw")},
         "risk_distance": risk,
         "live_effect": "none",
     }
@@ -104,7 +122,8 @@ def submit_stamp(*, account_id: Any, venue: Any, order_id: Any,
         raise TelemetryError("stamp_submit_time_required",
                              "submit_time must be tz-aware")
     return {"kind": "submit", **ident,
-            "submit_time": _iso(submit_t), "live_effect": "none"}
+            "submit_time": _iso(submit_t),
+            "clock_source": "host_utc", "live_effect": "none"}
 
 
 def ack_stamp(*, account_id: Any, venue: Any, order_id: Any,
@@ -120,6 +139,7 @@ def ack_stamp(*, account_id: Any, venue: Any, order_id: Any,
         raise TelemetryError("stamp_ack_time_required",
                              "ack_time must be tz-aware")
     return {"kind": "ack", **ident, "ack_time": _iso(ack_t),
+            "clock_source": "host_utc",
             "venue_order_ref": str(venue_order_ref or "").strip(),
             "live_effect": "none"}
 
@@ -174,6 +194,8 @@ def stamp_bundle(decision: Optional[Dict[str, Any]] = None,
         "decision_quote": decision.get("quote") if decision else None,
         "decision_time": decision.get("decision_time")
         if decision else None,
+        "decision_clock_source": decision.get(
+            "decision_clock_source", "host_utc") if decision else None,
         "ack_time": ack.get("ack_time") if ack else None,
         "risk_distance": decision.get("risk_distance")
         if decision else None,

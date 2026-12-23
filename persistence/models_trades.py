@@ -448,3 +448,109 @@ class AccountStrategyBindingRecord(Base):
             name="uq_account_strategy_binding",
         ),
     )
+
+
+class CloseMeasurementRecord(Base):
+    """One three-price close measurement per exit deal (P2, 2026-12-24).
+
+    Measurement only, behind TRADERAIG_EXECUTION_TELEMETRY; logic in
+    ``operations.close_measurement``. Internal device record: it
+    carries the local join keys (account_id, venue deal/position
+    refs) the measurement needs, so it must never reach a public or
+    operator surface unsanitized. One row per (account, venue deal);
+    the first record stands and is never overwritten. Pre-P2 closes
+    have no row -- absence is named, never backfilled. A row changes
+    no execution, risk, clearance, consent or strategy state;
+    ``live_effect`` in the payload is always ``"none"``.
+    """
+
+    __tablename__ = "close_measurements"
+
+    record_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(String(64), index=True)
+    venue: Mapped[str] = mapped_column(String(32), index=True)
+    venue_deal_ref: Mapped[str] = mapped_column(String(128), index=True)
+    venue_position_ref: Mapped[str] = mapped_column(
+        String(128), default="", index=True)
+    symbol: Mapped[str] = mapped_column(String(64), default="", index=True)
+    close_class: Mapped[str] = mapped_column(
+        String(32), default="unknown_reason", index=True)
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    recorded_at: Mapped[float] = mapped_column(
+        Float, default=_now_ts, index=True)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "account_id", "venue_deal_ref",
+            name="uq_close_measurement_account_deal",
+        ),
+    )
+
+
+class OrderRejectionRecord(Base):
+    """One refused order attempt with its named reason (P2).
+
+    The retcode is stored raw beside the payload so a future map
+    error is visible from the row itself; unknown codes stay
+    ``unknown_<n>`` in the payload, never dropped. Refusal classes
+    (venue / governor / pre-send validation / transport) are
+    distinguished in ``rejection_class`` and never merged. Reason +
+    sealed intent only: no lost-opportunity counterfactual is
+    computed or stored until a uniform-horizon protocol is sealed
+    separately. Measurement only; ``live_effect`` is ``"none"``.
+    """
+
+    __tablename__ = "order_rejection_records"
+
+    record_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(String(64), index=True)
+    attempt_id: Mapped[str] = mapped_column(String(64), index=True)
+    venue: Mapped[str] = mapped_column(String(32), index=True)
+    symbol: Mapped[str] = mapped_column(String(64), default="", index=True)
+    rejection_class: Mapped[str] = mapped_column(
+        String(32), default="", index=True)
+    retcode_raw: Mapped[int | None] = mapped_column(
+        Integer, nullable=True)
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    recorded_at: Mapped[float] = mapped_column(
+        Float, default=_now_ts, index=True)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "account_id", "attempt_id",
+            name="uq_order_rejection_account_attempt",
+        ),
+    )
+
+
+class PositionTriggerStateRecord(Base):
+    """Sealed trigger state for one open/closed position (P2).
+
+    Holds what ``positions`` alone cannot: the ORIGINAL sealed
+    SL/TP (write-once; ``original_basis`` distinguishes sealed at
+    entry from first-observed after a restart), the modification
+    chain, first-observed trigger crossings and manager close
+    decision stamps -- the (a) and (b) evidence a close measurement
+    joins against the fill (c) from deals. Payload-JSON shaped like
+    the execution-telemetry pending queue. Measurement only;
+    ``live_effect`` in the payload is always ``"none"``.
+    """
+
+    __tablename__ = "position_trigger_states"
+
+    record_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(String(64), index=True)
+    venue_position_ref: Mapped[str] = mapped_column(
+        String(128), index=True)
+    venue: Mapped[str] = mapped_column(String(32), default="mt5")
+    symbol: Mapped[str] = mapped_column(String(64), default="", index=True)
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    updated_at: Mapped[float] = mapped_column(
+        Float, default=_now_ts, index=True)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "account_id", "venue_position_ref",
+            name="uq_trigger_state_account_position",
+        ),
+    )

@@ -349,6 +349,79 @@ class AccountSupervisor:
             "trade_authority": "risk/governor.py",
         }
 
+    def find_live_workers(self, account_id: str) -> List[Dict[str, Any]]:
+        """Every attached worker answering for this account, by port.
+
+        Scans the recorded port plus neighbouring candidate ports that
+        actually have a listener (the same widened set `_try_adopt`
+        uses). A worker counts only when `/worker/health` names this
+        account_id, the worker role, and `attached: true` -- an
+        unattached claimant is not yet an engine on the account, and a
+        neighbouring worker for a different account is simply skipped.
+
+        Returns [] when no port is recorded: a first-ever start has no
+        orphan to duplicate, and probing without a recorded port would
+        break that contract. More than one entry is the duplicate
+        condition of 2026-12-23 (three attached engines claimed
+        1556265 on :8100/:8101/:8103 while the record named only
+        :8103): callers must refuse to spawn beside it and escalate,
+        never silently pick one.
+        """
+        recorded = self._recorded_port(account_id)
+        if recorded is None:
+            return []
+        base, count = port_range()
+        candidates = [recorded] + [
+            candidate
+            for candidate in range(base, min(base + 9, base + count))
+            if candidate != recorded and port_in_use(candidate)
+        ]
+        live: List[Dict[str, Any]] = []
+        for candidate in candidates:
+            try:
+                health = self._worker_request(
+                    account_id, candidate, "/worker/health", method="GET")
+            except SupervisorError:
+                continue
+            if (health.get("role") != "mt5_account_worker"
+                    or health.get("account_id") != account_id
+                    or health.get("attached") is not True):
+                continue
+            live.append({"port": int(candidate),
+                         "recorded": int(candidate) == int(recorded),
+                         "orders": health.get("orders"),
+                         "cycles": health.get("cycles")})
+        return live
+
+    def note_healthy(self, account_id: str, *,
+                     max_age_seconds: float = 60.0) -> bool:
+        """Record a probe-verified healthy worker in the connection row.
+
+        The Host probes the recorded worker every cycle; until
+        2026-12-23 nothing ever called `heartbeat()` in production, so
+        `account_connections` sat at status `starting` with a heartbeat
+        from spawn day while the worker traded -- a stale record an
+        operator could not trust. The Host calls this only after its
+        own identity-verified probe succeeds, so `connected` here is a
+        measured fact, not a hope. Throttled: a fresh connected row is
+        left alone. Returns True when a write happened.
+        """
+        conn = self._connections.get(account_id, MT5_TERMINAL)
+        if not conn:
+            return False
+        last = conn.get("last_heartbeat_at")
+        try:
+            age = time.time() - float(last) if last is not None else None
+        except (TypeError, ValueError):
+            age = None
+        if (str(conn.get("status") or "") == "connected"
+                and age is not None and age < max_age_seconds):
+            return False
+        ok_status = self._connections.set_status(
+            account_id, MT5_TERMINAL, "connected", last_error="")
+        ok_beat = self._connections.heartbeat(account_id, MT5_TERMINAL)
+        return bool(ok_status and ok_beat)
+
     def start(self, account_id: str, *, instance: str = "") -> Dict[str, Any]:
         """Plan, launch and record one account's engine.
 
@@ -368,9 +441,29 @@ class AccountSupervisor:
         existing = self.runtime(account_id)
         if existing.get("known_connection") and existing.get("pid"):
             if pid_alive(existing["pid"]):
+                # Recorded engine alive: refuse without probing (the
+                # long-standing contract). Duplicate detection for
+                # this shape is the Host's healthy-path scan
+                # (`find_live_workers` every cycle), which escalates
+                # and alerts; start() simply never spawns beside a
+                # live recorded worker, duplicate or not.
                 raise SupervisorError(
                     f"account {account_id!r} already has a running engine "
                     f"(pid {existing['pid']}, port {existing['port']})")
+        # Single-flight per account (2026-12-23): with the recorded
+        # pid dead, more than one attached worker already claiming
+        # this account is a duplicate-engine condition. Refuse loudly
+        # and name every port -- adopting one of them would cement
+        # two engines on one account. Retiring duplicates is an
+        # operator decision through the identity-verified shutdown
+        # of each unrecorded port, never a side effect of start().
+        live = self.find_live_workers(account_id)
+        if len(live) > 1:
+            ports = ", ".join(":%d" % w["port"] for w in live)
+            raise SupervisorError(
+                f"account {account_id!r} already has {len(live)} live "
+                f"workers ({ports}); refusing to start or adopt another "
+                "-- retire the unrecorded duplicate(s) first")
 
         adopted = self._try_adopt(account_id, existing)
         if adopted is not None:

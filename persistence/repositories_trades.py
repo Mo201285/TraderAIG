@@ -401,6 +401,16 @@ class TradePositionRepository(_ScopedRepository):
                     f"position {position_id} belongs to account "
                     f"{row.account_id}, not {account_id}; moving a position "
                     f"between accounts is not a thing that happens")
+            elif (str(row.status or "").strip().lower() == "closed"
+                    and str(payload.get("status") or "").strip().lower()
+                    != "closed"):
+                # A closed venue ticket never reopens. A stale in-memory
+                # copy persisted after the close (2026-12-22/23: two
+                # BTCUSD rows sat open for a day after their exit deals)
+                # must not resurrect the row or overwrite the
+                # deals-settled realized_pnl/closed_at. Evidence-backed
+                # corrections arrive as closed->closed and still apply.
+                return self._row_to_dict(row)
             row.venue = str(payload.get("venue") or row.venue or "")
             row.venue_position_ref = _venue_ref(payload.get("venue_position_ref"))
             row.symbol = str(payload.get("symbol") or "")
@@ -414,7 +424,13 @@ class TradePositionRepository(_ScopedRepository):
             # turned back into a round trip.
             for column in _POSITION_NUMERIC:
                 if column in payload or row in session.new:
-                    setattr(row, column, _opt_float(payload.get(column)))
+                    value = _opt_float(payload.get(column))
+                    if (value is None and column == "realized_pnl"
+                            and str(row.status or "").strip().lower()
+                            == "closed"
+                            and row.realized_pnl is not None):
+                        continue  # unknown never erases a settled figure
+                    setattr(row, column, value)
             if payload.get("closed_at") is not None:
                 row.closed_at = _opt_float(payload.get("closed_at"))
             row.updated_at = _ts()

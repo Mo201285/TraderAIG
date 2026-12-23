@@ -1,4 +1,4 @@
-﻿"""Live trading engine: real MT5 market feed + the decision pipeline.
+"""Live trading engine: real MT5 market feed + the decision pipeline.
 
 Runs the full flow on live broker data for each configured symbol:
 
@@ -109,19 +109,85 @@ def _is_order_eligible(entry: Dict[str, Any],
             and instrument_type not in ("", "unknown", "tokenized_equity"))
 
 
+def _governance_blocked_strategy_ids(now: Optional[float] = None,
+                                     path: Optional[Path] = None) -> set:
+    """Strategy ids under an active owner governance block.
+
+    One clearance source of truth (2026-12-23 repair): the lab registry
+    stage says what evidence a strategy earned; `config/
+    governance_blocks.json` -- the same file the Risk Governor vetoes
+    from -- says what governance has since revoked. Until this fix the
+    cleared list read only the stage, so USDCAD v7 stayed labelled
+    promotion-cleared while every candidate it produced was vetoed:
+    two sources, one of them silently contradicting the other.
+
+    Semantics mirror `risk/governor.py` exactly: a missing file means
+    no blocks; a malformed file is logged and treated as no blocks
+    (the governor does the same, and the two must never disagree);
+    an unparsable `expires_at` keeps the block in force; an expired
+    block lapses. Excluding a blocked id here changes no effective
+    eligibility -- the governor already refused its orders -- it only
+    stops the cleared label, and the symbol derivation built on it,
+    from claiming otherwise.
+    """
+    from datetime import datetime, timezone
+
+    if path is None:
+        path = (Path(__file__).resolve().parents[1]
+                / "config" / "governance_blocks.json")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except OSError:
+        return set()
+    except ValueError as exc:
+        log.error("governance blocks file %s is not valid JSON (%s); "
+                  "treating as no blocks, as the governor does", path, exc)
+        return set()
+    blocks = raw.get("blocks") if isinstance(raw, dict) else None
+    if not isinstance(blocks, list):
+        log.error("governance blocks file %s has no 'blocks' list; "
+                  "treating as no blocks, as the governor does", path)
+        return set()
+    moment = time.time() if now is None else float(now)
+    out = set()
+    for entry in blocks:
+        if not isinstance(entry, dict):
+            continue
+        sid = str(entry.get("strategy_id") or "").strip()
+        if not sid:
+            continue
+        expires = entry.get("expires_at")
+        if expires is not None and str(expires).strip() != "":
+            try:
+                parsed = datetime.fromisoformat(
+                    str(expires).strip().replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                if parsed.timestamp() <= moment:
+                    continue  # lapsed
+            except ValueError:
+                pass  # unparsable expiry: block stays in force
+        out.add(sid)
+    return out
+
+
 def promotion_cleared_strategies(venue: str = "mt5") -> List[str]:
     """Strategy ids the governor would let reach an order right now.
 
     Reads the same persisted registry file, and the same stage vocabulary, that
     `live_stage_resolver` gives the risk governor -- so a quarantine landed
     through governance shows up here immediately rather than at the next
-    restart. Returns an empty list on any error: an unreadable registry must
-    never read as "cleared".
+    restart. A strategy under an active governance block is excluded even
+    at paper/production stage: the governor would veto it, so calling it
+    cleared would be a second, contradicting source of truth. Returns an
+    empty list on any error: an unreadable registry must never read as
+    "cleared".
     """
+    blocked = _governance_blocked_strategy_ids()
     out: List[str] = []
     for entry in _load_registry_entries():
         sid = str(entry.get("strategy_id") or "").strip()
-        if sid and _is_order_eligible(entry, venue=venue):
+        if sid and sid not in blocked and _is_order_eligible(entry, venue=venue):
             out.append(sid)
     return out
 
@@ -135,9 +201,11 @@ def promotion_cleared_symbols(venue: str = "mt5") -> List[str]:
     nothing. Returns an empty list on any error: an unreadable registry must
     never read as "cleared".
     """
+    blocked = _governance_blocked_strategy_ids()
     out: List[str] = []
     for entry in _load_registry_entries():
-        if not _is_order_eligible(entry, venue=venue):
+        sid = str(entry.get("strategy_id") or "").strip()
+        if sid in blocked or not _is_order_eligible(entry, venue=venue):
             continue
         asset = str(entry.get("asset") or "").strip().upper()
         if asset and asset not in out:

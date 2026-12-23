@@ -1,0 +1,224 @@
+{
+ "duplicate_canonical_groups": {
+  "1137a89d1f6c6c3c2d2203472103d25ebc4cfb061c2c45f39d1bfafbbba1f809": [
+   {
+    "card_id": "BF115_japanese_shipping_freight_conversion_usdjpy",
+    "file": "batch-38-bf114-bf116-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   },
+   {
+    "card_id": "BF139_semiconductor_equipment_exporter_conversion_usdjpy",
+    "file": "batch-46-bf138-bf140-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   }
+  ],
+  "14413517cd4381a871c3666ba0aa7821fd60dda39ba2cecad4bc373babff5114": [
+   {
+    "card_id": "BF102_canadian_auto_parts_usd_payable_usdcad",
+    "file": "batch-34-bf102-bf104-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   },
+   {
+    "card_id": "BF134_canadian_airline_usd_lease_payable_usdcad",
+    "file": "batch-44-bf132-bf134-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   }
+  ],
+  "3a84e33d69048af3e215bc82fa675e12732b9e6be524ba3be3c9a4f1048528d4": [
+   {
+    "card_id": "BF75_lloyds_premium_conversion_gbp",
+    "file": "batch-24-bf75-bf77-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   },
+   {
+    "card_id": "BF138_uk_shipping_insurance_premium_gbp",
+    "file": "batch-46-bf138-bf140-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   }
+  ],
+  "5232a7406fff8481a4b749203eb60d3b1e5cdf75593033bde42049dc511a79f9": [
+   {
+    "card_id": "BF92_canadian_wheat_exporter_conversion_usdcad",
+    "file": "batch-30-bf90-bf92-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   },
+   {
+    "card_id": "BF126_canadian_uranium_exporter_conversion_usdcad",
+    "file": "batch-42-bf126-bf128-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   },
+   {
+    "card_id": "BF140_bc_lumber_exporter_conversion_usdcad",
+    "file": "batch-46-bf138-bf140-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   }
+  ],
+  "7b12dbecbb938cb4ebee32efe82714126ba568c638e98f44e2da3de8f76bde41": [
+   {
+    "card_id": "BF98_european_pharma_royalty_repatriation_eur",
+    "file": "batch-32-bf96-bf98-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   },
+   {
+    "card_id": "BF114_irish_aircraft_lessor_usd_rent_conversion_eur",
+    "file": "batch-38-bf114-bf116-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   }
+  ],
+  "b6135dc03b536d27f7f032075b70cfaa5f2af861604e4db0ecc69ac32c1dd2b6": [
+   {
+    "card_id": "BF82_japanese_shinkin_foreign_bond_allocation",
+    "file": "batch-26-bf80-bf82-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   },
+   {
+    "card_id": "BF122_japanese_auto_us_plant_capex_usd_buying",
+    "file": "batch-40-bf120-bf122-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   }
+  ],
+  "e1019d8b372a011993383a19619dae0951fba844494a028ee764e834152ddb80": [
+   {
+    "card_id": "BF44_us401k_payroll_contribution_bid_us30",
+    "file": "batch-13-bf42-bf44-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   },
+   {
+    "card_id": "BF101_dow_dividend_reinvestment_us30",
+    "file": "batch-33-bf99-bf101-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   }
+  ],
+  "e471167778e92f6b531fd3945ca971f7991d84efc6ae459dc45f881c52eebdf8": [
+   {
+    "card_id": "BF70_sovereign_wealth_eur_diversification",
+    "file": "batch-22-bf69-bf71-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   },
+   {
+    "card_id": "BF80_european_football_transfer_window_eur",
+    "file": "batch-26-bf80-bf82-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   }
+  ]
+ },
+ "duplicate_signal_canonical_groups": {
+  "1137a89d1f6c6c3c2d2203472103d25ebc4cfb061c2c45f39d1bfafbbba1f809": [
+   {
+    "card_id": "BF115_japanese_shipping_freight_conversion_usdjpy",
+    "file": "batch-38-bf114-bf116-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   },
+   {
+    "card_id": "BF139_semiconductor_equipment_exporter_conversion_usdjpy",
+    "file": "batch-46-bf138-bf140-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   }
+  ],
+  "14413517cd4381a871c3666ba0aa7821fd60dda39ba2cecad4bc373babff5114": [
+   {
+    "card_id": "BF102_canadian_auto_parts_usd_payable_usdcad",
+    "file": "batch-34-bf102-bf104-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   },
+   {
+    "card_id": "BF134_canadian_airline_usd_lease_payable_usdcad",
+    "file": "batch-44-bf132-bf134-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   }
+  ],
+  "3a84e33d69048af3e215bc82fa675e12732b9e6be524ba3be3c9a4f1048528d4": [
+   {
+    "card_id": "BF75_lloyds_premium_conversion_gbp",
+    "file": "batch-24-bf75-bf77-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   },
+   {
+    "card_id": "BF138_uk_shipping_insurance_premium_gbp",
+    "file": "batch-46-bf138-bf140-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   }
+  ],
+  "5232a7406fff8481a4b749203eb60d3b1e5cdf75593033bde42049dc511a79f9": [
+   {
+    "card_id": "BF92_canadian_wheat_exporter_conversion_usdcad",
+    "file": "batch-30-bf90-bf92-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   },
+   {
+    "card_id": "BF126_canadian_uranium_exporter_conversion_usdcad",
+    "file": "batch-42-bf126-bf128-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   },
+   {
+    "card_id": "BF140_bc_lumber_exporter_conversion_usdcad",
+    "file": "batch-46-bf138-bf140-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   }
+  ],
+  "7b12dbecbb938cb4ebee32efe82714126ba568c638e98f44e2da3de8f76bde41": [
+   {
+    "card_id": "BF98_european_pharma_royalty_repatriation_eur",
+    "file": "batch-32-bf96-bf98-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   },
+   {
+    "card_id": "BF114_irish_aircraft_lessor_usd_rent_conversion_eur",
+    "file": "batch-38-bf114-bf116-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   }
+  ],
+  "b6135dc03b536d27f7f032075b70cfaa5f2af861604e4db0ecc69ac32c1dd2b6": [
+   {
+    "card_id": "BF82_japanese_shinkin_foreign_bond_allocation",
+    "file": "batch-26-bf80-bf82-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   },
+   {
+    "card_id": "BF122_japanese_auto_us_plant_capex_usd_buying",
+    "file": "batch-40-bf120-bf122-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   }
+  ],
+  "e1019d8b372a011993383a19619dae0951fba844494a028ee764e834152ddb80": [
+   {
+    "card_id": "BF44_us401k_payroll_contribution_bid_us30",
+    "file": "batch-13-bf42-bf44-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   },
+   {
+    "card_id": "BF101_dow_dividend_reinvestment_us30",
+    "file": "batch-33-bf99-bf101-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   }
+  ],
+  "e2d764bdb0144e34b7a6b215141dd305329a307c879349d505cfa63a2181c60d": [
+   {
+    "card_id": "BF6232_di174_asia_close_premarket_inventory_handoff_ref_h10_move_k0p4_xagusd_h1",
+    "file": "batch-2077-bf6231-bf6233-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   },
+   {
+    "card_id": "BF6247_di174_frankfurt_lunch_reopen_flow_ref_h10_move_k0p4_xagusd_h1",
+    "file": "batch-2082-bf6246-bf6248-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   }
+  ],
+  "e471167778e92f6b531fd3945ca971f7991d84efc6ae459dc45f881c52eebdf8": [
+   {
+    "card_id": "BF70_sovereign_wealth_eur_diversification",
+    "file": "batch-22-bf69-bf71-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   },
+   {
+    "card_id": "BF80_european_football_transfer_window_eur",
+    "file": "batch-26-bf80-bf82-sealed-cards-2026-12-22.json",
+    "kind": "canonical"
+   }
+  ]
+ },
+ "fingerprints": 30575,
+ "live_effect": "none",
+ "prior_cards": 6268,
+ "signal_fingerprints": 30570
+}

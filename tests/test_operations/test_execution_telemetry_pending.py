@@ -52,6 +52,7 @@ def _bundle(order_id="order-1", account_id="acct-1", ref="777"):
         decision_stamp(
             **identity, bid=1999.9, ask=2000.1,
             quote_time=_iso(0), decision_time=_iso(0),
+            tick_time=BASE + 3600, tick_time_msc=(BASE + 3600) * 1000,
             strategy_id="xauusd:test:v1", risk_distance=10.0,
             enabled=True),
         submit_stamp(**identity, submit_time=_iso(1), enabled=True),
@@ -69,6 +70,11 @@ def test_pending_bundle_survives_restart(session):
         session, account_id="acct-1", enabled=True)
     assert list(loaded) == ["order-1"]
     assert loaded["order-1"]["stamps"] == bundle
+    quote = loaded["order-1"]["stamps"]["decision_quote"]
+    assert quote["tick_time_raw"] == BASE + 3600
+    assert quote["clock_source"] == "venue_server_raw"
+    assert loaded["order-1"]["stamps"]["decision_clock_source"] == \
+        "host_utc"
     assert loaded["order-1"]["attempts"] == 0
     assert loaded["order-1"]["terminal_reason"] == ""
 

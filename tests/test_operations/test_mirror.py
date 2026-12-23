@@ -759,3 +759,21 @@ def test_mirror_venue_candles_latest_read_uses_stream_index(_persistence):
             "WHERE venue = 'mt5' AND symbol = 'BTCUSD' "
             "AND timeframe = 'M15' ORDER BY id DESC LIMIT 1")).all()
     assert any("ix_mirror_venue_candles_stream" in str(row) for row in plan)
+
+
+def test_venue_candles_carry_clock_provenance_when_labelled():
+    bars = _venue_bars()
+    for bar in bars:
+        bar["clock_source"] = "venue_server_raw"
+        bar["server_utc_offset_seconds"] = 3600.0
+    payload = build_venue_candles(
+        "BTCUSD", "M15", bars, published_by="device",
+        collected_at=1796000000.0)
+    assert validate_venue_candles(payload) is None
+    assert payload["bars"][0]["clock_source"] == "venue_server_raw"
+    assert payload["bars"][0]["server_utc_offset_seconds"] == 3600.0
+    # Unlabelled legacy bars stay unlabelled, never invented.
+    plain = build_venue_candles(
+        "BTCUSD", "M15", _venue_bars(), published_by="device",
+        collected_at=1796000000.0)
+    assert "clock_source" not in plain["bars"][0]

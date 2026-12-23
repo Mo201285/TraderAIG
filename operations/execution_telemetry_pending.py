@@ -56,14 +56,16 @@ MAX_DEFERRED_ATTEMPTS = 20
 # never ride into durable storage through this queue.
 _ALLOWED_FIELDS = frozenset({
     "account_id", "venue", "order_id", "candidate_id", "symbol",
-    "side", "decision_quote", "decision_time", "ack_time",
+    "side", "decision_quote", "decision_time", "decision_clock_source",
+    "ack_time",
     "risk_distance", "submit_time", "venue_order_ref",
     "live_effect",
 })
 _TEXT_LIMITS = {
     "account_id": 128, "venue": 32, "order_id": 128,
     "candidate_id": 128, "symbol": 64, "side": 8,
-    "decision_time": 64, "ack_time": 64, "submit_time": 64,
+    "decision_time": 64, "decision_clock_source": 64,
+    "ack_time": 64, "submit_time": 64,
     "venue_order_ref": 128,
 }
 _SIDES = frozenset({"buy", "sell"})
@@ -136,11 +138,13 @@ def _validate_bundle(bundle: Dict[str, Any]) -> Dict[str, Any]:
             "side must be buy or sell")
     quote = bundle.get("decision_quote")
     if quote is not None:
-        if not isinstance(quote, dict) \
-                or set(quote) - {"bid", "ask", "quote_time"}:
+        if not isinstance(quote, dict) or set(quote) - {
+                "bid", "ask", "quote_time", "tick_time_raw",
+                "tick_time_msc_raw", "clock_source"}:
             raise TelemetryError(
                 "telemetry_pending_decision_quote_invalid",
-                "decision_quote carries bid, ask, quote_time only")
+                "decision_quote carries bid, ask, quote_time and "
+                "tick clock provenance only")
         bid = _number(quote.get("bid"), "decision_quote_bid")
         ask = _number(quote.get("ask"), "decision_quote_ask")
         if bid is None or ask is None or bid <= 0 or ask < bid:
@@ -150,6 +154,15 @@ def _validate_bundle(bundle: Dict[str, Any]) -> Dict[str, Any]:
         quote = {
             "bid": bid, "ask": ask,
             "quote_time": str(quote.get("quote_time") or "")[:64],
+            # Raw venue tick clock + its source, preserved through
+            # the durable queue; absent (older bundles) stays None
+            # and is named unmeasurable at measurement time.
+            "tick_time_raw": _number(
+                quote.get("tick_time_raw"), "decision_quote_tick_time"),
+            "tick_time_msc_raw": _number(
+                quote.get("tick_time_msc_raw"),
+                "decision_quote_tick_time_msc"),
+            "clock_source": str(quote.get("clock_source") or "")[:64],
         }
     risk = _number(bundle.get("risk_distance"), "risk_distance")
     if risk is not None and risk <= 0:
@@ -169,6 +182,9 @@ def _validate_bundle(bundle: Dict[str, Any]) -> Dict[str, Any]:
         "decision_time": _text(
             bundle.get("decision_time"), "decision_time",
             required=False) or None,
+        "decision_clock_source": _text(
+            bundle.get("decision_clock_source"),
+            "decision_clock_source", required=False) or None,
         "ack_time": _text(
             bundle.get("ack_time"), "ack_time",
             required=False) or None,

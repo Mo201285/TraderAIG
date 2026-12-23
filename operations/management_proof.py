@@ -25,7 +25,7 @@ demotion, a different loop):
 * breakeven -- opportunity: the manager first sees price >= 1R in
   favour. Fire: the stop moved to entry (or observed already there).
 * stop_loss_hit -- fire: an exit deal whose VENUE close reason is SL
-  (2) or SO (4). Derived at read time from the durable deals table,
+  (4) or SO (6). Derived at read time from the durable deals table,
   not recorded by the manager: the venue itself says why the deal
   closed, so no second write path can disagree with it. Opportunity
   (denominator): all exit-kind deals that day. The reader splits each
@@ -58,11 +58,37 @@ log = get_logger("management_proof")
 # Vocabulary
 # ---------------------------------------------------------------------------
 
-#: MT5 TradeDeal.reason codes (MetaTrader5 API): 0 expert, 1 dealer
-#: (manual), 2 SL, 3 TP, 4 SO (stop-out), 5 rollover, 6 vmargins,
-#: 7 split. The venue's own reason is the only ground truth for why a
-#: deal closed; a close price near the stop is inference, not evidence.
+#: MT5 ENUM_DEAL_REASON codes (MetaTrader5 API), verified against the
+#: published enumeration and empirically against fill prices/quantities
+#: on 2026-12-23 (close-measurement-and-clock-audit-2026-12-23.md §0):
+#: 0 CLIENT (terminal), 1 MOBILE, 2 WEB, 3 EXPERT, 4 SL, 5 TP,
+#: 6 SO (stop-out), 7 ROLLOVER, 8 VMARGIN, 9 SPLIT. The venue's own
+#: reason is the only ground truth for why a deal closed; a close
+#: price near the stop is inference, not evidence.
 MT5_DEAL_CLOSE_REASONS = {
+    0: "client",
+    1: "mobile",
+    2: "web",
+    3: "expert",
+    4: "sl",
+    5: "tp",
+    6: "so",
+    7: "rollover",
+    8: "vmargin",
+    9: "split",
+}
+
+#: The WRONG map this module shipped until the 2026-12-23 fix. Rows
+#: ingested before the fix was deployed carry these inverted labels
+#: and a NULL ``close_reason_raw``; rows ingested after it carry the
+#: correct label AND the raw code. ``close_reason_raw`` presence is
+#: therefore the era discriminator -- the same stored string means
+#: different things on either side of the deploy, and no reader may
+#: interpret a stored label without checking the raw code first.
+#: Historical rows are NOT relabelled by the fix (that is a separate
+#: governance decision); readers translate them through
+#: ``interpret_stored_close_reason`` instead.
+LEGACY_MT5_DEAL_CLOSE_REASONS = {
     0: "expert",
     1: "manual",
     2: "sl",
@@ -73,9 +99,18 @@ MT5_DEAL_CLOSE_REASONS = {
     7: "split",
 }
 
-#: Close reasons that count as a stop-loss hit: the stop fired (2) or
-#: the broker closed the position out at/near it (4).
+#: Legacy stored label -> what it actually meant (inverse of the
+#: wrong map, then through the correct one). Legacy raw 8/9 mapped
+#: to None and were stored NULL, so they have no legacy label.
+LEGACY_CLOSE_REASON_MEANING = {
+    legacy_label: MT5_DEAL_CLOSE_REASONS[raw]
+    for raw, legacy_label in LEGACY_MT5_DEAL_CLOSE_REASONS.items()
+}
+
+#: Close reasons that count as a stop-loss hit, in CORRECT vocabulary:
+#: the stop fired (SL=4) or the broker stopped the position out (SO=6).
 STOP_HIT_REASONS = ("sl", "so")
+STOP_HIT_RAW_REASONS = (4, 6)
 
 #: Exit-kind deals: legs that close (some of) a position. "inout"
 #: closes the old position while opening the reverse one.
@@ -137,20 +172,66 @@ MANAGER_ACTIONS = (
 )
 
 
+def deal_close_reason_raw(reason: Any) -> Optional[int]:
+    """The venue's raw ENUM_DEAL_REASON code, or None if unreported.
+
+    Stored beside the label (``close_reason_raw``) so a future map
+    error is detectable from the row itself instead of silently
+    inverting every reading, which is exactly what happened before
+    2026-12-23.
+    """
+    if reason is None or reason == "" or isinstance(reason, bool):
+        return None
+    try:
+        return int(reason)
+    except (TypeError, ValueError):
+        return None
+
+
 def deal_close_reason(reason: Any) -> Optional[str]:
     """Map an MT5 deal `reason` onto its close-reason code.
 
     Returns None when the deal carries no reason (a test double, or a
     venue that does not report one) -- the durable row stays NULL and
     the reader reports the close as "unknown", never as a guessed
-    reason.
+    reason. A reported code outside the known enumeration is kept
+    and named ``unknown_<n>``: dropped, it would read as "no reason
+    reported"; guessed, it would be a fabricated classification.
     """
-    if reason is None or reason == "":
+    raw = deal_close_reason_raw(reason)
+    if raw is None:
         return None
-    try:
-        return MT5_DEAL_CLOSE_REASONS.get(int(reason))
-    except (TypeError, ValueError):
+    return MT5_DEAL_CLOSE_REASONS.get(raw, f"unknown_{raw}")
+
+
+def interpret_stored_close_reason(deal: Dict[str, Any]) -> Optional[str]:
+    """A stored deal row's close reason in CORRECT vocabulary.
+
+    Era discriminator is ``close_reason_raw``: present means the row
+    was ingested after the 2026-12-23 map fix and its label is
+    already correct (the raw code is authoritative either way);
+    absent with a label means a pre-fix row whose label is inverted
+    and must be translated through ``LEGACY_CLOSE_REASON_MEANING``.
+    Absent label and absent raw stays None (unknown, never guessed).
+    This translates at read time only -- stored rows are not
+    rewritten; relabelling history is a separate decision.
+    """
+    raw = deal_close_reason_raw(deal.get("close_reason_raw"))
+    if raw is not None:
+        return MT5_DEAL_CLOSE_REASONS.get(raw, f"unknown_{raw}")
+    label = str(deal.get("close_reason") or "").strip().lower()
+    if not label:
         return None
+    return LEGACY_CLOSE_REASON_MEANING.get(label, label)
+
+
+def is_stop_hit(deal: Dict[str, Any]) -> bool:
+    """True when the venue closed this exit at the stop (SL or SO),
+    in either labelling era. Pre-fix rows stored SL as "so" and SO
+    as "vmargin", so the old ("sl", "so") label check counted SL
+    hits by accident and missed true stop-outs; raw-aware reading
+    counts both eras correctly."""
+    return interpret_stored_close_reason(deal) in STOP_HIT_REASONS
 
 
 # ---------------------------------------------------------------------------
@@ -333,9 +414,12 @@ def _stop_hit_split(events: List[Dict[str, Any]],
         if str(d.get("deal_kind") or "").lower() in EXIT_DEAL_KINDS
         and _in_window(d.get("executed_at"), day_start, day_end)
     ]
-    unknown = [d for d in exits if not (d.get("close_reason") or "")]
-    hits = [d for d in exits
-            if str(d.get("close_reason") or "").lower() in STOP_HIT_REASONS]
+    # Era-aware: pre-fix rows carry inverted labels and no raw code,
+    # post-fix rows carry both. interpret/is_stop_hit translate the
+    # legacy era at read time; stored rows are never rewritten here.
+    unknown = [d for d in exits
+               if interpret_stored_close_reason(d) is None]
+    hits = [d for d in exits if is_stop_hit(d)]
     fires_by_position: Dict[str, List[Dict[str, Any]]] = {}
     for event in events:
         if event.get("kind") != ProofKind.FIRE.value or not _fired_outcome(event):
@@ -370,7 +454,12 @@ def _stop_hit_split(events: List[Dict[str, Any]],
             "symbol": str(deal.get("symbol") or ""),
             "strategy_id": str(deal.get("strategy_id") or "") or None,
             "executed_at": executed_at,
-            "close_reason": str(deal.get("close_reason") or ""),
+            # Corrected vocabulary in both eras; the stored label and
+            # raw code ride along so the translation stays auditable.
+            "close_reason": interpret_stored_close_reason(deal) or "",
+            "close_reason_stored": str(deal.get("close_reason") or ""),
+            "close_reason_raw": deal_close_reason_raw(
+                deal.get("close_reason_raw")),
             "prior_fires": sorted(prior_actions),
         })
     total_exits = len(exits)

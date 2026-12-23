@@ -139,6 +139,16 @@ class Candle:
     close: float
     volume: float
     tick_volume: float
+    # Clock provenance for `time`: which clock the epoch is on
+    # ("venue_server_raw" for unconverted MT5 server bars,
+    # "utc" for converted/UTC-native feeds, "" when the producer
+    # did not say) and the measured server-minus-UTC offset when
+    # known. Labelling only -- values are never converted here;
+    # conversion is a separate decision (2026-12-23 clock audit:
+    # venue bars are raw server time, +1h on FTTrading, and session/
+    # news windows read as UTC silently shift by that hour).
+    clock_source: str = ""
+    server_utc_offset_seconds: float | None = None
 
     @property
     def range(self) -> float:

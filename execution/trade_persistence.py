@@ -161,6 +161,18 @@ def persist_position(position: Any, *, account_id: str = "",
             "realized_pnl": _safe_float(getattr(position, "realized_pnl", None)),
             "swap": _safe_float(getattr(position, "swap", None)),
             "opened_at": _safe_float(getattr(position, "open_time", None)),
+            # Clock provenance stamped by the sync that converted
+            # venue server time (mt5_adapter.sync_positions); absent
+            # attributes stay absent, never invented here.
+            "venue_open_time_raw": _safe_float(
+                getattr(position, "venue_open_time_raw", None)),
+            "opened_at_clock_source": (
+                str(getattr(position, "opened_at_clock_source", "") or "")
+                or None),
+            "server_utc_offset_seconds": _safe_float(
+                getattr(position, "server_utc_offset_seconds", None)),
+            "offset_source": (
+                str(getattr(position, "offset_source", "") or "") or None),
             "closed_at": _safe_float(getattr(position, "close_time", None)),
         }
         TradePositionRepository().save_position(payload)
@@ -658,7 +670,8 @@ def persist_venue_deal(payload: Dict[str, Any], *, account_id: str = "",
 
 def persist_mt5_deal(deal: Any, *, account_id: str = "",
                      strategy_id: str = "",
-                     server_utc_offset_seconds: float = 0.0) -> bool:
+                     server_utc_offset_seconds: Optional[float] = None,
+                     offset_source: str = "") -> bool:
     """Append a canonical deal/fill row from an MT5 history deal object.
 
     Idempotent by `(account_id, venue_deal_ref)` when the venue deal id is
@@ -669,14 +682,22 @@ def persist_mt5_deal(deal: Any, *, account_id: str = "",
     `deal.time` is a server-local epoch (the broker clock, e.g. UTC+1 on
     FTTrading), while canonical `executed_at` is a UTC epoch like every
     other durable timestamp. The caller passes its measured
-    server-minus-UTC offset (`MT5Adapter._server_utc_offset_seconds`,
-    itself read from the broker's own tick clock) and the correction is
-    applied here, at ingestion, so no consumer re-derives it. The
-    default 0.0 is the unmeasurable/UTC-broker case and preserves the
-    old behaviour; it is never a guessed constant. Rows already stored
-    are not rewritten by re-ingestion (`append_deal` is idempotent and
-    returns the existing row unchanged), so historical rows keep the
-    server-local value until a deliberate backfill decision.
+    server-minus-UTC offset (read from the broker's own tick clock)
+    and the correction is applied here, at ingestion, so no consumer
+    re-derives it. ``server_utc_offset_seconds=None`` means the offset
+    could NOT be measured: ``executed_at`` then keeps the raw server
+    epoch (the old numeric behaviour) but the row names it --
+    ``executed_at_clock_source="venue_server_raw_offset_unmeasurable"``
+    and ``offset_source="offset_unmeasurable"`` -- instead of the old
+    silent 0.0 fallback that made contaminated rows indistinguishable
+    from UTC rows (the +3600s contamination mechanism, 2026-12-23
+    audit). A measured 0.0 is a real measurement and stays distinct.
+    The raw venue epoch is always stored in ``venue_time_raw``.
+    Rows already stored are not rewritten by re-ingestion
+    (`append_deal` is idempotent and returns the existing row
+    unchanged), so historical rows keep their stored value and their
+    inverted close-reason label until separate backfill/relabelling
+    decisions.
     """
     try:
         from persistence.repositories_trades import TradeDealRepository, TradeOrderRepository
@@ -722,17 +743,38 @@ def persist_mt5_deal(deal: Any, *, account_id: str = "",
         venue_order_ref = _s(order_ref) if order_ref else ""
         venue_position_ref = _s(position_ref) if position_ref else ""
         raw_executed_at = _safe_float(getattr(deal, "time", None))
-        executed_at = (raw_executed_at - float(server_utc_offset_seconds)
-                       if raw_executed_at is not None else None)
-        # The venue's own reason for the close (MT5 TradeDeal.reason):
-        # 2 = SL, 4 = SO, 3 = TP, 0 = expert, 1 = manual. Captured
-        # here so the proof-of-fire reader can count stop-loss hits
-        # from the venue's word, not from a close price near the stop.
+        if server_utc_offset_seconds is None:
+            # Unmeasurable offset: keep the raw server epoch as the
+            # stored value (numeric behaviour unchanged) and NAME it.
+            executed_at = raw_executed_at
+            executed_at_clock_source = (
+                "venue_server_raw_offset_unmeasurable"
+                if raw_executed_at is not None else None)
+            stored_offset = None
+            stored_offset_source = "offset_unmeasurable"
+        else:
+            executed_at = (
+                raw_executed_at - float(server_utc_offset_seconds)
+                if raw_executed_at is not None else None)
+            executed_at_clock_source = (
+                "venue_server_converted_utc"
+                if raw_executed_at is not None else None)
+            stored_offset = float(server_utc_offset_seconds)
+            stored_offset_source = offset_source or "measured_tick"
+        # The venue's own reason for the close (MT5 ENUM_DEAL_REASON):
+        # 0 client, 1 mobile, 2 web, 3 expert, 4 SL, 5 TP, 6 SO,
+        # 7 rollover, 8 vmargin, 9 split. Captured here -- label AND
+        # raw code -- so the proof-of-fire reader can count stop-loss
+        # hits from the venue's word, not from a close price near the
+        # stop, and so a future map error is visible in the row.
         # None stays NULL: a deal with no reason is "unknown", never
-        # a guessed reason.
-        from operations.management_proof import deal_close_reason
+        # a guessed reason; an unlisted code is "unknown_<n>".
+        from operations.management_proof import (
+            deal_close_reason, deal_close_reason_raw)
 
         close_reason = deal_close_reason(getattr(deal, "reason", None))
+        close_reason_raw = deal_close_reason_raw(
+            getattr(deal, "reason", None))
         pnl = _safe_float(getattr(deal, "profit", None))
 
         resolved_strategy = _s(strategy_id)
@@ -768,6 +810,7 @@ def persist_mt5_deal(deal: Any, *, account_id: str = "",
             "side": side,
             "deal_kind": deal_kind,
             "close_reason": close_reason,
+            "close_reason_raw": close_reason_raw,
             "qty": _safe_float(getattr(deal, "volume", None)),
             "price": _safe_float(getattr(deal, "price", None)),
             "fee": _safe_float(getattr(deal, "commission", None)),
@@ -775,6 +818,10 @@ def persist_mt5_deal(deal: Any, *, account_id: str = "",
             "pnl": pnl,
             "currency": _s(getattr(deal, "currency", "")) or "USD",
             "executed_at": executed_at,
+            "venue_time_raw": raw_executed_at,
+            "executed_at_clock_source": executed_at_clock_source,
+            "server_utc_offset_seconds": stored_offset,
+            "offset_source": stored_offset_source,
             "source": "mt5_history",
         }
         result = TradeDealRepository().append_deal(payload)

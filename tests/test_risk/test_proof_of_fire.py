@@ -34,6 +34,9 @@ from operations.management_proof import (  # noqa: E402
     aggregate_day,
     build_proof_event,
     deal_close_reason,
+    deal_close_reason_raw,
+    interpret_stored_close_reason,
+    is_stop_hit,
     previous_utc_day,
     record_proof_event,
     render_markdown,
@@ -132,8 +135,18 @@ def _events(state, action=None, kind=None):
     return rows
 
 
+_CORRECT_RAW = {"client": 0, "mobile": 1, "web": 2, "expert": 3,
+                "sl": 4, "tp": 5, "so": 6, "rollover": 7,
+                "vmargin": 8, "split": 9}
+
+
 def _deal(*, position_ref, reason=None, kind="exit", executed_at,
-          strategy_id=STRATEGY_V3, symbol="BTCUSD", deal_id=None):
+          strategy_id=STRATEGY_V3, symbol="BTCUSD", deal_id=None,
+          raw="auto"):
+    # Default fixture rows are post-fix era: correct label + raw code.
+    # Pass raw=None explicitly to model a pre-fix inverted-label row.
+    if raw == "auto":
+        raw = _CORRECT_RAW.get(reason)
     return {
         "deal_id": deal_id or _uid("deal"),
         "account_id": ACCOUNT,
@@ -149,6 +162,7 @@ def _deal(*, position_ref, reason=None, kind="exit", executed_at,
         "pnl": -100.0,
         "executed_at": executed_at,
         "close_reason": reason,
+        "close_reason_raw": raw,
         "strategy_id": strategy_id,
     }
 
@@ -214,14 +228,57 @@ def test_record_proof_event_is_fail_closed_when_recorder_raises():
 
 
 def test_deal_close_reason_mapping():
-    assert deal_close_reason(2) == "sl"
-    assert deal_close_reason(4) == "so"
-    assert deal_close_reason(3) == "tp"
-    assert deal_close_reason(0) == "expert"
-    assert deal_close_reason(1) == "manual"
-    assert deal_close_reason("2") == "sl"
-    assert deal_close_reason(99) is None
-    assert deal_close_reason(None) is None
+    # Full MT5 ENUM_DEAL_REASON enumeration (2026-12-23 fix; the old
+    # map inverted these and this test pinned the inversion).
+    expected = {0: "client", 1: "mobile", 2: "web", 3: "expert",
+                4: "sl", 5: "tp", 6: "so", 7: "rollover",
+                8: "vmargin", 9: "split"}
+    for raw, label in expected.items():
+        assert deal_close_reason(raw) == label
+        assert deal_close_reason(str(raw)) == label
+        assert deal_close_reason_raw(raw) == raw
+    # Reported but unlisted: kept and named, never dropped/guessed.
+    assert deal_close_reason(99) == "unknown_99"
+    assert deal_close_reason_raw(99) == 99
+    # Unreported / unparseable: unknown, never a guessed reason.
+    for bad in (None, "", True, "sl", object()):
+        assert deal_close_reason(bad) is None
+        assert deal_close_reason_raw(bad) is None
+
+
+def test_interpret_stored_close_reason_eras():
+    # Post-fix rows: raw code authoritative.
+    assert interpret_stored_close_reason(
+        {"close_reason": "sl", "close_reason_raw": 4}) == "sl"
+    assert interpret_stored_close_reason(
+        {"close_reason": "so", "close_reason_raw": 6}) == "so"
+    assert interpret_stored_close_reason(
+        {"close_reason": "tp", "close_reason_raw": 5}) == "tp"
+    assert interpret_stored_close_reason(
+        {"close_reason": "unknown_99",
+         "close_reason_raw": 99}) == "unknown_99"
+    # Pre-fix rows (inverted label, raw NULL): translated at read
+    # time, stored row untouched.
+    legacy = {"so": "sl", "vmargin": "so", "rollover": "tp",
+              "tp": "expert", "expert": "client", "manual": "mobile",
+              "sl": "web", "split": "rollover"}
+    for stored, meaning in legacy.items():
+        assert interpret_stored_close_reason(
+            {"close_reason": stored, "close_reason_raw": None}) == meaning
+    assert interpret_stored_close_reason(
+        {"close_reason": None, "close_reason_raw": None}) is None
+    # Stop-hit in both eras; TP/expert/unknown are not hits.
+    assert is_stop_hit({"close_reason": "so", "close_reason_raw": None})
+    assert is_stop_hit(
+        {"close_reason": "vmargin", "close_reason_raw": None})
+    assert is_stop_hit({"close_reason": "sl", "close_reason_raw": 4})
+    assert is_stop_hit({"close_reason": "so", "close_reason_raw": 6})
+    assert not is_stop_hit(
+        {"close_reason": "rollover", "close_reason_raw": None})
+    assert not is_stop_hit(
+        {"close_reason": "tp", "close_reason_raw": None})
+    assert not is_stop_hit(
+        {"close_reason": "unknown_99", "close_reason_raw": 99})
 
 
 # ---------------------------------------------------------------------------
@@ -380,13 +437,22 @@ def test_persist_mt5_deal_captures_close_reason(monkeypatch):
         ticket=987001, type=1, entry=1, order=555, position_id=4242,
         symbol="BTCUSD", volume=0.07, price=46000.0, commission=0.0,
         swap=0.0, profit=-100.0, time=1796000000.0, currency="USD",
-        reason=2)
-    assert persist_mt5_deal(deal, account_id=account,
-                            strategy_id=STRATEGY_V3) is True
+        reason=4)
+    assert persist_mt5_deal(
+        deal, account_id=account, strategy_id=STRATEGY_V3,
+        server_utc_offset_seconds=3600.0,
+        offset_source="measured_tick") is True
     rows = TradeDealRepository(bind_test_session()).list_deals(
         account, limit=10)
     assert len(rows) == 1
     assert rows[0]["close_reason"] == "sl"
+    assert rows[0]["close_reason_raw"] == 4
+    assert rows[0]["venue_time_raw"] == 1796000000.0
+    assert rows[0]["executed_at"] == 1796000000.0 - 3600.0
+    assert rows[0]["executed_at_clock_source"] == \
+        "venue_server_converted_utc"
+    assert rows[0]["server_utc_offset_seconds"] == 3600.0
+    assert rows[0]["offset_source"] == "measured_tick"
     assert rows[0]["venue_position_ref"] == "4242"
 
 
@@ -406,6 +472,15 @@ def test_persist_mt5_deal_without_reason_stays_unknown(monkeypatch):
         account, limit=10)
     assert len(rows) == 1
     assert rows[0]["close_reason"] is None
+    assert rows[0]["close_reason_raw"] is None
+    # No measured offset supplied: raw server epoch kept numerically
+    # and NAMED unmeasurable, never silently passed off as UTC.
+    assert rows[0]["venue_time_raw"] == 1796000000.0
+    assert rows[0]["executed_at"] == 1796000000.0
+    assert rows[0]["executed_at_clock_source"] == \
+        "venue_server_raw_offset_unmeasurable"
+    assert rows[0]["server_utc_offset_seconds"] is None
+    assert rows[0]["offset_source"] == "offset_unmeasurable"
 
 
 def test_stop_hit_split_distinguishes_prior_fires():
@@ -484,6 +559,7 @@ def test_list_exits_filters_by_day_kind_and_account():
     exits = repo.list_exits(day_start, day_end, account_id=account)
     assert [e["venue_position_ref"] for e in exits] == ["PX1"]
     assert exits[0]["close_reason"] == "sl"
+    assert exits[0]["close_reason_raw"] == 4
     # The day before holds only the PX4 deal (executed 100s before midnight).
     prev = repo.list_exits(day_start - 86400.0, day_start, account_id=account)
     assert [e["venue_position_ref"] for e in prev] == ["PX4"]

@@ -238,7 +238,18 @@ def attempt_from_truth_chain(
             raise TelemetryError(
                 "telemetry_fill_unmeasurable",
                 "a fill needs positive price/qty and executed_at")
-        if executed < submitted:
+        # A fill whose venue offset was unmeasurable carries a raw
+        # server epoch in executed_at: its chronology against the
+        # host-clock submit is unverifiable, so it is named in the
+        # fill's clock provenance and latency is unmeasurable --
+        # neither refused as a chronology violation nor measured
+        # as if the clocks agreed.
+        offset_unmeasurable = (
+            str(deal.get("offset_source") or "")
+            == "offset_unmeasurable"
+            or str(deal.get("executed_at_clock_source") or "")
+            == "venue_server_raw_offset_unmeasurable")
+        if executed < submitted and not offset_unmeasurable:
             raise TelemetryError(
                 "telemetry_fill_before_submit",
                 "chronology violation is refused, never repaired")
@@ -246,6 +257,12 @@ def attempt_from_truth_chain(
             "fill_time": _iso(executed), "price": price,
             "quantity": qty, "fee": _num(deal.get("fee")),
             "fee_currency": deal.get("currency"),
+            "venue_time_raw": _num(deal.get("venue_time_raw")),
+            "clock_source": str(
+                deal.get("executed_at_clock_source") or ""),
+            "server_utc_offset_seconds": _num(
+                deal.get("server_utc_offset_seconds")),
+            "offset_source": str(deal.get("offset_source") or ""),
         })
     fills.sort(key=lambda f: f["fill_time"])
     filled_qty = sum(f["quantity"] for f in fills)
@@ -278,7 +295,13 @@ def attempt_from_truth_chain(
             raise TelemetryError(
                 "telemetry_quote_unmeasurable",
                 "decision quote needs bid<=ask and tz-aware time")
-        quote = {"bid": bid, "ask": ask, "quote_time": _iso(qtime)}
+        quote = {"bid": bid, "ask": ask, "quote_time": _iso(qtime),
+                 "tick_time_raw": _num(
+                     decision_quote.get("tick_time_raw")),
+                 "tick_time_msc_raw": _num(
+                     decision_quote.get("tick_time_msc_raw")),
+                 "clock_source": str(
+                     decision_quote.get("clock_source") or "")}
 
     return {
         "attempt_id": order_id,
@@ -336,13 +359,26 @@ def measure_attempt(attempt: Dict[str, Any]) -> Dict[str, Any]:
     else:
         unmeasurable.append("quote_missing_spread_unmeasurable")
 
+    if quote and quote.get("tick_time_raw") is None:
+        # Host-stamped quote with no venue tick clock: spread is
+        # still measured, but quote age / server offset are not.
+        unmeasurable.append(
+            "tick_time_missing_quote_age_unmeasurable")
     metrics["fill_ratio"] = filled_qty / attempt["quantity"]
     if fills:
         vwap = sum(f["price"] * f["quantity"] for f in fills) \
             / filled_qty
         metrics["fill_vwap"] = vwap
         first = _ts(fills[0]["fill_time"])
-        if submit is not None and first is not None:
+        first_offset_unmeasurable = (
+            str(fills[0].get("offset_source") or "")
+            == "offset_unmeasurable"
+            or str(fills[0].get("clock_source") or "")
+            == "venue_server_raw_offset_unmeasurable")
+        if first_offset_unmeasurable:
+            unmeasurable.append(
+                "fill_offset_unmeasurable_latency_unmeasurable")
+        elif submit is not None and first is not None:
             metrics["latency_submit_first_fill_ms"] = (
                 first - submit).total_seconds() * 1000.0
         if mid is not None:

@@ -178,6 +178,13 @@ class MT5Adapter:
         # have no candidate attached, so this bridge stamps provenance onto
         # the real mt5:* experience records (E1 appendix B).
         self._strategy_by_position: Dict[int, str] = {}
+        # P2 close-measurement caches (measurement only, flag-gated):
+        # position_id -> last observed (sl, tp) for modification
+        # detection, and position_id -> first observed trigger
+        # crossing. Bounded by open positions; entries are dropped
+        # when a terminal close deal is measured.
+        self._p2_trigger_cache: Dict[str, Any] = {}
+        self._p2_crossings: Dict[str, Dict[str, Any]] = {}
         # Broker server clock minus UTC, in seconds (cached, refreshed
         # at most hourly). MT5 position timestamps are server-local;
         # canonical state keeps UTC epochs. See
@@ -676,6 +683,9 @@ class MT5Adapter:
         # SAME object into canonical state, so risk/execution/schools keep
         # reading one instance while the plane keeps bars+quote+provenance.
         market_plane.publish_quote(mk, source="mt5")
+        # P2: first observed tick crossing an open trigger (named
+        # as such; measurement only, flag-gated, never raises).
+        self._p2_observe_crossings(symbol, tick)
         if si.trade_mode == 0 or si.volume_max <= 0:
             log.debug(f"{symbol} is not tradeable in this terminal")
         self._sync_stats["market_syncs"] = self._sync_stats.get("market_syncs", 0) + 1
@@ -879,6 +889,10 @@ class MT5Adapter:
                 _persist_position(pos, account_id=acct, venue="mt5")
             except Exception:  # noqa: BLE001
                 pass
+            # P2: sealed-trigger state / modification chain
+            # (measurement only; writes only on first sight or an
+            # actual SL/TP change).
+            self._p2_observe_position(p, acct, str(sid or ""))
 
         # Close canonically any position no longer present remotely -- but only
         # ones this terminal owns. A bridged position on another account is not
@@ -942,6 +956,418 @@ class MT5Adapter:
         except Exception:  # noqa: BLE001 - recording must never brick a refusal
             log.exception("veto row write failed for refused candidate "
                           f"{candidate.candidate_id[:8]}")
+
+    # ------------------------------------------------------------------
+    # P2 close measurement + rejection capture (measurement only)
+    # ------------------------------------------------------------------
+    def _p2_cache(self, name: str) -> Dict[str, Any]:
+        cache = getattr(self, name, None)
+        if cache is None:
+            cache = {}
+            setattr(self, name, cache)
+        return cache
+
+    def _p2_record_rejection(self, rejection_class: str, **kwargs) -> None:
+        """Store one refused attempt with its named reason (P2).
+
+        Flag off returns before any import or identity lookup.
+        Failures log by name and are swallowed: measurement can
+        never veto, delay or reclassify a refusal.
+        """
+        if not self._execution_telemetry_enabled():
+            return
+        try:
+            from operations.close_measurement import (
+                build_rejection_record,
+                record_order_rejection_best_effort)
+            account_id = self._scoped_account_id()
+            if not account_id:
+                log.warning(
+                    "p2 rejection capture skipped: %s",
+                    "rejection_account_identity_unmeasurable")
+                return
+            kwargs.setdefault("decision_at", time.time())
+            record_order_rejection_best_effort(build_rejection_record(
+                account_id=account_id,
+                rejection_class=rejection_class, **kwargs),
+                enabled=True)
+        except Exception:  # noqa: BLE001 - measurement only
+            log.exception("p2 rejection capture failed (named, swallowed)")
+
+    def _p2_candidate_snapshot(self, candidate: TradeCandidate,
+                               request: Optional[Dict[str, Any]] = None,
+                               tick: Any = None) -> Dict[str, Any]:
+        request = request or {}
+        return {
+            "symbol": candidate.symbol,
+            "side": ("buy" if candidate.direction == TradeDirection.LONG
+                     else "sell"),
+            "volume": request.get("volume", candidate.size),
+            "requested_price": request.get("price"),
+            "deviation": request.get("deviation"),
+            "filling_mode": request.get("type_filling"),
+            "sealed_stop": candidate.stop_loss,
+            "sealed_target": candidate.take_profit,
+            "arrival_bid": getattr(tick, "bid", None),
+            "arrival_ask": getattr(tick, "ask", None),
+            "arrival_tick_time_raw": getattr(tick, "time", None),
+            "candidate_id": candidate.candidate_id,
+            "strategy_id": str(
+                getattr(candidate, "strategy_id", "") or ""),
+        }
+
+    def _p2_seal_trigger(self, candidate: TradeCandidate,
+                         position: Any, result: Any,
+                         request: Dict[str, Any]) -> None:
+        """Write-once original sealed SL/TP for a filled entry (P2)."""
+        if not self._execution_telemetry_enabled():
+            return
+        try:
+            from operations.close_measurement import (
+                upsert_trigger_state_best_effort)
+            account_id = self._scoped_account_id()
+            ref = str(getattr(position, "position_id", "")
+                      or getattr(result, "order", "") or "")
+            if not account_id or not ref:
+                return
+            entry_ref = float(candidate.entry or request.get("price")
+                              or 0.0) or None
+            stop = float(candidate.stop_loss or 0.0) or None
+            risk = (abs(entry_ref - stop)
+                    if entry_ref and stop else None)
+            upsert_trigger_state_best_effort(
+                account_id=account_id, venue_position_ref=ref,
+                update={
+                    "symbol": candidate.symbol,
+                    "position_side": (
+                        "long" if candidate.direction
+                        == TradeDirection.LONG else "short"),
+                    "strategy_id": str(
+                        getattr(candidate, "strategy_id", "") or ""),
+                    "original_sl": stop,
+                    "original_tp": float(
+                        candidate.take_profit or 0.0) or None,
+                    "original_basis": "sealed_at_entry",
+                    "sealed_at": time.time(),
+                    "sealed_at_clock_source": "host_utc",
+                    "entry_reference_price": entry_ref,
+                    "risk_distance_original": risk,
+                    "final_sl": stop,
+                    "final_tp": float(
+                        candidate.take_profit or 0.0) or None,
+                }, enabled=True)
+            self._p2_cache("_p2_trigger_cache")[ref] = (
+                stop, float(candidate.take_profit or 0.0) or None)
+        except Exception:  # noqa: BLE001 - measurement only
+            log.exception("p2 trigger seal failed (named, swallowed)")
+
+    def _p2_observe_position(self, row: Any, account_id: str,
+                             strategy_id: str = "") -> None:
+        """Track final SL/TP + modification chain from sync (P2).
+
+        First sight in this process loads or creates the trigger
+        state (first-observed basis when we did not seal it);
+        later syncs write only when SL/TP actually changed, so the
+        reconciliation loop gains no per-cycle measurement write.
+        """
+        if not self._execution_telemetry_enabled() or not account_id:
+            return
+        try:
+            ref = str(row.ticket)
+            sl = float(row.sl) if getattr(row, "sl", 0) else None
+            tp = float(row.tp) if getattr(row, "tp", 0) else None
+            cache = self._p2_cache("_p2_trigger_cache")
+            if ref not in cache:
+                from operations.close_measurement import (
+                    load_trigger_state_best_effort,
+                    upsert_trigger_state_best_effort)
+                existing = load_trigger_state_best_effort(
+                    account_id=account_id, venue_position_ref=ref,
+                    enabled=True)
+                if existing is None:
+                    upsert_trigger_state_best_effort(
+                        account_id=account_id, venue_position_ref=ref,
+                        update={
+                            "symbol": row.symbol,
+                            "position_side": (
+                                "long" if row.type in (0, 6)
+                                else "short"),
+                            "strategy_id": strategy_id,
+                            "original_sl": sl, "original_tp": tp,
+                            "original_basis":
+                                "first_observed_not_sealed",
+                            "sealed_at": time.time(),
+                            "sealed_at_clock_source": "host_utc",
+                            "final_sl": sl, "final_tp": tp,
+                        }, enabled=True)
+                elif (existing.get("final_sl") != sl
+                      or existing.get("final_tp") != tp):
+                    self._p2_note_modification(
+                        account_id, ref,
+                        before=(existing.get("final_sl"),
+                                existing.get("final_tp")),
+                        after=(sl, tp), source="observed_sync")
+                cache[ref] = (sl, tp)
+                return
+            before = cache[ref]
+            if before != (sl, tp):
+                self._p2_note_modification(
+                    account_id, ref, before=before, after=(sl, tp),
+                    source="observed_sync")
+                cache[ref] = (sl, tp)
+        except Exception:  # noqa: BLE001 - measurement only
+            log.exception(
+                "p2 trigger observe failed (named, swallowed)")
+
+    def _p2_note_modification(self, account_id: str, ref: str, *,
+                              before: Any, after: Any,
+                              source: str) -> None:
+        from operations.close_measurement import (
+            upsert_trigger_state_best_effort)
+        events = []
+        for field, old, new in (("sl", before[0], after[0]),
+                                ("tp", before[1], after[1])):
+            if old != new:
+                events.append({
+                    "field": field, "before": old, "after": new,
+                    "observed_at": time.time(),
+                    "observed_at_clock_source": "host_utc",
+                    "source": source,
+                })
+        if events:
+            upsert_trigger_state_best_effort(
+                account_id=account_id, venue_position_ref=ref,
+                update={"final_sl": after[0], "final_tp": after[1],
+                        "modifications": events},
+                enabled=True)
+
+    def _p2_observe_crossings(self, symbol: str, tick: Any) -> None:
+        """First observed tick crossing an open position's trigger.
+
+        Named exactly that: our polling path's first sight of the
+        market at/past the trigger, with both clocks. The venue
+        trigger tick itself is unobservable from this side and is
+        never claimed. One crossing per position is kept (the
+        first); persistence is one best-effort write per crossing.
+        """
+        if not self._execution_telemetry_enabled():
+            return
+        try:
+            from operations.close_measurement import (
+                first_observed_crossing,
+                upsert_trigger_state_best_effort)
+            account_id = self._scoped_account_id()
+            if not account_id:
+                return
+            crossings = self._p2_cache("_p2_crossings")
+            for pos in list(state.open_positions()):
+                if pos.symbol != symbol:
+                    continue
+                if pos.account_id and pos.account_id != account_id:
+                    continue
+                if str(getattr(pos, "venue", "") or "") not in ("", "mt5"):
+                    continue
+                ref = str(pos.position_id)
+                if ref in crossings:
+                    continue
+                side = ("long" if pos.direction == TradeDirection.LONG
+                        else "short")
+                hit = first_observed_crossing(
+                    position_side=side, sl=pos.sl, tp=pos.tp,
+                    bid=getattr(tick, "bid", None),
+                    ask=getattr(tick, "ask", None))
+                if hit is None:
+                    continue
+                hit.update({
+                    "basis": "first_observed_crossing",
+                    "tick_time_raw": getattr(tick, "time", None),
+                    "tick_clock_source": "venue_server_raw",
+                    "observed_at": time.time(),
+                    "observed_at_clock_source": "host_utc",
+                    "observation_source": "sync_market_poll",
+                })
+                crossings[ref] = hit
+                upsert_trigger_state_best_effort(
+                    account_id=account_id, venue_position_ref=ref,
+                    update={"symbol": symbol, "position_side": side,
+                            "crossings": [hit]},
+                    enabled=True)
+        except Exception:  # noqa: BLE001 - measurement only
+            log.exception(
+                "p2 crossing observe failed (named, swallowed)")
+
+    def _p2_manager_decision_stamp(self, pos: Any, tick: Any,
+                                   action: str,
+                                   volume: float) -> None:
+        """Stamp a manager close decision BEFORE dispatch (P2).
+
+        Arrival quote on the correct side (closing a long sells at
+        bid, a short buys at ask) plus the sealed condition price
+        when the position carries one (tp2). Best-effort: a failed
+        stamp logs by name and the close proceeds exactly as
+        before -- close/reduce is never blocked by measurement.
+        """
+        if not self._execution_telemetry_enabled():
+            return
+        try:
+            from operations.close_measurement import (
+                upsert_trigger_state_best_effort)
+            account_id = self._scoped_account_id()
+            if not account_id:
+                return
+            is_long = pos.direction == TradeDirection.LONG
+            stamp = {
+                "action": action,
+                "arrival_price": (getattr(tick, "bid", None) if is_long
+                                  else getattr(tick, "ask", None)),
+                "arrival_side": "bid" if is_long else "ask",
+                "bid": getattr(tick, "bid", None),
+                "ask": getattr(tick, "ask", None),
+                "tick_time_raw": getattr(tick, "time", None),
+                "tick_clock_source": "venue_server_raw",
+                "decision_at": time.time(),
+                "decision_clock_source": "host_utc",
+                "observation_source": "manager_close_decision",
+                "condition_price": (
+                    getattr(pos, "tp2_price", None)
+                    or getattr(pos, "tp2", None)),
+                "requested_qty": volume,
+            }
+            upsert_trigger_state_best_effort(
+                account_id=account_id,
+                venue_position_ref=str(pos.position_id),
+                update={"symbol": pos.symbol,
+                        "position_side": "long" if is_long else "short",
+                        "manager_decisions": [stamp]},
+                enabled=True)
+        except Exception:  # noqa: BLE001 - measurement only
+            log.exception(
+                "p2 manager decision stamp failed (named, swallowed)")
+
+    def _p2_dispatch_rejection(self, action: str, result: Any,
+                               snapshot: Dict[str, Any]) -> None:
+        """Classify + record a failed dispatch (close/modify/entry).
+
+        Governance refusal (consent/authorization, decided before
+        any send) is a governor veto; a broker answer with a
+        retcode is a venue rejection; no answer at all is
+        transport. The three are never merged.
+        """
+        rejection = getattr(self, "_last_rejection", None)
+        if (result is None and rejection is not None
+                and rejection.rejection_class
+                == RejectionClass.GOVERNANCE):
+            self._p2_record_rejection(
+                "governor_veto", action=action,
+                reason_code=rejection.code, reason=rejection.reason,
+                **snapshot)
+        elif result is not None:
+            self._p2_record_rejection(
+                "venue_rejection", action=action,
+                retcode=getattr(result, "retcode", None),
+                broker_comment=str(
+                    getattr(result, "comment", "") or ""),
+                reason_code=(rejection.code if rejection else ""),
+                **snapshot)
+        else:
+            self._p2_record_rejection(
+                "transport_unreachable", action=action,
+                reason_code=(rejection.code if rejection
+                             else "no_venue_answer"),
+                reason=(rejection.reason if rejection else ""),
+                **snapshot)
+
+    def _p2_close_measurement_for_deal(
+            self, d: Any, account_id: str, strategy_id: str,
+            measured_offset_s: Optional[float],
+            offset_source: str) -> None:
+        """Build + store the three-price record for one exit deal."""
+        if not self._execution_telemetry_enabled() or not account_id:
+            return
+        try:
+            from operations.close_measurement import (
+                build_close_measurement, classify_close_class,
+                load_trigger_state_best_effort,
+                record_close_measurement_best_effort)
+            from operations.management_proof import (
+                deal_close_reason, deal_close_reason_raw)
+            if int(getattr(d, "entry", -1)) != 1:
+                return
+            raw = deal_close_reason_raw(getattr(d, "reason", None))
+            name = deal_close_reason(getattr(d, "reason", None))
+            close_class = classify_close_class(raw, name)
+            # Exit deal side is opposite the position: a SELL deal
+            # (type 1) closes a long, a BUY deal (type 0) a short.
+            position_side = "long" if int(d.type) == 1 else "short"
+            position_ref = str(
+                getattr(d, "position_id", None)
+                or getattr(d, "position", "") or "")
+            trigger_state = None
+            if position_ref:
+                trigger_state = load_trigger_state_best_effort(
+                    account_id=account_id,
+                    venue_position_ref=position_ref, enabled=True)
+            trigger_state = trigger_state or {}
+            field = {"server_sl": "sl", "server_tp": "tp"}.get(
+                close_class)
+            trigger_original = (
+                trigger_state.get(f"original_{field}") if field else None)
+            trigger_final = (
+                trigger_state.get(f"final_{field}") if field else None)
+            crossings = trigger_state.get("crossings") or []
+            crossing = None
+            if field:
+                crossing = next(
+                    (c for c in crossings
+                     if c.get("trigger_kind") == field),
+                    crossings[0] if crossings else None)
+                if crossing is None:
+                    crossing = self._p2_cache(
+                        "_p2_crossings").get(position_ref)
+            decisions = trigger_state.get("manager_decisions") or []
+            offset_s = measured_offset_s or 0.0
+            payload = build_close_measurement(
+                account_id=account_id, symbol=str(d.symbol),
+                venue_deal_ref=str(
+                    getattr(d, "ticket", None)
+                    or getattr(d, "deal", "") or ""),
+                venue_position_ref=position_ref,
+                venue_order_ref=str(getattr(d, "order", "") or ""),
+                position_side=position_side,
+                close_reason_raw=raw, close_reason=name,
+                trigger_original=trigger_original,
+                trigger_final=trigger_final,
+                trigger_original_at=trigger_state.get("sealed_at"),
+                trigger_original_clock_source=str(
+                    trigger_state.get("sealed_at_clock_source") or ""),
+                modifications=trigger_state.get("modifications") or [],
+                crossing=crossing,
+                manager_decision=decisions[-1] if decisions else None,
+                fill_price=getattr(d, "price", None),
+                fill_at=float(d.time) - offset_s,
+                fill_clock_source=(
+                    "venue_server_converted_utc"
+                    if measured_offset_s is not None
+                    else "venue_server_raw_offset_unmeasurable"),
+                venue_time_raw=float(d.time),
+                qty=getattr(d, "volume", None),
+                fee=getattr(d, "commission", None),
+                swap=getattr(d, "swap", None),
+                risk_distance=trigger_state.get(
+                    "risk_distance_original"),
+                strategy_id=strategy_id
+                or str(trigger_state.get("strategy_id") or ""))
+            record_close_measurement_best_effort(payload, enabled=True)
+            if close_class != "manager_expert":
+                # Terminal close: bound the in-memory caches. A
+                # manager partial may leave the position open, so
+                # its state stays for the next exit deal.
+                self._p2_cache("_p2_trigger_cache").pop(
+                    position_ref, None)
+                self._p2_cache("_p2_crossings").pop(position_ref, None)
+        except Exception:  # noqa: BLE001 - measurement only
+            log.exception(
+                "p2 close measurement failed (named, swallowed)")
 
     # ------------------------------------------------------------------
     # Execution telemetry evidence stamps (measurement only)
@@ -1175,6 +1601,11 @@ class MT5Adapter:
                 "candidate was not approved by the risk gate",
                 code="not_approved")
             self._record_refusal(candidate)
+            self._p2_record_rejection(
+                "governor_veto", action="entry",
+                reason_code="not_approved",
+                reason=self._last_rejection.reason,
+                **self._p2_candidate_snapshot(candidate))
             return None
 
         if not self.connected:
@@ -1182,6 +1613,11 @@ class MT5Adapter:
             self._last_rejection = RejectionReason.transport(
                 "MT5 not connected", code="not_connected")
             self._record_refusal(candidate)
+            self._p2_record_rejection(
+                "transport_unreachable", action="entry",
+                reason_code="not_connected",
+                reason=self._last_rejection.reason,
+                **self._p2_candidate_snapshot(candidate))
             return None
 
         # Local hard gate (mirror of governor; independent of Python policy).
@@ -1189,6 +1625,11 @@ class MT5Adapter:
             self._last_rejection = RejectionReason.governance(
                 "local hard risk gate refused the candidate",
                 code="local_hard_gate")
+            self._p2_record_rejection(
+                "governor_veto", action="entry",
+                reason_code="local_hard_gate",
+                reason=self._last_rejection.reason,
+                **self._p2_candidate_snapshot(candidate))
             return None
 
         sym_info = mt5.symbol_info(candidate.symbol)
@@ -1197,6 +1638,11 @@ class MT5Adapter:
             self._last_rejection = RejectionReason.transport(
                 f"unknown symbol {candidate.symbol}", code="unknown_symbol")
             self._record_refusal(candidate)
+            self._p2_record_rejection(
+                "pre_send_validation", action="entry",
+                reason_code="unknown_symbol",
+                reason=self._last_rejection.reason,
+                **self._p2_candidate_snapshot(candidate))
             return None
 
         # Filling mode: some brokers advertise one mode but only accept
@@ -1208,6 +1654,11 @@ class MT5Adapter:
             self._last_rejection = RejectionReason.transport(
                 f"no tick for {candidate.symbol}", code="no_tick")
             self._record_refusal(candidate)
+            self._p2_record_rejection(
+                "pre_send_validation", action="entry",
+                reason_code="no_tick",
+                reason=self._last_rejection.reason,
+                **self._p2_candidate_snapshot(candidate))
             return None
 
         request = {
@@ -1250,6 +1701,9 @@ class MT5Adapter:
                 self._note_telemetry_terminal(
                     order_id, self._last_rejection.reason)
                 self._write_execution_telemetry(order_id)
+                self._p2_dispatch_rejection(
+                    "entry", result,
+                    self._p2_candidate_snapshot(candidate, request, tick))
                 return None
             err = mt5.last_error() if result is None else result.comment
             log.error(f"order_send failed: {err}")
@@ -1270,6 +1724,25 @@ class MT5Adapter:
             self._last_error = f"order_send: {err}"
             self._note_telemetry_terminal(order_id, str(err))
             self._write_execution_telemetry(order_id)
+            # P2: retcode raw + broker comment + sealed snapshot.
+            # A broker answer is a venue rejection; no answer at
+            # all is transport. Never merged.
+            if result is not None:
+                self._p2_record_rejection(
+                    "venue_rejection", action="entry",
+                    retcode=getattr(result, "retcode", None),
+                    broker_comment=str(
+                        getattr(result, "comment", "") or ""),
+                    reason_code=self._last_rejection.code,
+                    reason=str(err),
+                    **self._p2_candidate_snapshot(
+                        candidate, request, tick))
+            else:
+                self._p2_record_rejection(
+                    "transport_unreachable", action="entry",
+                    reason_code="no_venue_answer", reason=str(err),
+                    **self._p2_candidate_snapshot(
+                        candidate, request, tick))
             return None
 
         self._record_execution(candidate, None, result)
@@ -1296,6 +1769,9 @@ class MT5Adapter:
         # Usually deferred here (entry deals not ingested yet); the
         # bundle stays pending for history sync. Never blocks fill.
         self._write_execution_telemetry(order_id)
+        # P2: write-once original sealed trigger for this position
+        # (measurement only; failure never affects the fill).
+        self._p2_seal_trigger(candidate, position, result, request)
         return position
 
     def _dispatch(self, request: Dict[str, Any]) -> Any:
@@ -1395,6 +1871,10 @@ class MT5Adapter:
             "comment": f"{_SYSTEM_COMMENT_PREFIX}close",
             "type_time": mt5.ORDER_TIME_GTC,
         }
+        # P2: manager decision arrival stamp BEFORE dispatch
+        # (best-effort; a failed stamp never blocks the close).
+        self._p2_manager_decision_stamp(
+            pos, tick, "close", float(pos.volume))
         result = self._dispatch(req)
         ok = result is not None and result.retcode == mt5.TRADE_RETCODE_DONE
         if ok:
@@ -1416,6 +1896,20 @@ class MT5Adapter:
                 and self._last_rejection.rejection_class == RejectionClass.GOVERNANCE
                 else str(result.comment if result else mt5.last_error()))
             log.error(f"close failed: {self._last_error}")
+            self._p2_dispatch_rejection("close", result, {
+                "symbol": pos.symbol,
+                "side": "sell" if close_type == mt5.ORDER_TYPE_SELL
+                        else "buy",
+                "volume": req["volume"],
+                "requested_price": req["price"],
+                "deviation": req["deviation"],
+                "filling_mode": req.get("type_filling"),
+                "sealed_stop": pos.sl, "sealed_target": pos.tp,
+                "arrival_bid": getattr(tick, "bid", None),
+                "arrival_ask": getattr(tick, "ask", None),
+                "arrival_tick_time_raw": getattr(tick, "time", None),
+                "venue_position_ref": str(position_id),
+            })
         return ok
 
     def modify_position(self, position_id: str,
@@ -1436,6 +1930,7 @@ class MT5Adapter:
             "tp": float(new_tp) if new_tp is not None else float(pos.tp or 0),
             "magic": _SYSTEM_MAGIC,
         }
+        before_sl, before_tp = pos.sl, pos.tp
         result = self._dispatch(req)
         ok = result is not None and result.retcode == mt5.TRADE_RETCODE_DONE
         if ok:
@@ -1446,6 +1941,23 @@ class MT5Adapter:
             pos.last_update = time.time()
             state.update_position(pos)
             log.debug(f"MT5 modified {position_id}: sl={pos.sl} tp={pos.tp}")
+            # P2: append the modification event to the trigger
+            # chain (measurement only, never raises).
+            if self._execution_telemetry_enabled():
+                try:
+                    account_id = self._scoped_account_id()
+                    if account_id:
+                        self._p2_note_modification(
+                            account_id, str(position_id),
+                            before=(before_sl, before_tp),
+                            after=(pos.sl, pos.tp),
+                            source="manager_modify_position")
+                        self._p2_cache("_p2_trigger_cache")[
+                            str(position_id)] = (pos.sl, pos.tp)
+                except Exception:  # noqa: BLE001 - measurement only
+                    log.exception(
+                        "p2 modification note failed "
+                        "(named, swallowed)")
         else:
             reason = (self._last_rejection.reason
                       if self._last_rejection
@@ -1453,6 +1965,15 @@ class MT5Adapter:
                       == RejectionClass.GOVERNANCE
                       else getattr(result, "comment", ""))
             log.warning(f"MT5 modify failed: {reason}")
+            self._p2_dispatch_rejection("modify", result, {
+                "symbol": pos.symbol,
+                "side": ("long" if pos.direction == TradeDirection.LONG
+                         else "short"),
+                "sealed_stop": req["sl"] or None,
+                "sealed_target": req["tp"] or None,
+                "filling_mode": req.get("type_filling"),
+                "venue_position_ref": str(position_id),
+            })
         return ok
 
     def close_partial(self, position_id: str,
@@ -1482,6 +2003,9 @@ class MT5Adapter:
             "comment": f"{_SYSTEM_COMMENT_PREFIX}partial",
             "type_time": mt5.ORDER_TIME_GTC,
         }
+        # P2: manager decision arrival stamp BEFORE dispatch.
+        self._p2_manager_decision_stamp(
+            pos, tick, "partial_close", round(float(volume), 2))
         result = self._dispatch(req)
         ok = result is not None and result.retcode == mt5.TRADE_RETCODE_DONE
         if ok:
@@ -1505,6 +2029,20 @@ class MT5Adapter:
                       == RejectionClass.GOVERNANCE
                       else getattr(result, "comment", ""))
             log.warning(f"MT5 partial close failed: {reason}")
+            self._p2_dispatch_rejection("partial_close", result, {
+                "symbol": pos.symbol,
+                "side": "sell" if close_type == mt5.ORDER_TYPE_SELL
+                        else "buy",
+                "volume": req["volume"],
+                "requested_price": req["price"],
+                "deviation": req["deviation"],
+                "filling_mode": req.get("type_filling"),
+                "sealed_stop": pos.sl, "sealed_target": pos.tp,
+                "arrival_bid": getattr(tick, "bid", None),
+                "arrival_ask": getattr(tick, "ask", None),
+                "arrival_tick_time_raw": getattr(tick, "time", None),
+                "venue_position_ref": str(position_id),
+            })
         return ok
 
     def _find_position_by_ticket(self, ticket: int) -> Optional[PositionState]:
@@ -1801,6 +2339,12 @@ class MT5Adapter:
                     d, account_id=acct, strategy_id=str(sid or ""),
                     server_utc_offset_seconds=measured_offset_s,
                     offset_source=offset_source)
+                # P2: three-price close measurement for exit deals
+                # (measurement only; manual closes are counted as
+                # excluded, never decomposed or reattributed).
+                self._p2_close_measurement_for_deal(
+                    d, acct, str(sid or ""), measured_offset_s,
+                    offset_source)
         except Exception:  # noqa: BLE001
             pass
         return record.as_dict()

@@ -204,6 +204,161 @@ def persist_account_state(account_id: str) -> Dict[str, int]:
     return stats
 
 
+def reconcile_positions_from_deals(account_id: str, *, deal_repo: Any = None,
+                                   position_repo: Any = None,
+                                   limit: int = 5000) -> Dict[str, Any]:
+    """Settle durable position rows from deal truth, per account.
+
+    Root cause this closes (2026-12-22/23): `positions` rows are
+    upserted from in-memory state, so a close the memory missed left
+    the row open for a day after its exit deal (63817188/63817201),
+    and a realized_pnl derived from an in-memory price disagreed
+    with the deals by 2.47 (63939964). Deals are the accounting
+    truth; this pass makes positions agree with them:
+
+    - exit quantity covering entry quantity -> row closed,
+      `closed_at` = last exit deal, `realized_pnl` = sum of
+      (pnl + fee + swap) over exit deals, unrealized 0;
+    - partial exit -> realized_pnl updated from deals, row stays open;
+    - complete entry+exit deals with no row -> the closed row is
+      created from the deals (never from a guess);
+    - incomplete history (exit without entry, unknown pnl, `inout`
+      reversal groups) is skipped and named in the stats, never
+      settled by assumption.
+
+    Account-scoped throughout: deals and positions are read for this
+    account only, so nothing can move between accounts. Idempotent:
+    a row already agreeing with its deals is not rewritten.
+    """
+    acct = _s(account_id)
+    stats: Dict[str, Any] = {"ok": False, "account_id": acct, "settled": 0,
+                             "corrected": 0, "created": 0,
+                             "partial_updated": 0, "skipped": 0}
+    if not acct:
+        stats["reason"] = "missing_account_id"
+        return stats
+    try:
+        if deal_repo is None or position_repo is None:
+            from persistence.repositories_trades import (
+                TradeDealRepository, TradePositionRepository)
+            deal_repo = deal_repo or TradeDealRepository()
+            position_repo = position_repo or TradePositionRepository()
+        deals = deal_repo.list_deals(acct, limit=limit)
+        positions = position_repo.list_positions(acct, limit=limit)
+    except Exception as exc:  # noqa: BLE001 - reconciliation is best-effort
+        stats["reason"] = f"unavailable: {exc}"
+        return stats
+
+    by_ref: Dict[str, Dict[str, Any]] = {}
+    for prow in positions:
+        vref = _s(prow.get("venue_position_ref")) or _s(prow.get("position_id"))
+        if not vref:
+            continue
+        # Prefer the row whose position_id is the venue ticket itself;
+        # a second row for the same ticket is ambiguous and left alone.
+        existing = by_ref.get(vref)
+        if existing is None or _s(prow.get("position_id")) == vref:
+            by_ref[vref] = prow
+
+    groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for d in deals:
+        vref = _s(d.get("venue_position_ref"))
+        if vref:
+            groups[vref].append(d)
+
+    for vref, items in groups.items():
+        kinds = {_s(d.get("deal_kind")).lower() for d in items}
+        if "inout" in kinds or "balance" in kinds:
+            stats["skipped"] += 1
+            continue
+        entries = [d for d in items
+                   if _s(d.get("deal_kind")).lower() in {"entry", "in"}]
+        exits = [d for d in items if _s(d.get("deal_kind")).lower()
+                 in {"exit", "out", "out_by"}]
+        if not entries or not exits:
+            continue  # still open, or history too incomplete to settle
+        entry_qty = sum(_safe_float(d.get("qty")) or 0.0 for d in entries)
+        exit_qty = sum(_safe_float(d.get("qty")) or 0.0 for d in exits)
+        if entry_qty <= 1e-12 or exit_qty <= 1e-12:
+            stats["skipped"] += 1
+            continue
+        if any(_safe_float(d.get("pnl")) is None for d in exits):
+            stats["skipped"] += 1  # unknown pnl is never settled as 0
+            continue
+        realized = round(sum(
+            (_safe_float(d.get("pnl")) or 0.0)
+            + (_safe_float(d.get("fee")) or 0.0)
+            + (_safe_float(d.get("swap")) or 0.0) for d in exits), 2)
+        last_exit_at = max((_safe_float(d.get("executed_at")) or 0.0)
+                           for d in exits) or None
+        row = by_ref.get(vref)
+        fully_closed = exit_qty >= entry_qty - 1e-9
+        try:
+            if fully_closed:
+                if row is None:
+                    first = min(entries, key=lambda d: (
+                        _safe_float(d.get("executed_at")) or 0.0))
+                    weighted = sum(
+                        (_safe_float(d.get("price")) or 0.0)
+                        * (_safe_float(d.get("qty")) or 0.0)
+                        for d in entries) / entry_qty
+                    position_repo.save_position({
+                        "position_id": vref, "account_id": acct,
+                        "venue": _s(first.get("venue") or "mt5"),
+                        "venue_position_ref": vref,
+                        "symbol": _s(first.get("symbol")),
+                        "side": ("long" if _s(first.get("side")).lower()
+                                 == "buy" else "short"),
+                        "volume": entry_qty, "entry_price": weighted,
+                        "current_price": _safe_float(
+                            max(exits, key=lambda d: (
+                                _safe_float(d.get("executed_at")) or 0.0)
+                                ).get("price")),
+                        "status": "closed", "order_id": "",
+                        "strategy_id": "", "unrealized_pnl": 0.0,
+                        "realized_pnl": realized, "swap": 0.0,
+                        "opened_at": _safe_float(first.get("executed_at")),
+                        "closed_at": last_exit_at,
+                    })
+                    stats["created"] += 1
+                    continue
+                was_open = _s(row.get("status")).lower() != "closed"
+                old_realized = _safe_float(row.get("realized_pnl"))
+                differs = (was_open or old_realized is None
+                           or abs(old_realized - realized) > 0.005
+                           or _safe_float(row.get("closed_at"))
+                           != last_exit_at)
+                if not differs:
+                    continue
+                payload = dict(row)
+                payload.update({"status": "closed",
+                                "realized_pnl": realized,
+                                "unrealized_pnl": 0.0,
+                                "closed_at": last_exit_at})
+                position_repo.save_position(payload)
+                stats["settled" if was_open else "corrected"] += 1
+            else:
+                # Partial exit: bank the deal-truth realized figure,
+                # keep the row open. A closed row whose deals show
+                # only a partial exit is an inconsistency to name,
+                # not to silently reopen.
+                if row is None or _s(row.get("status")).lower() == "closed":
+                    stats["skipped"] += 1
+                    continue
+                old_realized = _safe_float(row.get("realized_pnl"))
+                if (old_realized is not None
+                        and abs(old_realized - realized) <= 0.005):
+                    continue
+                payload = dict(row)
+                payload["realized_pnl"] = realized
+                position_repo.save_position(payload)
+                stats["partial_updated"] += 1
+        except Exception:  # noqa: BLE001 - one row never blocks the rest
+            stats["skipped"] += 1
+    stats["ok"] = True
+    return stats
+
+
 def rebuild_round_trips_and_cycles(account_id: str, *, strategy_id: str = "",
                                    period_start: Optional[float] = None,
                                    period_end: Optional[float] = None) -> Dict[str, Any]:
@@ -238,6 +393,15 @@ def rebuild_round_trips_and_cycles(account_id: str, *, strategy_id: str = "",
 
     now = _now()
     start = float(period_start) if period_start is not None else 0.0
+
+    # Positions agree with deals before trips are derived from the
+    # same deals (2026-12-23): stale-open rows settle, in-memory
+    # realized figures correct to deal truth. Best-effort; a failure
+    # here never blocks the round-trip rebuild.
+    try:
+        positions_reconciled = reconcile_positions_from_deals(acct)
+    except Exception as exc:  # noqa: BLE001
+        positions_reconciled = {"ok": False, "reason": str(exc)}
 
     try:
         deals = TradeDealRepository().list_deals(acct, limit=5000)
@@ -435,6 +599,7 @@ def rebuild_round_trips_and_cycles(account_id: str, *, strategy_id: str = "",
             "round_trips_considered": considered,
             "round_trips_upserted": upserted,
             "cycles_upserted": cycles_upserted,
+            "positions_reconciled": positions_reconciled,
             "cycle_error": str(exc),
         }
 
@@ -444,6 +609,7 @@ def rebuild_round_trips_and_cycles(account_id: str, *, strategy_id: str = "",
         "round_trips_considered": considered,
         "round_trips_upserted": upserted,
         "cycles_upserted": cycles_upserted,
+        "positions_reconciled": positions_reconciled,
     }
 
 

@@ -27,6 +27,17 @@ fills any missing profile/clearance, one audited pass, dry-run first.
 
 Monitoring-only is preserved: provisioning grants no live consent,
 binds no strategy, and starts no worker.
+
+Source-of-truth note (2026-12-23 repair): an empty
+``config/clearance/<slug>.json`` means only "no clearance adopted
+through this provisioning path yet". It is NOT the December/CEX
+clearance source and must never be read as one: effective clearance
+is the lab-registry stage minus active ``config/governance_blocks``
+blocks (``operations.live_engine.promotion_cleared_strategies``),
+mirrored for the record in ``files/december-competition/
+cleared_strategies.json`` and the CEX file, indexed read-only by
+``operations/clearance_index.py``. ``account_strategy_bindings``
+(empty) is a permission seam, likewise not a clearance source.
 """
 from __future__ import annotations
 

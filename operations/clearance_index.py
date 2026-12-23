@@ -99,8 +99,15 @@ DECEMBER_GAP = {
     "governor_blocked": ["usdcad:ict_liquidity_sweep_reversal:v7"],
     "governor_blocked_note": (
         "config/governance_blocks.json: owner block, 2026-12-10, no expiry "
-        "(USDCAD v7 loss, ticket 62248004). The block is a governor gate, "
-        "not a clearance state; the index does not apply it."
+        "(USDCAD v7 loss, ticket 62248004). Since the 2026-12-23 "
+        "single-source repair, promotion_cleared_strategies() excludes "
+        "actively blocked ids, so the registry-stage label and the "
+        "governor veto can no longer contradict each other; this index "
+        "still only reports the block, it does not apply it. "
+        "config/clearance/*.json provisioning files (empty at linking) "
+        "and account_strategy_bindings (empty) are not clearance "
+        "sources: clearance truth is registry stage minus active "
+        "governance blocks, mirrored in the December/CEX files."
     ),
 }
 

@@ -1,4 +1,4 @@
-﻿"""Real MetaTrader 5 adapter.
+"""Real MetaTrader 5 adapter.
 
 Connects to a live MT5 terminal through the official MetaTrader5
 Python package, synchronizes canonical state, executes approved
@@ -1686,7 +1686,7 @@ class MT5Adapter:
         sid = self._strategy_of_position(d)
         if sid:
             metadata["strategy_id"] = sid
-        account_ref = self._account_ref or self._session_login() or ""
+        account_ref = self._account_ref or (str(self.login) if self.login else "")
         if account_ref:
             metadata["account"] = str(account_ref)
         if self._account_scope_id:
@@ -1747,7 +1747,7 @@ class MT5Adapter:
         sid = self._strategy_of_position(o)
         if sid:
             metadata["strategy_id"] = sid
-        account_ref = self._account_ref or self._session_login() or ""
+        account_ref = self._account_ref or (str(self.login) if self.login else "")
         if account_ref:
             metadata["account"] = str(account_ref)
         if self._account_scope_id:
@@ -2038,7 +2038,8 @@ class MT5Adapter:
             "connected": self.connected,
             "attach_mode": self._attach_mode,
             "login": self.login,
-            "session_login": self._session_login() or None,
+            "session_login": self._live_session_login(),
+            "terminal_config_login": self._terminal_config_login() or None,
             "server": self.server,
             "account_id": self.account_id(),
             "trade_allowed": self._trade_allowed(),
@@ -2112,8 +2113,31 @@ class MT5Adapter:
                 or getattr(account, "company", "") or "").strip(),
         }
 
-    def _session_login(self) -> Optional[str]:
-        """Read the authorized login persisted in the portable config."""
+    def _live_session_login(self) -> Optional[str]:
+        """The login of the live MT5 session, or None when not connected.
+
+        `session_login` used to be read from `config/common.ini`, a
+        terminal cache file: on 2026-12-23 all four terminals carried
+        stale `Login=1394844` from 2026-11-26 while the live sessions
+        were 1556265/1848210, so every consumer comparing session_login
+        to the configured login was comparing against a fossil. The
+        ini value is still exposed, honestly named
+        `terminal_config_login`; identity decisions use this live read
+        (the same `account_info()` behind `identity_live_login`).
+        """
+        identity = self.live_identity()
+        if not identity:
+            return None
+        login = str(identity.get("venue_login") or "").strip()
+        return login or None
+
+    def _terminal_config_login(self) -> Optional[str]:
+        """Login cached in the terminal's config/common.ini, if any.
+
+        Diagnostic only: MT5 rewrites this file on its own schedule
+        and it can name an account the terminal no longer serves.
+        Never an identity source.
+        """
         try:
             cfg = self.terminal_path
             if not cfg:

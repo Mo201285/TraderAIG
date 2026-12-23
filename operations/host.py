@@ -392,6 +392,7 @@ class HostSupervisor:
             float(min_free_memory_mb) if min_free_memory_mb
             else _min_free_memory_mb())
         self._silent_probe_cycles: Dict[str, int] = {}
+        self._duplicate_scan_at: Dict[str, float] = {}
         self._backend_spawn_attempted = False
         self._last_kill_detail = ""
         self._last_engine_start_refusal = ""
@@ -1161,6 +1162,48 @@ class HostSupervisor:
             self._escalated_announced.discard(key)
             self._escalated_announced.discard(f"memory:{key}")
             self._silent_probe_cycles.pop(key, None)
+            # A healthy recorded worker does not prove it is the only
+            # one: on 2026-12-23 three attached engines claimed
+            # 1556265 (:8100/:8101/:8103) while the record named only
+            # :8103, and every Host cycle read "healthy". Scan for
+            # duplicates (throttled) and record the probe-verified
+            # heartbeat so account_connections stops lying by age.
+            supervisor = self._supervisor_for(account)
+            note_healthy = getattr(supervisor, "note_healthy", None)
+            if callable(note_healthy):
+                try:
+                    note_healthy(account["account_id"])
+                except Exception:  # noqa: BLE001 - bookkeeping only
+                    pass
+            last_scan = self._duplicate_scan_at.get(key, 0.0)
+            find_live = getattr(supervisor, "find_live_workers", None)
+            if callable(find_live) and now - last_scan >= 120.0:
+                self._duplicate_scan_at[key] = now
+                try:
+                    live = find_live(account["account_id"]) or []
+                except Exception:  # noqa: BLE001 - scan is evidence only
+                    live = []
+                if len(live) > 1:
+                    ports = ", ".join(":%d" % w["port"] for w in live)
+                    state["healthy"] = False
+                    state["escalated"] = True
+                    state["duplicate_worker_ports"] = [
+                        int(w["port"]) for w in live]
+                    state["detail"] = (
+                        f"duplicate workers: {len(live)} attached engines "
+                        f"claim this account ({ports}); the recorded "
+                        "worker is healthy but the topology is not -- "
+                        "retire the unrecorded duplicate(s), the Host "
+                        "will not spawn or adopt beside them")
+                    announce_key = f"duplicate:{key}:{ports}"
+                    if announce_key not in self._escalated_announced:
+                        self._escalated_announced.add(announce_key)
+                        events.append(self._event(
+                            "duplicate_worker", service, state["detail"]))
+                else:
+                    for announced in list(self._escalated_announced):
+                        if announced.startswith(f"duplicate:{key}:"):
+                            self._escalated_announced.discard(announced)
             return state
         # A live session on the WRONG account is a human matter: never
         # kill it, never start a second worker beside it.

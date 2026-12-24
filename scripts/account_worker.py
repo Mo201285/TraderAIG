@@ -45,6 +45,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import logging
 import math
@@ -474,7 +475,9 @@ class WorkerState:
         return {"ok": True, "account_id": self.account_id,
                 "position_id": position_id}
 
-    def close_partial(self, position_id: str, volume: Any) -> Dict[str, Any]:
+    def close_partial(self, position_id: str, volume: Any,
+                      condition_price: Any = None,
+                      condition_source: Any = "") -> Dict[str, Any]:
         adapter = self._adapter
         if adapter is None or not getattr(adapter, "connected", False):
             return {"ok": False, "status": 503, "error": "no terminal attached"}
@@ -484,8 +487,31 @@ class WorkerState:
         try:
             volume = _number(volume, "volume", required=True,
                              minimum=0.0, exclusive=True)
+            # Measurement-only manager condition (ladder tp2): a
+            # malformed value degrades to unmeasurable, never to a
+            # refused close.
+            try:
+                condition = _number(
+                    condition_price, "condition_price",
+                    minimum=0.0, exclusive=True) or None
+            except (TypeError, ValueError):
+                condition = None
             adapter.sync_positions()
-            ok = bool(adapter.close_partial(position_id, volume))
+            # Measurement kwargs only where the adapter accepts
+            # them; a legacy adapter closes exactly as before.
+            try:
+                params = inspect.signature(
+                    adapter.close_partial).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "condition_price" in params or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD
+                    for p in params.values()):
+                ok = bool(adapter.close_partial(
+                    position_id, volume, condition_price=condition,
+                    condition_source=str(condition_source or "")[:128]))
+            else:
+                ok = bool(adapter.close_partial(position_id, volume))
         except (TypeError, ValueError) as exc:
             return {"ok": False, "status": 400, "error": str(exc)}
         except Exception as exc:  # noqa: BLE001 - reported, not swallowed
@@ -1122,7 +1148,9 @@ def build_handler(state: WorkerState, *, token: str = "",
                 if body is None:
                     return
                 result = state.close_partial(
-                    body.get("position_id"), body.get("volume"))
+                    body.get("position_id"), body.get("volume"),
+                    body.get("condition_price"),
+                    body.get("condition_source"))
                 return self._send(int(result.get("status") or 200), result)
             if path in ("/worker/sync", "/sync"):
                 body = self._read_json() or {}

@@ -562,6 +562,15 @@ def build_close_measurement(
                     "observation_source", "manager_close_decision"),
                 "condition_price": _price(
                     decision.get("condition_price")),
+                "condition_source": (
+                    decision.get("condition_source") or None),
+                "tp2_price": _price(
+                    decision.get("tp2_price")
+                    if decision.get("tp2_price") is not None
+                    else decision.get("condition_price")),
+                "tp2_source": (
+                    decision.get("tp2_source")
+                    or decision.get("condition_source") or None),
                 "requested_qty": _num(decision.get("requested_qty")),
             }
         else:
@@ -913,8 +922,17 @@ def upsert_trigger_state(session: Any, *, account_id: str,
             state[key] = _price(update.get(key))
     for list_key in ("modifications", "crossings", "manager_decisions"):
         for item in update.get(list_key) or []:
-            if isinstance(item, dict):
-                state.setdefault(list_key, []).append(item)
+            if not isinstance(item, dict):
+                continue
+            # Manager decisions are per-decision records: a second
+            # partial appends its own stamp (the deal build reads
+            # the latest), but re-sealing the IDENTICAL decision
+            # (retry/duplicate hook) must not duplicate it.
+            if list_key == "manager_decisions" and any(
+                    _canonical(existing) == _canonical(item)
+                    for existing in state.get(list_key) or []):
+                continue
+            state.setdefault(list_key, []).append(item)
     state["updated_at"] = now
     payload = _canonical(state)
     if row is None:

@@ -1196,16 +1196,24 @@ class MT5Adapter:
             log.exception(
                 "p2 crossing observe failed (named, swallowed)")
 
-    def _p2_manager_decision_stamp(self, pos: Any, tick: Any,
-                                   action: str,
-                                   volume: float) -> None:
+    def _p2_manager_decision_stamp(
+            self, pos: Any, tick: Any, action: str, volume: float,
+            condition_price: Any = None,
+            condition_source: str = "") -> None:
         """Stamp a manager close decision BEFORE dispatch (P2).
 
         Arrival quote on the correct side (closing a long sells at
         bid, a short buys at ask) plus the sealed condition price
-        when the position carries one (tp2). Best-effort: a failed
-        stamp logs by name and the close proceeds exactly as
-        before -- close/reduce is never blocked by measurement.
+        when the decision carries one. The ladder tp2 level is known
+        only to the position manager (meta ladder), never to the
+        position object, so the manager passes it explicitly as
+        ``condition_price``/``condition_source``; a ``tp2_price`` /
+        ``tp2`` attribute on the position remains a named fallback.
+        Absent both, condition stays None and the close records
+        ``manager_condition_price_unmeasurable`` exactly as before --
+        never an assumed price. Best-effort: a failed stamp logs by
+        name and the close proceeds exactly as before --
+        close/reduce is never blocked by measurement.
         """
         if not self._execution_telemetry_enabled():
             return
@@ -1216,6 +1224,14 @@ class MT5Adapter:
             if not account_id:
                 return
             is_long = pos.direction == TradeDirection.LONG
+            sealed_condition = condition_price
+            sealed_source = str(condition_source or "")
+            if sealed_condition is None:
+                sealed_condition = (
+                    getattr(pos, "tp2_price", None)
+                    or getattr(pos, "tp2", None))
+                if sealed_condition is not None and not sealed_source:
+                    sealed_source = "position_tp2_attribute"
             stamp = {
                 "action": action,
                 "arrival_price": (getattr(tick, "bid", None) if is_long
@@ -1228,9 +1244,10 @@ class MT5Adapter:
                 "decision_at": time.time(),
                 "decision_clock_source": "host_utc",
                 "observation_source": "manager_close_decision",
-                "condition_price": (
-                    getattr(pos, "tp2_price", None)
-                    or getattr(pos, "tp2", None)),
+                "condition_price": sealed_condition,
+                "condition_source": sealed_source or None,
+                "tp2_price": sealed_condition,
+                "tp2_source": sealed_source or None,
                 "requested_qty": volume,
             }
             upsert_trigger_state_best_effort(
@@ -1978,8 +1995,15 @@ class MT5Adapter:
 
     def close_partial(self, position_id: str,
                       volume: float,
-                      policy: Optional[RiskPolicy] = None) -> bool:
-        """Close a fraction of an open position (ladder partial-exit)."""
+                      policy: Optional[RiskPolicy] = None,
+                      condition_price: Optional[float] = None,
+                      condition_source: str = "") -> bool:
+        """Close a fraction of an open position (ladder partial-exit).
+
+        ``condition_price``/``condition_source`` are measurement-only
+        (the manager's ladder tp2 level): they reach only the P2
+        decision stamp, never the request price/volume/timing.
+        """
         if not self.connected or volume <= 0:
             return False
         pos = state.get_position(position_id)
@@ -2005,7 +2029,9 @@ class MT5Adapter:
         }
         # P2: manager decision arrival stamp BEFORE dispatch.
         self._p2_manager_decision_stamp(
-            pos, tick, "partial_close", round(float(volume), 2))
+            pos, tick, "partial_close", round(float(volume), 2),
+            condition_price=condition_price,
+            condition_source=condition_source)
         result = self._dispatch(req)
         ok = result is not None and result.retcode == mt5.TRADE_RETCODE_DONE
         if ok:

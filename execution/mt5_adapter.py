@@ -1948,6 +1948,22 @@ class MT5Adapter:
             "magic": _SYSTEM_MAGIC,
         }
         before_sl, before_tp = pos.sl, pos.tp
+        # P2 rejection capture (measurement only): arrival tick at
+        # the modify decision, fetched before dispatch only when
+        # telemetry is on. Best-effort -- a missing/raising tick
+        # records arrival null named unmeasurable and the modify
+        # proceeds exactly as before; prices sent, timing of the
+        # dispatch itself and retry behaviour are unchanged.
+        decision_at = time.time()
+        arrival_tick = None
+        if self._execution_telemetry_enabled():
+            try:
+                arrival_tick = mt5.symbol_info_tick(pos.symbol)
+            except Exception:  # noqa: BLE001 - measurement only
+                log.exception(
+                    "p2 modify arrival tick failed "
+                    "(named, swallowed)")
+                arrival_tick = None
         result = self._dispatch(req)
         ok = result is not None and result.retcode == mt5.TRADE_RETCODE_DONE
         if ok:
@@ -1986,8 +2002,17 @@ class MT5Adapter:
                 "symbol": pos.symbol,
                 "side": ("long" if pos.direction == TradeDirection.LONG
                          else "short"),
+                "volume": pos.volume or None,
                 "sealed_stop": req["sl"] or None,
                 "sealed_target": req["tp"] or None,
+                "pre_modify_sl": before_sl,
+                "pre_modify_tp": before_tp,
+                "pre_modify_source": "position_state_pre_modify",
+                "arrival_bid": getattr(arrival_tick, "bid", None),
+                "arrival_ask": getattr(arrival_tick, "ask", None),
+                "arrival_tick_time_raw": getattr(
+                    arrival_tick, "time", None),
+                "decision_at": decision_at,
                 "filling_mode": req.get("type_filling"),
                 "venue_position_ref": str(position_id),
             })

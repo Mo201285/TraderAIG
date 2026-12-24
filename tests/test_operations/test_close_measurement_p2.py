@@ -677,3 +677,177 @@ def test_manager_decisions_per_decision_append_identical_dedupes(session):
         session, account_id="acct-1", venue_position_ref="p2")
     assert [d["condition_price"]
             for d in loaded["manager_decisions"]] == [105.0, 105.0]
+
+
+# ------------------------------------------------------------------
+# Modify-rejection capture (2026-12-24): arrival + volume +
+# pre-modify protection sealed at decision; absent tick null
+# named; entry record shape unchanged; hook never blocks modify.
+# ------------------------------------------------------------------
+
+def test_modify_rejection_record_carries_arrival_volume_pre_values():
+    rec = build_rejection_record(
+        account_id="acct-1", rejection_class="venue_rejection",
+        action="modify", symbol="BTCUSD", side="long", volume=0.1,
+        sealed_stop=99.0, sealed_target=104.0,
+        pre_modify_sl=98.0, pre_modify_tp=103.0,
+        pre_modify_source="position_state_pre_modify",
+        retcode=10016, broker_comment="Invalid stops",
+        arrival_bid=99.9, arrival_ask=100.1,
+        arrival_tick_time_raw=BASE + 3600,
+        venue_position_ref="p1", decision_at=BASE)
+    snap = rec["request_snapshot"]
+    assert snap["volume"] == 0.1
+    assert snap["sealed_stop"] == 99.0
+    assert snap["pre_modify_sl"] == 98.0
+    assert snap["pre_modify_tp"] == 103.0
+    assert snap["pre_modify_source"] == "position_state_pre_modify"
+    assert rec["arrival"]["bid"] == 99.9
+    assert rec["arrival"]["ask"] == 100.1
+    assert rec["arrival"]["capture_status"] == "reported"
+    assert rec["decision_at"] == BASE
+
+
+def test_modify_rejection_absent_tick_null_named_not_fabricated():
+    rec = build_rejection_record(
+        account_id="acct-1", rejection_class="venue_rejection",
+        action="modify", symbol="BTCUSD", side="short", volume=0.05,
+        sealed_stop=101.0, sealed_target=None,
+        pre_modify_sl=None, pre_modify_tp=96.0,
+        pre_modify_source="position_state_pre_modify",
+        retcode=10016, venue_position_ref="p2")
+    assert rec["arrival"]["bid"] is None
+    assert rec["arrival"]["ask"] is None
+    assert rec["arrival"]["tick_time_raw"] is None
+    assert rec["arrival"]["capture_status"] == \
+        "unmeasurable:no_arrival_tick"
+    assert rec["request_snapshot"]["pre_modify_sl"] is None
+    assert rec["request_snapshot"]["pre_modify_tp"] == 96.0
+
+
+def test_entry_rejection_record_shape_unchanged_by_modify_keys():
+    rec = build_rejection_record(
+        account_id="acct-1", rejection_class="venue_rejection",
+        action="entry", symbol="BTCUSD", side="buy", volume=0.1,
+        requested_price=100.0, sealed_stop=98.0,
+        sealed_target=104.0, retcode=10016,
+        arrival_bid=99.9, arrival_ask=100.1,
+        arrival_tick_time_raw=BASE + 3600, candidate_id="cand-1")
+    assert "pre_modify_sl" not in rec["request_snapshot"]
+    assert "pre_modify_tp" not in rec["request_snapshot"]
+    assert "pre_modify_source" not in rec["request_snapshot"]
+    assert "capture_status" not in rec["arrival"]
+    assert rec["request_snapshot"]["volume"] == 0.1
+    assert rec["arrival"]["bid"] == 99.9
+
+
+def _modify_adapter(monkeypatch, *, tick, retcode=10016):
+    from types import SimpleNamespace
+
+    import execution.mt5_adapter as adapter_mod
+
+    calls = {"tick": 0, "dispatch": [], "rejection": []}
+
+    class _FakeMT5:
+        TRADE_ACTION_SLTP = 6
+        TRADE_RETCODE_DONE = 10009
+
+        def terminal_info(self):
+            return object()
+
+        def symbol_info_tick(self, symbol):
+            calls["tick"] += 1
+            if isinstance(tick, Exception):
+                raise tick
+            return tick
+
+    fake_mt5 = _FakeMT5()
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake_mt5)
+    pos = SimpleNamespace(
+        symbol="BTCUSD", direction=adapter_mod.TradeDirection.LONG,
+        volume=0.1, sl=98.0, tp=103.0, last_update=0.0)
+    monkeypatch.setattr(adapter_mod.state, "get_position",
+                        lambda pid: pos)
+    monkeypatch.setattr(adapter_mod.state, "update_position",
+                        lambda p: None)
+    adapter = adapter_mod.MT5Adapter.__new__(adapter_mod.MT5Adapter)
+    adapter._initialized = True
+    adapter._last_rejection = None
+
+    def _dispatch(req):
+        calls["dispatch"].append(dict(req))
+        return SimpleNamespace(retcode=retcode,
+                               comment="Invalid stops")
+
+    adapter._dispatch = _dispatch
+    adapter._p2_dispatch_rejection = (
+        lambda action, result, snapshot:
+        calls["rejection"].append((action, snapshot)))
+    adapter._scoped_account_id = lambda: ""
+    return adapter, pos, calls
+
+
+def test_adapter_modify_rejection_snapshot_complete(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("TRADERAIG_EXECUTION_TELEMETRY", "1")
+    tick = SimpleNamespace(bid=99.9, ask=100.1, time=BASE + 3600)
+    adapter, pos, calls = _modify_adapter(monkeypatch, tick=tick)
+    assert adapter.modify_position("123", new_sl=99.0) is False
+    assert calls["tick"] == 1
+    # Execution request unchanged by measurement capture.
+    assert calls["dispatch"][0]["sl"] == 99.0
+    assert calls["dispatch"][0]["tp"] == 103.0
+    action, snap = calls["rejection"][0]
+    assert action == "modify"
+    assert snap["volume"] == 0.1
+    assert snap["arrival_bid"] == 99.9
+    assert snap["arrival_ask"] == 100.1
+    assert snap["arrival_tick_time_raw"] == BASE + 3600
+    assert snap["pre_modify_sl"] == 98.0
+    assert snap["pre_modify_tp"] == 103.0
+    assert snap["pre_modify_source"] == "position_state_pre_modify"
+    assert snap["sealed_stop"] == 99.0
+    assert snap["decision_at"] > 0
+    # Refused modify leaves protection untouched.
+    assert pos.sl == 98.0 and pos.tp == 103.0
+
+
+def test_adapter_modify_tick_failure_never_blocks_modify(monkeypatch):
+    monkeypatch.setenv("TRADERAIG_EXECUTION_TELEMETRY", "1")
+    adapter, pos, calls = _modify_adapter(
+        monkeypatch, tick=RuntimeError("tick exploded"))
+    assert adapter.modify_position("123", new_sl=99.0) is False
+    assert len(calls["dispatch"]) == 1
+    _action, snap = calls["rejection"][0]
+    assert snap["arrival_bid"] is None
+    assert snap["arrival_ask"] is None
+    assert snap["pre_modify_sl"] == 98.0
+
+
+def test_adapter_modify_flag_off_fetches_no_tick(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("TRADERAIG_EXECUTION_TELEMETRY", "0")
+    tick = SimpleNamespace(bid=99.9, ask=100.1, time=BASE)
+    adapter, pos, calls = _modify_adapter(monkeypatch, tick=tick)
+    assert adapter.modify_position("123", new_sl=99.0) is False
+    assert calls["tick"] == 0
+    _action, snap = calls["rejection"][0]
+    assert snap["arrival_bid"] is None
+    # Pre-values/volume ride the snapshot dict regardless; the
+    # record hook itself returns before storing when flag is off.
+    assert snap["volume"] == 0.1
+    assert snap["pre_modify_sl"] == 98.0
+
+
+def test_adapter_modify_success_unchanged_no_rejection(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("TRADERAIG_EXECUTION_TELEMETRY", "1")
+    tick = SimpleNamespace(bid=99.9, ask=100.1, time=BASE)
+    adapter, pos, calls = _modify_adapter(
+        monkeypatch, tick=tick, retcode=10009)
+    assert adapter.modify_position("123", new_sl=99.0) is True
+    assert pos.sl == 99.0 and pos.tp == 103.0
+    assert calls["rejection"] == []

@@ -650,6 +650,8 @@ def build_rejection_record(
         decision_at: Any = None, decision_clock_source: str = "host_utc",
         arrival_bid: Any = None, arrival_ask: Any = None,
         arrival_tick_time_raw: Any = None,
+        pre_modify_sl: Any = None, pre_modify_tp: Any = None,
+        pre_modify_source: str = "",
         candidate_id: str = "", strategy_id: str = "",
         order_id: str = "", venue_position_ref: str = "",
         attempt_id: str = "",
@@ -658,12 +660,50 @@ def build_rejection_record(
 
     Reason + sealed intent only. ``counterfactual_status`` names
     the boundary: no lost-opportunity outcome is computed until a
-    uniform-horizon protocol is sealed separately.
+    uniform-horizon protocol is sealed separately (sealed
+    2026-12-24; computation is a separate step).
+
+    Modify attempts additionally carry the protection that was in
+    force BEFORE the refused change (``pre_modify_sl`` /
+    ``pre_modify_tp`` + source) beside the intended sealed values,
+    plus an explicit arrival capture status: absent tick stays
+    null named ``unmeasurable:no_arrival_tick``, never
+    candle-substituted. Non-modify records keep their exact
+    previous shape.
     """
     cls = str(rejection_class or "").strip().lower()
     if cls not in REJECTION_CLASSES:
         cls = "transport_unreachable"
     raw_retcode = _int(retcode)
+    is_modify = str(action or "").strip().lower() == "modify"
+    request_snapshot = {
+        "symbol": str(symbol or ""),
+        "side": str(side or ""),
+        "volume": _num(volume),
+        "requested_price": _price(requested_price),
+        "deviation": _num(deviation),
+        "filling_mode": _int(filling_mode),
+        "sealed_stop": _price(sealed_stop),
+        "sealed_target": _price(sealed_target),
+        "venue_position_ref": str(venue_position_ref or ""),
+    }
+    if is_modify:
+        request_snapshot["pre_modify_sl"] = _price(pre_modify_sl)
+        request_snapshot["pre_modify_tp"] = _price(pre_modify_tp)
+        request_snapshot["pre_modify_source"] = (
+            str(pre_modify_source or "") or None)
+    arrival = {
+        "bid": _price(arrival_bid),
+        "ask": _price(arrival_ask),
+        "tick_time_raw": _num(arrival_tick_time_raw),
+        "tick_clock_source": "venue_server_raw",
+    }
+    if is_modify:
+        arrival["capture_status"] = (
+            "reported"
+            if arrival["bid"] is not None
+            and arrival["ask"] is not None
+            else "unmeasurable:no_arrival_tick")
     return {
         "schema": 1,
         "kind": "order-rejection",
@@ -679,25 +719,10 @@ def build_rejection_record(
         "broker_comment": str(broker_comment or "")[:512],
         "reason_code": str(reason_code or ""),
         "reason": str(reason or "")[:512],
-        "request_snapshot": {
-            "symbol": str(symbol or ""),
-            "side": str(side or ""),
-            "volume": _num(volume),
-            "requested_price": _price(requested_price),
-            "deviation": _num(deviation),
-            "filling_mode": _int(filling_mode),
-            "sealed_stop": _price(sealed_stop),
-            "sealed_target": _price(sealed_target),
-            "venue_position_ref": str(venue_position_ref or ""),
-        },
+        "request_snapshot": request_snapshot,
         "decision_at": _num(decision_at),
         "decision_clock_source": decision_clock_source or "host_utc",
-        "arrival": {
-            "bid": _price(arrival_bid),
-            "ask": _price(arrival_ask),
-            "tick_time_raw": _num(arrival_tick_time_raw),
-            "tick_clock_source": "venue_server_raw",
-        },
+        "arrival": arrival,
         "candidate_id": str(candidate_id or ""),
         "strategy_id": str(strategy_id or ""),
         "order_id": str(order_id or ""),

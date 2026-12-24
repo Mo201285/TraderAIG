@@ -63,9 +63,50 @@ execution-telemetry pending queue. No existing table gains a
 column, so publish needs no ALTER before restart:
 ``ensure_schema``'s ``create_all`` creates the new tables on
 PostgreSQL and SQLite alike, and the non-SQLite drift assert only
-checks columns of tables that already exist. Pre-P2 history has
-no measurement row and stays that way -- no backfill, no
-relabelling. Capture is gated by the existing
+checks columns of tables that already exist. No backfill, no
+relabelling: a close-measurement row is created ONLY when a
+``position_trigger_states`` row already exists for the deal's
+(account, venue position) -- i.e. the position was sealed at
+entry, first-observed open under P2, or manager-stamped before
+its close. A historical exit deal first synced long after its
+fill (pre-P2 history, a newly linked account's past, a late
+sync) has no trigger state and is skipped by name
+(``close_measurement_skipped_no_trigger_state_observed_under_p2``),
+never recorded retroactively. A position observed open before a
+worker shutdown keeps its persisted trigger state, so a close
+that fills during downtime still records at restart sync; a
+position opened and closed entirely while the worker was down,
+never observed under P2, is skipped by the same named gate --
+it has no sealed trigger, crossing or arrival stamp, so it is
+unmeasurable by construction, consistent with no-backfill.
+Manual closes are exclusion-counted only when their position was
+observed under P2; historical manual first-sync deals are
+skipped by the gate like any other, never decomposed or
+reattributed either way.
+
+Activation deviation, documented 2026-12-24: the first P2
+activation (measurement boundary 2026-12-24T01:00:38.668Z =
+03:00:38.668 EET) ran WITHOUT this gate, and worker-startup
+deal sync created 662 retroactive rows for pre-P2 closes
+(fill from 2026-12-16 to before the boundary), all components
+named unmeasurable, no invented prices. Mohamed decided
+2026-12-24 to KEEP those 662 rows documented as
+retroactive-unmeasurable; deletion is a separate decision.
+Binding sample condition for every read/statistic over
+``close_measurements``: payload ``prices.fill_at`` >=
+1798074038.668 (the boundary epoch; approved wording
+``fill_at >= 2026-12-24 03:00:38 EET``). ``fill_at`` is epoch
+seconds inside the payload JSON, not a column: the adapter
+stores ``deal.time - measured_offset`` with
+``fill_clock_source="venue_server_converted_utc"`` when the
+venue offset was measured, so the epoch comparison above is
+against UTC; when the offset was unmeasurable the stored value
+is raw venue epoch named
+``venue_server_raw_offset_unmeasurable`` and is NOT comparable
+to the UTC boundary -- such rows stay out of any
+boundary-filtered sample unless their offset is established.
+An unfiltered denominator is contaminated by the 662 known
+retroactive rows. Capture is gated by the existing
 ``TRADERAIG_EXECUTION_TELEMETRY`` flag (same measurement master
 switch as entry telemetry; no new flag), every hook is read-only
 and best-effort: a measurement failure logs a named error and can
@@ -676,7 +717,19 @@ def _row_id(*parts: str) -> str:
 
 def record_close_measurement(session: Any,
                              payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Store one close measurement; first record for a deal stands."""
+    """Store one close measurement; first record for a deal stands.
+
+    Activation gate (2026-12-24): a NEW row is created only when
+    a ``position_trigger_states`` row exists for the payload's
+    (account, venue position) -- the position was sealed at
+    entry, first-observed open under P2, or manager-stamped. A
+    historical exit deal first synced long after its fill has
+    no trigger state and is skipped by name, never backfilled
+    (see module docstring for the 662-row activation deviation
+    this gate closes). An already-recorded deal still returns
+    ``already_recorded_first_stands`` first, so rows that exist
+    keep their idempotency semantics unchanged.
+    """
     from persistence.models_trades import CloseMeasurementRecord
 
     account_id = str(payload.get("account_id") or "")
@@ -692,6 +745,20 @@ def record_close_measurement(session: Any,
     if existing is not None:
         return {"created": False, "code": "already_recorded_first_stands",
                 "live_effect": "none"}
+    position_ref = str(payload.get("venue_position_ref") or "")
+    if not position_ref or load_trigger_state(
+            session, account_id=account_id,
+            venue_position_ref=position_ref) is None:
+        log.debug(
+            "close measurement skipped "
+            "code=close_measurement_skipped_no_trigger_state_"
+            "observed_under_p2 account=%s deal=%s position=%s",
+            account_id, deal_ref, position_ref or "<none>")
+        return {
+            "created": False,
+            "code": ("close_measurement_skipped_no_trigger_state_"
+                     "observed_under_p2"),
+            "live_effect": "none"}
     session.add(CloseMeasurementRecord(
         record_id=_row_id("close", account_id, deal_ref),
         account_id=account_id,

@@ -5,7 +5,9 @@ slippage separation, missing market price named unmeasurable with
 total still computable, manager class separate, manual excluded
 named, unknown retcode preserved, venue/governor/validation/
 transport rejection classes distinct, original-vs-final trigger
-through a modification, and measurement-write failure never
+through a modification, the activation gate (no retroactive
+record for a position never observed under P2), and
+measurement-write failure never
 propagating into the execution path. Measurement only:
 live_effect none everywhere, no counterfactual computed.
 """
@@ -351,9 +353,24 @@ def test_rejection_classes_distinct_and_snapshot_sealed():
 # Storage: idempotent, per-account, trigger chain
 # ------------------------------------------------------------------
 
+def _seed_trigger_state(session, account_id, ref,
+                        basis="sealed_at_entry"):
+    return upsert_trigger_state(
+        session, account_id=account_id, venue_position_ref=ref,
+        update={"symbol": "BTCUSD", "position_side": "long",
+                "original_sl": 98.0, "original_tp": 104.0,
+                "original_basis": basis, "sealed_at": BASE,
+                "entry_reference_price": 100.0,
+                "risk_distance_original": 2.0,
+                "final_sl": 98.0, "final_tp": 104.0})
+
+
 def test_close_measurement_store_idempotent_per_account(session):
+    _seed_trigger_state(session, "acct-1", "p1")
+    _seed_trigger_state(session, "acct-2", "p1")
     rec = build_close_measurement(
         account_id="acct-1", symbol="BTCUSD", venue_deal_ref="d1",
+        venue_position_ref="p1",
         position_side="long", close_reason_raw=4,
         trigger_original=100.0, trigger_final=100.0,
         crossing=_crossing("sl", 99.5, 100.0), fill_price=99.4,
@@ -366,6 +383,109 @@ def test_close_measurement_store_idempotent_per_account(session):
     other = dict(rec, account_id="acct-2")
     assert record_close_measurement(session, other)["created"] is True
     assert session.query(CloseMeasurementRecord).count() == 2
+
+
+# ------------------------------------------------------------------
+# Activation gate: no retroactive record for a position never
+# observed under P2 (2026-12-24 deviation: 662 rows backfilled by
+# worker-startup deal sync before this gate existed)
+# ------------------------------------------------------------------
+
+_GATE_CODE = ("close_measurement_skipped_no_trigger_state_"
+              "observed_under_p2")
+
+
+def test_historical_first_sync_close_without_trigger_state_skipped(session):
+    # Exit deal first synced long after its fill; the position was
+    # never sealed, first-observed or manager-stamped under P2.
+    rec = build_close_measurement(
+        account_id="acct-1", symbol="BTCUSD", venue_deal_ref="d-hist",
+        venue_position_ref="p-hist",
+        position_side="long", close_reason_raw=4,
+        fill_price=99.4, fill_at=BASE - 8 * 86400,
+        fill_clock_source="venue_server_converted_utc")
+    out = record_close_measurement(session, rec)
+    assert out["created"] is False
+    assert out["code"] == _GATE_CODE
+    assert out["live_effect"] == "none"
+    assert session.query(CloseMeasurementRecord).count() == 0
+    # Re-sync of the same historical deal skips by the same name:
+    # the skip is idempotent, never a delayed backfill.
+    assert record_close_measurement(session, rec)["code"] == _GATE_CODE
+    assert session.query(CloseMeasurementRecord).count() == 0
+    # A deal with no position ref at all is unjoinable: same gate.
+    orphan = dict(rec, venue_deal_ref="d-orphan",
+                  venue_position_ref="")
+    assert record_close_measurement(session, orphan)["code"] == \
+        _GATE_CODE
+    assert session.query(CloseMeasurementRecord).count() == 0
+
+
+def test_sealed_and_first_observed_trigger_state_closes_recorded(session):
+    for ref, basis in (("p-sealed", "sealed_at_entry"),
+                       ("p-observed", "first_observed_not_sealed")):
+        _seed_trigger_state(session, "acct-1", ref, basis=basis)
+        rec = build_close_measurement(
+            account_id="acct-1", symbol="BTCUSD",
+            venue_deal_ref=f"d-{ref}", venue_position_ref=ref,
+            position_side="long", close_reason_raw=4,
+            trigger_original=98.0, trigger_final=98.0,
+            fill_price=97.9, fill_at=BASE + 3600,
+            fill_clock_source="venue_server_converted_utc",
+            risk_distance=2.0)
+        out = record_close_measurement(session, rec)
+        assert out["created"] is True, (ref, out)
+    assert session.query(CloseMeasurementRecord).count() == 2
+
+
+def test_downtime_close_with_persisted_trigger_state_recorded(session):
+    # Position observed open before shutdown: its trigger state is
+    # persisted, so a close that fills during downtime and is
+    # first synced at restart still records. The gate keys on
+    # observation under P2, not on fill recency.
+    _seed_trigger_state(session, "acct-1", "p-down",
+                        basis="first_observed_not_sealed")
+    rec = build_close_measurement(
+        account_id="acct-1", symbol="BTCUSD", venue_deal_ref="d-down",
+        venue_position_ref="p-down",
+        position_side="long", close_reason_raw=4,
+        trigger_original=98.0, trigger_final=98.0,
+        fill_price=97.9, fill_at=BASE - 3 * 86400,
+        fill_clock_source="venue_server_converted_utc",
+        risk_distance=2.0)
+    assert record_close_measurement(session, rec)["created"] is True
+    # The same old fill WITHOUT a persisted state (opened and
+    # closed entirely while the worker was down, never observed)
+    # is skipped by name: unmeasurable by construction.
+    unseen = dict(rec, venue_deal_ref="d-unseen",
+                  venue_position_ref="p-unseen")
+    out = record_close_measurement(session, unseen)
+    assert out["created"] is False
+    assert out["code"] == _GATE_CODE
+    assert session.query(CloseMeasurementRecord).count() == 1
+
+
+def test_manual_close_gate_observed_counted_historical_skipped(session):
+    # Historical manual first-sync: skipped by the gate like any
+    # other backfill, never decomposed or reattributed.
+    hist = build_close_measurement(
+        account_id="acct-1", symbol="BTCUSD", venue_deal_ref="d-mhist",
+        venue_position_ref="p-mhist",
+        position_side="long", close_reason_raw=0, fill_price=99.4)
+    out = record_close_measurement(session, hist)
+    assert out["created"] is False
+    assert out["code"] == _GATE_CODE
+    # Manual close of a position observed open under P2: stored as
+    # the named exclusion record, exactly as before the gate.
+    _seed_trigger_state(session, "acct-1", "p-manual",
+                        basis="first_observed_not_sealed")
+    rec = build_close_measurement(
+        account_id="acct-1", symbol="BTCUSD", venue_deal_ref="d-manual",
+        venue_position_ref="p-manual",
+        position_side="long", close_reason_raw=0, fill_price=99.4)
+    assert rec["excluded_from_engine_measurement"] is True
+    assert record_close_measurement(session, rec)["created"] is True
+    assert session.query(CloseMeasurementRecord).count() == 1
 
 
 def test_rejection_store_idempotent(session):

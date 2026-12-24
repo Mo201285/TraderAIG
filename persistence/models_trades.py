@@ -458,8 +458,13 @@ class CloseMeasurementRecord(Base):
     carries the local join keys (account_id, venue deal/position
     refs) the measurement needs, so it must never reach a public or
     operator surface unsanitized. One row per (account, venue deal);
-    the first record stands and is never overwritten. Pre-P2 closes
-    have no row -- absence is named, never backfilled. A row changes
+    the first record stands and is never overwritten. A close whose
+    position was never observed under P2 (no trigger-state row) has
+    no row -- the activation gate in ``operations.close_measurement``
+    skips it by name, never backfilled; the 662 retroactive rows
+    from the 2026-12-24 activation are kept documented there and
+    excluded from every sample by the ``fill_at`` boundary condition
+    stated in that module. A row changes
     no execution, risk, clearance, consent or strategy state;
     ``live_effect`` in the payload is always ``"none"``.
     """

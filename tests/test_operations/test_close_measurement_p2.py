@@ -608,3 +608,72 @@ def test_crossing_of_moved_trigger_is_stale_not_market_price():
         rec["unmeasurable"]
     assert rec["components"]["gap"]["price"] is None
     assert rec["components"]["total"]["price"] == pytest.approx(0.1)
+
+
+# ------------------------------------------------------------------
+# Manager tp2 condition price (2026-12-24): sealed at decision,
+# gap measurable; absent stays named-unmeasurable; per-decision
+# records append, identical re-seal dedupes.
+# ------------------------------------------------------------------
+
+def test_manager_tp2_sealed_gap_measurable_short_sign_and_r():
+    # Short ladder tp2 at 95, decision arrival ask 94.8 (price ran
+    # 0.2 past the level before dispatch: favourable, negative
+    # adverse), fill 94.9 (0.1 adverse vs arrival).
+    rec = build_close_measurement(
+        account_id="acct-1", symbol="BTCUSD", venue_deal_ref="d10",
+        position_side="short", close_reason_raw=3,
+        manager_decision={
+            "condition_price": 95.0,
+            "condition_source": "ladder_tp2:swing_low",
+            "tp2_price": 95.0, "tp2_source": "ladder_tp2:swing_low",
+            "arrival_price": 94.8, "arrival_side": "ask",
+            "bid": 94.7, "ask": 94.8,
+            "tick_time_raw": BASE + 3600, "decision_at": BASE,
+            "decision_clock_source": "host_utc",
+            "requested_qty": 0.05},
+        fill_price=94.9, risk_distance=2.0)
+    assert rec["close_class"] == "manager_expert"
+    assert rec["components"]["gap"]["price"] == pytest.approx(-0.2)
+    assert rec["components"]["gap"]["r"] == pytest.approx(-0.1)
+    assert rec["components"]["slippage"]["price"] == pytest.approx(0.1)
+    assert rec["components"]["total"]["price"] == pytest.approx(-0.1)
+    assert "manager_condition_price_unmeasurable" not in \
+        rec["unmeasurable"]
+    block = rec["prices"]["market_at_trigger"]
+    assert block["condition_price"] == 95.0
+    assert block["tp2_price"] == 95.0
+    assert block["tp2_source"] == "ladder_tp2:swing_low"
+    assert block["condition_source"] == "ladder_tp2:swing_low"
+
+
+def test_manager_decisions_per_decision_append_identical_dedupes(session):
+    stamp1 = {"action": "partial_close", "condition_price": 105.0,
+              "condition_source": "ladder_tp2:swing_high",
+              "tp2_price": 105.0, "tp2_source": "ladder_tp2:swing_high",
+              "arrival_price": 104.8, "decision_at": BASE,
+              "decision_clock_source": "host_utc",
+              "requested_qty": 0.05}
+    state = upsert_trigger_state(
+        session, account_id="acct-1", venue_position_ref="p2",
+        update={"symbol": "BTCUSD", "position_side": "long",
+                "manager_decisions": [stamp1]})
+    assert len(state["manager_decisions"]) == 1
+    # Identical re-seal (retry/duplicate hook) does not duplicate.
+    state = upsert_trigger_state(
+        session, account_id="acct-1", venue_position_ref="p2",
+        update={"manager_decisions": [dict(stamp1)]})
+    assert len(state["manager_decisions"]) == 1
+    # A second partial is its own per-decision record; the deal
+    # build reads the latest stamp.
+    stamp2 = dict(stamp1, arrival_price=106.1, decision_at=BASE + 600,
+                  requested_qty=0.03)
+    state = upsert_trigger_state(
+        session, account_id="acct-1", venue_position_ref="p2",
+        update={"manager_decisions": [stamp2]})
+    assert len(state["manager_decisions"]) == 2
+    assert state["manager_decisions"][-1]["arrival_price"] == 106.1
+    loaded = load_trigger_state(
+        session, account_id="acct-1", venue_position_ref="p2")
+    assert [d["condition_price"]
+            for d in loaded["manager_decisions"]] == [105.0, 105.0]

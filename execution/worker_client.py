@@ -280,11 +280,16 @@ class WorkerClient:
             "position_id": str(position_id),
         })
 
-    def close_partial(self, position_id: str,
-                      volume: float) -> Dict[str, Any]:
+    def close_partial(self, position_id: str, volume: float,
+                      condition_price: Optional[float] = None,
+                      condition_source: str = "") -> Dict[str, Any]:
+        # condition_* is measurement-only (manager ladder tp2 level
+        # for the P2 decision stamp); it never sizes or prices.
         return self._request("POST", "/worker/position/partial", {
             "position_id": str(position_id),
             "volume": float(volume),
+            "condition_price": condition_price,
+            "condition_source": str(condition_source or ""),
         })
 
     def engine_status(self) -> Dict[str, Any]:

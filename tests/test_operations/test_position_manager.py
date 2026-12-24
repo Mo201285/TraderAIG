@@ -354,3 +354,40 @@ def test_board_meta_wins_over_persisted(tmp_path):
     mgr2.tick({"XAUUSD": _candle(100.2, 100.6, 100.1, 100.5, time_=8200.0)},
               attribution=_FakeAttribution(meta={"time_stop_seconds": 7200}))
     assert adapter2.close_calls == [("pos-board", 100.5, None)]
+
+
+class _ConditionAdapter(_FakeAdapter):
+    """Adapter accepting the measurement-only condition kwargs."""
+
+    def close_partial(self, position_id, volume,
+                      condition_price=None, condition_source=""):
+        self.partial_calls.append(
+            (position_id, volume, condition_price, condition_source))
+        return self.partial_ok
+
+
+def test_manager_passes_ladder_tp2_condition_to_adapter():
+    _fresh_state()
+    adapter = _ConditionAdapter()
+    mgr = PositionManager(adapter=adapter, paper=False)
+    ladder = [{"price": 101.0, "source": "liquidity_pool"},
+              {"price": 103.0, "source": "swing_high"}]
+    _pos("p1", entry=100.0, sl=99.0, tp=103.0, volume=0.2)
+    candle = _candle(102.9, 103.2, 102.8, 103.1)
+    mgr.tick({"XAUUSD": candle}, attribution=_FakeAttribution(ladder))
+    assert adapter.partial_calls == [
+        ("p1", 0.1, 103.0, "ladder_tp2:swing_high")]
+
+
+def test_manager_legacy_adapter_without_condition_kwargs_still_closes():
+    # _FakeAdapter.close_partial takes (position_id, volume) only:
+    # the measurement plumbing must not break who can close.
+    _fresh_state()
+    adapter = _FakeAdapter()
+    mgr = PositionManager(adapter=adapter, paper=False)
+    ladder = [{"price": 101.0}, {"price": 103.0}]
+    _pos("p1", entry=100.0, sl=99.0, tp=103.0, volume=0.2)
+    candle = _candle(102.9, 103.2, 102.8, 103.1)
+    mgr.tick({"XAUUSD": candle}, attribution=_FakeAttribution(ladder))
+    assert adapter.partial_calls == [("p1", 0.1)]
+    assert mgr._managed["p1"]["tp2_done"] is True

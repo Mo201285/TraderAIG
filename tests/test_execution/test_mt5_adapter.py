@@ -1974,3 +1974,97 @@ def test_offset_measurement_names_unmeasurable(monkeypatch):
         live_mod, "measured_server_utc_offset_hours", lambda: 1.0)
     assert adapter._server_utc_offset_seconds() == 3600.0
     assert adapter._offset_measurement() == (3600.0, "measured_tick")
+
+
+def _partial_tp2_setup(monkeypatch, adapter):
+    _live_creds(monkeypatch)
+    adapter._initialized = True
+    fake = _make_fake_mt5()
+    monkeypatch.setattr(adapter_mod, "_mt5", lambda: fake)
+    _authorize_live_orders(monkeypatch, fake)
+    fake.symbol_info_tick = lambda sym: SimpleNamespace(
+        bid=2010.0, ask=2010.2, time=1700000000)
+    fake.order_send = lambda req: SimpleNamespace(
+        retcode=10009, comment="done")
+    state.add_position(PositionState(
+        position_id="9004", symbol="XAUUSD",
+        direction=TradeDirection.LONG, volume=0.2,
+        entry_price=2000.0, current_price=2008.0,
+        sl=1990.0, tp=2020.0))
+    return fake
+
+
+def test_close_partial_seals_manager_tp2_condition(monkeypatch, adapter):
+    monkeypatch.setenv("TRADERAIG_EXECUTION_TELEMETRY", "1")
+    _partial_tp2_setup(monkeypatch, adapter)
+    monkeypatch.setattr(adapter, "_scoped_account_id",
+                        lambda: "acct-1", raising=False)
+    sealed = []
+    monkeypatch.setattr(
+        "operations.close_measurement."
+        "upsert_trigger_state_best_effort",
+        lambda **kw: sealed.append(kw) or {})
+    ok = adapter.close_partial(
+        "9004", 0.1, condition_price=2005.0,
+        condition_source="ladder_tp2:swing_high")
+    assert ok is True
+    assert len(sealed) == 1
+    stamp = sealed[0]["update"]["manager_decisions"][0]
+    assert stamp["condition_price"] == 2005.0
+    assert stamp["tp2_price"] == 2005.0
+    assert stamp["tp2_source"] == "ladder_tp2:swing_high"
+    assert stamp["condition_source"] == "ladder_tp2:swing_high"
+    assert stamp["arrival_price"] == 2010.0  # long closes at bid
+    assert stamp["decision_clock_source"] == "host_utc"
+    assert stamp["requested_qty"] == 0.1
+
+
+def test_close_partial_without_condition_stays_unmeasurable_stamp(
+        monkeypatch, adapter):
+    monkeypatch.setenv("TRADERAIG_EXECUTION_TELEMETRY", "1")
+    _partial_tp2_setup(monkeypatch, adapter)
+    monkeypatch.setattr(adapter, "_scoped_account_id",
+                        lambda: "acct-1", raising=False)
+    sealed = []
+    monkeypatch.setattr(
+        "operations.close_measurement."
+        "upsert_trigger_state_best_effort",
+        lambda **kw: sealed.append(kw) or {})
+    assert adapter.close_partial("9004", 0.1) is True
+    stamp = sealed[0]["update"]["manager_decisions"][0]
+    # No assumed price: absent condition seals as None and the
+    # close records manager_condition_price_unmeasurable downstream.
+    assert stamp["condition_price"] is None
+    assert stamp["tp2_price"] is None
+    assert stamp["tp2_source"] is None
+
+
+def test_close_partial_tp2_flag_off_seals_nothing(monkeypatch, adapter):
+    monkeypatch.delenv("TRADERAIG_EXECUTION_TELEMETRY", raising=False)
+    _partial_tp2_setup(monkeypatch, adapter)
+    monkeypatch.setattr(
+        "operations.close_measurement."
+        "upsert_trigger_state_best_effort",
+        lambda **kw: (_ for _ in ()).throw(AssertionError("called")))
+    assert adapter.close_partial(
+        "9004", 0.1, condition_price=2005.0,
+        condition_source="ladder_tp2:swing_high") is True
+
+
+def test_close_partial_stamp_failure_never_blocks_close(
+        monkeypatch, adapter):
+    monkeypatch.setenv("TRADERAIG_EXECUTION_TELEMETRY", "1")
+    _partial_tp2_setup(monkeypatch, adapter)
+    monkeypatch.setattr(adapter, "_scoped_account_id",
+                        lambda: "acct-1", raising=False)
+
+    def _boom(**kw):
+        raise RuntimeError("store exploded")
+
+    monkeypatch.setattr(
+        "operations.close_measurement."
+        "upsert_trigger_state_best_effort", _boom)
+    assert adapter.close_partial(
+        "9004", 0.1, condition_price=2005.0,
+        condition_source="ladder_tp2:swing_high") is True
+    assert state.get_position("9004").volume == pytest.approx(0.1)

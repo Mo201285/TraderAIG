@@ -14,6 +14,7 @@ its own intrabar logic).
 """
 from __future__ import annotations
 
+import inspect
 import json
 import os
 from typing import Any, Dict, Optional
@@ -247,13 +248,35 @@ class PositionManager:
             return False
         return self._adapter.modify_position(position_id, **kwargs)
 
-    def _close_partial(self, position_id: str, volume: float) -> bool:
-        """Adapter guard for partial (ladder TP2) closes (E2 appendix B)."""
+    def _close_partial(self, position_id: str, volume: float,
+                       condition_price: Optional[float] = None,
+                       condition_source: str = "") -> bool:
+        """Adapter guard for partial (ladder TP2) closes (E2 appendix B).
+
+        ``condition_price``/``condition_source`` are measurement-only
+        (P2 manager gap): the ladder tp2 level that governed this
+        decision, forwarded so the adapter can seal it into the
+        trigger state before dispatch. Adapters whose close_partial
+        does not accept them are called exactly as before -- the
+        measurement plumbing never changes who can close.
+        """
         if not hasattr(self._adapter, "close_partial"):
             log.warning(
                 f"{getattr(self._adapter, '__class__', 'adapter').__name__} "
                 f"lacks close_partial; partial close skipped")
             return False
+        try:
+            params = inspect.signature(
+                self._adapter.close_partial).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "condition_price" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD
+                for p in params.values()):
+            return self._adapter.close_partial(
+                position_id, volume,
+                condition_price=condition_price,
+                condition_source=condition_source)
         return self._adapter.close_partial(position_id, volume)
 
     def _apply_breakeven(self, pos: PositionState, state_: Dict,
@@ -341,7 +364,13 @@ class PositionManager:
             log.info(f"Paper {pos.symbol}: partial TP2 close {half_vol} @ {tp2_price}")
             outcome = "ok"
         else:
-            ok = self._close_partial(pos.position_id, half_vol)
+            ladder_source = str(ladder[1].get("source") or "")
+            ok = self._close_partial(
+                pos.position_id, half_vol,
+                condition_price=float(tp2_price),
+                condition_source=(
+                    f"ladder_tp2:{ladder_source}"
+                    if ladder_source else "ladder_tp2"))
             if ok:
                 log.info(f"Live {pos.symbol}: partial TP2 close {half_vol} @ {tp2_price}")
             # Move SL to TP1 after partial (best-effort on the adapter).

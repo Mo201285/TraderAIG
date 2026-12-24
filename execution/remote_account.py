@@ -377,8 +377,12 @@ class RemoteAccountAdapter:
         self.sync_positions()
         return True
 
-    def close_partial(self, position_id: str, volume: float) -> bool:
-        result = self._client().close_partial(position_id, volume)
+    def close_partial(self, position_id: str, volume: float,
+                      condition_price: Optional[float] = None,
+                      condition_source: str = "") -> bool:
+        result = self._client().close_partial(
+            position_id, volume, condition_price=condition_price,
+            condition_source=condition_source)
         self._require_account_payload(result)
         self.sync_positions()
         return True

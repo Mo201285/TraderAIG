@@ -24,6 +24,13 @@ renumbers later aliases, which is display-only. Internal alert
 ids become a truncated SHA-256
 ``card_id`` so the space can dedupe/key cards without the raw id.
 
+Schema 3 (2026-12-25, Mohamed phase-0 decision): the public
+snapshot carries counts and status tallies only, per alias. Card
+detail (entry/stop/target/outcome/R) no longer leaves in the
+public object; it stays in the authenticated register. The
+``new``/``finished`` keys remain as empty lists so older readers
+degrade to counts instead of crashing.
+
 The snapshot is read-only display data. It governs nothing: no
 clearance, promotion, consent or order can be derived from it,
 and the cloud that publishes it never governs (standing rule).
@@ -42,7 +49,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
-SNAPSHOT_SCHEMA = 2
+SNAPSHOT_SCHEMA = 3
 
 #: The publisher runs every 5 minutes; three missed runs is stale.
 STALE_AFTER_SECONDS = 900
@@ -267,6 +274,49 @@ def sanitize_under_review(item: Dict[str, Any],
     return out
 
 
+#: Feed problem text -> public reason code. Raw problem text can
+#: carry filesystem paths, so only these named codes leave.
+_PROBLEM_REASON_RULES = (
+    ("registry file not found", "under_review_registry_unavailable"),
+    ("registry unreadable", "under_review_registry_unreadable"),
+    ("clearance index unreadable", "clearance_index_unavailable"),
+    ("persistence is unavailable", "persistence_unavailable"),
+)
+
+
+def problem_reasons(problems) -> list:
+    """Sanitized reason codes for feed problems (never raw text)."""
+    reasons = []
+    for problem in problems or []:
+        text = str(problem)
+        code = "feed_problem"
+        for needle, mapped in _PROBLEM_REASON_RULES:
+            if needle in text:
+                code = mapped
+                break
+        if code not in reasons:
+            reasons.append(code)
+    return reasons
+
+
+def _status_tally(entries) -> Dict[str, int]:
+    """{status: count} for one section; outcome status wins."""
+    tally: Dict[str, int] = {}
+    for entry in entries or []:
+        payload = entry.get("payload") if isinstance(entry, dict) else None
+        if not isinstance(payload, dict):
+            payload = entry if isinstance(entry, dict) else {}
+        outcome = payload.get("outcome")
+        status = None
+        if isinstance(outcome, dict):
+            status = outcome.get("status")
+        status = status or payload.get("status") or "unknown"
+        key = re.sub(r"[^A-Za-z0-9_.-]", "_", str(status))[:64]
+        tally[key] = tally.get(key, 0) + 1
+    return dict(sorted(tally.items()))
+
+
+
 def build_snapshot(feed: Dict[str, Any], *, now: Optional[float] = None
                    ) -> Dict[str, Any]:
     """The sanitized snapshot of one register feed.
@@ -299,15 +349,19 @@ def build_snapshot(feed: Dict[str, Any], *, now: Optional[float] = None
             group = next((g for k, g in groups.items()
                           if str(k) == acct), {})
         group = group if isinstance(group, dict) else {}
-        new_cards = [sanitize_card(e, aliases, aliases[acct])
-                     for e in group.get("new") or []]
-        finished = [sanitize_card(e, aliases, aliases[acct])
-                    for e in group.get("finished") or []]
+        new_entries = group.get("new") or []
+        finished_entries = group.get("finished") or []
         accounts[aliases[acct]] = {
-            "new": new_cards,
-            "finished": finished,
-            "counts": {"new": len(new_cards),
-                       "finished": len(finished)},
+            # Schema 3: counts/status only. Empty card lists keep
+            # older readers on counts instead of crashing them.
+            "new": [],
+            "finished": [],
+            "counts": {"new": len(new_entries),
+                       "finished": len(finished_entries)},
+            "status_counts": {
+                "new": _status_tally(new_entries),
+                "finished": _status_tally(finished_entries),
+            },
         }
     return {
         "snapshot_schema": SNAPSHOT_SCHEMA,
@@ -317,9 +371,10 @@ def build_snapshot(feed: Dict[str, Any], *, now: Optional[float] = None
         "published_at": _iso_utc(moment),
         "stale_after_seconds": STALE_AFTER_SECONDS,
         "accounts": accounts,
-        "under_review": [sanitize_under_review(i, aliases)
-                         for i in feed.get("under_review") or []],
+        "under_review": [],
+        "under_review_count": len(feed.get("under_review") or []),
         "problems_count": len(feed.get("problems") or []),
+        "problems_reasons": problem_reasons(feed.get("problems")),
     }
 
 
@@ -350,6 +405,14 @@ def snapshot_is_stale(snapshot: Dict[str, Any], *,
 FORBIDDEN_CARD_KEYS = ("account", "login", "lots", "risk_usd",
                        "server", "alert_id")
 
+#: Card-detail keys that must never appear anywhere in the public
+#: schema-3 snapshot (counts/status only, Mohamed 2026-12-25).
+FORBIDDEN_DETAIL_KEYS = (
+    "entry", "entry_range", "entry_price", "stop_loss",
+    "take_profit_1", "take_profit_2", "outcome", "invalidation",
+    "realised_r", "unrealised_r",
+)
+
 
 def validate_snapshot_contract(snapshot: Dict[str, Any]) -> list:
     """Named contract problems; empty means publishable.
@@ -368,11 +431,40 @@ def validate_snapshot_contract(snapshot: Dict[str, Any]) -> list:
     accounts = snapshot.get("accounts")
     if not isinstance(accounts, dict):
         return problems + ["accounts_missing"]
+    def _detail_keys(node):
+        found = []
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in FORBIDDEN_DETAIL_KEYS:
+                    found.append(key)
+                found.extend(_detail_keys(value))
+        elif isinstance(node, list):
+            for value in node:
+                found.extend(_detail_keys(value))
+        return found
+
+    for key in sorted(set(_detail_keys(accounts))):
+        problems.append("public_detail_field:%s" % key)
+    if snapshot.get("under_review"):
+        problems.append("under_review_detail_present")
     for alias, group in accounts.items():
         if not isinstance(group, dict):
             problems.append("group_not_an_object:%s" % alias)
             continue
+        counts = group.get("counts") or {}
+        status_counts = group.get("status_counts") or {}
         for section in ("new", "finished"):
+            tally = status_counts.get(section)
+            if not isinstance(tally, dict):
+                problems.append(
+                    "status_counts_missing:%s:%s" % (alias, section))
+            elif sum(int(v or 0) for v in tally.values()) != int(
+                    counts.get(section) or 0):
+                problems.append(
+                    "status_counts_mismatch:%s:%s" % (alias, section))
+            if group.get(section):
+                problems.append(
+                    "public_cards_present:%s:%s" % (alias, section))
             for card in group.get(section) or []:
                 if not isinstance(card, dict):
                     problems.append("card_not_an_object:%s" % alias)

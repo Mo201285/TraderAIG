@@ -193,13 +193,13 @@ export const SURFACE_STATUS: Record<
   },
   propose_only: {
     ar: "اقتراح فقط", en: "Propose only", color: "#f59e0b",
-    noteAr: "اقتراحات فقط؛ الحوكمة وحدها تقرر. أول قياس قادم: 20 ديسمبر.",
-    noteEn: "Proposals only; governance alone decides. Next measurement: 20 December.",
+    noteAr: "اقتراحات فقط؛ الحوكمة وحدها تقرر. القياس التالي: قراءات 28 ديسمبر.",
+    noteEn: "Proposals only; governance alone decides. Next measurement: 28 December readouts.",
   },
   on_device: {
     ar: "على الجهاز", en: "On device", color: "#a78bfa",
-    noteAr: "بيانات هذه الخدمة على جهاز التنفيذ، والسحابة لا تحكم؛ الفراغ هنا لا يعني عطلاً. أول قياس قادم: 20 ديسمبر.",
-    noteEn: "This service's data lives on the execution device and the cloud never governs; emptiness here is not a failure. Next measurement: 20 December.",
+    noteAr: "بيانات هذه الخدمة على جهاز التنفيذ، والسحابة لا تحكم؛ الفراغ هنا لا يعني عطلاً. القياس التالي: قراءات 28 ديسمبر.",
+    noteEn: "This service's data lives on the execution device and the cloud never governs; emptiness here is not a failure. Next measurement: 28 December readouts.",
   },
   launch_pending: {
     ar: "قيد الإطلاق", en: "Launch pending", color: "#c9a227",

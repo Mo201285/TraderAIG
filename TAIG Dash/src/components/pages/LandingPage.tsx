@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { motion, useInView, useReducedMotion } from "framer-motion";
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
-import { Environment } from "@react-three/drei";
+import { RGBELoader } from "three/examples/jsm/loaders/RGBELoader.js";
 import * as THREE from "three";
 import { toneColors } from "../../design/tokens";
 import type { Language } from "../../types";
@@ -14,6 +14,49 @@ interface Props {
   onLangToggle: () => void;
 }
 
+// Self-hosted HDRI environment (2026-12-26): same "Potsdamer Platz" 1k
+// asset the drei preset="city" fetched at runtime from raw.githack.com
+// (redirect raw.githubusercontent.com), now served from our own origin
+// so CSP connect-src needs no third-party hosts. Poly Haven CC0; see
+// public/env/potsdamer-platz.LICENSE.txt. Loads async without
+// suspending: scene lights render first, environment reflections join
+// when ready, and a failed fetch leaves the lit scene intact.
+const HDRI_ENV_URL = "/env/potsdamer-platz-1k-7afe4c2f.hdr";
+
+function SelfHostedEnvironment() {
+  const gl = useThree((state) => state.gl);
+  const scene = useThree((state) => state.scene);
+  useEffect(() => {
+    let cancelled = false;
+    let renderTarget: THREE.WebGLRenderTarget | null = null;
+    new RGBELoader().load(
+      HDRI_ENV_URL,
+      (texture) => {
+        if (cancelled) {
+          texture.dispose();
+          return;
+        }
+        texture.mapping = THREE.EquirectangularReflectionMapping;
+        const pmrem = new THREE.PMREMGenerator(gl);
+        renderTarget = pmrem.fromEquirectangular(texture);
+        scene.environment = renderTarget.texture;
+        texture.dispose();
+        pmrem.dispose();
+      },
+      undefined,
+      () => {
+        // Environment is an enhancement over the scene lights; a failed
+        // fetch must never blank the landing scene.
+      },
+    );
+    return () => {
+      cancelled = true;
+      scene.environment = null;
+      renderTarget?.dispose();
+    };
+  }, [gl, scene]);
+  return null;
+}
 const CANDLE_COUNT = 30;
 const CANDLE_LAYOUT = Array.from({ length: CANDLE_COUNT }, (_, index) => {
   const progress = index / (CANDLE_COUNT - 1);
@@ -493,7 +536,7 @@ export default function LandingPage({ lang, onOpenApp, onRequestAccess, onLangTo
       >
         <div className="landing-topbar-inner">
           <div className="brand-block">
-            <img src="/brand/traderaig-logo.png" alt="TraderAIG" className="brand-mark" />
+            <img src="/brand/traderaig-logo-512.png" alt="TraderAIG" className="brand-mark" />
             <span className="brand-name">TraderAIG</span>
           </div>
           <span className="brand-badge">{t.badge}</span>
@@ -582,7 +625,7 @@ export default function LandingPage({ lang, onOpenApp, onRequestAccess, onLangTo
                 <ambientLight intensity={1.2} />
                 <directionalLight position={[2, 2, 2]} intensity={1.6} color={toneColors.info} />
                 <directionalLight position={[-2, -1, 2]} intensity={0.8} color={toneColors.ok} />
-                <Environment preset="city" />
+                <SelfHostedEnvironment />
                 <CandlestickScene reducedMotion={reducedMotion} />
               </Canvas>
             </div>

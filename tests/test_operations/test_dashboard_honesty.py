@@ -3796,7 +3796,7 @@ def test_site_rearrangement_six_sections_operator_hidden_in_development():
                   "قيد التطوير"):
         assert label in shared
     assert "ExplainedEmptyState" in shared
-    assert "20 ديسمبر" in shared  # explained empty names next measurement
+    assert "28 ديسمبر" in shared  # explained empty names next measurement (renewed phase-0 2026-12-25; Dec 20 date had passed)
     # Chart + analysis journey inside القيادة, in its single chart
     # tab only -- never duplicated in the executive summary.
     assert 'items: ["dashboard", "chart"]' in shell

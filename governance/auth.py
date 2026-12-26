@@ -121,6 +121,15 @@ PUBLIC_REDIRECT_PATHS = frozenset({
 # operator's read of the delivery log, which is gated like any other read. A
 # partner must not be able to enumerate the platform's view of its traffic, so
 # the exclusion is explicit rather than left to chance.
+# Phase-1 operator panels (2026-12-26): own-auth routes like the webhooks
+# above, but stricter. The handler verifies a Cognito ID token's operator
+# claim server-side on EVERY request and answers 404 to everyone else --
+# public, registered, account owner, admin without the claim, local session
+# alone, and the machine service token (explicitly excluded in
+# service_token_allowed below). Session middleware must not 401 the path
+# first: a 401 would announce the surface the 404 exists to hide.
+OPERATOR_PANEL_PREFIX = "/operator/panels"
+
 WEBHOOK_PREFIX = "/webhooks"
 WEBHOOK_OPEN_EXCLUDES = frozenset({"/webhooks/deliveries"})
 
@@ -750,6 +759,11 @@ class AuthService:
             return False
         if clean in {p.rstrip("/") for p in OPEN_PATHS}:
             return False
+        if clean == OPERATOR_PANEL_PREFIX or clean.startswith(
+                OPERATOR_PANEL_PREFIX + "/"):
+            # Own-auth: handler verifies the Cognito operator claim and
+            # answers 404 otherwise (see OPERATOR_PANEL_PREFIX note).
+            return False
         if clean == WEBHOOK_PREFIX or (
                 clean.startswith(WEBHOOK_PREFIX + "/")
                 and clean not in WEBHOOK_OPEN_EXCLUDES):
@@ -781,9 +795,14 @@ class AuthService:
         create users or move money (the row-730 escalation, reached here by a
         credential instead of a path parameter).
         """
+        clean = path.split("?")[0].rstrip("/") or "/"
+        if clean == OPERATOR_PANEL_PREFIX or clean.startswith(
+                OPERATOR_PANEL_PREFIX + "/"):
+            # The machine token is never an operator. Panels require a
+            # server-verified Cognito operator claim, full stop.
+            return False
         if method.upper() in ("GET", "HEAD", "OPTIONS"):
             return True
-        clean = path.split("?")[0].rstrip("/") or "/"
         if clean in SERVICE_TOKEN_PATHS:
             return True
         for root in SERVICE_TOKEN_PREFIXES:

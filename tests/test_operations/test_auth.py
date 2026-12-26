@@ -1032,6 +1032,7 @@ def test_every_route_is_covered_by_the_policy(client):
         LIVE_STATE_DEVICE_RESOLVES,
         LIVE_STATE_DEVICE_ROUTES,
         OPEN_PATHS,
+        OPERATOR_PANEL_PREFIX,
         PUBLIC_REDIRECT_PATHS,
         WEBHOOK_OPEN_EXCLUDES,
         WEBHOOK_PREFIX,
@@ -1070,6 +1071,12 @@ def test_every_route_is_covered_by_the_policy(client):
         if method.upper() == "GET" and clean in public_redirect_paths:
             return True
         if clean in open_paths:
+            return True
+        if clean == OPERATOR_PANEL_PREFIX or clean.startswith(
+                OPERATOR_PANEL_PREFIX + "/"):
+            # Phase-1 operator panels: own-auth (Cognito operator claim
+            # verified in handler, 404 otherwise); exempt from the session
+            # gate is not open -- test_operator_panels pins the 404s.
             return True
         if clean == WEBHOOK_PREFIX or (
                 clean.startswith(WEBHOOK_PREFIX + "/")

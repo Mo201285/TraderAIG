@@ -109,6 +109,8 @@ class CognitoIdentity:
     issued_at: float
     expires_at: float
     auth_time: Optional[float] = None
+    groups: tuple = ()
+    operator_claim: bool = False
 
     def as_dict(self) -> Dict:
         return {
@@ -118,6 +120,8 @@ class CognitoIdentity:
             "sign_in_provider": self.sign_in_provider,
             "issued_at": self.issued_at,
             "expires_at": self.expires_at,
+            "groups": list(self.groups),
+            "operator_claim": self.operator_claim,
         }
 
 
@@ -425,6 +429,20 @@ def verify_id_token(
         # rather than leaving the field blank.
         provider = "cognito"
 
+    # Operator claim (phase-1 panels): the Cognito `operator` group or an
+    # explicit custom:operator claim, read only AFTER signature/audience/
+    # issuer/expiry verification above -- a forged claim cannot pass. The
+    # claim grants read-only operator panels and nothing else.
+    raw_groups = claims.get("cognito:groups")
+    groups = tuple(
+        str(g).strip() for g in raw_groups if str(g).strip()
+    ) if isinstance(raw_groups, list) else ()
+    custom_operator = str(
+        claims.get("custom:operator", "") or "").strip().lower()
+    operator_claim = (
+        "operator" in groups
+        or custom_operator in ("true", "1", "operator"))
+
     return CognitoIdentity(
         sub=sub,
         email=email,
@@ -434,6 +452,8 @@ def verify_id_token(
         issued_at=issued_at,
         expires_at=expires_at,
         auth_time=auth_time,
+        groups=groups,
+        operator_claim=operator_claim,
     )
 
 

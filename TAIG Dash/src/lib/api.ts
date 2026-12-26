@@ -4637,3 +4637,52 @@ export function setLiveMode(v: boolean) {
   health.live = v;
   (health as any).live = v;
 }
+
+// Phase-1 operator panels (2026-12-26): counts/status only behind a
+// server-verified Cognito `operator` claim. The ID token travels in its
+// own header; the server verifies signature/audience/issuer/expiry/claim
+// on every request and answers 404 to everyone else. The client-side
+// operator-mode toggle is cosmetic and opens nothing here. A 404 throws
+// `operator-panel-not-found` so the page renders plain not-found.
+export const OPERATOR_PANEL_IDS = [
+  "flow-split",
+  "simulation",
+  "dec28-readouts",
+  "generation-loops",
+  "bf1-shadow",
+  "scalping-collector",
+  "register-snapshot",
+] as const;
+
+export type OperatorPanelId = (typeof OPERATOR_PANEL_IDS)[number];
+
+export interface OperatorPanelPayload {
+  panel: OperatorPanelId;
+  as_of: string | number | null;
+  source: string;
+  freshness: "fresh" | "stale" | "unavailable" | "fixed";
+  stale_after_seconds: number | null;
+  data: Record<string, unknown> | null;
+  unavailable_reason?: string;
+}
+
+export async function fetchOperatorPanel(
+  panel: OperatorPanelId,
+): Promise<OperatorPanelPayload> {
+  const { currentIdToken } = await import("./cognito");
+  let idToken: string;
+  try {
+    idToken = await currentIdToken();
+  } catch {
+    throw new Error("operator-panel-not-found");
+  }
+  const res = await fetch(`${getApiBaseUrl()}/operator/panels/${panel}`, {
+    method: "GET",
+    headers: { "X-Cognito-Id-Token": idToken },
+    cache: "no-store",
+    signal: AbortSignal.timeout(30000),
+  });
+  if (res.status === 404) throw new Error("operator-panel-not-found");
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return (await res.json()) as OperatorPanelPayload;
+}

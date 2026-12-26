@@ -44,6 +44,7 @@ from learning import experience as learning_experience
 from learning.experience import ledger
 from learning.performance import attributor
 from operations.alerts import alerts
+from operations import operator_panels
 
 
 log = get_logger("operations.api")
@@ -750,6 +751,75 @@ def _reject_without_session(request: Request):
                             content={"detail": exc.detail,
                                      "enforcement": "TRADERAIG_AUTH=1"})
     return None
+
+
+# ---------------------------------------------------------------------------
+# Phase-1 operator panels (2026-12-26): counts/status only, operator claim
+# ---------------------------------------------------------------------------
+#
+# Seven GET-only panels behind a Cognito `operator` claim verified
+# server-side on EVERY request (signature, audience, issuer, expiry, claim
+# -- governance.cognito_auth). Everyone else receives 404, never 403/401:
+# public, registered, account owner, admin without the claim, a local
+# session alone, the machine service token, and anyone flipping the
+# client-side localStorage operator-mode toggle, which opens nothing here.
+# Non-GET methods are 404 too, not 405. Payloads are closed-schema
+# counts/status from operations.operator_panels (snapshot-count pattern;
+# no trading-device connection), served no-store. There is deliberately
+# no order/clearance/consent/parameter route in this prefix at all.
+
+_OPERATOR_PANEL_ACCESS = {"served": 0, "refused_404": 0}
+
+
+def _operator_panel_denied() -> JSONResponse:
+    _OPERATOR_PANEL_ACCESS["refused_404"] += 1
+    log.info("operator panel refused 404 (total %d)",
+             _OPERATOR_PANEL_ACCESS["refused_404"])
+    return JSONResponse(status_code=404, content={"detail": "not_found"},
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.get("/operator/panels/{panel}")
+def operator_panel(panel: str, request: Request):
+    token = request.headers.get("x-cognito-id-token", "").strip()
+    if not token:
+        return _operator_panel_denied()
+    try:
+        identity_claim = cognito_auth.verify_id_token(token)
+    except cognito_auth.CognitoAuthError:
+        return _operator_panel_denied()
+    if not identity_claim.operator_claim:
+        return _operator_panel_denied()
+    payload = operator_panels.panel_payload(panel)
+    if payload is None:
+        return _operator_panel_denied()
+    bad_key = operator_panels.validate_payload(panel, payload)
+    if bad_key:
+        # Structural last gate: a payload carrying a forbidden key is a
+        # producer bug; fail the panel closed by name, never serve it.
+        payload = {
+            "panel": panel, "as_of": payload.get("as_of"),
+            "source": payload.get("source"),
+            "freshness": "unavailable",
+            "stale_after_seconds": payload.get("stale_after_seconds"),
+            "data": None,
+            "unavailable_reason": f"payload_forbidden_key:{bad_key}",
+        }
+    _OPERATOR_PANEL_ACCESS["served"] += 1
+    log.info("operator panel served panel=%s sub=%s", panel,
+             identity_claim.sub)
+    return JSONResponse(content=payload,
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.post("/operator/panels/{panel}")
+@app.put("/operator/panels/{panel}")
+@app.patch("/operator/panels/{panel}")
+@app.delete("/operator/panels/{panel}")
+def operator_panel_non_get(panel: str):
+    # Read-only structurally: a write method is indistinguishable from a
+    # nonexistent path.
+    return _operator_panel_denied()
 
 
 # ---------------------------------------------------------------------------

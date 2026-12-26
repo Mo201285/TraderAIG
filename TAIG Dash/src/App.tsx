@@ -7,6 +7,9 @@ import type { Language, User, UserMode } from "./types";
 
 const LoginPage = lazy(() => import("./components/LoginPage"));
 const OnboardingPage = lazy(() => import("./components/pages/OnboardingPage"));
+const OperatorPanelsPage = lazy(
+  () => import("./components/pages/OperatorPanelsPage"),
+);
 
 type Screen = "landing" | "login" | "onboarding" | "shell";
 
@@ -113,6 +116,20 @@ export default function App() {
   }, []);
 
   const toggleLang = () => setLang((l) => (l === "en" ? "ar" : "en"));
+
+  // Phase-1 operator panels: unlisted path, not in public navigation. The
+  // page itself grants nothing -- the API verifies the Cognito operator
+  // claim server-side per request and 404s everyone else, and the page
+  // renders that 404 as plain not-found.
+  if (window.location.pathname.replace(/\/$/, "") === "/operator") {
+    return (
+      <Suspense
+        fallback={<LoadingState label={lang === "ar" ? "جارٍ التحميل…" : "Loading…"} lang={lang} />}
+      >
+        <OperatorPanelsPage lang={lang} />
+      </Suspense>
+    );
+  }
 
   if (restoring) {
     return (

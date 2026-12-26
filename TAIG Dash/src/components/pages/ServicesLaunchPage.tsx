@@ -96,7 +96,7 @@ const UI = {
     gatesTitle: "بوابات الإطلاق التجاري",
     gates: [
       "حافة مثبتة: ثلاث استراتيجيات إنتاج على الأقل بقياس حي، أو قرار مسجل بالمراقبة والتوصيات فقط",
-      "قياس 20 ديسمبر وقراءة اتساع الحافة قبل أي دعوة",
+      "قراءات 28 ديسمبر وقراءة اتساع الحافة قبل أي دعوة",
       "تجربة عشرة مستخدمين مقاسة ببواباتها قبل التوسع",
       "سياسات قانونية مراجعة قبل أي دفع",
       "تجهيز دفع حقيقي وقرار تسعير معلن",
@@ -147,7 +147,7 @@ const UI = {
     gatesTitle: "Commercial launch gates",
     gates: [
       "Proven edge: at least three production strategies with live measurement, or a recorded monitoring/recommendations-only decision",
-      "20 December measurement and edge-breadth reading before any invitation",
+      "28 December readouts and edge-breadth reading before any invitation",
       "Measured ten-user pilot behind its gates before expansion",
       "Legally reviewed policies before any payment",
       "Real payment provisioning and an announced pricing decision",

@@ -46,19 +46,28 @@ interface AccountRegister {
   new?: RegisterCard[];
   finished?: RegisterCard[];
   counts?: { new?: number; finished?: number };
+  // Schema 3 public snapshot: counts/status only, no card detail.
+  status_counts?: {
+    new?: Record<string, number>;
+    finished?: Record<string, number>;
+  };
 }
 
 interface Snapshot {
+  snapshot_schema?: number;
   generated_at?: string;
   stale_after_seconds?: number;
   accounts?: Record<string, AccountRegister>;
+  under_review_count?: number;
+  problems_count?: number;
+  problems_reasons?: string[];
 }
 
 const UI: Record<string, Record<string, string>> = {
   en: {
     page: "Recommendations Register",
     subtitle:
-      "Every issued recommendation and its settled outcome, per account — refreshed from the published snapshot every five minutes. Accounts are shown under aliases and never combined.",
+      "Recommendation counts and statuses per account — refreshed from the published snapshot every five minutes. Card detail stays in the authenticated register; accounts are shown under aliases and never combined.",
     newTab: "New",
     finishedTab: "Finished",
     refresh: "Refresh",
@@ -84,11 +93,15 @@ const UI: Record<string, Record<string, string>> = {
     deviceOnly: "on device only",
     readiness: "Readiness",
     unknown: "Unknown",
+    summaryOnly:
+      "Public snapshot: counts and statuses only. Entry, stop, target and outcome detail is in the authenticated register, not published here.",
+    underReview: "Under review",
+    snapshotProblem: "Snapshot note",
   },
   ar: {
     page: "سجل التوصيات",
     subtitle:
-      "كل توصية صادرة ونتيجتها المستقرة، لكل حساب على حدة — تُحدَّث من اللقطة المنشورة كل خمس دقائق. تظهر الحسابات بأسماء مستعارة ولا تُجمع أبداً.",
+      "عدّ التوصيات وحالاتها لكل حساب على حدة — تُحدَّث من اللقطة المنشورة كل خمس دقائق. تفاصيل البطاقات تبقى في السجل المصادق عليه؛ تظهر الحسابات بأسماء مستعارة ولا تُجمع أبداً.",
     newTab: "جديدة",
     finishedTab: "منتهية",
     refresh: "تحديث",
@@ -114,6 +127,10 @@ const UI: Record<string, Record<string, string>> = {
     deviceOnly: "على الجهاز فقط",
     readiness: "الجاهزية",
     unknown: "غير معروف",
+    summaryOnly:
+      "اللقطة العامة: عدّ وحالات فقط. تفاصيل الدخول والوقف والهدف والنتيجة في السجل المصادق عليه، ولا تُنشر هنا.",
+    underReview: "قيد المراجعة",
+    snapshotProblem: "ملاحظة اللقطة",
   },
 };
 
@@ -278,6 +295,19 @@ export default function RegisterPage({ lang }: { lang: Language }) {
         </div>
       )}
 
+      {snapshot && (snapshot.under_review_count !== undefined || (snapshot.problems_count ?? 0) > 0) && (
+        <div style={{ fontSize: "0.75rem", color: "var(--muted-foreground)", marginBottom: "1rem" }}>
+          {snapshot.under_review_count !== undefined && (
+            <span>{t.underReview}: {snapshot.under_review_count}</span>
+          )}
+          {(snapshot.problems_count ?? 0) > 0 && (
+            <span>
+              {" · "}{t.snapshotProblem}: {(snapshot.problems_reasons ?? []).join(", ") || snapshot.problems_count}
+            </span>
+          )}
+        </div>
+      )}
+
       {loading && !snapshot && <div style={{ color: "var(--muted-foreground)" }}>{t.loading}</div>}
       {failed && !snapshot && (
         <Card style={{ padding: "1rem", color: "#f59e0b" }}>{t.unavailable}</Card>
@@ -305,7 +335,27 @@ export default function RegisterPage({ lang }: { lang: Language }) {
                 <SectionLabel lang={lang}>
                   {alias} — {tab === "new" ? t.newTab : t.finishedTab}: {count}
                 </SectionLabel>
-                {cards.length === 0 ? (
+                {cards.length === 0 && account.status_counts ? (
+                  <Card style={{ padding: "0.9rem 1rem" }}>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
+                      {Object.entries(account.status_counts[tab] ?? {}).map(([status, n]) => (
+                        <StateChip
+                          key={status}
+                          label={`${status}: ${n}`}
+                          color={STATUS_COLOR[status] ?? "var(--muted-foreground)"}
+                        />
+                      ))}
+                      {Object.keys(account.status_counts[tab] ?? {}).length === 0 && (
+                        <span style={{ color: "var(--muted-foreground)", fontSize: "0.85rem" }}>
+                          {tab === "new" ? t.emptyNew : t.emptyFinished}
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ color: "var(--muted-foreground)", fontSize: "0.8rem" }}>
+                      {t.summaryOnly}
+                    </div>
+                  </Card>
+                ) : cards.length === 0 ? (
                   <div style={{ color: "var(--muted-foreground)", fontSize: "0.85rem" }}>
                     {tab === "new" ? t.emptyNew : t.emptyFinished}
                   </div>

@@ -6,16 +6,16 @@
     {
       "url": "https://www.bls.gov/schedule/2026/12_sched_list.htm",
       "last_modified": "2026-12-07",
-      "crawled_at": "2026-12-21T10:18:00+00:00"
+      "crawled_at": "2026-12-28T07:01:00+00:00"
     },
     {
       "url": "https://www.bls.gov/schedule/2027/home.htm",
       "last_modified": "2026-11-09",
-      "crawled_at": "2026-12-21T10:18:00+00:00"
+      "crawled_at": "2026-12-28T07:01:00+00:00"
     }
   ],
   "licence": "Public domain (U.S. Government work); cite BLS; not endorsed by BLS",
-  "retrieved_at": "2026-12-21T10:18:00+00:00",
+  "retrieved_at": "2026-12-28T07:01:00+00:00",
   "refresh_cadence_days": 7,
   "snapshot_max_age_days": 10,
   "completeness": {
@@ -39,7 +39,7 @@
       "Productivity and Costs": 8
     },
     "problems": [],
-    "coverage": "USD high+medium BLS releases, 2027 full year; 2026-12-21..31 has no high/medium release"
+    "coverage": "USD high+medium BLS releases, 2027 full year; 2026-12-28..31 has no high/medium release"
   },
   "events": [
     {
@@ -763,5 +763,5 @@
       "actual": null
     }
   ],
-  "sha256": "207da4eaec6513ddd94680aa9838594d685610cef4dee13489a63556f1e3e061"
+  "sha256": "cbb8e28d41edc8d35d6d53da8a69e265fb8af9c568a240b845fc146122ce488e"
 }

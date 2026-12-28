@@ -27,7 +27,7 @@ from risk.news_calendar import (
 from risk.trading_windows import CalendarSnapshot, NewsEvent
 
 UTC = timezone.utc
-RETRIEVED = datetime(2026, 12, 21, 10, 18, tzinfo=UTC)
+RETRIEVED = datetime(2026, 12, 28, 7, 1, tzinfo=UTC)
 # Employment Situation 2027-01-08 08:30 ET = 13:30 UTC.
 NFP = datetime(2027, 1, 8, 13, 30, tzinfo=UTC)
 

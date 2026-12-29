@@ -18,6 +18,7 @@ are the security contract, not the rendering:
 from __future__ import annotations
 
 import json
+import logging
 import time
 
 import pytest
@@ -28,6 +29,7 @@ import jwt
 
 from governance import cognito_auth
 from governance.auth import auth as auth_svc
+from operations import api as api_module
 from operations import operator_panels
 from operations.api import app
 
@@ -251,3 +253,70 @@ def test_panel_path_own_auth_policy():
         "POST", "/operator/panels/flow-split") is False
     assert auth_svc.service_token_allowed(
         "GET", "/operator/panels/flow-split") is False
+
+
+# --- Coded refusal reasons (2026-12-26 repair carried into the repo) ---
+# The response stays an indistinguishable 404; only a coded reason is
+# logged server-side. Neither the token nor any identity (sub/email/groups)
+# may appear in the log, on refusal or on serve.
+
+@pytest.fixture()
+def refusal_log(caplog):
+    api_module._OPERATOR_PANEL_ACCESS.clear()
+    api_module._OPERATOR_PANEL_ACCESS.update({"served": 0, "refused_404": 0})
+    with caplog.at_level(logging.INFO):
+        yield caplog
+
+
+def test_refusal_reason_no_token_coded_and_identity_free(
+        client, refusal_log):
+    assert client.get("/operator/panels/flow-split").status_code == 404
+    assert "reason=no_token" in refusal_log.text
+    assert api_module._OPERATOR_PANEL_ACCESS["no_token"] == 1
+
+
+def test_refusal_reason_verify_failed_coded(client, refusal_log):
+    response = client.get(
+        "/operator/panels/flow-split",
+        headers={"X-Cognito-Id-Token": "not-a-token"})
+    assert response.status_code == 404
+    assert "reason=verify_failed" in refusal_log.text
+    assert "not-a-token" not in refusal_log.text
+
+
+def test_refusal_reason_no_claim_coded(client, signing_key, refusal_log):
+    token = _token(signing_key, groups=["registered"])
+    response = client.get(
+        "/operator/panels/flow-split",
+        headers={"X-Cognito-Id-Token": token})
+    assert response.status_code == 404
+    assert "reason=no_claim" in refusal_log.text
+    assert "operator-sub" not in refusal_log.text
+    assert "operator@example.com" not in refusal_log.text
+
+
+def test_refusal_reason_unknown_panel_and_non_get_not_found(
+        client, signing_key, refusal_log):
+    token = _token(signing_key, groups=["operator"])
+    assert client.get(
+        "/operator/panels/nope",
+        headers={"X-Cognito-Id-Token": token}).status_code == 404
+    assert client.post("/operator/panels/flow-split").status_code == 404
+    assert refusal_log.text.count("reason=not_found") == 2
+
+
+def test_served_log_carries_no_identity(client, signing_key, refusal_log):
+    token = _token(signing_key, groups=["operator"])
+    response = client.get(
+        "/operator/panels/simulation",
+        headers={"X-Cognito-Id-Token": token})
+    assert response.status_code == 200
+    assert "operator panel served panel=simulation" in refusal_log.text
+    assert "operator-sub" not in refusal_log.text
+    assert token not in refusal_log.text
+
+
+def test_unknown_refusal_reason_coerced_never_logged(refusal_log):
+    api_module._operator_panel_denied("evil-identity")
+    assert "evil-identity" not in refusal_log.text
+    assert "reason=not_found" in refusal_log.text

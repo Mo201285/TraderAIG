@@ -769,12 +769,21 @@ def _reject_without_session(request: Request):
 # no order/clearance/consent/parameter route in this prefix at all.
 
 _OPERATOR_PANEL_ACCESS = {"served": 0, "refused_404": 0}
+# Coded refusal reasons for server-side diagnosis only (2026-12-26): the
+# response stays an indistinguishable 404, and neither the token nor any
+# identity (sub/email/groups) is ever logged -- only the code and counts.
+_OPERATOR_PANEL_REFUSAL_REASONS = frozenset(
+    {"no_token", "verify_failed", "no_claim", "not_found"})
 
 
-def _operator_panel_denied() -> JSONResponse:
+def _operator_panel_denied(reason: str = "not_found") -> JSONResponse:
+    if reason not in _OPERATOR_PANEL_REFUSAL_REASONS:
+        reason = "not_found"
     _OPERATOR_PANEL_ACCESS["refused_404"] += 1
-    log.info("operator panel refused 404 (total %d)",
-             _OPERATOR_PANEL_ACCESS["refused_404"])
+    _OPERATOR_PANEL_ACCESS[reason] = _OPERATOR_PANEL_ACCESS.get(reason, 0) + 1
+    log.info("operator panel refused 404 reason=%s (total %d, reason_total %d)",
+             reason, _OPERATOR_PANEL_ACCESS["refused_404"],
+             _OPERATOR_PANEL_ACCESS[reason])
     return JSONResponse(status_code=404, content={"detail": "not_found"},
                         headers={"Cache-Control": "no-store"})
 
@@ -783,13 +792,13 @@ def _operator_panel_denied() -> JSONResponse:
 def operator_panel(panel: str, request: Request):
     token = request.headers.get("x-cognito-id-token", "").strip()
     if not token:
-        return _operator_panel_denied()
+        return _operator_panel_denied("no_token")
     try:
         identity_claim = cognito_auth.verify_id_token(token)
     except cognito_auth.CognitoAuthError:
-        return _operator_panel_denied()
+        return _operator_panel_denied("verify_failed")
     if not identity_claim.operator_claim:
-        return _operator_panel_denied()
+        return _operator_panel_denied("no_claim")
     payload = operator_panels.panel_payload(panel)
     if payload is None:
         return _operator_panel_denied()
@@ -806,8 +815,7 @@ def operator_panel(panel: str, request: Request):
             "unavailable_reason": f"payload_forbidden_key:{bad_key}",
         }
     _OPERATOR_PANEL_ACCESS["served"] += 1
-    log.info("operator panel served panel=%s sub=%s", panel,
-             identity_claim.sub)
+    log.info("operator panel served panel=%s", panel)
     return JSONResponse(content=payload,
                         headers={"Cache-Control": "no-store"})
 

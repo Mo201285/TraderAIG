@@ -101,7 +101,7 @@ def generation_loops_panel(goal: str | None = None):
     hf = hidden_files(goal)
     bf = latest_summary(
         f"{hf}/brightfunded-sealed-generation/run*-summary.json",
-        r"/run(\d+)-summary\.json$")
+        r"run(\d+)-summary\.json$")
     bf_empty = bf.get("slots_empty")
     bf_slots_empty = (sum(bf_empty.values())
                       if isinstance(bf_empty, dict) else None)

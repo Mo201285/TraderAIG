@@ -18,7 +18,6 @@ are the security contract, not the rendering:
 from __future__ import annotations
 
 import json
-import logging
 import time
 
 import pytest
@@ -260,12 +259,28 @@ def test_panel_path_own_auth_policy():
 # logged server-side. Neither the token nor any identity (sub/email/groups)
 # may appear in the log, on refusal or on serve.
 
+class _RecordingLog:
+    """Stand-in for operations.api's AsyncLogger (propagate=False, so
+    caplog cannot see its records): records formatted messages only."""
+
+    def __init__(self):
+        self.messages = []
+
+    def info(self, msg, *args):
+        self.messages.append(msg % args if args else msg)
+
+    @property
+    def text(self):
+        return "\n".join(self.messages)
+
+
 @pytest.fixture()
-def refusal_log(caplog):
+def refusal_log(monkeypatch):
     api_module._OPERATOR_PANEL_ACCESS.clear()
     api_module._OPERATOR_PANEL_ACCESS.update({"served": 0, "refused_404": 0})
-    with caplog.at_level(logging.INFO):
-        yield caplog
+    recording = _RecordingLog()
+    monkeypatch.setattr(api_module, "log", recording)
+    return recording
 
 
 def test_refusal_reason_no_token_coded_and_identity_free(

@@ -74,11 +74,15 @@ def test_mask_login_short():
 def _db_store():
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
 
     from operations.site_phase2 import DbPhase2Store
     from persistence import models_site_phase2
     from persistence.db import Base
-    engine = create_engine("sqlite://")
+    # StaticPool: one shared in-memory DB across the TestClient thread.
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False},
+        poolclass=StaticPool)
     Base.metadata.create_all(
         bind=engine,
         tables=[models_site_phase2.SitePhase2MonitoringAccount.__table__])

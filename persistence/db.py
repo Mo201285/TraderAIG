@@ -396,6 +396,7 @@ def _register_models() -> None:
     from . import models_offers  # noqa: F401  (register models)
     from . import models_onboarding  # noqa: F401  (register models)
     from . import models_trades  # noqa: F401  (register models)
+    from . import models_site_phase2  # noqa: F401  (register models)
 
 
 def ensure_schema() -> None:

@@ -130,6 +130,14 @@ PUBLIC_REDIRECT_PATHS = frozenset({
 # first: a 401 would announce the surface the 404 exists to hide.
 OPERATOR_PANEL_PREFIX = "/operator/panels"
 
+# Site phase 2 «حساباتي والمراقبة» (2027-01-01): own-auth owner routes.
+# The handler verifies a Cognito ID token server-side on EVERY request
+# and answers an indistinguishable 404 to everyone else (no token, bad
+# token, non-owner, machine service token). Registration is monitoring
+# only and grants no clearance/consent/Algo. Session middleware must not
+# 401 the prefix first, for the same reason as the operator panels.
+MY_ACCOUNTS_PREFIX = "/my/accounts"
+
 WEBHOOK_PREFIX = "/webhooks"
 WEBHOOK_OPEN_EXCLUDES = frozenset({"/webhooks/deliveries"})
 
@@ -764,6 +772,11 @@ class AuthService:
             # Own-auth: handler verifies the Cognito operator claim and
             # answers 404 otherwise (see OPERATOR_PANEL_PREFIX note).
             return False
+        if clean == MY_ACCOUNTS_PREFIX or clean.startswith(
+                MY_ACCOUNTS_PREFIX + "/"):
+            # Own-auth: handler verifies the Cognito token and owner
+            # scope, answering 404 otherwise (see MY_ACCOUNTS_PREFIX).
+            return False
         if clean == WEBHOOK_PREFIX or (
                 clean.startswith(WEBHOOK_PREFIX + "/")
                 and clean not in WEBHOOK_OPEN_EXCLUDES):
@@ -800,6 +813,10 @@ class AuthService:
                 OPERATOR_PANEL_PREFIX + "/"):
             # The machine token is never an operator. Panels require a
             # server-verified Cognito operator claim, full stop.
+            return False
+        if clean == MY_ACCOUNTS_PREFIX or clean.startswith(
+                MY_ACCOUNTS_PREFIX + "/"):
+            # The machine token is never an account owner either.
             return False
         if method.upper() in ("GET", "HEAD", "OPTIONS"):
             return True

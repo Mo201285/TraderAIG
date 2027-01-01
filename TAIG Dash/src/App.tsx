@@ -10,6 +10,9 @@ const OnboardingPage = lazy(() => import("./components/pages/OnboardingPage"));
 const OperatorPanelsPage = lazy(
   () => import("./components/pages/OperatorPanelsPage"),
 );
+const MyAccountsMonitoringPage = lazy(
+  () => import("./components/pages/MyAccountsMonitoringPage"),
+);
 
 type Screen = "landing" | "login" | "onboarding" | "shell";
 
@@ -121,6 +124,19 @@ export default function App() {
   // page itself grants nothing -- the API verifies the Cognito operator
   // claim server-side per request and 404s everyone else, and the page
   // renders that 404 as plain not-found.
+  // Site phase 2 «حساباتي والمراقبة»: owner-only monitoring accounts.
+  // The page grants nothing -- the API verifies the Cognito token and
+  // owner scope server-side per request and 404s everyone else.
+  if (window.location.pathname.replace(/\/$/, "") === "/my-accounts") {
+    return (
+      <Suspense
+        fallback={<LoadingState label={lang === "ar" ? "جارٍ التحميل…" : "Loading…"} lang={lang} />}
+      >
+        <MyAccountsMonitoringPage />
+      </Suspense>
+    );
+  }
+
   if (window.location.pathname.replace(/\/$/, "") === "/operator") {
     return (
       <Suspense

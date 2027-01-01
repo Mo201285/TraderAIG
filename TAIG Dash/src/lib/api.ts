@@ -4686,3 +4686,80 @@ export async function fetchOperatorPanel(
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return (await res.json()) as OperatorPanelPayload;
 }
+
+// Site phase 2 «حساباتي والمراقبة» (2027-01-01): owner-only monitoring
+// accounts. The Cognito ID token travels in its own header; the server
+// verifies it and the owner scope on every request and answers an
+// indistinguishable 404 to everyone else. Registration is monitoring
+// only -- no clearance, consent, Algo, signals or prices.
+export interface MonitoringAccountView {
+  account_ref: string;
+  alias: string;
+  platform: "mt5" | "cex";
+  server: string;
+  login_masked: string;
+  status: "monitoring_only" | "identity_unverified" | "unavailable";
+  monitoring_only: true;
+  clearance: [];
+  live_consent: "not_granted";
+  snapshot: {
+    open_positions_count: number;
+    pending_orders_count: number;
+    as_of: string;
+    source: string;
+  } | null;
+}
+
+async function myAccountsFetch(
+  method: "GET" | "POST" | "DELETE",
+  path: string,
+  body?: unknown,
+): Promise<Response> {
+  const { currentIdToken } = await import("./cognito");
+  let idToken: string;
+  try {
+    idToken = await currentIdToken();
+  } catch {
+    throw new Error("my-accounts-not-found");
+  }
+  const res = await fetch(`${getApiBaseUrl()}${path}`, {
+    method,
+    headers: {
+      "X-Cognito-Id-Token": idToken,
+      "Content-Type": "application/json",
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    cache: "no-store",
+    signal: AbortSignal.timeout(30000),
+  });
+  if (res.status === 404) throw new Error("my-accounts-not-found");
+  return res;
+}
+
+export async function fetchMyAccounts(): Promise<MonitoringAccountView[]> {
+  const res = await myAccountsFetch("GET", "/my/accounts");
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = (await res.json()) as { accounts: MonitoringAccountView[] };
+  return data.accounts;
+}
+
+export async function registerMyAccount(input: {
+  alias: string;
+  platform: "mt5" | "cex";
+  server: string;
+  login: string;
+  secret?: string;
+}): Promise<MonitoringAccountView> {
+  const res = await myAccountsFetch("POST", "/my/accounts", input);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = (await res.json()) as { account: MonitoringAccountView };
+  return data.account;
+}
+
+export async function deleteMyAccount(accountRef: string): Promise<void> {
+  const res = await myAccountsFetch(
+    "DELETE",
+    `/my/accounts/${encodeURIComponent(accountRef)}`,
+  );
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+}

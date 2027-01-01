@@ -100,7 +100,8 @@ def test_submit_creates_pending_request(cr_reset):
     store = ChangeRequestStore()
     cr = store.submit("promote", "s0", "passed 8/10 slots")
     assert cr.status == "pending"
-    assert cr.id.startswith("2026")
+    from datetime import datetime, timezone
+    assert cr.id.startswith(datetime.now(timezone.utc).strftime("%Y%m%d"))
     assert store.get(cr.id) is cr
     row = cr.as_dict()
     assert row["kind"] == "promote" and row["target"] == "s0"

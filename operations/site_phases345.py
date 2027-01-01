@@ -19,7 +19,7 @@ registered audiences; registered items never reach public.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 VISIBILITIES = ("public", "registered", "operator")

@@ -4763,3 +4763,102 @@ export async function deleteMyAccount(accountRef: string): Promise<void> {
   );
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
 }
+
+// Site phases 3-5 (2027-01-01): reports / chart honesty / launch
+// status. GET-only closed-schema payloads; audience (public /
+// registered / operator) is resolved server-side from the Cognito
+// token, never from client state. No prices, orders, clearance or
+// consent exist on these surfaces; missing data renders «غير متاح».
+export interface SiteReportView {
+  report_id: string;
+  kind: "daily" | "weekly" | "recommendation" | "conference";
+  title_ar: string;
+  visibility: "public" | "registered" | "operator";
+  status: "current" | "stale" | "corrected";
+  source: string;
+  as_of: string | null;
+  stale_after_seconds: number | null;
+  correction_of: string | null;
+  summary_ar: string | null;
+}
+
+export interface SiteReportsPayload {
+  audience: "public" | "registered" | "operator";
+  reports: SiteReportView[];
+  count: number;
+  freshness: "fresh" | "stale" | "unavailable";
+  unavailable_reason: string | null;
+  as_of: string;
+  source: string;
+}
+
+export interface ChartLayerView {
+  layer_id: string;
+  label_ar: string;
+  source: string;
+  as_of: string | null;
+  age_seconds: number | null;
+  stale_after_seconds: number | null;
+  freshness: "fresh" | "stale" | "unavailable";
+  inferred: boolean;
+  truth_claim: false;
+  measured_need: boolean;
+  enabled: boolean;
+}
+
+export interface ChartHonestyPayload {
+  layers: ChartLayerView[];
+  count: number;
+  freshness: "fresh" | "stale" | "unavailable";
+  unavailable_reason: string | null;
+  clean_by_default: true;
+  as_of: string;
+  source: string;
+}
+
+export interface LaunchStatusPayload {
+  status_ar: string;
+  production_strategies: 0;
+  survivors: 0;
+  holdout_opened: false;
+  generation_slots_empty: true;
+  bf1: "shadow_only";
+  entitlements_enabled: false;
+  activation_available: false;
+  clearance: [];
+  live_consent: "not_granted";
+  promise: null;
+  as_of: string;
+  source: string;
+  freshness: "fixed";
+}
+
+async function sitePhasesFetch<T>(path: string): Promise<T> {
+  const headers: Record<string, string> = {};
+  try {
+    const { currentIdToken } = await import("./cognito");
+    headers["X-Cognito-Id-Token"] = await currentIdToken();
+  } catch {
+    // No session: public layer only, resolved server-side.
+  }
+  const res = await fetch(`${getApiBaseUrl()}${path}`, {
+    method: "GET",
+    headers,
+    cache: "no-store",
+    signal: AbortSignal.timeout(30000),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return (await res.json()) as T;
+}
+
+export function fetchSiteReports(): Promise<SiteReportsPayload> {
+  return sitePhasesFetch<SiteReportsPayload>("/site/reports");
+}
+
+export function fetchChartHonesty(): Promise<ChartHonestyPayload> {
+  return sitePhasesFetch<ChartHonestyPayload>("/site/chart-honesty");
+}
+
+export function fetchLaunchStatus(): Promise<LaunchStatusPayload> {
+  return sitePhasesFetch<LaunchStatusPayload>("/site/launch-status");
+}

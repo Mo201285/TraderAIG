@@ -13,6 +13,21 @@ const OperatorPanelsPage = lazy(
 const MyAccountsMonitoringPage = lazy(
   () => import("./components/pages/MyAccountsMonitoringPage"),
 );
+const ReportsPage = lazy(() =>
+  import("./components/pages/SitePhases345Pages").then((m) => ({
+    default: m.ReportsPage,
+  })),
+);
+const ChartHonestyPage = lazy(() =>
+  import("./components/pages/SitePhases345Pages").then((m) => ({
+    default: m.ChartHonestyPage,
+  })),
+);
+const LaunchStatusPage = lazy(() =>
+  import("./components/pages/SitePhases345Pages").then((m) => ({
+    default: m.LaunchStatusPage,
+  })),
+);
 
 type Screen = "landing" | "login" | "onboarding" | "shell";
 
@@ -133,6 +148,24 @@ export default function App() {
         fallback={<LoadingState label={lang === "ar" ? "جارٍ التحميل…" : "Loading…"} lang={lang} />}
       >
         <MyAccountsMonitoringPage />
+      </Suspense>
+    );
+  }
+
+  // Site phases 3-5: reports / chart honesty / launch status. Pages
+  // grant nothing -- audience and payloads are resolved server-side,
+  // and there are no prices, activation, clearance or consent here.
+  const phasePath = window.location.pathname.replace(/\/$/, "");
+  if (phasePath === "/reports" || phasePath === "/chart-honesty"
+      || phasePath === "/launch-status") {
+    const Page = phasePath === "/reports" ? ReportsPage
+      : phasePath === "/chart-honesty" ? ChartHonestyPage
+      : LaunchStatusPage;
+    return (
+      <Suspense
+        fallback={<LoadingState label={lang === "ar" ? "جارٍ التحميل…" : "Loading…"} lang={lang} />}
+      >
+        <Page />
       </Suspense>
     );
   }

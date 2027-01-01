@@ -44,7 +44,7 @@ from learning import experience as learning_experience
 from learning.experience import ledger
 from learning.performance import attributor
 from operations.alerts import alerts
-from operations import operator_panels
+from operations import operator_panels, site_phase2
 
 
 log = get_logger("operations.api")
@@ -828,6 +828,98 @@ def operator_panel_non_get(panel: str):
     # Read-only structurally: a write method is indistinguishable from a
     # nonexistent path.
     return _operator_panel_denied()
+
+
+# ---------------------------------------------------------------------------
+# Site phase 2 «حساباتي والمراقبة» (2027-01-01): owner-only monitoring
+# ---------------------------------------------------------------------------
+#
+# Owner-scoped monitoring accounts behind a Cognito ID token verified
+# server-side on EVERY request (governance.cognito_auth); the owner is
+# the token subject. Everyone else -- no token, bad token, non-owner,
+# machine service token -- receives an indistinguishable 404, never
+# 401/403. Registration is monitoring only: clearance [] and live
+# consent not_granted are constants, the login is stored masked with a
+# duplicate fingerprint only, and any secret is dropped unstored. There
+# is deliberately no order/clearance/consent/Algo route in this prefix,
+# and no browser-to-device/MT5 connection. Served no-store.
+
+_SITE_PHASE2_STORE = None
+
+
+def _site_phase2_store():
+    global _SITE_PHASE2_STORE
+    if _SITE_PHASE2_STORE is None:
+        _SITE_PHASE2_STORE = site_phase2.DbPhase2Store()
+    return _SITE_PHASE2_STORE
+
+
+def _my_accounts_identity(request: Request):
+    token = request.headers.get("x-cognito-id-token", "").strip()
+    if not token:
+        return None
+    try:
+        return cognito_auth.verify_id_token(token)
+    except cognito_auth.CognitoAuthError:
+        return None
+
+
+def _my_accounts_response(status: int, payload: Dict) -> JSONResponse:
+    return JSONResponse(status_code=status, content=payload,
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.get("/my/accounts")
+def my_accounts_list(request: Request):
+    identity_claim = _my_accounts_identity(request)
+    if identity_claim is None:
+        return _my_accounts_response(404, {"detail": "not_found"})
+    status, payload = _site_phase2_store().list_mine(identity_claim.sub)
+    return _my_accounts_response(status, payload)
+
+
+@app.post("/my/accounts")
+def my_accounts_register(payload: Dict, request: Request):
+    identity_claim = _my_accounts_identity(request)
+    if identity_claim is None:
+        return _my_accounts_response(404, {"detail": "not_found"})
+    status, body = _site_phase2_store().register(
+        identity_claim.sub,
+        alias=str(payload.get("alias", "")),
+        platform=str(payload.get("platform", "")),
+        server=str(payload.get("server", "")),
+        login=str(payload.get("login", "")),
+        secret=payload.get("secret"))
+    return _my_accounts_response(status, body)
+
+
+@app.get("/my/accounts/operator-counts")
+def my_accounts_operator_counts(request: Request):
+    identity_claim = _my_accounts_identity(request)
+    if identity_claim is None or not identity_claim.operator_claim:
+        return _my_accounts_response(404, {"detail": "not_found"})
+    status, payload = _site_phase2_store().operator_counts(is_operator=True)
+    return _my_accounts_response(status, payload)
+
+
+@app.get("/my/accounts/{account_ref}")
+def my_accounts_get(account_ref: str, request: Request):
+    identity_claim = _my_accounts_identity(request)
+    if identity_claim is None:
+        return _my_accounts_response(404, {"detail": "not_found"})
+    status, payload = _site_phase2_store().get_mine(
+        identity_claim.sub, account_ref)
+    return _my_accounts_response(status, payload)
+
+
+@app.delete("/my/accounts/{account_ref}")
+def my_accounts_delete(account_ref: str, request: Request):
+    identity_claim = _my_accounts_identity(request)
+    if identity_claim is None:
+        return _my_accounts_response(404, {"detail": "not_found"})
+    status, payload = _site_phase2_store().delete_mine(
+        identity_claim.sub, account_ref)
+    return _my_accounts_response(status, payload)
 
 
 # ---------------------------------------------------------------------------

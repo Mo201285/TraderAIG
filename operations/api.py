@@ -44,7 +44,7 @@ from learning import experience as learning_experience
 from learning.experience import ledger
 from learning.performance import attributor
 from operations.alerts import alerts
-from operations import operator_panels, site_phase2
+from operations import operator_panels, site_phase2, site_phases345
 
 
 log = get_logger("operations.api")
@@ -920,6 +920,62 @@ def my_accounts_delete(account_ref: str, request: Request):
     status, payload = _site_phase2_store().delete_mine(
         identity_claim.sub, account_ref)
     return _my_accounts_response(status, payload)
+
+
+# ---------------------------------------------------------------------------
+# Site phases 3-5 (2027-01-01): reports / chart honesty / launch status
+# ---------------------------------------------------------------------------
+#
+# GET-only, closed-schema, no-store. Phase 3 audience is resolved
+# server-side from the Cognito token: no/invalid token = public layer
+# only, valid token = registered, operator claim = operator. Operator
+# items never leak downward. Phase 4/5 are public honesty surfaces
+# with no account, price, order, clearance or consent data at all.
+# Non-GET methods are an indistinguishable 404. No publish, prices,
+# trading, clearance or consent is granted by any route here.
+
+_SITE_REPORT_REGISTRY = site_phases345.ReportRegistry()
+
+
+def _site_audience(request: Request) -> str:
+    identity_claim = _my_accounts_identity(request)
+    if identity_claim is None:
+        return "public"
+    return "operator" if identity_claim.operator_claim else "registered"
+
+
+@app.get("/site/reports")
+def site_reports(request: Request):
+    status, payload = _SITE_REPORT_REGISTRY.list_for(_site_audience(request))
+    return _my_accounts_response(status, payload)
+
+
+@app.get("/site/chart-honesty")
+def site_chart_honesty():
+    return _my_accounts_response(
+        200, site_phases345.chart_honesty_payload())
+
+
+@app.get("/site/launch-status")
+def site_launch_status():
+    return _my_accounts_response(
+        200, site_phases345.launch_status_payload())
+
+
+@app.post("/site/reports")
+@app.put("/site/reports")
+@app.patch("/site/reports")
+@app.delete("/site/reports")
+@app.post("/site/chart-honesty")
+@app.put("/site/chart-honesty")
+@app.patch("/site/chart-honesty")
+@app.delete("/site/chart-honesty")
+@app.post("/site/launch-status")
+@app.put("/site/launch-status")
+@app.patch("/site/launch-status")
+@app.delete("/site/launch-status")
+def site_phases345_non_get():
+    return _my_accounts_response(404, {"detail": "not_found"})
 
 
 # ---------------------------------------------------------------------------

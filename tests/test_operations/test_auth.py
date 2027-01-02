@@ -215,6 +215,23 @@ def test_the_open_path_list_is_pinned_and_no_longer_than_it_needs_to_be(client):
     for path in ("/auth/logout", "/payments/charge", "/users",
                  "/paper/engine/start", "/mt5/connect"):
         assert auth_svc.requires_session("POST", path) is True, path
+    # Site phases 3-5: exact GET paths only, pinned like OPEN_PATHS so
+    # widening the public honesty surface is seen in review. The handler
+    # resolves the audience from a Cognito token (public layer otherwise);
+    # non-GET methods and neighbouring paths stay session-gated.
+    from governance.auth import SITE_PHASES345_PATHS
+    assert set(SITE_PHASES345_PATHS) == {
+        "/site/reports",        # layered reports, audience from Cognito
+        "/site/chart-honesty",  # public chart-honesty surface, no account data
+        "/site/launch-status",  # public launch status, no prices
+    }
+    for path in SITE_PHASES345_PATHS:
+        assert auth_svc.requires_session("GET", path) is False, path
+        for method in ("POST", "PUT", "PATCH", "DELETE"):
+            assert auth_svc.requires_session(method, path) is True, (
+                method, path)
+    for path in ("/site/reports/extra", "/site/chart", "/site/admin"):
+        assert auth_svc.requires_session("GET", path) is True, path
 
 
 def test_mirror_alert_posts_are_device_authenticated():
@@ -1035,6 +1052,7 @@ def test_every_route_is_covered_by_the_policy(client):
         MY_ACCOUNTS_PREFIX,
         OPERATOR_PANEL_PREFIX,
         PUBLIC_REDIRECT_PATHS,
+        SITE_PHASES345_PATHS,
         WEBHOOK_OPEN_EXCLUDES,
         WEBHOOK_PREFIX,
         _multi_tenant,
@@ -1084,6 +1102,13 @@ def test_every_route_is_covered_by_the_policy(client):
             # Site phase 2: own-auth (Cognito token + owner scope verified
             # in handler, indistinguishable 404 otherwise); exempt from
             # the session gate is not open -- test_site_phase2 pins it.
+            return True
+        if method.upper() == "GET" and clean in SITE_PHASES345_PATHS:
+            # Site phases 3-5: public honesty surfaces, exact GET paths
+            # only; the handler resolves the audience from a Cognito
+            # token (public layer otherwise) and layers never leak
+            # downward -- test_site_phases345 pins it. Non-GET routes on
+            # the same paths stay covered by the policy.
             return True
         if clean == WEBHOOK_PREFIX or (
                 clean.startswith(WEBHOOK_PREFIX + "/")

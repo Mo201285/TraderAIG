@@ -138,6 +138,21 @@ OPERATOR_PANEL_PREFIX = "/operator/panels"
 # 401 the prefix first, for the same reason as the operator panels.
 MY_ACCOUNTS_PREFIX = "/my/accounts"
 
+# Site phases 3-5 (2027-01-01): public honesty surfaces, GET only.
+# The handler resolves the audience server-side from a Cognito ID token
+# on EVERY request (no/invalid token = public layer only, valid token =
+# registered, operator claim = operator; layers never leak downward),
+# and the payloads carry no account, price, order, clearance or consent
+# data. Session middleware must not 401 these exact GET paths first, or
+# the public layer is unreachable anonymously (proven live 2027-01-02:
+# all three answered 401). Exact paths, GET only: neighbouring paths and
+# every non-GET method stay session-gated.
+SITE_PHASES345_PATHS = frozenset({
+    "/site/reports",
+    "/site/chart-honesty",
+    "/site/launch-status",
+})
+
 WEBHOOK_PREFIX = "/webhooks"
 WEBHOOK_OPEN_EXCLUDES = frozenset({"/webhooks/deliveries"})
 
@@ -777,6 +792,11 @@ class AuthService:
             # Own-auth: handler verifies the Cognito token and owner
             # scope, answering 404 otherwise (see MY_ACCOUNTS_PREFIX).
             return False
+        if method.upper() == "GET" and clean in SITE_PHASES345_PATHS:
+            # Public honesty surfaces: handler resolves the audience
+            # from a Cognito token, public layer otherwise (see
+            # SITE_PHASES345_PATHS). Non-GET stays gated.
+            return False
         if clean == WEBHOOK_PREFIX or (
                 clean.startswith(WEBHOOK_PREFIX + "/")
                 and clean not in WEBHOOK_OPEN_EXCLUDES):
@@ -845,6 +865,7 @@ class AuthService:
                     "anything but may mutate only its rails",
             "open_paths": sorted(OPEN_PATHS),
             "public_redirect_paths": sorted(PUBLIC_REDIRECT_PATHS),
+            "site_phases345_paths": sorted(SITE_PHASES345_PATHS),
             "reference_paths": list(REFERENCE_PATHS),
             "reads_gated": self.enforcement_enabled(),
             "service_token_configured": self.service_token_configured(),
